@@ -138,9 +138,15 @@ pub(crate) fn canonical_source_schema(
     fn canonical_field(source: &Field, target: &Field) -> std::result::Result<Field, ArrowError> {
         // A Blob v2 source keeps its own logical layout: the target carries the
         // stored children, which can omit the `position` and `size` a source
-        // supplies for an external range.
+        // supplies for an external range. Whether the column is a Blob comes
+        // from the target: validation must not depend on the source carrying
+        // the extension name.
         if lance_arrow::FieldExt::is_blob_v2(target) {
-            return Ok(source.clone());
+            // Legacy byte input keeps its own field; the writer converts it.
+            return Ok(match source.data_type() {
+                DataType::Struct(_) => source.clone().with_metadata(target.metadata().clone()),
+                _ => source.clone(),
+            });
         }
         let data_type = match (source.data_type(), target.data_type()) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
