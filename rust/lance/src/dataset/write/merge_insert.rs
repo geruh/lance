@@ -136,6 +136,12 @@ pub(crate) fn canonical_source_schema(
     target: &Schema,
 ) -> std::result::Result<Schema, ArrowError> {
     fn canonical_field(source: &Field, target: &Field) -> std::result::Result<Field, ArrowError> {
+        // A Blob v2 source keeps its own logical layout: the target carries the
+        // stored children, which can omit the `position` and `size` a source
+        // supplies for an external range.
+        if lance_arrow::FieldExt::is_blob_v2(target) {
+            return Ok(source.clone());
+        }
         let data_type = match (source.data_type(), target.data_type()) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
                 let fields = target_fields
