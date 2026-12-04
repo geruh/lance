@@ -221,6 +221,22 @@ impl UpdateBuilder {
         let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
             .data_type()
             .clone();
+        let (src_type, dest_type) = if dest_type != src_type
+            && crate::dataset::blob::field_contains_blob_v2(field)
+        {
+            expr = planner
+                .optimize_expr(expr)
+                .map_err(box_error)
+                .context(InvalidInputSnafu {})?;
+            let source = expr
+                .get_type(&df_schema)
+                .map_err(box_error)
+                .context(InvalidInputSnafu {})?;
+            let dest = assignment_field(&Field::from(field), Some(&source), &field.name)?;
+            (source, dest.data_type().clone())
+        } else {
+            (src_type, dest_type)
+        };
         // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
         // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
         let is_json_string = schema.field_with_name(&field.name).is_ok_and(is_json_field)
@@ -3861,6 +3877,16 @@ mod tests {
     #[case::coerced_float_bound(
         "blob",
         "named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4)",
+        Some("{uri} or {uri, position, size}")
+    )]
+    #[case::coerced_float_bound_in_large_list(
+        "large_list",
+        "make_array(named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4))",
+        Some("{uri} or {uri, position, size}")
+    )]
+    #[case::coerced_float_bound_in_reordered_parent(
+        "mixed",
+        "named_struct('blob', named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4), 'label', 77)",
         Some("{uri} or {uri, position, size}")
     )]
     #[case::mixed_struct_branches(
