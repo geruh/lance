@@ -221,22 +221,21 @@ impl UpdateBuilder {
         let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
             .data_type()
             .clone();
-        let (src_type, dest_type) = if dest_type != src_type
-            && crate::dataset::blob::field_contains_blob_v2(field)
-        {
-            expr = planner
-                .optimize_expr(expr)
-                .map_err(box_error)
-                .context(InvalidInputSnafu {})?;
-            let source = expr
-                .get_type(&df_schema)
-                .map_err(box_error)
-                .context(InvalidInputSnafu {})?;
-            let dest = assignment_field(&Field::from(field), Some(&source), &field.name)?;
-            (source, dest.data_type().clone())
-        } else {
-            (src_type, dest_type)
-        };
+        let (src_type, dest_type) =
+            if dest_type != src_type && crate::dataset::blob::field_contains_blob_v2(field) {
+                expr = planner
+                    .optimize_expr(expr)
+                    .map_err(box_error)
+                    .context(InvalidInputSnafu {})?;
+                let source = expr
+                    .get_type(&df_schema)
+                    .map_err(box_error)
+                    .context(InvalidInputSnafu {})?;
+                let dest = assignment_field(&Field::from(field), Some(&source), &field.name)?;
+                (source, dest.data_type().clone())
+            } else {
+                (src_type, dest_type)
+            };
         // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
         // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
         let is_json_string = schema.field_with_name(&field.name).is_ok_and(is_json_field)
@@ -3118,10 +3117,18 @@ mod tests {
         };
         match shape {
             "mixed" => {
-                let fields = vec![Field::new("label", DataType::Int32, true), blob_field("blob", true)];
+                let fields = vec![
+                    Field::new("label", DataType::Int32, true),
+                    blob_field("blob", true),
+                ];
                 let labels = Arc::new(Int32Array::from(vec![42; rows])) as ArrayRef;
-                let values = StructArray::try_new(fields.clone().into(), vec![labels, blobs(rows)], None).unwrap();
-                (Field::new("col", DataType::Struct(fields.into()), true), Arc::new(values))
+                let values =
+                    StructArray::try_new(fields.clone().into(), vec![labels, blobs(rows)], None)
+                        .unwrap();
+                (
+                    Field::new("col", DataType::Struct(fields.into()), true),
+                    Arc::new(values),
+                )
             }
             "blob" => (blob_field("col", true), blobs(rows)),
             "struct" => {
@@ -3711,9 +3718,19 @@ mod tests {
         let column = &batch["col"];
         let read = |row: usize| -> Vec<u8> {
             if shape == "mixed" {
-                let labels = column.as_struct().column_by_name("label").unwrap().as_primitive::<Int32Type>();
+                let labels = column
+                    .as_struct()
+                    .column_by_name("label")
+                    .unwrap()
+                    .as_primitive::<Int32Type>();
                 assert_eq!(labels.value(row), if ids.value(row) == 1 { 77 } else { 42 });
-                return column.as_struct().column_by_name("blob").unwrap().as_binary::<i64>().value(row).to_vec();
+                return column
+                    .as_struct()
+                    .column_by_name("blob")
+                    .unwrap()
+                    .as_binary::<i64>()
+                    .value(row)
+                    .to_vec();
             }
             let blobs = match shape {
                 "struct" => column
@@ -3919,7 +3936,12 @@ mod tests {
             Ok(builder) => match builder.build().unwrap().execute().await {
                 Ok(result) => {
                     let batch = result.new_dataset.scan().try_into_batch().await.unwrap();
-                    panic!("unexpected commit v{} (previous v{}), {} rows updated: {batch:?}", result.new_dataset.version().version, version, result.rows_updated);
+                    panic!(
+                        "unexpected commit v{} (previous v{}), {} rows updated: {batch:?}",
+                        result.new_dataset.version().version,
+                        version,
+                        result.rows_updated
+                    );
                 }
                 Err(error) => error,
             },

@@ -1506,7 +1506,11 @@ async fn test_merge_insert_keeps_external_blob_range(
         actual.push((ids.value(row), blob.unwrap().read().await.unwrap().to_vec()));
     }
     actual.sort();
-    let matched = if update { b"bcd".to_vec() } else { b"bar".to_vec() };
+    let matched = if update {
+        b"bcd".to_vec()
+    } else {
+        b"bar".to_vec()
+    };
     assert_eq!(
         actual,
         vec![(0, b"foo".to_vec()), (1, matched), (2, b"cd".to_vec())]
@@ -1535,7 +1539,10 @@ async fn test_merge_insert_validates_blob_source_without_extension_name() {
         RecordBatchIterator::new(
             vec![Ok(RecordBatch::try_new(
                 schema.clone(),
-                vec![stored.finish().unwrap(), Arc::new(Int64Array::from(vec![0]))],
+                vec![
+                    stored.finish().unwrap(),
+                    Arc::new(Int64Array::from(vec![0])),
+                ],
             )
             .unwrap())],
             schema,
