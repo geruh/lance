@@ -1512,3 +1512,86 @@ async fn test_merge_insert_keeps_external_blob_range(
         vec![(0, b"foo".to_vec()), (1, matched), (2, b"cd".to_vec())]
     );
 }
+
+/// A source Blob column without the `lance.blob.v2` extension name is still
+/// validated as a Blob: the target schema decides, so a URI outside the
+/// registered bases is refused.
+#[tokio::test]
+async fn test_merge_insert_validates_blob_source_without_extension_name() {
+    use crate::{BlobArrayBuilder, blob_field};
+    use arrow_schema::Schema as ArrowSchema;
+    use lance_core::datatypes::BLOB_V2_LOGICAL_MINIMAL_FIELDS;
+
+    let test_dir = TempStrDir::default();
+    let outside = format!("{test_dir}/outside.bin");
+    std::fs::write(&outside, b"outside").unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        blob_field("blobs", true),
+        Field::new("id", DataType::Int64, true),
+    ]));
+    let mut stored = BlobArrayBuilder::new(1);
+    stored.push_bytes(b"foo").unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![stored.finish().unwrap(), Arc::new(Int64Array::from(vec![0]))],
+            )
+            .unwrap())],
+            schema,
+        ),
+        &format!("{test_dir}/dataset"),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let plain = ArrowSchema::new(vec![
+        Field::new(
+            "blobs",
+            DataType::Struct(BLOB_V2_LOGICAL_MINIMAL_FIELDS.clone()),
+            true,
+        ),
+        Field::new("id", DataType::Int64, true),
+    ]);
+    let source = RecordBatch::try_new(
+        Arc::new(plain),
+        vec![
+            Arc::new(
+                StructArray::try_new(
+                    BLOB_V2_LOGICAL_MINIMAL_FIELDS.clone(),
+                    vec![
+                        Arc::new(arrow_array::LargeBinaryArray::new_null(1)),
+                        Arc::new(StringArray::from(vec![format!("file://{outside}")])),
+                    ],
+                    None,
+                )
+                .unwrap(),
+            ),
+            Arc::new(Int64Array::from(vec![0])),
+        ],
+    )
+    .unwrap();
+    let error = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source.clone())],
+            source.schema(),
+        )))
+        .await
+        .expect_err("a URI outside the bases is refused without the extension name");
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("outside registered external bases"),
+        "{error}"
+    );
+}
