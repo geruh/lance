@@ -338,11 +338,8 @@ impl FileFragment {
         // The update writer, not a raw file writer: that boundary carries the
         // version's write policies (blob v2 columns arrive logical and must be
         // prepared for the encoders) and returns a populated `DataFile`.
-        // Blob v2 descriptors land under the dataset root, outside any
-        // registered external base, as on the other update paths.
-        let has_blob_v2 = writer_schema
-            .fields_pre_order()
-            .any(|field| field.is_blob_v2());
+        // Staged values are new caller input, so external references must
+        // resolve beneath a registered base, as on append.
         // Resolve the seed writers before the staged file exists, so a failure
         // here leaves nothing to discard.
         let mut seeds =
@@ -352,7 +349,7 @@ impl FileFragment {
             write_version,
             self.table(),
             &writer_schema,
-            has_blob_v2 && !has_blob_sources,
+            false,
             file_writer_options,
         )
         .await?;

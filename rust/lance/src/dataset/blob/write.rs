@@ -584,4 +584,97 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
     }
+
+    /// Staged column values are new caller input: an external reference
+    /// outside every registered base is refused, as on append, and one under
+    /// a registered base is stored relative to it.
+    #[tokio::test]
+    async fn test_write_columns_admits_external_blobs_like_append() {
+        use lance_table::format::BasePath;
+
+        let test_dir = TempStrDir::default();
+        let root = test_dir.as_str();
+        std::fs::create_dir_all(format!("{root}/base")).unwrap();
+        std::fs::create_dir_all(format!("{root}/outside")).unwrap();
+        std::fs::write(format!("{root}/base/obj"), b"inside").unwrap();
+        std::fs::write(format!("{root}/outside/obj"), b"outside").unwrap();
+        let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+        let mut initial = BlobArrayBuilder::new(1);
+        initial.push_bytes(b"old").unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(
+                vec![Ok(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![initial.finish().unwrap()],
+                )
+                .unwrap())],
+                schema.clone(),
+            ),
+            &format!("{root}/dataset"),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                initial_bases: Some(vec![BasePath::new(
+                    1,
+                    format!("file://{root}/base"),
+                    Some("base".into()),
+                    false,
+                )]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let projection = dataset.schema().project(&["blob"]).unwrap();
+        let stage = |uri: String| {
+            let mut blobs = BlobArrayBuilder::new(1);
+            blobs.push_uri(uri).unwrap();
+            RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap()
+        };
+        let fragment = dataset.get_fragments().remove(0);
+
+        let error = fragment
+            .write_columns(
+                futures::stream::iter([Ok(stage(format!("file://{root}/outside/obj")))]),
+                &projection,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("outside registered external bases"),
+            "{error}"
+        );
+
+        let staged = fragment
+            .write_columns(
+                futures::stream::iter([Ok(stage(format!("file://{root}/base/obj")))]),
+                &projection,
+            )
+            .await
+            .unwrap();
+        let read_version = dataset.manifest.version;
+        let dataset = Arc::new(
+            Dataset::commit(
+                crate::dataset::WriteDestination::Dataset(Arc::new(dataset)),
+                crate::dataset::transaction::Operation::DataReplacement {
+                    replacements: vec![staged],
+                    data_change: true,
+                },
+                Some(read_version),
+                None,
+                None,
+                Arc::new(Default::default()),
+                false,
+            )
+            .await
+            .unwrap(),
+        );
+        let blobs = dataset.take_blobs_by_indices(&[0], "blob").await.unwrap();
+        assert_eq!(
+            blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+            b"inside"
+        );
+    }
 }
