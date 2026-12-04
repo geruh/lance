@@ -386,3 +386,42 @@ async fn probe_ranged_reference_paths() {
         }
     }
 }
+
+/// `write_columns` with a new outside-base URI, committed through
+/// `Operation::DataReplacement` and read back.
+#[tokio::test]
+async fn probe_write_columns_outside_commit() {
+    use lance::dataset::transaction::Operation;
+    let f = Fixture::new();
+    let ds = create(&f, bytes(1), 1, false).await;
+    let projection = ds.schema().project(&["payload"]).unwrap();
+    let s = Arc::new(Schema::new(vec![blob_field("payload", true)]));
+    let b = RecordBatch::try_new(s, vec![uris(&[f.outside()])]).unwrap();
+    let group = match ds.get_fragments().remove(0).write_columns(futures::stream::iter([Ok(b)]), &projection).await {
+        Ok(group) => group,
+        Err(e) => {
+            println!("PROBE write_columns_outside_commit: refused at staging: {e}");
+            return;
+        }
+    };
+    let read_version = ds.manifest.version;
+    let committed = Dataset::commit(
+        lance::dataset::WriteDestination::Dataset(Arc::new(ds)),
+        Operation::DataReplacement { replacements: vec![group], data_change: true },
+        Some(read_version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await;
+    match committed {
+        Ok(ds) => {
+            let ds = Arc::new(ds);
+            let blobs = ds.take_blobs_by_indices(&[0], "payload").await.unwrap();
+            let bytes = blobs[0].as_ref().unwrap().read().await.map(|b| String::from_utf8_lossy(&b).to_string());
+            println!("PROBE write_columns_outside_commit: COMMITTED stored={:?} read={bytes:?}", descriptors(&ds).await);
+        }
+        Err(e) => println!("PROBE write_columns_outside_commit: commit refused: {e}"),
+    }
+}
