@@ -742,6 +742,7 @@ impl FullSchemaMergeInsertExec {
                         false,
                         Some(created_blob_payloads.clone()),
                         None,
+                        false,
                     )
                     .await?;
                     Ok(fragments)

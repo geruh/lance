@@ -34,7 +34,8 @@ impl BlobV2BatchRewritePlan {
         RuntimeRewritePlan::try_new(schema, input_schema, keep_row_addr, preserve_managed).map(Self)
     }
 
-    #[cfg(test)]
+    /// Stream packed and copy dedicated sidecars into the destination writer
+    /// instead of reading their payloads into memory.
     pub(in crate::dataset) fn with_sidecar_rewrite(
         self,
         sidecars: Arc<super::SidecarRewrite>,

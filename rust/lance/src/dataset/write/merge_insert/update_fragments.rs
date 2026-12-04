@@ -595,6 +595,7 @@ impl MergeInsertJob {
                         false,
                         Some(scope.blobs.clone()),
                         None,
+                        false,
                     )
                     .await?
                 } else {

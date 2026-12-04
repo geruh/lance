@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
-use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
+use super::{CommitBuilder, WriteParams};
 use crate::dataset::blob::logical_blob_field;
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
@@ -517,13 +517,43 @@ impl UpdateJob {
             )));
         }
 
+        // Unassigned Blob v2 columns keep their stored references, as compaction
+        // does, instead of being read back into logical values and admitted
+        // again: packed and dedicated sidecars are streamed or copied (or kept
+        // as Managed references), external references pass through as stored.
+        // Expressions evaluate on the logical layout, so an update whose SET
+        // expressions read a Blob column keeps the logical rewrite.
+        let preserve_blobs = has_blob_v2_columns
+            && matches!(
+                self.write_version,
+                ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+            )
+            && !self
+                .updates
+                .values()
+                .flat_map(|expr| expr.column_refs())
+                .any(|column| {
+                    self.dataset
+                        .schema()
+                        .field(&column.name)
+                        .is_some_and(crate::dataset::blob::field_contains_blob_v2)
+                });
+        let mut sidecars = None;
         let stream = if has_blob_v2_columns {
-            let rewrite_plan = Arc::new(crate::dataset::blob::BlobV2BatchRewritePlan::try_new(
+            let mut rewrite_plan = crate::dataset::blob::BlobV2BatchRewritePlan::try_new(
                 self.dataset.schema(),
                 scan_schema.as_ref(),
                 false,
-                false,
-            )?);
+                preserve_blobs,
+            )?;
+            if preserve_blobs
+                && !lance_table::feature_flags::managed_blobs_enabled(self.dataset.schema())?
+            {
+                let context = Arc::new(crate::dataset::blob::SidecarRewrite::default());
+                rewrite_plan = rewrite_plan.with_sidecar_rewrite(context.clone());
+                sidecars = Some(context);
+            }
+            let rewrite_plan = Arc::new(rewrite_plan);
             let output_schema = rewrite_plan.output_schema().clone();
             let dataset = self.dataset.clone();
             let transformed = stream.and_then(move |batch| {
@@ -566,11 +596,14 @@ impl UpdateJob {
                     .then_some(column_idx)
             })
             .collect::<Vec<_>>();
+        // Preserved references are trusted as stored, so the writer itself
+        // admits the assigned values. Otherwise preserved references arrive
+        // logical and only the assigned columns are admitted here.
         let write_params = WriteParams {
-            allow_external_blob_outside_bases: has_blob_v2_columns,
+            allow_external_blob_outside_bases: has_blob_v2_columns && !preserve_blobs,
             ..Default::default()
         };
-        let external_base_resolver = if updated_blob_column_indices.is_empty() {
+        let external_base_resolver = if updated_blob_column_indices.is_empty() || preserve_blobs {
             None
         } else {
             super::blob_v2_external_base_resolver(
@@ -619,7 +652,7 @@ impl UpdateJob {
             });
         let stream = RecordBatchStreamAdapter::new(schema, stream);
 
-        let (mut new_fragments, _) = write_fragments_internal_with_file_row_counts(
+        let (mut new_fragments, _) = super::write_fragments_internal_impl(
             self.write_version,
             Some(&self.dataset),
             self.dataset.table_state.object_store.clone(),
@@ -629,6 +662,12 @@ impl UpdateJob {
             write_params,
             None, // TODO: support multiple bases for update
             None,
+            None,
+            false,
+            false,
+            None,
+            sidecars,
+            preserve_blobs,
         )
         .await?;
 

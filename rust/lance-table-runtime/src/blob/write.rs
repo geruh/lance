@@ -967,7 +967,16 @@ impl BlobPreprocessor {
 
     async fn resolve_external_reference(&mut self, uri: &str) -> Result<(u32, String)> {
         let mapped = if let Some(resolver) = &self.external_base_resolver {
-            resolver.resolve_external_uri(uri).await?
+            // Resolver input errors, such as an unknown scheme, do not name the URI.
+            resolver
+                .resolve_external_uri(uri)
+                .await
+                .map_err(|error| match error {
+                    Error::InvalidInput { .. } => Error::invalid_input(format!(
+                        "External blob URI '{uri}' cannot be resolved: {error}"
+                    )),
+                    error => error,
+                })?
         } else {
             None
         };
