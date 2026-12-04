@@ -1369,3 +1369,146 @@ async fn test_merge_insert_on_json_key_matches_text_source() {
     values.sort();
     assert_eq!(values, vec![1, 20, 30, 40]);
 }
+
+/// A ranged external reference keeps its range on every merge path, for
+/// matched updates and inserts, when the dataset was created with the
+/// minimal logical blob layout and the source supplies the complete one.
+#[rstest::rstest]
+#[case::v2_full(false, false, true)]
+#[case::indexed_full(true, false, true)]
+#[case::indexed_partial_insert(true, true, false)]
+#[tokio::test]
+async fn test_merge_insert_keeps_external_blob_range(
+    #[case] indexed: bool,
+    #[case] partial: bool,
+    #[case] update: bool,
+) {
+    use crate::{BlobArrayBuilder, blob_field};
+    use arrow_schema::Schema as ArrowSchema;
+    use lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS;
+
+    let test_dir = TempStrDir::default();
+    let object = format!("{test_dir}/object.bin");
+    std::fs::write(&object, b"abcdef").unwrap();
+    let object_uri = format!("file://{object}");
+    let schema = Arc::new(ArrowSchema::new(vec![
+        blob_field("blobs", true),
+        Field::new("id", DataType::Int64, true),
+        Field::new("other", DataType::Int64, true),
+    ]));
+    let mut stored = BlobArrayBuilder::new(2);
+    stored.push_bytes(b"foo").unwrap();
+    stored.push_bytes(b"bar").unwrap();
+    let initial = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            stored.finish().unwrap(),
+            Arc::new(Int64Array::from(vec![0, 1])),
+            Arc::new(Int64Array::from(vec![0, 10])),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(initial)], schema.clone()),
+        &format!("{test_dir}/dataset"),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let complete = Field::new(
+        "blobs",
+        DataType::Struct(BLOB_V2_LOGICAL_FIELDS.clone()),
+        true,
+    )
+    .with_metadata(blob_field("blobs", true).metadata().clone());
+    let source_schema = Arc::new(ArrowSchema::new(vec![
+        complete,
+        Field::new("id", DataType::Int64, true),
+        Field::new("other", DataType::Int64, true),
+    ]));
+    let ranged = StructArray::try_new(
+        BLOB_V2_LOGICAL_FIELDS.clone(),
+        vec![
+            Arc::new(arrow_array::LargeBinaryArray::new_null(2)),
+            Arc::new(StringArray::from(vec![object_uri.clone(), object_uri])),
+            Arc::new(UInt64Array::from(vec![1, 2])),
+            Arc::new(UInt64Array::from(vec![3, 2])),
+        ],
+        None,
+    )
+    .unwrap();
+    let mut source = RecordBatch::try_new(
+        source_schema,
+        vec![
+            Arc::new(ranged),
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![100, 200])),
+        ],
+    )
+    .unwrap();
+    if partial {
+        source = source.project(&[0, 1]).unwrap();
+    }
+
+    let mut builder =
+        MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()]).unwrap();
+    builder
+        .when_matched(if update {
+            WhenMatched::UpdateAll
+        } else {
+            WhenMatched::DoNothing
+        })
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .with_params(&WriteParams {
+            allow_external_blob_outside_bases: true,
+            ..Default::default()
+        });
+    let (new_dataset, _) = builder
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source.clone())],
+            source.schema(),
+        )))
+        .await
+        .unwrap();
+
+    let ids = new_dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = ids["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let blobs = new_dataset
+        .take_blobs_by_indices(&(0..ids.len() as u64).collect::<Vec<_>>(), "blobs")
+        .await
+        .unwrap();
+    let mut actual = Vec::new();
+    for (row, blob) in blobs.into_iter().enumerate() {
+        actual.push((ids.value(row), blob.unwrap().read().await.unwrap().to_vec()));
+    }
+    actual.sort();
+    let matched = if update { b"bcd".to_vec() } else { b"bar".to_vec() };
+    assert_eq!(
+        actual,
+        vec![(0, b"foo".to_vec()), (1, matched), (2, b"cd".to_vec())]
+    );
+}
