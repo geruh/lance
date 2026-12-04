@@ -386,3 +386,56 @@ async fn probe_ranged_reference_paths() {
         }
     }
 }
+
+fn extensionless_outside(f: &Fixture) -> (Arc<Schema>, ArrayRef) {
+    let plain = Field::new("payload", DataType::Struct(BLOB_V2_LOGICAL_MINIMAL_FIELDS.clone()), true);
+    let s = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), plain]));
+    let blobs = Arc::new(
+        StructArray::try_new(
+            BLOB_V2_LOGICAL_MINIMAL_FIELDS.clone(),
+            vec![Arc::new(LargeBinaryArray::new_null(1)), Arc::new(StringArray::from(vec![f.outside()]))],
+            None,
+        )
+        .unwrap(),
+    ) as ArrayRef;
+    (s, blobs)
+}
+
+#[tokio::test]
+async fn probe_extensionless_other_paths() {
+    // append
+    {
+        let f = Fixture::new();
+        let mut ds = create(&f, bytes(1), 1, false).await;
+        let (s, blobs) = extensionless_outside(&f);
+        let b = batch(&[1], blobs, s.clone());
+        match ds.append(RecordBatchIterator::new(vec![Ok(b)], s), None).await {
+            Ok(()) => println!("PROBE extensionless_append: ACCEPTED stored={:?}", descriptors(&ds).await),
+            Err(e) => println!("PROBE extensionless_append: refused: {e}"),
+        }
+    }
+    // update_columns (UpdateJoin)
+    {
+        let f = Fixture::new();
+        let ds = create(&f, bytes(1), 1, false).await;
+        let (s, blobs) = extensionless_outside(&f);
+        let b = batch(&[0], blobs, s.clone());
+        let mut frag = ds.get_fragments().remove(0);
+        match frag.update_columns(RecordBatchIterator::new(vec![Ok(b)], s), "id", "id").await {
+            Ok((fragment, fields)) => println!("PROBE extensionless_update_columns: ACCEPTED fields={fields:?} files={}", fragment.files.len()),
+            Err(e) => println!("PROBE extensionless_update_columns: refused: {e}"),
+        }
+    }
+    // control: update_columns with the extension
+    {
+        let f = Fixture::new();
+        let ds = create(&f, bytes(1), 1, false).await;
+        let s = schema();
+        let b = batch(&[0], uris(&[f.outside()]), s.clone());
+        let mut frag = ds.get_fragments().remove(0);
+        match frag.update_columns(RecordBatchIterator::new(vec![Ok(b)], s), "id", "id").await {
+            Ok((_, fields)) => println!("PROBE extension_update_columns: ACCEPTED fields={fields:?}"),
+            Err(e) => println!("PROBE extension_update_columns: refused: {e}"),
+        }
+    }
+}
