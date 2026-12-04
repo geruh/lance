@@ -3101,6 +3101,12 @@ mod tests {
             )
         };
         match shape {
+            "mixed" => {
+                let fields = vec![Field::new("label", DataType::Int32, true), blob_field("blob", true)];
+                let labels = Arc::new(Int32Array::from(vec![42; rows])) as ArrayRef;
+                let values = StructArray::try_new(fields.clone().into(), vec![labels, blobs(rows)], None).unwrap();
+                (Field::new("col", DataType::Struct(fields.into()), true), Arc::new(values))
+            }
             "blob" => (blob_field("col", true), blobs(rows)),
             "struct" => {
                 let (data_type, values) = in_struct(rows);
@@ -3528,6 +3534,18 @@ mod tests {
     /// blob v2 column is stored as an external reference to a registered base.
     #[rstest]
     #[case::uri("named_struct('uri', '{uri}')", Some(&b"external payload"[..]))]
+    #[case::probe_11840_large_utf8(
+        "named_struct('uri', arrow_cast('{uri}', 'LargeUtf8'))",
+        Some(&b"external payload"[..])
+    )]
+    #[case::probe_11840_signed_unsigned(
+        "named_struct('uri','{uri}', 'position', arrow_cast(1, 'Int16'), 'size', arrow_cast(4, 'UInt32'))",
+        Some(&b"xter"[..])
+    )]
+    #[case::probe_11840_mixed_case(
+        "named_struct('uri','{uri}', 'position', CASE WHEN id = 1 THEN arrow_cast(1, 'Int16') ELSE arrow_cast(2, 'UInt32') END, 'size', 4)",
+        Some(&b"xter"[..])
+    )]
     #[case::uri_view(
         "named_struct('uri', arrow_cast('{uri}', 'Utf8View'))",
         Some(&b"external payload"[..])
@@ -3615,6 +3633,21 @@ mod tests {
     /// External references are assignable to blob v2 fields nested in
     /// structs and lists.
     #[rstest]
+    #[case::probe_11840_case_in_struct(
+        "struct",
+        "named_struct('blob', CASE WHEN id = 1 THEN named_struct('uri', '{uri}', 'position', 1, 'size', 4) ELSE named_struct('uri', '{uri}', 'position', 2, 'size', 3) END)",
+        &b"xter"[..]
+    )]
+    #[case::probe_11840_case_in_list(
+        "list",
+        "make_array(CASE WHEN id = 1 THEN named_struct('uri', '{uri}', 'position', 1, 'size', 4) ELSE named_struct('uri', '{uri}', 'position', 2, 'size', 3) END)",
+        &b"xter"[..]
+    )]
+    #[case::probe_11840_reordered_parent(
+        "mixed",
+        "named_struct('blob', named_struct('uri', '{uri}', 'size', 4, 'position', 1), 'label', 77)",
+        &b"xter"[..]
+    )]
     #[case::in_struct(
         "struct",
         "named_struct('blob', named_struct('uri', '{uri}'))",
@@ -3661,6 +3694,11 @@ mod tests {
         let ids = batch["id"].as_primitive::<Int64Type>();
         let column = &batch["col"];
         let read = |row: usize| -> Vec<u8> {
+            if shape == "mixed" {
+                let labels = column.as_struct().column_by_name("label").unwrap().as_primitive::<Int32Type>();
+                assert_eq!(labels.value(row), if ids.value(row) == 1 { 77 } else { 42 });
+                return column.as_struct().column_by_name("blob").unwrap().as_binary::<i64>().value(row).to_vec();
+            }
             let blobs = match shape {
                 "struct" => column
                     .as_struct()
@@ -3749,6 +3787,14 @@ mod tests {
         "named_struct('uri', '{inside}', 'position', 0, 'size', 0)",
         "`size` must be greater than zero"
     )]
+    #[case::probe_11840_negative_size(
+        "named_struct('uri','{inside}', 'position', arrow_cast(1, 'UInt16'), 'size', arrow_cast(-1, 'Int16'))",
+        "`size` must be a non-negative integer"
+    )]
+    #[case::probe_11840_range_overflow(
+        "named_struct('uri','{inside}', 'position', arrow_cast('18446744073709551615', 'UInt64'), 'size', arrow_cast(1, 'Int8'))",
+        "External blob range overflows u64"
+    )]
     #[case::negative_position(
         "named_struct('uri', '{inside}', 'position', -1, 'size', 4)",
         "`position` must be a non-negative integer"
@@ -3787,6 +3833,31 @@ mod tests {
     /// reference fails the update, whether `set` or the evaluation refuses it,
     /// without committing a version.
     #[rstest]
+    #[case::probe_11840_fractional_in_list(
+        "list",
+        "make_array(named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4))",
+        None
+    )]
+    #[case::probe_11840_fractional_in_struct(
+        "struct",
+        "named_struct('blob', named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4))",
+        None
+    )]
+    #[case::probe_11840_fractional_in_large_list(
+        "large_list",
+        "make_array(named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4))",
+        None
+    )]
+    #[case::probe_11840_fractional_reordered_parent(
+        "mixed",
+        "named_struct('blob', named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4), 'label', 77)",
+        None
+    )]
+    #[case::probe_11840_incompatible_struct_in_list(
+        "list",
+        "make_array(CASE WHEN id = 0 THEN named_struct('uri', '{inside}', 'position', 1, 'size', 4) ELSE named_struct('uri', '{inside}', 'x', 1, 'y', 4) END)",
+        None
+    )]
     #[case::coerced_float_bound(
         "blob",
         "named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4)",
@@ -3820,7 +3891,10 @@ mod tests {
 
         let error = match UpdateBuilder::new(dataset).set("col", &fill(value)) {
             Ok(builder) => match builder.build().unwrap().execute().await {
-                Ok(_) => panic!("the update is refused"),
+                Ok(result) => {
+                    let batch = result.new_dataset.scan().try_into_batch().await.unwrap();
+                    panic!("unexpected commit v{} (previous v{}), {} rows updated: {batch:?}", result.new_dataset.version().version, version, result.rows_updated);
+                }
                 Err(error) => error,
             },
             Err(error) => error,

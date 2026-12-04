@@ -894,6 +894,7 @@ impl BlobPreprocessor {
 
     #[doc(hidden)]
     pub async fn validate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        super::AUDIT_VALIDATE_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let selected_rows = vec![true; batch.num_rows()];
         let mut external_uris = Vec::new();
         for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {

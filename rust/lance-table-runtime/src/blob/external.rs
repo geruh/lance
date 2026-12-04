@@ -59,6 +59,7 @@ impl ExternalBaseResolver {
         &self,
         uri: &str,
     ) -> Result<Option<ResolvedExternalBase>> {
+        super::AUDIT_RESOLUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let url = uri_to_url(uri)?;
         // A missing provider cannot resolve any registered base. Let controlled
         // reference writes report the session policy instead of a registry error.
@@ -334,6 +335,7 @@ pub async fn validate_updated_external_blob_references(
     batch: &RecordBatch,
     updated_rows: &[&[bool]],
 ) -> Result<()> {
+    super::AUDIT_OP_VALIDATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if updated_rows.len() != batch.num_columns() {
         return Err(Error::internal(format!(
             "Blob validation got {} column row selections for {} columns",

@@ -76,3 +76,12 @@ pub mod execution {
 
 #[doc(hidden)]
 pub mod thresholds;
+
+#[doc(hidden)]
+pub static AUDIT_RESOLUTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[doc(hidden)]
+pub static AUDIT_VALIDATE_BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[doc(hidden)]
+pub static AUDIT_OP_VALIDATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+mod boundary_probes;
