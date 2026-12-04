@@ -15,7 +15,7 @@ use lance_table::utils::stream::ReadBatchFutStream;
 
 use crate::write::{
     GenericWriter, SchemaAdapter, SeedCollector, WriteSeedHook, cleanup_data_fragments,
-    open_update_writer_with_options,
+    open_update_writer_with_trust,
 };
 use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
 
@@ -57,6 +57,7 @@ pub struct Updater {
     write_schema: Option<Schema>,
 
     allow_external_blob_outside_bases: bool,
+    trusted_prepared_blobs: bool,
 
     file_writer_options: FileWriterOptions,
 
@@ -168,6 +169,7 @@ impl Updater {
             write_schema,
             final_schema,
             allow_external_blob_outside_bases: false,
+            trusted_prepared_blobs: false,
             file_writer_options: FileWriterOptions::default(),
             write_version,
             finished: false,
@@ -258,11 +260,12 @@ impl Updater {
     ///
     /// Internal use only.
     async fn new_writer(&mut self, schema: Schema) -> Result<Box<dyn GenericWriter>> {
-        open_update_writer_with_options(
+        open_update_writer_with_trust(
             self.write_version,
             self.table(),
             &schema,
             self.allow_external_blob_outside_bases,
+            self.trusted_prepared_blobs,
             self.file_writer_options.clone(),
         )
         .await
@@ -273,6 +276,12 @@ impl Updater {
     pub fn set_file_writer_options(&mut self, options: FileWriterOptions) {
         debug_assert!(self.writer.is_none(), "the writer is already open");
         self.file_writer_options = options;
+    }
+
+    /// The prepared Blob values this updater writes are this table's own,
+    /// produced by Lance (a deep clone's rewrite).
+    pub(crate) fn trust_prepared_blobs(&mut self) {
+        self.trusted_prepared_blobs = true;
     }
 
     /// Allow trusted existing external blob references to pass through an update rewrite.

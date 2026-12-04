@@ -357,6 +357,8 @@ pub struct WriterOptions {
     pub(super) file_writer_options: FileWriterOptions,
     pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
     pub(super) sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+    /// Prepared input is Lance's own; see `BlobPreprocessor::with_trusted_prepared`.
+    pub(super) trusted_prepared_blobs: bool,
 }
 
 impl WriterOptions {
@@ -508,6 +510,7 @@ where
         file_writer_options,
         created_blob_payloads,
         sidecar_rewrite,
+        trusted_prepared_blobs,
     } = options;
     let (data_file_key, filename, data_dir, final_path) = prepare_data_file_path(
         base_dir,
@@ -544,7 +547,9 @@ where
         source_store_params,
         blob_pack_file_size_threshold,
     )?;
-    preprocessor = preprocessor.with_sidecar_rewrite(sidecar_rewrite);
+    preprocessor = preprocessor
+        .with_sidecar_rewrite(sidecar_rewrite)
+        .with_trusted_prepared(trusted_prepared_blobs);
     if managed_blobs_enabled(schema)?
         && matches!(
             version,
@@ -687,6 +692,27 @@ pub async fn open_update_writer_with_options(
     allow_external_blob_outside_bases: bool,
     file_writer_options: FileWriterOptions,
 ) -> Result<Box<dyn GenericWriter>> {
+    open_update_writer_with_trust(
+        version,
+        dataset,
+        schema,
+        allow_external_blob_outside_bases,
+        false,
+        file_writer_options,
+    )
+    .await
+}
+
+/// [`open_update_writer_with_options`] for a rewrite whose prepared Blob
+/// values Lance itself produced from this table.
+pub async fn open_update_writer_with_trust(
+    version: ConcreteFileVersion,
+    dataset: &Table,
+    schema: &Schema,
+    allow_external_blob_outside_bases: bool,
+    trusted_prepared_blobs: bool,
+    file_writer_options: FileWriterOptions,
+) -> Result<Box<dyn GenericWriter>> {
     // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
     // does. The promoted children take ids above the table's so the file's
     // schema reuses none of them; the commit assigns the manifest's own.
@@ -712,12 +738,15 @@ pub async fn open_update_writer_with_options(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
-    let options = WriterOptions::update(
-        dataset.session().store_registry(),
-        external_base_resolver,
-        allow_external_blob_outside_bases,
-        file_writer_options,
-    );
+    let options = WriterOptions {
+        trusted_prepared_blobs,
+        ..WriterOptions::update(
+            dataset.session().store_registry(),
+            external_base_resolver,
+            allow_external_blob_outside_bases,
+            file_writer_options,
+        )
+    };
     open_writer(
         version,
         &dataset.state.object_store,

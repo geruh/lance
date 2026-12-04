@@ -162,6 +162,10 @@ pub struct BlobPreprocessor {
     external_blob_mode: ExternalBlobMode,
     source_store_registry: Arc<ObjectStoreRegistry>,
     source_store_params: ObjectStoreParams,
+    /// Whether prepared values come from Lance itself (compaction, clone,
+    /// MemWAL flush), rewriting what this table already stored. Prepared
+    /// values from any other caller are admitted like logical ones.
+    trusted_prepared: bool,
 }
 
 /// A resolved payload range that can be inlined or streamed into destination storage.
@@ -363,7 +367,15 @@ impl BlobPreprocessor {
             external_blob_mode,
             source_store_registry,
             source_store_params,
+            trusted_prepared: false,
         })
+    }
+
+    /// Mark prepared input as values Lance already stored for this table.
+    /// Only internal rewrites set this; see [`Self::admit_prepared_rows`].
+    pub(crate) fn with_trusted_prepared(mut self, trusted: bool) -> Self {
+        self.trusted_prepared = trusted;
+        self
     }
 
     pub(crate) fn with_sidecar_rewrite(
@@ -858,16 +870,80 @@ impl BlobPreprocessor {
         Ok((array, Arc::new(field)))
     }
 
-    async fn resolve_external_reference(&mut self, uri: &str) -> Result<(u32, String)> {
-        let mapped = if let Some(resolver) = &self.external_base_resolver {
-            resolver.resolve_external_uri(uri).await?
-        } else {
-            None
-        };
-        if let Some(mapped) = mapped {
-            return Ok((mapped.base_id, mapped.relative_path));
+    /// Admit prepared rows supplied by a caller other than Lance itself.
+    ///
+    /// The prepared layout names storage directly, so its shape proves
+    /// nothing about who resolved it. External rows get the same base policy
+    /// as logical input: a registered `base_id` with a canonical relative
+    /// path, or an absolute URI only where references outside the bases are
+    /// allowed. Packed and Dedicated rows name sidecars of a data file the
+    /// caller cannot know, so they need a part write or blob sources.
+    fn admit_prepared_rows(
+        &self,
+        field: &ArrowField,
+        array: &ArrayRef,
+        has_write_sources: bool,
+    ) -> Result<()> {
+        let values = array.as_struct();
+        let kinds = values
+            .column_by_name("kind")
+            .expect("validated prepared kind")
+            .as_primitive::<UInt8Type>();
+        let ids = values
+            .column_by_name("blob_id")
+            .expect("validated prepared blob_id")
+            .as_primitive::<UInt32Type>();
+        let uris = values
+            .column_by_name("uri")
+            .expect("validated prepared uri")
+            .as_string::<i32>();
+        for row in 0..values.len() {
+            if values.is_null(row) {
+                continue;
+            }
+            match BlobKind::try_from(kinds.value(row))? {
+                kind @ (BlobKind::Packed | BlobKind::Dedicated)
+                    if !self.is_part && !has_write_sources =>
+                {
+                    return Err(Error::invalid_input(format!(
+                        "Prepared Blob v2 field '{}' row {row} names a {kind:?} sidecar; supply bytes or a URI, or write it with blob sources",
+                        field.name()
+                    )));
+                }
+                BlobKind::External => {
+                    let uri = uris.value(row);
+                    let base_id = if ids.is_null(row) { 0 } else { ids.value(row) };
+                    if base_id == 0 {
+                        self.admit_outside_bases(uri)?;
+                        continue;
+                    }
+                    if !self
+                        .external_base_resolver
+                        .as_ref()
+                        .is_some_and(|resolver| resolver.registered_base_ids.contains(base_id))
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "Prepared external blob in field '{}' row {row} references unknown base_id {base_id}",
+                            field.name()
+                        )));
+                    }
+                    lance_core::utils::blob::validate_managed_reference(uri, 0, 0).map_err(
+                        |_| {
+                            Error::invalid_input(format!(
+                                "Prepared external blob in field '{}' row {row} must name a canonical relative path under base {base_id}, got {uri:?}",
+                                field.name()
+                            ))
+                        },
+                    )?;
+                }
+                _ => {}
+            }
         }
+        Ok(())
+    }
 
+    /// The policy for an external reference outside every registered base.
+    fn admit_outside_bases(&self, uri: &str) -> Result<String> {
         if self
             .external_base_resolver
             .as_ref()
@@ -880,16 +956,25 @@ impl BlobPreprocessor {
                 "Remote tables only support external blobs under registered storage bases",
             ));
         }
-
         if self.allow_external_blob_outside_bases {
-            let normalized = normalize_external_absolute_uri(uri)?;
-            return Ok((0, normalized));
+            return normalize_external_absolute_uri(uri);
         }
-
         Err(Error::invalid_input(format!(
             "External blob URI '{}' is outside registered external bases (dataset root is not allowed). Set allow_external_blob_outside_bases=true to store it as absolute external URI.",
             uri
         )))
+    }
+
+    async fn resolve_external_reference(&mut self, uri: &str) -> Result<(u32, String)> {
+        let mapped = if let Some(resolver) = &self.external_base_resolver {
+            resolver.resolve_external_uri(uri).await?
+        } else {
+            None
+        };
+        if let Some(mapped) = mapped {
+            return Ok((mapped.base_id, mapped.relative_path));
+        }
+        Ok((0, self.admit_outside_bases(uri)?))
     }
 
     #[doc(hidden)]
@@ -1061,6 +1146,10 @@ impl BlobPreprocessor {
                             )));
                         }
                     }
+                }
+
+                if !self.trusted_prepared {
+                    self.admit_prepared_rows(field.as_ref(), &array, write_sources.is_some())?;
                 }
 
                 if self.sidecar_rewrite.is_some()

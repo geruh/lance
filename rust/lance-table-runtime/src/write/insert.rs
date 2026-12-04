@@ -52,6 +52,7 @@ pub struct InsertBuilder<'a> {
     preassigned_data_file_name: Option<Arc<String>>,
     inherited_field_ids: bool,
     disable_dictionary_split: bool,
+    trusted_prepared_blobs: bool,
     observed: bool,
     default_session: Option<Arc<TableSession>>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
@@ -69,6 +70,7 @@ impl<'a> InsertBuilder<'a> {
             preassigned_data_file_name: None,
             inherited_field_ids: false,
             disable_dictionary_split: false,
+            trusted_prepared_blobs: false,
             observed: true,
             default_session: None,
             seed_hook: None,
@@ -89,6 +91,15 @@ impl<'a> InsertBuilder<'a> {
         preassigned_data_file_name: impl Into<String>,
     ) -> Self {
         self.preassigned_data_file_name = Some(Arc::new(preassigned_data_file_name.into()));
+        self
+    }
+
+    /// The input's prepared Blob v2 values were produced by Lance for this
+    /// table (a MemWAL generation flush), so they are written as stored.
+    /// Prepared values from any other source are admitted like logical ones.
+    #[doc(hidden)]
+    pub fn with_trusted_prepared_blobs(mut self) -> Self {
+        self.trusted_prepared_blobs = true;
         self
     }
 
@@ -366,6 +377,7 @@ impl<'a> InsertBuilder<'a> {
                 inherited_field_ids: self.inherited_field_ids,
                 disable_dictionary_split: self.disable_dictionary_split,
                 seed_hook: self.seed_hook.as_deref(),
+                trusted_prepared_blobs: self.trusted_prepared_blobs,
                 ..Default::default()
             },
         ))

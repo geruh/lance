@@ -518,6 +518,7 @@ impl MemTableFlusher {
         let mut builder = InsertBuilder::new(uri.as_str())
             .with_params(&write_params)
             .with_inherited_field_ids()
+            .with_trusted_prepared_blobs()
             .with_dictionary_split_disabled()
             .without_memory_observation();
         if let Some(preassigned_data_file_name) = preassigned_data_file_name {

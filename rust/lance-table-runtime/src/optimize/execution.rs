@@ -759,6 +759,7 @@ async fn rewrite_files(
                 file_row_counts: Some(file_row_counts),
                 sidecar_rewrite: sidecars,
                 seed_hook: hooks.write_seeds.as_deref(),
+                trusted_prepared_blobs: true,
                 ..Default::default()
             },
         )

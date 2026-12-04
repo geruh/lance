@@ -54,6 +54,9 @@ pub struct FragmentWriteOptions<'a> {
     pub created_blob_payloads: Option<BlobPayloadInventory>,
     pub sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     pub seed_hook: Option<&'a dyn WriteSeedHook>,
+    /// The stream's prepared Blob values are this table's own, rewritten by
+    /// Lance (compaction, MemWAL flush). Never set for caller input.
+    pub trusted_prepared_blobs: bool,
 }
 
 fn take_batch_rows(batches: &mut VecDeque<RecordBatch>, max_rows: usize) -> Vec<RecordBatch> {
@@ -646,6 +649,7 @@ pub async fn write_fragments(
         created_blob_payloads,
         sidecar_rewrite,
         seed_hook,
+        trusted_prepared_blobs,
     } = options;
     params.max_rows_per_group = params.max_rows_per_group.min(params.max_rows_per_file);
     validate_external_blob_write_params(&params)?;
@@ -703,6 +707,7 @@ pub async fn write_fragments(
         created_blob_payloads,
         disable_dictionary_split,
         sidecar_rewrite,
+        trusted_prepared_blobs,
     ))
     .await?;
     Ok((fragments, schema))
@@ -724,6 +729,7 @@ pub async fn write_fragments_direct(
     created_blob_payloads: Option<BlobPayloadInventory>,
     disable_dictionary_split: bool,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+    trusted_prepared_blobs: bool,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
@@ -803,6 +809,7 @@ pub async fn write_fragments_direct(
             async move {
                 let mut options = options;
                 options.sidecar_rewrite = sidecar_rewrite;
+                options.trusted_prepared_blobs = trusted_prepared_blobs;
                 open_writer(version, &object_store, &schema, &base_dir, options).await
             }
         },

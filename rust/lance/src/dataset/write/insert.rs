@@ -36,6 +36,7 @@ pub struct InsertBuilder<'a> {
     preassigned_data_file_name: Option<Arc<String>>,
     inherited_field_ids: bool,
     disable_dictionary_split: bool,
+    trusted_prepared_blobs: bool,
     observed: bool,
 }
 
@@ -48,6 +49,7 @@ impl<'a> InsertBuilder<'a> {
             preassigned_data_file_name: None,
             inherited_field_ids: false,
             disable_dictionary_split: false,
+            trusted_prepared_blobs: false,
             observed: true,
         }
     }
@@ -62,6 +64,12 @@ impl<'a> InsertBuilder<'a> {
         preassigned_data_file_name: impl Into<String>,
     ) -> Self {
         self.preassigned_data_file_name = Some(Arc::new(preassigned_data_file_name.into()));
+        self
+    }
+
+    /// The input's prepared Blob v2 values are a MemWAL generation's own.
+    pub(crate) fn with_trusted_prepared_blobs(mut self) -> Self {
+        self.trusted_prepared_blobs = true;
         self
     }
 
@@ -196,6 +204,9 @@ impl<'a> InsertBuilder<'a> {
             .with_seed_hook(seed_hook)
             .with_index_hook(commit_hook.clone())
             .with_lifecycle_hook(commit_hook);
+        if self.trusted_prepared_blobs {
+            builder = builder.with_trusted_prepared_blobs();
+        }
         if let Some(name) = &self.preassigned_data_file_name {
             builder = builder.with_preassigned_data_file_name(name.as_str());
         }

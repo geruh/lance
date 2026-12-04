@@ -22,6 +22,7 @@ pub use bases::{
     PRIMARY_BASE_ID, TargetBaseInfo, validate_and_resolve_target_bases,
     validate_and_resolve_target_bases_with_primary,
 };
+pub(crate) use file::open_update_writer_with_trust;
 #[doc(hidden)]
 pub use file::{
     GenericWriter, open_update_writer, open_update_writer_with_options, writes_blob_v2,

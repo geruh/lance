@@ -174,6 +174,7 @@ async fn rewrite_blob_columns(
             updater = updater.with_seed_hook(hook.clone());
         }
         updater.allow_external_blob_outside_bases();
+        updater.trust_prepared_blobs();
         while let Some(batch) = updater.next().await? {
             let plan = BlobV2BatchRewritePlan::try_new(
                 source.schema(),

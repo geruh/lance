@@ -677,4 +677,184 @@ mod tests {
             b"inside"
         );
     }
+
+    /// The prepared layout names storage directly, so a caller that supplies
+    /// it gets the same admission as logical input: a registered base with a
+    /// canonical relative path, an absolute URI only where references outside
+    /// the bases are allowed, and no sidecar without blob sources.
+    #[rstest]
+    #[case::absolute_default(
+        lance_core::datatypes::BlobKind::External,
+        0,
+        "outside",
+        false,
+        false,
+        Some("outside registered external bases")
+    )]
+    #[case::absolute_allowed(
+        lance_core::datatypes::BlobKind::External,
+        0,
+        "outside",
+        true,
+        false,
+        None
+    )]
+    #[case::absolute_denied(
+        lance_core::datatypes::BlobKind::External,
+        0,
+        "outside",
+        true,
+        true,
+        Some("Remote tables only support")
+    )]
+    #[case::unknown_base(
+        lance_core::datatypes::BlobKind::External,
+        99,
+        "obj",
+        false,
+        false,
+        Some("unknown base_id 99")
+    )]
+    #[case::escaping_path(
+        lance_core::datatypes::BlobKind::External,
+        1,
+        "../outside/obj",
+        false,
+        false,
+        Some("canonical relative path")
+    )]
+    #[case::registered(
+        lance_core::datatypes::BlobKind::External,
+        1,
+        "obj",
+        false,
+        false,
+        None
+    )]
+    #[case::packed_without_sources(
+        lance_core::datatypes::BlobKind::Packed,
+        1,
+        "",
+        false,
+        false,
+        Some("names a Packed sidecar")
+    )]
+    #[tokio::test]
+    async fn test_prepared_blob_input_is_admitted_like_logical(
+        #[case] kind: lance_core::datatypes::BlobKind,
+        #[case] base_id: u32,
+        #[case] uri: &str,
+        #[case] allow: bool,
+        #[case] deny: bool,
+        #[case] refused: Option<&str>,
+    ) {
+        use arrow_array::{
+            LargeBinaryArray, StringArray, StructArray, UInt8Array, UInt32Array, UInt64Array,
+        };
+        use lance_core::datatypes::BLOB_V2_PREPARED_FIELDS;
+        use lance_table::format::BasePath;
+
+        let test_dir = TempStrDir::default();
+        let root = test_dir.as_str();
+        std::fs::create_dir_all(format!("{root}/base")).unwrap();
+        std::fs::create_dir_all(format!("{root}/outside")).unwrap();
+        std::fs::write(format!("{root}/base/obj"), b"inside").unwrap();
+        std::fs::write(format!("{root}/outside/obj"), b"outside").unwrap();
+        let session = Arc::new(if deny {
+            crate::session::Session::default().with_unregistered_external_blob_policy(
+                crate::session::UnregisteredExternalBlobPolicy::Deny,
+            )
+        } else {
+            crate::session::Session::default()
+        });
+        let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+        let mut initial = BlobArrayBuilder::new(1);
+        initial.push_bytes(b"old").unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(
+                vec![Ok(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![initial.finish().unwrap()],
+                )
+                .unwrap())],
+                schema,
+            ),
+            &format!("{root}/dataset"),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                initial_bases: Some(vec![BasePath::new(
+                    1,
+                    format!("file://{root}/base"),
+                    Some("base".into()),
+                    false,
+                )]),
+                session: Some(session.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let uri = if uri == "outside" {
+            format!("file://{root}/outside/obj")
+        } else {
+            uri.to_string()
+        };
+        let prepared = StructArray::try_new(
+            BLOB_V2_PREPARED_FIELDS.clone(),
+            vec![
+                Arc::new(UInt8Array::from(vec![kind as u8])),
+                Arc::new(LargeBinaryArray::new_null(1)),
+                Arc::new(StringArray::from(vec![uri.as_str()])),
+                Arc::new(UInt32Array::from(vec![base_id])),
+                Arc::new(UInt64Array::from(vec![
+                    if kind == lance_core::datatypes::BlobKind::Packed {
+                        3
+                    } else {
+                        0
+                    },
+                ])),
+                Arc::new(UInt64Array::from(vec![0])),
+            ],
+            None,
+        )
+        .unwrap();
+        let prepared_field = Field::new(
+            "blob",
+            DataType::Struct(BLOB_V2_PREPARED_FIELDS.clone()),
+            true,
+        )
+        .with_metadata(blob_field("blob", true).metadata().clone());
+        let prepared_schema = Arc::new(Schema::new(vec![prepared_field]));
+        let batch =
+            RecordBatch::try_new(prepared_schema.clone(), vec![Arc::new(prepared)]).unwrap();
+        let result = dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch)], prepared_schema),
+                Some(WriteParams {
+                    allow_external_blob_outside_bases: allow,
+                    session: Some(session),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        match refused {
+            Some(message) => {
+                let error = result.expect_err("caller-supplied prepared input is admitted");
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+                assert!(error.to_string().contains(message), "{error}");
+                assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+            }
+            None => {
+                result.unwrap();
+                let dataset = Arc::new(dataset);
+                let blobs = dataset.take_blobs_by_indices(&[1], "blob").await.unwrap();
+                let expected: &[u8] = if base_id == 0 { b"outside" } else { b"inside" };
+                assert_eq!(
+                    blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+                    expected
+                );
+            }
+        }
+    }
 }
