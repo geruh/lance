@@ -4,10 +4,13 @@
 //! Compaction tests for the index remap contract area.
 
 use super::*;
+use crate::dataset::CommitBuilder;
 use crate::dataset::builder::DatasetBuilder;
 use crate::utils::test::FailingProxyStore;
 use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_io::object_store::ObjectStoreParams;
+use lance_table_runtime::optimize::CompactionTask as RuntimeCompactionTask;
+use lance_table_runtime::{Table as RuntimeTable, TableBuilder};
 
 #[rstest]
 #[case::missing_lookup(false)]
@@ -1715,4 +1718,221 @@ async fn test_bitmap_index_defer_compaction_with_deletions() {
         }
     }
     assert!(returned > 0, "expected surviving category=3 rows");
+}
+
+#[rstest]
+#[case::address_ids_planned(false, false)]
+#[case::address_ids_uncached(false, true)]
+#[case::stable_ids_planned(true, false)]
+#[case::stable_ids_uncached(true, true)]
+#[tokio::test]
+async fn test_runtime_worker_compaction_remaps_btree_index(
+    #[case] enable_stable_row_ids: bool,
+    #[case] uncached_options: bool,
+) {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let mut dataset = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int32Type>())
+        .into_dataset_with_params(
+            uri,
+            FragmentCount::from(2),
+            FragmentRowCount::from(100),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let original_index = dataset.load_index_by_name("id_idx").await.unwrap().unwrap();
+    assert_eq!(
+        original_index.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 1]))
+    );
+
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1_000,
+        ..Default::default()
+    };
+    let plan = plan_compaction(&dataset, &options).await.unwrap();
+    assert_eq!(plan.num_tasks(), 1);
+    let task_json = serde_json::to_vec(&plan.compaction_tasks().next().unwrap()).unwrap();
+    let mut task: RuntimeCompactionTask = serde_json::from_slice(&task_json).unwrap();
+    if uncached_options {
+        task.options.has_eager_remappable_index = None;
+    }
+
+    let worker = TableBuilder::from_uri(uri)
+        .with_version(task.read_version)
+        .load()
+        .await
+        .unwrap();
+    let result = task.execute(&worker).await.unwrap();
+    assert!(result.row_addrs.is_some());
+
+    let commit_options = if uncached_options {
+        &options
+    } else {
+        plan.options()
+    };
+    let metrics = commit_compaction(
+        &mut dataset,
+        vec![result],
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        commit_options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
+
+    let compacted_fragment_id = dataset.get_fragments()[0].id() as u32;
+    let remapped = dataset.load_index_by_name("id_idx").await.unwrap().unwrap();
+    assert_ne!(remapped.uuid, original_index.uuid);
+    assert_eq!(
+        remapped.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([compacted_fragment_id]))
+    );
+
+    let mut point_scan = dataset.scan();
+    point_scan.filter("id = 150").unwrap();
+    let plan_str = point_scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan_str.contains("ScalarIndexQuery") && plan_str.contains("id_idx"),
+        "{plan_str}"
+    );
+    let point_ids = point_scan.try_into_batch().await.unwrap()["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .to_vec();
+    assert_eq!(point_ids, vec![150]);
+
+    let mut range_scan = dataset.scan();
+    range_scan.filter("id >= 95 AND id < 105").unwrap();
+    let mut range_ids = range_scan.try_into_batch().await.unwrap()["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .to_vec();
+    range_ids.sort_unstable();
+    assert_eq!(range_ids, (95..105).collect::<Vec<i32>>());
+}
+
+#[tokio::test]
+async fn test_runtime_worker_future_version_btree_preserves_index() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dataset = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int32Type>())
+        .into_dataset_with_params(
+            uri,
+            FragmentCount::from(1),
+            FragmentRowCount::from(100),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let field_id = dataset.schema().field("id").unwrap().id;
+    let read_version = dataset.manifest.version;
+    let future_index = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        fields: vec![field_id],
+        name: "future_btree".into(),
+        dataset_version: read_version,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0])),
+        index_version: 999,
+        index_details: Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".into(),
+            value: vec![],
+        })),
+        covering_fields: vec![],
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+    };
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            read_version,
+            Operation::CreateIndex {
+                new_indices: vec![future_index.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let extra = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step_custom::<Int32Type>(100, 1))
+        .into_reader_rows(RowCount::from(200), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        extra,
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            max_rows_per_file: 100,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    assert!(dataset.load_indices().await.unwrap().is_empty());
+
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1_000,
+        ..Default::default()
+    };
+    let task = RuntimeCompactionTask {
+        task: TaskData::rewrite_fragments(dataset.manifest.fragments[1..].to_vec()),
+        read_version: dataset.manifest.version,
+        options: options.clone(),
+    };
+    let worker = TableBuilder::from_uri(uri)
+        .with_version(task.read_version)
+        .load()
+        .await
+        .unwrap();
+    let result = task.execute(&worker).await.unwrap();
+    assert!(result.row_addrs.is_some());
+
+    let metrics = commit_compaction(
+        &mut dataset,
+        vec![result],
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        &options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
+    assert_eq!(dataset.get_fragments().len(), 2);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 300);
+
+    let stored = RuntimeTable::open(uri)
+        .await
+        .unwrap()
+        .load_index_metadata()
+        .await
+        .unwrap();
+    assert_eq!(*stored, vec![future_index]);
 }

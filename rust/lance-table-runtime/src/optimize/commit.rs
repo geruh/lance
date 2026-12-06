@@ -424,7 +424,12 @@ async fn commit_rewrites(
     }
 
     let records_row_addrs = if uses_stable_row_ids {
-        records_stable_row_id_moves(dataset, &completed_tasks, options, needs_remapping, hooks)
+        // Workers without hooks may capture addresses for unsupported indexes.
+        let eager_capture = needs_remapping
+            || (!options.defer_index_remap
+                && has_address_style
+                && needs_row_addrs(dataset, &CompactionHooks::default()).await?);
+        records_stable_row_id_moves(dataset, &completed_tasks, options, eager_capture, hooks)
             .await?
     } else {
         options.defer_index_remap

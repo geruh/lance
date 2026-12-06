@@ -12,6 +12,7 @@ use lance_file::reader::FileReader;
 use lance_file::version::LanceFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::IndexMetadata;
+use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::transaction::{Operation, Transaction};
 use lance_table_runtime::optimize::{
     CompactionMode, CompactionOptions, CompactionPlan, CompactionScope, CompactionTask,
@@ -462,4 +463,96 @@ async fn eager_compaction_without_bindings_preserves_opaque_index(#[case] stable
     assert_eq!(table.fragments()[0], protected);
     let stored = table.load_index_metadata().await.unwrap();
     assert_eq!(*stored, vec![index]);
+}
+
+const MEM_WAL_TYPE: &str = "type.googleapis.com/lance.table.MemWalIndexDetails";
+const ZONEMAP_TYPE: &str = "type.googleapis.com/lance.table.ZoneMapIndexDetails";
+const BTREE_TYPE: &str = "type.googleapis.com/lance.table.BTreeIndexDetails";
+const OPAQUE_TYPE: &str = "type.example.com/FutureIndex";
+
+#[rstest]
+#[case::address_unindexed(false, None, false)]
+#[case::address_mem_wal(false, Some(("__lance_mem_wal", 0, Some(MEM_WAL_TYPE))), false)]
+#[case::address_frag_reuse(false, Some((FRAG_REUSE_INDEX_NAME, 0, None)), false)]
+#[case::address_legacy(false, Some(("legacy_idx", 0, None)), true)]
+#[case::address_opaque(false, Some(("opaque_idx", 42, Some(OPAQUE_TYPE))), true)]
+#[case::address_zonemap(false, Some(("zm_idx", 0, Some(ZONEMAP_TYPE))), true)]
+#[case::address_btree(false, Some(("bt_idx", 1, Some(BTREE_TYPE))), true)]
+#[case::stable_unindexed(true, None, false)]
+#[case::stable_mem_wal(true, Some(("__lance_mem_wal", 0, Some(MEM_WAL_TYPE))), false)]
+#[case::stable_frag_reuse(true, Some((FRAG_REUSE_INDEX_NAME, 0, None)), false)]
+#[case::stable_legacy(true, Some(("legacy_idx", 0, None)), false)]
+#[case::stable_opaque(true, Some(("opaque_idx", 42, Some(OPAQUE_TYPE))), false)]
+#[case::stable_zonemap(true, Some(("zm_idx", 0, Some(ZONEMAP_TYPE))), false)]
+#[case::stable_btree_v0(true, Some(("bt_v0", 0, Some(BTREE_TYPE))), false)]
+#[case::stable_btree_v1(true, Some(("bt_v1", 1, Some(BTREE_TYPE))), true)]
+#[case::stable_btree_future(true, Some(("bt_v999", 999, Some(BTREE_TYPE))), true)]
+#[tokio::test]
+async fn execute_without_hooks_captures_row_addrs_from_metadata(
+    #[case] stable_ids: bool,
+    #[case] index_spec: Option<(&str, i32, Option<&str>)>,
+    #[case] expect_row_addrs: bool,
+) {
+    let mut table = write(
+        "memory://",
+        record_batch!(("value", Int32, (0..9).collect::<Vec<i32>>())).unwrap(),
+        &WriteParams {
+            max_rows_per_file: 3,
+            enable_stable_row_ids: stable_ids,
+            ..Default::default()
+        },
+    )
+    .await;
+    let field_id = table.schema().field_id("value").unwrap();
+    let covered_id = table.fragments()[0].id as u32;
+    let uncovered = table.fragments()[1..].to_vec();
+
+    if let Some((name, index_version, type_url)) = index_spec {
+        let index = IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fields: if name.starts_with("__") {
+                vec![]
+            } else {
+                vec![field_id]
+            },
+            name: name.into(),
+            dataset_version: table.version_id(),
+            fragment_bitmap: Some([covered_id].into_iter().collect()),
+            index_version,
+            index_details: type_url.map(|url| {
+                Arc::new(prost_types::Any {
+                    type_url: url.into(),
+                    value: vec![],
+                })
+            }),
+            covering_fields: vec![],
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+        };
+        table = commit(
+            &table,
+            Operation::CreateIndex {
+                new_indices: vec![index],
+                removed_indices: vec![],
+            },
+        )
+        .await;
+    }
+
+    let options = CompactionOptions {
+        target_rows_per_fragment: 100,
+        ..Default::default()
+    };
+    assert_eq!(options.has_eager_remappable_index, None);
+
+    let task = CompactionTask {
+        task: TaskData::rewrite_fragments(uncovered),
+        read_version: table.version_id(),
+        options,
+    };
+    let result = task.execute(&table).await.unwrap();
+    assert_eq!(result.row_addrs.is_some(), expect_row_addrs);
 }

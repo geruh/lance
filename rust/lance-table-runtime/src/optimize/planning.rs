@@ -35,7 +35,7 @@ use crate::commit::load_all_indices;
 use crate::frag_reuse::validate_stable_row_id_recording_format;
 use crate::fragment::validate_write_version;
 use crate::write::dictionary_budget::DictionaryValueBudget;
-use crate::{FileFragment, FragReadConfig, Table, WriteParams};
+use crate::{CommitIndexHook, FileFragment, FragReadConfig, Table, WriteParams};
 
 /// Default small-file threshold as a percentage of the maximum file size.
 const DEFAULT_MIN_FILE_SIZE_PERCENT: u128 = 95;
@@ -2547,11 +2547,26 @@ pub async fn plan_compaction(
     planner.plan(dataset).await
 }
 
-/// Ask the host whether an eager remap would consume row addresses.
+/// Whether an eager remap would consume row addresses.
 pub(super) async fn needs_row_addrs(dataset: &Table, hooks: &CompactionHooks<'_>) -> Result<bool> {
-    match hooks.index {
-        Some(hook) => hook.needs_row_addrs(dataset).await,
-        None => Ok(false),
+    if let Some(hook) = hooks.index {
+        return hook.needs_row_addrs(dataset).await;
+    }
+    if dataset.manifest.index_section.is_none() {
+        return Ok(false);
+    }
+    let is_usable = hooks
+        .commit_index
+        .as_deref()
+        .map(CommitIndexHook::usability_predicate);
+    let indices = dataset.load_index_metadata().await?;
+    let mut user_indices = indices
+        .iter()
+        .filter(|index| !is_system_index(index) && is_usable.is_none_or(|check| check(index)));
+    if dataset.manifest.uses_stable_row_ids() {
+        Ok(user_indices.any(IndexMetadata::supports_eager_remap))
+    } else {
+        Ok(user_indices.next().is_some())
     }
 }
 
