@@ -66,6 +66,207 @@ async fn saved_plan_preserves_concurrent_delete(#[case] is_custom_planner: bool)
     assert_eq!(dataset.count_rows(Some("id = 0".into())).await.unwrap(), 0);
 }
 
+#[rstest]
+#[case::custom_planner(true)]
+#[case::standalone_task(false)]
+#[tokio::test]
+async fn stale_fragment_in_plan_does_not_resurrect_deleted_rows(#[case] is_custom_planner: bool) {
+    let data = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int64Type>())
+        .into_reader_rows(RowCount::from(2), BatchCount::from(2));
+    let mut dataset = Dataset::write(
+        data,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // Capture stale Fragment listings before the deletion lands.
+    let stale_fragments = dataset.manifest.fragments.as_ref().clone();
+
+    dataset.delete("id = 0").await.unwrap();
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(expected.num_rows(), 3);
+
+    let options = CompactionOptions::default();
+    let plan = CompactionPlan {
+        tasks: vec![TaskData::rewrite_fragments(stale_fragments)],
+        read_version: dataset.version().version,
+        options: options.clone(),
+    };
+
+    if is_custom_planner {
+        compact_files_with_planner(&mut dataset, None, &SavedCompactionPlan(plan))
+            .await
+            .unwrap();
+    } else {
+        let mut results = Vec::new();
+        for task in plan.compaction_tasks() {
+            results.push(task.execute(&dataset).await.unwrap());
+        }
+        commit_compaction(
+            &mut dataset,
+            results,
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+        .unwrap();
+    }
+
+    dataset.checkout_latest().await.unwrap();
+    dataset.validate().await.unwrap();
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[rstest]
+#[case::custom_planner(true)]
+#[case::standalone_task(false)]
+#[tokio::test]
+async fn stale_fragment_in_plan_does_not_drop_overlays(#[case] is_custom_planner: bool) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("val", Int32, [10, 20, 30, 40])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut dataset = commit_overlay(
+        dataset,
+        1,
+        &[1],
+        OverlayCoverage::dense(bitmap([0, 1])),
+        vec![i32_array([Some(999), None])],
+    )
+    .await;
+    let expected = BTreeMap::from([(0, Some(10)), (1, Some(20)), (2, Some(999)), (3, None)]);
+    assert_eq!(id_val_map(&dataset).await, expected);
+
+    // Strip overlays from TaskData fragments, matching both a stale pre-overlay
+    // custom planner and Java JNI `FromJObjectWithEnv<Fragment>`.
+    let mut stripped_fragments = dataset.manifest.fragments.as_ref().clone();
+    for fragment in &mut stripped_fragments {
+        fragment.overlays.clear();
+    }
+
+    let options = CompactionOptions::default();
+    let plan = CompactionPlan {
+        tasks: vec![TaskData::rewrite_fragments(stripped_fragments)],
+        read_version: dataset.version().version,
+        options: options.clone(),
+    };
+
+    if is_custom_planner {
+        compact_files_with_planner(&mut dataset, None, &SavedCompactionPlan(plan))
+            .await
+            .unwrap();
+    } else {
+        let mut results = Vec::new();
+        for task in plan.compaction_tasks() {
+            results.push(task.execute(&dataset).await.unwrap());
+        }
+        commit_compaction(
+            &mut dataset,
+            results,
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+        .unwrap();
+    }
+
+    dataset.checkout_latest().await.unwrap();
+    dataset.validate().await.unwrap();
+    assert_eq!(id_val_map(&dataset).await, expected);
+}
+
+#[tokio::test]
+async fn plan_rejects_missing_and_duplicate_fragment_ids() {
+    let data = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int64Type>())
+        .into_reader_rows(RowCount::from(2), BatchCount::from(2));
+    let mut dataset = Dataset::write(
+        data,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let frag0 = dataset.manifest.fragments[0].clone();
+    let options = CompactionOptions::default();
+
+    // 1. Non-existent fragment ID in standalone task & custom planner.
+    let missing_plan = CompactionPlan {
+        tasks: vec![TaskData::rewrite_fragments(vec![Fragment::new(999)])],
+        read_version: dataset.version().version,
+        options: options.clone(),
+    };
+    let err = compact_files_with_planner(
+        &mut dataset,
+        None,
+        &SavedCompactionPlan(missing_plan.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    let err = missing_plan
+        .compaction_tasks()
+        .next()
+        .unwrap()
+        .execute(&dataset)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+    // 2. Duplicate fragment ID within one task.
+    let dup_within_task = CompactionPlan {
+        tasks: vec![TaskData::rewrite_fragments(vec![
+            frag0.clone(),
+            frag0.clone(),
+        ])],
+        read_version: dataset.version().version,
+        options: options.clone(),
+    };
+    let err = dup_within_task
+        .compaction_tasks()
+        .next()
+        .unwrap()
+        .execute(&dataset)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+    // 3. Duplicate fragment ID across two tasks in one plan.
+    let dup_across_tasks = CompactionPlan {
+        tasks: vec![
+            TaskData::rewrite_fragments(vec![frag0.clone()]),
+            TaskData::rewrite_fragments(vec![frag0]),
+        ],
+        read_version: dataset.version().version,
+        options,
+    };
+    let err =
+        compact_files_with_planner(&mut dataset, None, &SavedCompactionPlan(dup_across_tasks))
+            .await
+            .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+}
+
 #[tokio::test]
 async fn test_compact_v2_0_file_missing_evolved_struct_child() {
     let old_child = Arc::new(Field::new("old", DataType::Int32, true));

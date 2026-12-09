@@ -666,14 +666,15 @@ pub async fn execute_repack_plan_with_output_bases(
 pub(super) async fn execute_repack(
     dataset: &Table,
     task: &TaskData,
+    task_fragments: &[Fragment],
     files: &[Vec<i32>],
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
 ) -> Result<RewriteResult> {
-    let [fragment] = task.fragments.as_slice() else {
+    let [fragment] = task_fragments else {
         return Err(Error::invalid_input(format!(
             "a RepackColumns task names exactly one fragment, got {}",
-            task.fragments.len()
+            task_fragments.len()
         )));
     };
     if task.output_clustering_id.is_some() || !task.output_metadata.is_empty() {

@@ -8,6 +8,7 @@
 //! `optimize/tests/execution.rs` and `optimize/tests/lineage.rs`.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::AddAssign;
 use std::sync::Arc;
 
@@ -408,6 +409,36 @@ pub(super) async fn resolve_rewrite_output_base(
     })
 }
 
+/// Resolve a task's fragments against the authoritative manifest at the task's
+/// `read_version`. Rejects unknown or duplicate fragment IDs and replaces
+/// caller-supplied `Fragment` snapshots with the manifest's canonical copies so
+/// stale or stripped metadata (e.g., missing deletion vectors, overlays, or
+/// updated data files from a custom planner or cross-language serialization)
+/// cannot resurrect deleted rows or drop overlays.
+pub(super) fn canonicalize_task_fragments(
+    dataset: &Table,
+    fragments: &[Fragment],
+) -> Result<Vec<Fragment>> {
+    let mut seen = HashSet::with_capacity(fragments.len());
+    let mut canonical = Vec::with_capacity(fragments.len());
+    for fragment in fragments {
+        if !seen.insert(fragment.id) {
+            return Err(Error::invalid_input(format!(
+                "compaction task names fragment {} more than once",
+                fragment.id
+            )));
+        }
+        let manifest_fragment = dataset.view().find_fragment(fragment.id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "compaction task names fragment {}, which is not in the dataset at version {}",
+                fragment.id, dataset.manifest.version
+            ))
+        })?;
+        canonical.push(manifest_fragment.clone());
+    }
+    Ok(canonical)
+}
+
 pub(super) async fn execute_task_inner(
     dataset: &Table,
     task: &TaskData,
@@ -416,11 +447,13 @@ pub(super) async fn execute_task_inner(
     created_blob_payloads: Option<BlobPayloadInventory>,
     target_base: Option<&TargetBaseInfo>,
 ) -> Result<RewriteResult> {
+    let fragments = canonicalize_task_fragments(dataset, &task.fragments)?;
     match &task.kind {
         CompactionTaskKind::RewriteFragments => {
             rewrite_files(
                 dataset,
                 task,
+                &fragments,
                 options,
                 hooks,
                 created_blob_payloads,
@@ -429,7 +462,7 @@ pub(super) async fn execute_task_inner(
             .await
         }
         CompactionTaskKind::RepackColumns { files } => {
-            repack::execute_repack(dataset, task, files, options, hooks).await
+            repack::execute_repack(dataset, task, &fragments, files, options, hooks).await
         }
     }
 }
@@ -601,6 +634,7 @@ pub(super) fn refuse_stale_output_clustering(
 async fn rewrite_files(
     dataset: &Table,
     task: &TaskData,
+    task_fragments: &[Fragment],
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
     created_blob_payloads: Option<BlobPayloadInventory>,
@@ -614,7 +648,7 @@ async fn rewrite_files(
     )?;
     refuse_stale_output_clustering(&dataset.manifest, task)?;
 
-    if task.fragments.is_empty() {
+    if task_fragments.is_empty() {
         return Ok(RewriteResult {
             metrics,
             new_fragments: Vec::new(),
@@ -635,7 +669,7 @@ async fn rewrite_files(
     // It's possible the fragments are old and don't have physical rows or
     // num deletions recorded. If that's the case, we need to grab and set that
     // information.
-    let fragments = migrate_fragments(dataset, &task.fragments, recompute_stats).await?;
+    let fragments = migrate_fragments(dataset, task_fragments, recompute_stats).await?;
     let num_rows = fragments
         .iter()
         .map(|f| f.physical_rows.unwrap() as u64)

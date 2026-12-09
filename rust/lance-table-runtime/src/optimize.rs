@@ -8,7 +8,7 @@
 //! [CompactionPlan::compaction_tasks], then execute them against the same
 //! table and pass the results to [commit_compaction].
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::{StreamExt, future::ready};
@@ -61,8 +61,8 @@ pub use repack::{
 };
 
 use execution::{
-    compaction_snapshot, refuse_stale_output_clustering, resolve_rewrite_output_base,
-    validate_grouped_rewrite_task,
+    canonicalize_task_fragments, compaction_snapshot, refuse_stale_output_clustering,
+    resolve_rewrite_output_base, validate_grouped_rewrite_task,
 };
 use planning::validate_fragment_groups_preserve_index_boundaries;
 
@@ -168,26 +168,12 @@ pub async fn execute_compaction_plan_with_stages(
 
 async fn execute_tasks_with_stages(
     table: &mut Table,
-    tasks: Vec<(TaskData, Option<u32>)>,
+    mut tasks: Vec<(TaskData, Option<u32>)>,
     read_version: u64,
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
     stages: &StageReporter,
 ) -> Result<CompactionMetrics> {
-    if !hooks
-        .remapper
-        .is_some_and(|remapper| remapper.supports_vector_segment_replacement())
-        || options.defer_index_remap
-        || table.manifest.uses_stable_row_ids()
-    {
-        validate_fragment_groups_preserve_index_boundaries(
-            table,
-            tasks.iter().map(|(task, _)| task.fragments.as_slice()),
-            hooks,
-        )
-        .await?;
-    }
-
     // A custom plan can bypass the option validation normally done at planning.
     if options.num_threads == Some(0) {
         return Err(Error::invalid_input(
@@ -197,13 +183,44 @@ async fn execute_tasks_with_stages(
     if tasks.is_empty() {
         return Ok(CompactionMetrics::default());
     }
+    let snapshot = compaction_snapshot(table, read_version).await?;
+
+    // Resolve every task's fragments against the authoritative read snapshot
+    // and reject duplicates across tasks before spawning any rewrite work.
+    let mut seen_fragment_ids = HashSet::new();
+    for (task, _) in &mut tasks {
+        let canonical = canonicalize_task_fragments(&snapshot, &task.fragments)?;
+        for fragment in &canonical {
+            if !seen_fragment_ids.insert(fragment.id) {
+                return Err(Error::invalid_input(format!(
+                    "fragment {} is named by more than one compaction task",
+                    fragment.id
+                )));
+            }
+        }
+        task.fragments = canonical;
+    }
+
+    if !hooks
+        .remapper
+        .is_some_and(|remapper| remapper.supports_vector_segment_replacement())
+        || options.defer_index_remap
+        || snapshot.manifest.uses_stable_row_ids()
+    {
+        validate_fragment_groups_preserve_index_boundaries(
+            &snapshot,
+            tasks.iter().map(|(task, _)| task.fragments.as_slice()),
+            hooks,
+        )
+        .await?;
+    }
+
     let has_rewrites = tasks
         .iter()
         .any(|(task, _)| task.kind == CompactionTaskKind::RewriteFragments);
     if has_rewrites && !options.defer_index_remap {
         commit::reject_eager_remap_on_tagged_fri(table).await?;
     }
-    let snapshot = compaction_snapshot(table, read_version).await?;
     let mut target_bases = HashMap::new();
     for (task, output_base_id) in &tasks {
         refuse_stale_output_clustering(&table.manifest, task)?;
