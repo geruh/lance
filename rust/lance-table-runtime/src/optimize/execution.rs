@@ -932,7 +932,7 @@ pub(crate) async fn rewrite_files_with_policy(
         // writing. Binary copy cannot add columns to the files it copies, so
         // it always takes that path.
         let spill_budget = if dataset.manifest.uses_stable_row_ids() {
-            inline_row_lineage_max_bytes(dataset)?
+            inline_row_lineage_max_bytes(dataset.view())?
         } else {
             None
         };
@@ -1180,7 +1180,9 @@ pub async fn rechunk_row_lineage(
         .collect();
     let lineages = compute_row_lineage(dataset, old_fragments, &chunk_sizes).await?;
     for (fragment, lineage) in new_fragments.iter_mut().zip(lineages) {
-        place_row_lineage(dataset, &lineage).await?.apply(fragment);
+        place_row_lineage(dataset.view(), &lineage)
+            .await?
+            .apply(fragment);
     }
     Ok(())
 }
@@ -1224,7 +1226,9 @@ pub async fn place_planned_row_lineage(
                 RowLineageSpill::default(),
             )?;
             for (fragment, lineage) in new_fragments.iter_mut().zip(lineages) {
-                place_row_lineage(dataset, &lineage).await?.apply(fragment);
+                place_row_lineage(dataset.view(), &lineage)
+                    .await?
+                    .apply(fragment);
             }
             Ok(())
         }

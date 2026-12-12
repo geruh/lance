@@ -28,13 +28,12 @@ use futures::{StreamExt, stream};
 use lance_arrow::RecordBatchExt;
 use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::from_datafusion_stream;
-use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
-use lance_table::rowids::version::rechunk_version_sequences;
-use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
+use lance_table::format::{Fragment, RowDatasetVersionSequence};
+use lance_table::rowids::place_inline_row_ids;
+use lance_table_runtime::rowids::place_rewritten_lineage;
 use roaring::RoaringTreemap;
 
 use crate::dataset::blob::BlobPayloadInventory;
-use crate::dataset::rowids::place_carried_row_lineage;
 use crate::dataset::transaction::UpdateMode::RewriteRows;
 use crate::dataset::utils::CapturedRowIds;
 use crate::dataset::write::merge_insert::inserted_rows::{
@@ -786,62 +785,6 @@ impl FullSchemaMergeInsertExec {
         Ok((fragments, update_fragment_count))
     }
 
-    /// Place only lineage carried by updated rows. With spilling disabled,
-    /// fragments may also contain inserts and the final inline sequence is
-    /// intentionally partial; commit fills those missing ids and versions.
-    async fn place_updated_lineage(
-        dataset: &Dataset,
-        fragments: &mut [Fragment],
-        row_ids: &RowIdSequence,
-        created_at: Option<&RowDatasetVersionSequence>,
-        spill_budget: Option<usize>,
-    ) -> lance_core::Result<()> {
-        let sizes = fragments
-            .iter()
-            .map(|fragment| {
-                fragment
-                    .physical_rows
-                    .map(|rows| rows as u64)
-                    .ok_or_else(|| {
-                        Error::internal(
-                            "Merge insert output fragment is missing its physical row count",
-                        )
-                    })
-            })
-            .collect::<lance_core::Result<Vec<_>>>()?;
-        let row_ids = rechunk_sequences(
-            [row_ids.clone()],
-            sizes.iter().copied(),
-            spill_budget.is_none(),
-        )
-        .map_err(|error| {
-            Error::internal(format!(
-                "Captured row ids do not match merge insert output: {error}"
-            ))
-        })?;
-        let Some(limit) = spill_budget else {
-            for (fragment, sequence) in fragments.iter_mut().zip(row_ids) {
-                fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
-            }
-            return Ok(());
-        };
-        let created_at = created_at.ok_or_else(|| {
-            Error::internal("Missing captured created-at versions for merge insert spill")
-        })?;
-        let created_at =
-            rechunk_version_sequences([created_at.clone()], sizes, false).map_err(|error| {
-                Error::internal(format!(
-                    "Captured created-at versions do not match merge insert output: {error}"
-                ))
-            })?;
-        for ((fragment, row_ids), created_at) in fragments.iter_mut().zip(row_ids).zip(created_at) {
-            place_carried_row_lineage(dataset, limit, &row_ids, &created_at)
-                .await?
-                .apply(fragment);
-        }
-        Ok(())
-    }
-
     /// Calculate write metrics from new fragments
     fn calculate_write_metrics(new_fragments: &[lance_table::format::Fragment]) -> (usize, usize) {
         let mut total_bytes = 0u64;
@@ -1351,17 +1294,24 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         captured.created_at_sequence().cloned(),
                     )
                 };
-                if let Some(row_ids) = row_ids {
-                    Self::place_updated_lineage(
-                        &dataset,
-                        &mut new_fragments[..update_fragment_count],
-                        &row_ids,
-                        created_at.as_ref(),
-                        spill_budget,
-                    )
-                    .await?;
-                }
-                Ok(())
+                let Some(row_ids) = row_ids else {
+                    return Ok(());
+                };
+                let fragments = &mut new_fragments[..update_fragment_count];
+                let Some(limit) = spill_budget else {
+                    return place_inline_row_ids(fragments, &row_ids, true);
+                };
+                let created_at = created_at.as_ref().ok_or_else(|| {
+                    Error::internal("Missing captured created-at versions for merge insert spill")
+                })?;
+                place_rewritten_lineage(
+                    dataset.table_view(),
+                    fragments,
+                    &row_ids,
+                    created_at,
+                    limit,
+                )
+                .await
             }
             .await;
             if let Err(error) = lineage_result {
@@ -1495,12 +1445,8 @@ mod tests {
     use tokio::sync::Notify;
 
     use crate::dataset::progress::WriteFragmentProgress;
-    use crate::dataset::rowids::{load_row_id_sequence, read_spilled_versions};
     use crate::dataset::write::InsertBuilder;
     use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
-    use lance_table::format::{ROW_CREATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta};
-    use lance_table::rowids::version::write_dataset_versions;
-    use rstest::rstest;
 
     async fn splitter_fixture() -> (FullSchemaMergeInsertExec, Arc<Mutex<MergeState>>) {
         let batch = record_batch!(("key", UInt32, [0]), ("value", UInt32, [0])).unwrap();
@@ -1705,92 +1651,6 @@ mod tests {
         assert_eq!(
             after, before,
             "both writers' uncommitted files must be removed"
-        );
-    }
-
-    #[rstest]
-    #[case::all_spilled(0)]
-    #[case::below_boundary(1)]
-    #[case::at_boundary(2)]
-    #[tokio::test]
-    async fn merge_insert_spill_budget_and_fragment_boundaries(#[case] budget_case: u8) {
-        let dataset = InsertBuilder::new("memory://")
-            .execute(vec![
-                arrow_array::record_batch!(("key", UInt32, [0])).unwrap(),
-            ])
-            .await
-            .unwrap();
-        let row_ids = RowIdSequence::from(&[10, 3, 99][..]);
-        let created_at = RowDatasetVersionSequence::from_versions(&[1, 2, 4]);
-        let max_size = write_row_ids(&RowIdSequence::from(&[10, 3][..]))
-            .len()
-            .max(write_dataset_versions(&RowDatasetVersionSequence::from_versions(&[1, 2])).len());
-        let limit = match budget_case {
-            0 => 0,
-            1 => max_size - 1,
-            _ => max_size,
-        };
-        let mut fragments = vec![Fragment::new(0), Fragment::new(1)];
-        fragments[0].physical_rows = Some(2);
-        fragments[1].physical_rows = Some(1);
-        FullSchemaMergeInsertExec::place_updated_lineage(
-            &dataset,
-            &mut fragments,
-            &row_ids,
-            Some(&created_at),
-            Some(limit),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            fragments
-                .iter()
-                .any(|fragment| fragment.has_spilled_row_lineage()),
-            budget_case != 2
-        );
-        for (fragment, (expected_ids, expected_versions)) in fragments
-            .iter()
-            .zip([(vec![10, 3], vec![1, 2]), (vec![99], vec![4])])
-        {
-            assert_eq!(
-                load_row_id_sequence(&dataset, fragment)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .collect::<Vec<_>>(),
-                expected_ids
-            );
-            match &fragment.created_at_version_meta {
-                Some(RowDatasetVersionMeta::Column) => assert_eq!(
-                    read_spilled_versions(&dataset, fragment, ROW_CREATED_AT_VERSION_FIELD_ID)
-                        .await
-                        .unwrap()
-                        .versions()
-                        .collect::<Vec<_>>(),
-                    expected_versions
-                ),
-                Some(meta) => assert_eq!(
-                    meta.load_sequence().unwrap().versions().collect::<Vec<_>>(),
-                    expected_versions
-                ),
-                None => assert!(!fragment.has_spilled_row_lineage()),
-            }
-            assert!(fragment.last_updated_at_version_meta.is_none());
-        }
-        let too_few = RowDatasetVersionSequence::from_versions(&[1, 2]);
-        let error = FullSchemaMergeInsertExec::place_updated_lineage(
-            &dataset,
-            &mut fragments,
-            &row_ids,
-            Some(&too_few),
-            Some(0),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(error, Error::Internal { .. }), "{error}");
-        assert!(
-            error.to_string().contains("Captured created-at versions"),
-            "{error}"
         );
     }
 

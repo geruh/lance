@@ -92,8 +92,9 @@ use lance_datafusion::{
 use lance_file::version::ConcreteFileVersion;
 use lance_index::IndexCriteria;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::{Fragment, IndexMetadata, RowIdMeta};
+use lance_table::format::{Fragment, IndexMetadata};
 use lance_table::io::deletion::deletion_file_path;
+use lance_table::rowids::place_inline_row_ids;
 use lance_table_runtime::write::representation::TableRepresentation;
 use lance_table_runtime::write::{blob_write_comparison_schemas, writes_blob_v2};
 use log::info;
@@ -2077,29 +2078,10 @@ impl MergeInsertJob {
             // (including files routed to target bases) if any later step fails.
             let post_write_result: Result<RoaringTreemap> = async {
                 if let Some(row_id_sequence) = updating_row_ids.lock().unwrap().row_id_sequence() {
-                    let fragment_sizes = new_fragments
-                        .iter()
-                        .map(|f| f.physical_rows.unwrap() as u64);
-
                     // Only updated rows carry IDs. The write stream explicitly
                     // stages updates before inserts, preserving capture order,
                     // so commit can assign fresh IDs to each fragment's tail.
-                    let sequences = lance_table::rowids::rechunk_sequences(
-                        [row_id_sequence.clone()],
-                        fragment_sizes,
-                        true,
-                    )
-                    .map_err(|e| {
-                        Error::internal(format!(
-                            "Captured row ids not equal to number of rows written: {}",
-                            e
-                        ))
-                    })?;
-
-                    for (fragment, sequence) in new_fragments.iter_mut().zip(sequences) {
-                        let serialized = lance_table::rowids::write_row_ids(&sequence);
-                        fragment.row_id_meta = Some(RowIdMeta::Inline(serialized.into()));
-                    }
+                    place_inline_row_ids(&mut new_fragments, row_id_sequence, true)?;
                 }
 
                 // Apply deletions: `Merger` already records physical `_rowaddr`

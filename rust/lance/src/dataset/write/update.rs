@@ -9,9 +9,7 @@ use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
 use crate::dataset::blob::logical_blob_field;
-use crate::dataset::rowids::{
-    get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
-};
+use crate::dataset::rowids::{get_row_id_index, inline_row_lineage_max_bytes};
 use crate::dataset::transaction::UpdateMode::RewriteRows;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::dataset::utils::make_rowid_capture_stream;
@@ -47,9 +45,9 @@ use lance_datafusion::utils::from_datafusion_stream;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_select::RowAddrTreeMap;
-use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
-use lance_table::rowids::version::rechunk_version_sequences;
-use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
+use lance_table::format::Fragment;
+use lance_table::rowids::place_inline_row_ids;
+use lance_table_runtime::rowids::place_rewritten_lineage;
 use roaring::RoaringTreemap;
 use snafu::ResultExt;
 
@@ -806,14 +804,24 @@ impl UpdateJob {
             .map_err(|err| Error::internal(format!("Failed to receive row ids: {}", err)))?;
 
         if let Some(row_id_sequence) = removed_row_ids.row_id_sequence() {
-            let placed = self
-                .place_rewritten_lineage(
-                    &mut new_fragments,
-                    row_id_sequence,
-                    removed_row_ids.created_at_sequence(),
-                    spill_budget,
-                )
-                .await;
+            let placed = match spill_budget {
+                Some(limit) => match removed_row_ids.created_at_sequence() {
+                    Some(created_at) => {
+                        place_rewritten_lineage(
+                            self.dataset.table_view(),
+                            &mut new_fragments,
+                            row_id_sequence,
+                            created_at,
+                            limit,
+                        )
+                        .await
+                    }
+                    None => Err(Error::internal(
+                        "Missing captured created-at versions for update spill",
+                    )),
+                },
+                None => place_inline_row_ids(&mut new_fragments, row_id_sequence, false),
+            };
             if let Err(e) = placed {
                 cleanup_data_fragments(
                     &self.dataset.table_state.object_store,
@@ -857,56 +865,6 @@ impl UpdateJob {
             affected_rows,
             num_updated_rows,
         })
-    }
-
-    /// Give each new fragment the row ids its rows carried before the rewrite
-    /// and, where the lineage spills under `spill_budget`, their created-at
-    /// versions too; see [`place_carried_row_lineage`]. The last-updated-at
-    /// version is the commit's to stamp.
-    ///
-    /// `created_at` is `None` when the scan did not read the created-at
-    /// versions, which it only does when the table may spill.
-    async fn place_rewritten_lineage(
-        &self,
-        new_fragments: &mut [Fragment],
-        row_ids: &RowIdSequence,
-        created_at: Option<&RowDatasetVersionSequence>,
-        spill_budget: Option<usize>,
-    ) -> Result<()> {
-        let fragment_sizes = new_fragments
-            .iter()
-            .map(|f| f.physical_rows.unwrap() as u64)
-            .collect::<Vec<_>>();
-        let row_ids = rechunk_sequences([row_ids.clone()], fragment_sizes.iter().copied(), false)
-            .map_err(|e| {
-            Error::internal(format!(
-                "Captured row ids not equal to number of rows written: {}",
-                e
-            ))
-        })?;
-        let (Some(limit), Some(created_at)) = (spill_budget, created_at) else {
-            // Nothing can spill: the row ids stay inline and the commit
-            // resolves the created-at versions from them, as it always has.
-            for (fragment, row_ids) in new_fragments.iter_mut().zip(row_ids) {
-                fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
-            }
-            return Ok(());
-        };
-        let created_at =
-            rechunk_version_sequences([created_at.clone()], fragment_sizes.iter().copied(), false)
-                .map_err(|e| {
-                    Error::internal(format!(
-                        "Captured created-at versions not equal to number of rows written: {e}"
-                    ))
-                })?;
-        for ((fragment, row_ids), created_at) in
-            new_fragments.iter_mut().zip(row_ids).zip(created_at)
-        {
-            place_carried_row_lineage(&self.dataset, limit, &row_ids, &created_at)
-                .await?
-                .apply(fragment);
-        }
-        Ok(())
     }
 
     /// Commit `update_data` against `dataset` as an `Update` transaction.
@@ -1430,7 +1388,6 @@ mod tests {
 
     use crate::dataset::rowids::{
         INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
-        read_spilled_row_ids, read_spilled_versions,
     };
     use crate::dataset::{ColumnAlteration, NewColumnTransform, WriteDestination, WriteMode};
     use crate::index::CreateIndexBuilder;
@@ -1461,7 +1418,7 @@ mod tests {
     use lance_io::object_store::ObjectStoreParams;
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
-    use lance_table::format::{BasePath, ROW_CREATED_AT_VERSION_FIELD_ID};
+    use lance_table::format::{BasePath, RowIdMeta};
     use object_store::throttle::ThrottleConfig;
     use rstest::rstest;
     use tokio::sync::Barrier;
@@ -3123,57 +3080,6 @@ mod tests {
                 .contains(INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY),
             "{error}"
         );
-    }
-
-    /// The captured lineage is split across the new fragments by their row
-    /// counts, and a created-at capture that does not cover every written row
-    /// is an error rather than a silent fallback to the commit.
-    #[tokio::test]
-    async fn place_rewritten_lineage_splits_lineage_by_output_fragment() {
-        let (dataset, _test_dir) = make_test_dataset(LanceFileVersion::V2_0, true).await;
-        let job = UpdateBuilder::new(dataset)
-            .set("name", "'bar'")
-            .unwrap()
-            .build()
-            .unwrap();
-        let output_fragments = || {
-            [(1, 3), (2, 2)].map(|(id, rows)| {
-                let mut fragment = Fragment::new(id);
-                fragment.physical_rows = Some(rows);
-                fragment
-            })
-        };
-        let row_ids = RowIdSequence::from([10u64, 11, 12, 20, 21].as_slice());
-
-        // A zero budget spills everything, so each fragment's share is read
-        // back from its own lineage file.
-        let mut fragments = output_fragments();
-        let created_at = RowDatasetVersionSequence::from_versions(&[1, 1, 2, 3, 3]);
-        job.place_rewritten_lineage(&mut fragments, &row_ids, Some(&created_at), Some(0))
-            .await
-            .unwrap();
-        let mut placed = Vec::new();
-        for fragment in &fragments {
-            let ids = read_spilled_row_ids(&job.dataset, fragment).await.unwrap();
-            let versions =
-                read_spilled_versions(&job.dataset, fragment, ROW_CREATED_AT_VERSION_FIELD_ID)
-                    .await
-                    .unwrap();
-            placed.push((
-                ids.iter().collect::<Vec<_>>(),
-                versions.versions().collect::<Vec<_>>(),
-            ));
-        }
-        assert_eq!(placed[0], (vec![10, 11, 12], vec![1, 1, 2]));
-        assert_eq!(placed[1], (vec![20, 21], vec![3, 3]));
-
-        let mut fragments = output_fragments();
-        let too_few = RowDatasetVersionSequence::from_versions(&[1, 1, 2, 3]);
-        let error = job
-            .place_rewritten_lineage(&mut fragments, &row_ids, Some(&too_few), Some(0))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::Internal { .. }), "{error:?}");
     }
 
     #[tokio::test]

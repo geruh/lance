@@ -38,9 +38,9 @@ use lance_table::format::{
     RowIdMeta,
 };
 use lance_table::rowids::version::write_dataset_versions;
-use lance_table::rowids::{RowIdSequence, write_row_ids};
+use lance_table::rowids::{RowIdSequence, rechunk_rewritten_lineage, write_row_ids};
 
-use crate::Table;
+use crate::TableView;
 use crate::fragment::generate_random_filename;
 
 /// Rows per batch handed to the file writer.
@@ -68,19 +68,18 @@ pub const SPILL_ROW_LINEAGE_CONFIG_KEY: &str = "lance.row_lineage.spill";
 /// byte count. Only consulted when [`SPILL_ROW_LINEAGE_CONFIG_KEY`] is on.
 pub const INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY: &str = "lance.row_lineage.inline_max_bytes";
 
-/// The largest encoded lineage sequence `dataset` keeps inline, or `None` when
+/// The largest encoded lineage sequence `view` keeps inline, or `None` when
 /// the table does not spill at all.
 ///
 /// Spilling needs the table's opt-in and v2 data files: the format allows the
 /// columns only there, since a legacy v1 file has no `column_indices` to locate
 /// them by.
-pub fn inline_row_lineage_max_bytes(dataset: &Table) -> Result<Option<usize>> {
-    let config = &dataset.manifest.config;
+pub fn inline_row_lineage_max_bytes(view: TableView<'_>) -> Result<Option<usize>> {
+    let config = &view.manifest.config;
     let enabled = config
         .get(SPILL_ROW_LINEAGE_CONFIG_KEY)
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-    if !enabled
-        || dataset.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
+    if !enabled || view.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
     {
         return Ok(None);
     }
@@ -277,6 +276,21 @@ impl PlacedRowLineage {
     }
 }
 
+fn push_spilled_row_ids(columns: &mut Vec<(i32, &'static str, ArrayRef)>, row_ids: &RowIdSequence) {
+    let ids = UInt64Array::from(row_ids.iter().collect::<Vec<u64>>());
+    columns.push((ROW_ID_FIELD_ID, ROW_ID, Arc::new(ids)));
+}
+
+fn push_spilled_versions(
+    columns: &mut Vec<(i32, &'static str, ArrayRef)>,
+    field_id: i32,
+    name: &'static str,
+    versions: &RowDatasetVersionSequence,
+) {
+    let array = UInt64Array::from(versions.versions().collect::<Vec<u64>>());
+    columns.push((field_id, name, Arc::new(array)));
+}
+
 /// Place each sequence of `lineage` either inline in the manifest or in a
 /// hidden column of a new data file, as the table's spill policy (see
 /// [`inline_row_lineage_max_bytes`]) and the sequence's encoded size call for.
@@ -287,65 +301,62 @@ impl PlacedRowLineage {
 /// versions carried over from existing rows. Lineage assigned at commit time --
 /// an appended fragment's row ids, an inserted row's created-at version -- has
 /// to stay inline, where the commit can still rewrite it.
-pub async fn place_row_lineage(dataset: &Table, lineage: &RowLineage) -> Result<PlacedRowLineage> {
-    let (can_spill, limit) = match inline_row_lineage_max_bytes(dataset)? {
-        Some(limit) => (true, limit),
-        None => (false, usize::MAX),
+pub async fn place_row_lineage(
+    view: TableView<'_>,
+    lineage: &RowLineage,
+) -> Result<PlacedRowLineage> {
+    let limit = match inline_row_lineage_max_bytes(view)? {
+        Some(limit) => limit,
+        None => usize::MAX,
     };
     let inline_row_ids = write_row_ids(&lineage.row_ids);
     let inline_created_at = write_dataset_versions(&lineage.created_at);
     let inline_last_updated_at = write_dataset_versions(&lineage.last_updated_at);
+    let spill_row_ids = inline_row_ids.len() > limit;
+    let spill_created_at = inline_created_at.len() > limit;
+    let spill_last_updated_at = inline_last_updated_at.len() > limit;
 
-    // Materialized up front rather than streamed from the sequence iterators:
-    // `RowIdSequence::iter` returns a boxed `dyn DoubleEndedIterator`, which is
-    // not `Send`, so holding it across the write below would make this future
-    // non-`Send` and every caller of `compact_files` along with it --
-    // including the Python bindings, which spawn that future.
-    let mut columns: Vec<(i32, &str, ArrayRef)> = Vec::with_capacity(3);
-    if can_spill && inline_row_ids.len() > limit {
-        let ids = UInt64Array::from(lineage.row_ids.iter().collect::<Vec<u64>>());
-        columns.push((ROW_ID_FIELD_ID, ROW_ID, Arc::new(ids)));
+    // Collect `UInt64Array` columns eagerly before awaiting: `RowIdSequence::iter` returns a
+    // `!Send` boxed iterator that would otherwise make callers like `compact_files` `!Send`.
+    let mut columns = Vec::with_capacity(3);
+    if spill_row_ids {
+        push_spilled_row_ids(&mut columns, &lineage.row_ids);
     }
-    if can_spill && inline_created_at.len() > limit {
-        let versions = UInt64Array::from(lineage.created_at.versions().collect::<Vec<u64>>());
-        columns.push((
+    if spill_created_at {
+        push_spilled_versions(
+            &mut columns,
             ROW_CREATED_AT_VERSION_FIELD_ID,
             ROW_CREATED_AT_VERSION,
-            Arc::new(versions),
-        ));
+            &lineage.created_at,
+        );
     }
-    if can_spill && inline_last_updated_at.len() > limit {
-        let versions = UInt64Array::from(lineage.last_updated_at.versions().collect::<Vec<u64>>());
-        columns.push((
+    if spill_last_updated_at {
+        push_spilled_versions(
+            &mut columns,
             ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
             ROW_LAST_UPDATED_AT_VERSION,
-            Arc::new(versions),
-        ));
+            &lineage.last_updated_at,
+        );
     }
 
     let spilled = if columns.is_empty() {
         None
     } else {
-        Some(write_lineage_file(dataset, &columns).await?)
-    };
-    let holds = |field_id: i32| {
-        spilled
-            .as_ref()
-            .is_some_and(|file| file.fields.contains(&field_id))
+        Some(write_lineage_file(view, &columns).await?)
     };
 
     Ok(PlacedRowLineage {
-        row_ids: if holds(ROW_ID_FIELD_ID) {
+        row_ids: if spill_row_ids {
             RowIdMeta::Column
         } else {
             RowIdMeta::Inline(inline_row_ids.into())
         },
-        created_at: if holds(ROW_CREATED_AT_VERSION_FIELD_ID) {
+        created_at: if spill_created_at {
             RowDatasetVersionMeta::Column
         } else {
             RowDatasetVersionMeta::Inline(inline_created_at.into())
         },
-        last_updated_at: if holds(ROW_LAST_UPDATED_AT_VERSION_FIELD_ID) {
+        last_updated_at: if spill_last_updated_at {
             RowDatasetVersionMeta::Column
         } else {
             RowDatasetVersionMeta::Inline(inline_last_updated_at.into())
@@ -382,6 +393,25 @@ impl CarriedRowLineage {
     }
 }
 
+/// Place carried row IDs and creation versions across rewritten `fragments`, spilling sequences
+/// above `limit` to hidden columns. Commit assigns `last_updated_at`.
+pub async fn place_rewritten_lineage(
+    view: TableView<'_>,
+    fragments: &mut [Fragment],
+    row_ids: &RowIdSequence,
+    created_at: &RowDatasetVersionSequence,
+    limit: usize,
+) -> Result<()> {
+    let chunks = rechunk_rewritten_lineage(fragments, row_ids, created_at)?;
+    for (fragment, (ids, versions)) in fragments.iter_mut().zip(chunks) {
+        // Apply each fragment right away so caller cleanup sees written files if a later step fails.
+        place_carried_row_lineage(view, limit, &ids, &versions)
+            .await?
+            .apply(fragment);
+    }
+    Ok(())
+}
+
 /// Place the row ids and created-at versions that rewritten rows carry over
 /// into a new fragment, spilling each whose encoding exceeds `limit` into a
 /// hidden column of one new data file.
@@ -395,7 +425,7 @@ impl CarriedRowLineage {
 /// The last-updated-at version is never placed: it is the commit's, and a
 /// conflict retry moves it.
 pub async fn place_carried_row_lineage(
-    dataset: &Table,
+    view: TableView<'_>,
     limit: usize,
     row_ids: &RowIdSequence,
     created_at: &RowDatasetVersionSequence,
@@ -412,22 +442,19 @@ pub async fn place_carried_row_lineage(
         });
     }
 
-    // Materialized before the write, as in `place_row_lineage`, so the future
-    // stays `Send`.
-    let mut columns: Vec<(i32, &str, ArrayRef)> = Vec::with_capacity(2);
+    let mut columns = Vec::with_capacity(2);
     if spill_row_ids {
-        let ids = UInt64Array::from(row_ids.iter().collect::<Vec<u64>>());
-        columns.push((ROW_ID_FIELD_ID, ROW_ID, Arc::new(ids)));
+        push_spilled_row_ids(&mut columns, row_ids);
     }
     if spill_created_at {
-        let versions = UInt64Array::from(created_at.versions().collect::<Vec<u64>>());
-        columns.push((
+        push_spilled_versions(
+            &mut columns,
             ROW_CREATED_AT_VERSION_FIELD_ID,
             ROW_CREATED_AT_VERSION,
-            Arc::new(versions),
-        ));
+            created_at,
+        );
     }
-    let file = write_lineage_file(dataset, &columns).await?;
+    let file = write_lineage_file(view, &columns).await?;
 
     Ok(CarriedRowLineage {
         row_ids: if spill_row_ids {
@@ -447,12 +474,12 @@ pub async fn place_carried_row_lineage(
 /// Write `columns` as the hidden columns of one new data file and return the
 /// [`DataFile`] that locates them, listing the columns' field ids in order.
 async fn write_lineage_file(
-    dataset: &Table,
+    view: TableView<'_>,
     columns: &[(i32, &str, ArrayRef)],
 ) -> Result<DataFile> {
-    let file_version = dataset.manifest.data_storage_format.version;
+    let file_version = view.manifest.data_storage_format.version;
     let filename = format!("{}.lance", generate_random_filename());
-    let full_path = dataset.data_dir().join(filename.as_str());
+    let full_path = view.state.data_dir().join(filename.as_str());
 
     let arrow_schema = Arc::new(ArrowSchema::new(
         columns
@@ -461,7 +488,7 @@ async fn write_lineage_file(
             .collect::<Vec<_>>(),
     ));
     let schema = Schema::try_from(arrow_schema.as_ref())?;
-    let object_writer = dataset.state.object_store.create(&full_path).await?;
+    let object_writer = view.state.object_store.create(&full_path).await?;
     let mut writer = versions::create_writer(
         file_version,
         object_writer,
@@ -491,4 +518,144 @@ async fn write_lineage_file(
         std::num::NonZero::new(summary.size_bytes),
         None,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rowids::{load_row_id_sequence, read_spilled_versions};
+    use crate::test_util::test_commit_table;
+    use futures::TryStreamExt;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::uneven_runs(&[10, 11, 12, 20, 21], &[1, 1, 2, 3, 3], 3, |_| 0)]
+    #[case::non_monotonic_ids(&[10, 3, 99], &[1, 2, 4], 2, |_| 0)]
+    #[case::below_boundary(&[10, 3, 99], &[1, 2, 4], 2, |size| size - 1)]
+    #[case::at_boundary(&[10, 3, 99], &[1, 2, 4], 2, |size| size)]
+    #[tokio::test]
+    async fn places_rewritten_lineage_by_fragment(
+        #[case] ids: &[u64],
+        #[case] versions: &[u64],
+        #[case] split: usize,
+        #[case] budget: fn(usize) -> usize,
+    ) {
+        let table = test_commit_table(1, 1).await;
+        let mut fragments = [
+            Fragment::new(1).with_physical_rows(split),
+            Fragment::new(2).with_physical_rows(ids.len() - split),
+        ];
+        let first_ids = RowIdSequence::from(&ids[..split]);
+        let first_versions = RowDatasetVersionSequence::from_versions(&versions[..split]);
+        let boundary = write_row_ids(&first_ids)
+            .len()
+            .max(write_dataset_versions(&first_versions).len());
+        let limit = budget(boundary);
+        let created_at = RowDatasetVersionSequence::from_versions(versions);
+        place_rewritten_lineage(
+            table.view(),
+            &mut fragments,
+            &RowIdSequence::from(ids),
+            &created_at,
+            limit,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fragments[0].has_spilled_row_lineage(), limit < boundary);
+        for (fragment, range) in fragments.iter().zip([0..split, split..ids.len()]) {
+            if limit == 0 {
+                assert!(matches!(fragment.row_id_meta, Some(RowIdMeta::Column)));
+                assert!(matches!(
+                    fragment.created_at_version_meta,
+                    Some(RowDatasetVersionMeta::Column)
+                ));
+            }
+            let spilled = fragment.has_spilled_row_lineage();
+            assert_eq!(fragment.files.len(), usize::from(spilled));
+            let loaded = load_row_id_sequence(&table, fragment).await.unwrap();
+            assert_eq!(loaded.iter().collect::<Vec<_>>(), &ids[range.clone()]);
+            let created_at = &fragment.created_at_version_meta;
+            assert_eq!(created_at.is_some(), spilled);
+            if let Some(meta) = created_at {
+                let loaded = match meta {
+                    RowDatasetVersionMeta::Column => {
+                        read_spilled_versions(&table, fragment, ROW_CREATED_AT_VERSION_FIELD_ID)
+                            .await
+                            .unwrap()
+                    }
+                    RowDatasetVersionMeta::Inline(_) => meta.load_sequence().unwrap(),
+                };
+                assert_eq!(loaded.versions().collect::<Vec<_>>(), &versions[range]);
+            }
+            assert!(fragment.last_updated_at_version_meta.is_none());
+        }
+    }
+
+    #[rstest]
+    #[case::short_ids(2, 3, "Captured row ids")]
+    #[case::short_versions(3, 2, "Captured created-at versions")]
+    #[case::excess_versions(3, 4, "Captured created-at versions")]
+    #[tokio::test]
+    async fn rejects_inconsistent_lineage_before_writing(
+        #[case] id_count: u64,
+        #[case] version_count: u64,
+        #[case] message: &str,
+    ) {
+        let table = test_commit_table(1, 1).await;
+        let mut fragments = [
+            Fragment::new(1).with_physical_rows(2),
+            Fragment::new(2).with_physical_rows(1),
+        ];
+        let before = fragments.clone();
+        let versions = RowDatasetVersionSequence::from_uniform_row_count(version_count, 1);
+        let err = place_rewritten_lineage(
+            table.view(),
+            &mut fragments,
+            &RowIdSequence::from(0..id_count),
+            &versions,
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(fragments, before);
+        let files = table
+            .state
+            .object_store
+            .inner
+            .list(Some(&table.data_dir()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            files.len(),
+            1,
+            "only the fixture's original file should exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn places_empty_rewritten_lineage_without_writing() {
+        let table = test_commit_table(1, 1).await;
+        place_rewritten_lineage(
+            table.view(),
+            &mut [],
+            &RowIdSequence::new(),
+            &RowDatasetVersionSequence::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        let files = table
+            .state
+            .object_store
+            .inner
+            .list(Some(&table.data_dir()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+    }
 }

@@ -42,6 +42,7 @@ pub use wire_lookup::{
     inspect_inline_row_id_span, is_first_segment_wire_range, lookup_inline_row_ids,
 };
 
+use crate::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
 use crate::utils::LanceIteratorExtension;
 use roaring::RoaringTreemap;
 use segment::{SegmentCursorState, U64Segment};
@@ -1295,6 +1296,67 @@ pub fn rechunk_sequences(
     Ok(chunked_sequences)
 }
 
+fn output_row_counts(fragments: &[Fragment]) -> Result<Vec<u64>> {
+    fragments
+        .iter()
+        .enumerate()
+        .map(|(index, fragment)| {
+            fragment
+                .physical_rows
+                .map(|rows| rows as u64)
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "Output fragment {index} (id {}) is missing its physical row count",
+                        fragment.id
+                    ))
+                })
+        })
+        .collect()
+}
+
+fn split_captured_ids(
+    row_ids: &RowIdSequence,
+    sizes: impl IntoIterator<Item = u64>,
+    allow_incomplete: bool,
+) -> Result<Vec<RowIdSequence>> {
+    rechunk_sequences([row_ids.clone()], sizes, allow_incomplete).map_err(|e| {
+        Error::internal(format!(
+            "Captured row ids do not match output fragments: {e}"
+        ))
+    })
+}
+
+/// Split rewritten row IDs and creation versions across `fragments`.
+pub fn rechunk_rewritten_lineage(
+    fragments: &[Fragment],
+    row_ids: &RowIdSequence,
+    created_at: &RowDatasetVersionSequence,
+) -> Result<Vec<(RowIdSequence, RowDatasetVersionSequence)>> {
+    let sizes = output_row_counts(fragments)?;
+    let ids = split_captured_ids(row_ids, sizes.iter().copied(), false)?;
+    let versions =
+        version::rechunk_version_sequences([created_at.clone()], sizes, false).map_err(|e| {
+            Error::internal(format!(
+                "Captured created-at versions do not match output fragments: {e}"
+            ))
+        })?;
+    Ok(ids.into_iter().zip(versions).collect())
+}
+
+/// Serialize captured row IDs onto `fragments` in write order.
+/// Set `allow_incomplete` when inserts follow updated rows so commit assigns their IDs.
+pub fn place_inline_row_ids(
+    fragments: &mut [Fragment],
+    row_ids: &RowIdSequence,
+    allow_incomplete: bool,
+) -> Result<()> {
+    let chunks = split_captured_ids(row_ids, output_row_counts(fragments)?, allow_incomplete)?;
+    for (fragment, ids) in fragments.iter_mut().zip(chunks) {
+        fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&ids).into()));
+    }
+    Ok(())
+}
+
 /// Selects the row ids from a sequence based on the provided offsets.
 pub fn select_row_ids<'a>(
     sequence: &'a RowIdSequence,
@@ -1524,6 +1586,113 @@ mod test {
         let sequence = RowIdSequence::from(0..10);
         let slice = sequence.slice(10, 0);
         assert_eq!(slice.iter().collect::<Vec<_>>(), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn inline_row_ids_leave_an_insert_suffix_for_commit() {
+        let mut fragments = [2, 2, 1].map(|rows| Fragment::new(0).with_physical_rows(rows));
+        let ids = RowIdSequence::from(&[10, 3, 99][..]);
+        place_inline_row_ids(&mut fragments, &ids, true).unwrap();
+        for (fragment, expected) in fragments.iter().zip([&[10, 3][..], &[99], &[]]) {
+            let Some(RowIdMeta::Inline(bytes)) = &fragment.row_id_meta else {
+                panic!("expected inline row IDs");
+            };
+            let ids = read_row_ids(bytes).unwrap();
+            assert_eq!(ids.iter().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[rstest]
+    #[case::short_update(3, false)]
+    #[case::excess_merge_ids(5, true)]
+    fn inline_row_ids_reject_mismatches_before_placement(
+        #[case] count: u64,
+        #[case] allow_incomplete: bool,
+    ) {
+        let mut fragments = [
+            Fragment::new(0).with_physical_rows(2),
+            Fragment::new(1).with_physical_rows(2),
+        ];
+        let ids = RowIdSequence::from(0..count);
+        let err = place_inline_row_ids(&mut fragments, &ids, allow_incomplete).unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("Captured row ids"));
+        assert!(
+            fragments
+                .iter()
+                .all(|fragment| fragment.row_id_meta.is_none())
+        );
+    }
+
+    #[test]
+    fn inline_row_ids_require_all_output_row_counts() {
+        let mut fragments = [Fragment::new(0).with_physical_rows(2), Fragment::new(7)];
+        let err =
+            place_inline_row_ids(&mut fragments, &RowIdSequence::from(0..3), false).unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(
+            err.to_string()
+                .contains("fragment 1 (id 7) is missing its physical row count")
+        );
+        assert!(fragments[0].row_id_meta.is_none());
+    }
+
+    #[test]
+    fn rechunk_rewritten_lineage_splits_at_fragment_boundaries() {
+        let fragments = [
+            Fragment::new(0).with_physical_rows(2),
+            Fragment::new(1).with_physical_rows(3),
+        ];
+        let ids = RowIdSequence::from(&[10, 3, 99, 100, 5][..]);
+        let versions = RowDatasetVersionSequence::from_versions(&[1, 1, 2, 3, 3]);
+        let chunks = rechunk_rewritten_lineage(&fragments, &ids, &versions).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0.iter().collect::<Vec<_>>(), vec![10, 3]);
+        assert_eq!(chunks[0].1.versions().collect::<Vec<_>>(), vec![1, 1]);
+        assert_eq!(chunks[1].0.iter().collect::<Vec<_>>(), vec![99, 100, 5]);
+        assert_eq!(chunks[1].1.versions().collect::<Vec<_>>(), vec![2, 3, 3]);
+    }
+
+    #[test]
+    fn rechunk_rewritten_lineage_rejects_mismatched_counts_and_missing_rows() {
+        let fragments = [
+            Fragment::new(0).with_physical_rows(2),
+            Fragment::new(1).with_physical_rows(1),
+        ];
+        let ids = RowIdSequence::from(0..3);
+        let err = rechunk_rewritten_lineage(
+            &fragments,
+            &ids,
+            &RowDatasetVersionSequence::from_uniform_row_count(2, 1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("Captured created-at versions"));
+
+        let missing_rows = [Fragment::new(0).with_physical_rows(2), Fragment::new(7)];
+        let err = rechunk_rewritten_lineage(
+            &missing_rows,
+            &ids,
+            &RowDatasetVersionSequence::from_uniform_row_count(3, 1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(
+            err.to_string()
+                .contains("fragment 1 (id 7) is missing its physical row count")
+        );
+    }
+
+    #[test]
+    fn rewritten_lineage_helpers_accept_empty_rewrites() {
+        place_inline_row_ids(&mut [], &RowIdSequence::new(), false).unwrap();
+        let chunks = rechunk_rewritten_lineage(
+            &[],
+            &RowIdSequence::new(),
+            &RowDatasetVersionSequence::new(),
+        )
+        .unwrap();
+        assert!(chunks.is_empty());
     }
 
     #[test]

@@ -23,9 +23,7 @@
 //! here share one such file.
 
 use crate::{Dataset, Result};
-use lance_table::format::RowDatasetVersionSequence;
-use lance_table::rowids::RowIdSequence;
-use lance_table_runtime::rowids::{self as runtime, CarriedRowLineage};
+use lance_table_runtime::rowids as runtime;
 
 pub use runtime::{
     DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES, INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY,
@@ -36,7 +34,7 @@ pub use runtime::{RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
 
 /// The largest encoded lineage sequence kept inline, if spilling is enabled.
 pub fn inline_row_lineage_max_bytes(dataset: &Dataset) -> Result<Option<usize>> {
-    runtime::inline_row_lineage_max_bytes(&dataset.table_view().to_table())
+    runtime::inline_row_lineage_max_bytes(dataset.table_view())
 }
 
 /// Place carried lineage inline or in a hidden-column file using the table's spill policy.
@@ -44,17 +42,7 @@ pub async fn place_row_lineage(
     dataset: &Dataset,
     lineage: &RowLineage,
 ) -> Result<PlacedRowLineage> {
-    runtime::place_row_lineage(&dataset.table_view().to_table(), lineage).await
-}
-
-pub async fn place_carried_row_lineage(
-    dataset: &Dataset,
-    limit: usize,
-    row_ids: &RowIdSequence,
-    created_at: &RowDatasetVersionSequence,
-) -> Result<CarriedRowLineage> {
-    runtime::place_carried_row_lineage(&dataset.table_view().to_table(), limit, row_ids, created_at)
-        .await
+    runtime::place_row_lineage(dataset.table_view(), lineage).await
 }
 
 #[cfg(test)]
@@ -99,8 +87,10 @@ mod tests {
     use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
     use lance_table::format::{
         Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
-        ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowIdMeta,
+        ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowDatasetVersionSequence,
+        RowIdMeta,
     };
+    use lance_table::rowids::RowIdSequence;
     use rstest::rstest;
     use std::sync::Arc;
 
@@ -311,7 +301,7 @@ mod tests {
 
         let mut fragment = Fragment::new(42);
         fragment.physical_rows = Some(1_000);
-        place_carried_row_lineage(&dataset, 100, &row_ids, &created_at)
+        runtime::place_carried_row_lineage(dataset.table_view(), 100, &row_ids, &created_at)
             .await
             .unwrap()
             .apply(&mut fragment);
