@@ -859,6 +859,31 @@ async fn test_stages_blob_column() {
     );
 }
 
+#[tokio::test]
+async fn test_write_columns_rejects_unregistered_external_blob() {
+    use crate::blob::{BlobArrayBuilder, blob_field};
+
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![blob_field("blob", true)]));
+    let mut initial = BlobArrayBuilder::new(1);
+    initial.push_bytes(b"one").unwrap();
+    let init_batch =
+        RecordBatch::try_new(arrow_schema.clone(), vec![initial.finish().unwrap()]).unwrap();
+    let dataset = dataset_of(init_batch, Some(LanceFileVersion::V2_2)).await;
+
+    let mut external = BlobArrayBuilder::new(1);
+    external.push_uri("file:///outside/blob.bin").unwrap();
+    let external_batch =
+        RecordBatch::try_new(arrow_schema, vec![external.finish().unwrap()]).unwrap();
+
+    let schema = dataset.schema().clone();
+    let err = stage(&dataset, external_batch, &schema).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("outside registered external bases"),
+        "unexpected error: {err}"
+    );
+}
+
 /// The computed-column lifecycle: declare all null, backfill, compact, and
 /// refresh again. The refresh after compaction is the case that previously
 /// failed with "no changes were made".
