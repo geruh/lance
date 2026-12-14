@@ -1,21 +1,83 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_table::format::{DeletionFile, Fragment};
-use lance_table::io::deletion::write_deletion_file;
+use lance_table::io::deletion::{relative_deletion_file_path, write_deletion_file};
 use roaring::RoaringTreemap;
 
 use crate::fragment::trusted_manifest_physical_rows;
 use crate::io::deletion::inline_deletions_max_bytes;
 use crate::{FileFragment, Table, TableView};
 
-/// Fragment changes staged by [`apply_deletions`] in completion order.
+/// Controls how external deletion file paths are recorded in [`DeletionFile`] metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DeletionPathMode {
+    /// Leave `path: None` so readers derive `_deletions/{fragment_id}-{read_version}-{id}.{ext}`.
+    #[default]
+    Derived,
+    /// Record an explicit relative `path` on every external deletion file.
+    Explicit,
+    /// Record an explicit relative `path` only for the listed fragment IDs
+    /// (for example, local/uncommitted fragments whose IDs may change on rebase).
+    ExplicitForFragments(HashSet<u64>),
+}
+
+impl DeletionPathMode {
+    fn uses_explicit_path(&self, fragment_id: u64) -> bool {
+        match self {
+            Self::Derived => false,
+            Self::Explicit => true,
+            Self::ExplicitForFragments(fragment_ids) => fragment_ids.contains(&fragment_id),
+        }
+    }
+}
+
+/// Options controlling how deletion artifacts are written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeletionWriteOptions {
+    /// Override the `read_version` stamped into deletion file names and metadata.
+    ///
+    /// When `None`, defaults to `view.version_id()`. Staged operations pass the
+    /// committed base version here so deletion artifacts never carry
+    /// [`STAGED_VERSION`].
+    pub read_version: Option<u64>,
+    /// Controls whether external deletion files record an explicit relative `path`.
+    pub path_mode: DeletionPathMode,
+}
+
+impl DeletionWriteOptions {
+    /// Stamp deletion files with an explicit `read_version` instead of `view.version_id()`.
+    pub fn with_read_version(mut self, read_version: u64) -> Self {
+        self.read_version = Some(read_version);
+        self
+    }
+
+    /// Configure how external deletion file paths are recorded.
+    pub fn with_path_mode(mut self, path_mode: DeletionPathMode) -> Self {
+        self.path_mode = path_mode;
+        self
+    }
+
+    /// Record explicit relative paths on all external deletion files.
+    pub fn with_explicit_paths(mut self) -> Self {
+        self.path_mode = DeletionPathMode::Explicit;
+        self
+    }
+
+    /// Record explicit relative paths only on external deletion files for `fragment_ids`.
+    pub fn with_explicit_paths_for(mut self, fragment_ids: impl IntoIterator<Item = u64>) -> Self {
+        self.path_mode = DeletionPathMode::ExplicitForFragments(fragment_ids.into_iter().collect());
+        self
+    }
+}
+
+/// Fragment changes staged by [`apply_deletions`] in deterministic fragment order.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AppliedDeletions {
     /// Fragments with updated deletion vectors.
@@ -24,9 +86,63 @@ pub struct AppliedDeletions {
     pub removed_fragment_ids: Vec<u64>,
 }
 
+/// Deletion outcome for a single fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FragmentDeletion {
     Updated(Option<DeletionFile>),
     Removed,
+}
+
+/// Per-fragment deletion file update returned by [`write_deletions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedDeletionFile {
+    pub fragment_id: u64,
+    pub deletion_file: Option<DeletionFile>,
+}
+
+/// Deletion artifacts staged by [`write_deletions`] without cloning [`Fragment`]s.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeletionArtifacts {
+    /// Fragments with updated deletion files, sorted by `fragment_id`.
+    pub updated: Vec<UpdatedDeletionFile>,
+    /// IDs of fragments with no live rows left, sorted ascending.
+    pub removed_fragment_ids: Vec<u64>,
+}
+
+impl DeletionArtifacts {
+    /// Returns `true` when no fragments were updated or removed.
+    pub fn is_empty(&self) -> bool {
+        self.updated.is_empty() && self.removed_fragment_ids.is_empty()
+    }
+
+    /// Materialize legacy [`AppliedDeletions`] by cloning only the fragments in
+    /// `view` whose deletion files changed.
+    pub fn into_applied_deletions(self, view: TableView<'_>) -> Result<AppliedDeletions> {
+        let mut by_id: HashMap<u64, VecDeque<&Fragment>> = HashMap::new();
+        for fragment in view.fragments().iter() {
+            by_id.entry(fragment.id).or_default().push_back(fragment);
+        }
+        let mut updated_fragments = Vec::with_capacity(self.updated.len());
+        for entry in self.updated {
+            let fragment = by_id
+                .get_mut(&entry.fragment_id)
+                .and_then(VecDeque::pop_front)
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "Deletion artifacts reference fragment {}, which is absent from table version {}",
+                        entry.fragment_id,
+                        view.version_id()
+                    ))
+                })?;
+            let mut updated = fragment.clone();
+            updated.deletion_file = entry.deletion_file;
+            updated_fragments.push(updated);
+        }
+        Ok(AppliedDeletions {
+            updated_fragments,
+            removed_fragment_ids: self.removed_fragment_ids,
+        })
+    }
 }
 
 pub async fn merge_fragment_deletions(
@@ -52,6 +168,23 @@ pub async fn write_fragment_deletions(
     physical_rows: usize,
     deletion_vector: &DeletionVector,
 ) -> Result<FragmentDeletion> {
+    write_fragment_deletions_with_options(
+        view,
+        fragment_id,
+        physical_rows,
+        deletion_vector,
+        &DeletionWriteOptions::default(),
+    )
+    .await
+}
+
+pub async fn write_fragment_deletions_with_options(
+    view: TableView<'_>,
+    fragment_id: u64,
+    physical_rows: usize,
+    deletion_vector: &DeletionVector,
+    options: &DeletionWriteOptions,
+) -> Result<FragmentDeletion> {
     let examples: Vec<u32> = deletion_vector
         .iter()
         .filter(|x| *x as usize >= physical_rows)
@@ -72,16 +205,24 @@ pub async fn write_fragment_deletions(
         return Ok(FragmentDeletion::Removed);
     }
 
+    let read_version = options.read_version.unwrap_or_else(|| view.version_id());
+
     let max_bytes = inline_deletions_max_bytes(view.manifest)?;
-    let deletion_file = write_deletion_file(
+    let mut deletion_file = write_deletion_file(
         &view.state.base,
         fragment_id,
-        view.version_id(),
+        read_version,
         deletion_vector,
         view.state.object_store.as_ref(),
         max_bytes,
     )
     .await?;
+    if options.path_mode.uses_explicit_path(fragment_id)
+        && let Some(file) = deletion_file.as_mut()
+        && !file.is_inline()
+    {
+        file.path = Some(relative_deletion_file_path(fragment_id, file));
+    }
     Ok(FragmentDeletion::Updated(deletion_file))
 }
 
@@ -97,6 +238,94 @@ async fn fragment_physical_rows(
     FileFragment::new(table.clone(), fragment.clone())
         .physical_rows()
         .await
+}
+
+async fn write_deletions_raw(
+    view: TableView<'_>,
+    row_addrs: &RoaringTreemap,
+    options: &DeletionWriteOptions,
+) -> Result<Vec<(usize, u64, FragmentDeletion)>> {
+    let by_fragment: HashMap<u64, _> = row_addrs
+        .bitmaps()
+        .filter(|(_, offsets)| !offsets.is_empty())
+        .map(|(id, offsets)| (u64::from(id), offsets))
+        .collect();
+    if by_fragment.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let legacy_table = OnceLock::new();
+    let fragments = view.fragments();
+    // Index the slice so the async stream stays Send across DataFusion plans.
+    let writes = (0..fragments.len()).filter_map(|index| {
+        let fragment = &fragments[index];
+        let offsets = *by_fragment.get(&fragment.id)?;
+        let legacy_table = &legacy_table;
+        Some(async move {
+            let deletion_vector = merge_fragment_deletions(view, fragment, offsets).await?;
+            let physical_rows = fragment_physical_rows(view, fragment, legacy_table).await?;
+            let outcome = write_fragment_deletions_with_options(
+                view,
+                fragment.id,
+                physical_rows,
+                &deletion_vector,
+                options,
+            )
+            .await?;
+            Ok::<_, Error>((index, fragment.id, outcome))
+        })
+    });
+    let mut outcomes: Vec<(usize, u64, FragmentDeletion)> = stream::iter(writes)
+        .buffer_unordered(view.state.object_store.io_parallelism())
+        .try_collect()
+        .await?;
+    outcomes.sort_by_key(|(index, fragment_id, _)| (*fragment_id, *index));
+    Ok(outcomes)
+}
+
+/// Write deletion artifacts for physical row addresses against `view` using `options`,
+/// returning per-fragment deletion metadata without cloning [`Fragment`]s.
+pub async fn write_deletions(
+    view: TableView<'_>,
+    row_addrs: &RoaringTreemap,
+    options: &DeletionWriteOptions,
+) -> Result<DeletionArtifacts> {
+    let outcomes = write_deletions_raw(view, row_addrs, options).await?;
+    let mut artifacts = DeletionArtifacts::default();
+    for (_, fragment_id, outcome) in outcomes {
+        match outcome {
+            FragmentDeletion::Updated(deletion_file) => {
+                artifacts.updated.push(UpdatedDeletionFile {
+                    fragment_id,
+                    deletion_file,
+                });
+            }
+            FragmentDeletion::Removed => artifacts.removed_fragment_ids.push(fragment_id),
+        }
+    }
+    Ok(artifacts)
+}
+
+/// Stage deletions by physical row address against `view` with explicit `options`.
+pub async fn apply_deletions_with_options(
+    view: TableView<'_>,
+    row_addrs: &RoaringTreemap,
+    options: &DeletionWriteOptions,
+) -> Result<AppliedDeletions> {
+    let outcomes = write_deletions_raw(view, row_addrs, options).await?;
+    let fragments = view.fragments();
+    let mut applied = AppliedDeletions::default();
+    for (index, fragment_id, outcome) in outcomes {
+        match outcome {
+            FragmentDeletion::Updated(deletion_file) => {
+                let mut updated = fragments[index].clone();
+                updated.deletion_file = deletion_file;
+                applied.updated_fragments.push(updated);
+            }
+            FragmentDeletion::Removed => applied.removed_fragment_ids.push(fragment_id),
+        }
+    }
+    Ok(applied)
 }
 
 /// Stage deletions by physical row address against `view`.
@@ -117,45 +346,7 @@ pub async fn apply_deletions(
     view: TableView<'_>,
     row_addrs: &RoaringTreemap,
 ) -> Result<AppliedDeletions> {
-    let by_fragment: HashMap<u64, _> = row_addrs
-        .bitmaps()
-        .filter(|(_, offsets)| !offsets.is_empty())
-        .map(|(id, offsets)| (u64::from(id), offsets))
-        .collect();
-    let mut applied = AppliedDeletions::default();
-    if by_fragment.is_empty() {
-        return Ok(applied);
-    }
-
-    let legacy_table = OnceLock::new();
-    let fragments = view.fragments();
-    // Index the slice so the async stream stays Send across DataFusion plans.
-    let writes = (0..fragments.len()).filter_map(|index| {
-        let fragment = &fragments[index];
-        let offsets = *by_fragment.get(&fragment.id)?;
-        let legacy_table = &legacy_table;
-        Some(async move {
-            let deletion_vector = merge_fragment_deletions(view, fragment, offsets).await?;
-            let physical_rows = fragment_physical_rows(view, fragment, legacy_table).await?;
-            let outcome =
-                write_fragment_deletions(view, fragment.id, physical_rows, &deletion_vector)
-                    .await?;
-            Ok::<_, Error>((fragment, outcome))
-        })
-    });
-    let mut writes =
-        stream::iter(writes).buffer_unordered(view.state.object_store.io_parallelism());
-    while let Some((fragment, outcome)) = writes.try_next().await? {
-        match outcome {
-            FragmentDeletion::Updated(deletion_file) => {
-                let mut updated = fragment.clone();
-                updated.deletion_file = deletion_file;
-                applied.updated_fragments.push(updated);
-            }
-            FragmentDeletion::Removed => applied.removed_fragment_ids.push(fragment.id),
-        }
-    }
-    Ok(applied)
+    apply_deletions_with_options(view, row_addrs, &DeletionWriteOptions::default()).await
 }
 
 #[cfg(test)]
@@ -371,5 +562,112 @@ mod tests {
 
         let removed = chained.extend_deletions([2]).await.unwrap();
         assert!(removed.is_none());
+    }
+
+    #[tokio::test]
+    async fn options_override_read_version_on_staged_view() {
+        use lance_table::format::STAGED_VERSION;
+
+        let base_table = test_commit_table(6, 2).await;
+        let base_version = base_table.version_id();
+        let mut staged_manifest = base_table.manifest().clone();
+        staged_manifest.version = STAGED_VERSION;
+        let staged_table = base_table.with_manifest_view(Arc::new(staged_manifest));
+
+        let rows = addresses(&[(0, 1)]);
+        let options = DeletionWriteOptions::default().with_read_version(base_version);
+        let artifacts = write_deletions(staged_table.view(), &rows, &options)
+            .await
+            .unwrap();
+        assert!(artifacts.removed_fragment_ids.is_empty());
+        assert_eq!(artifacts.updated.len(), 1);
+        assert_eq!(artifacts.updated[0].fragment_id, 0);
+        let file = artifacts.updated[0].deletion_file.as_ref().unwrap();
+        assert_eq!(file.read_version, base_version);
+        assert!(file.path.is_none());
+
+        let files = base_table
+            .state
+            .object_store
+            .inner
+            .list(Some(&base_table.deletions_dir()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let filename = files[0].location.filename().unwrap();
+        assert!(
+            filename.starts_with(&format!("0-{base_version}-")),
+            "expected base_version prefix in {filename}"
+        );
+        assert!(
+            !filename.contains(&STAGED_VERSION.to_string()),
+            "{filename}"
+        );
+    }
+
+    #[rstest]
+    #[case::external(0)]
+    #[case::inline(1024)]
+    #[tokio::test]
+    async fn options_explicit_paths_support_local_fragments_and_selective_mode(
+        #[case] inline_limit: usize,
+    ) {
+        use lance_table::transaction::action::{Ref, SetDeletionFile};
+
+        let mut table = test_commit_table(9, 3).await;
+        Arc::make_mut(&mut table.manifest).config.insert(
+            INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY.into(),
+            inline_limit.to_string(),
+        );
+
+        let rows = addresses(&[(0, 0), (1, 1), (2, 0), (2, 1), (2, 2)]);
+        let options = DeletionWriteOptions::default().with_explicit_paths_for([1]);
+        let artifacts = write_deletions(table.view(), &rows, &options)
+            .await
+            .unwrap();
+
+        // Deterministic sorted order by fragment_id.
+        assert_eq!(artifacts.removed_fragment_ids, [2]);
+        assert_eq!(
+            artifacts
+                .updated
+                .iter()
+                .map(|entry| entry.fragment_id)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+
+        let frag0 = artifacts.updated[0].deletion_file.as_ref().unwrap();
+        let frag1 = artifacts.updated[1].deletion_file.as_ref().unwrap();
+        assert!(
+            frag0.path.is_none(),
+            "committed fragment 0 should keep derived path: {frag0:?}"
+        );
+        if inline_limit == 0 {
+            let expected_path = format!("_deletions/1-{}-{}.arrow", frag1.read_version, frag1.id);
+            assert_eq!(frag1.path.as_deref(), Some(expected_path.as_str()));
+        } else {
+            assert!(frag1.is_inline());
+            assert!(frag1.path.is_none());
+        }
+
+        // Local Ref::Local action construction succeeds directly without post-hoc path patching.
+        SetDeletionFile::try_new_unchecked(Ref::Local(0), frag1.clone(), None, true).unwrap();
+
+        // into_applied_deletions materializes full Fragment structs matching the artifacts.
+        let expected_updated = artifacts.updated.clone();
+        let expected_removed = artifacts.removed_fragment_ids.clone();
+        let materialized = artifacts.into_applied_deletions(table.view()).unwrap();
+        assert_eq!(materialized.removed_fragment_ids, expected_removed);
+        assert_eq!(materialized.updated_fragments.len(), expected_updated.len());
+        for (fragment, entry) in materialized
+            .updated_fragments
+            .iter()
+            .zip(expected_updated.iter())
+        {
+            assert_eq!(fragment.id, entry.fragment_id);
+            assert_eq!(fragment.deletion_file, entry.deletion_file);
+        }
     }
 }
