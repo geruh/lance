@@ -49,6 +49,9 @@ pub struct DeletionWriteOptions {
     pub read_version: Option<u64>,
     /// Controls whether external deletion files record an explicit relative `path`.
     path_mode: DeletionPathMode,
+    /// Fragment IDs whose deletion vectors must be stored inline regardless of
+    /// `lance.deletions.inline_max_bytes`.
+    inline_for_fragments: HashSet<u64>,
 }
 
 impl DeletionWriteOptions {
@@ -67,6 +70,13 @@ impl DeletionWriteOptions {
     /// Record explicit relative paths only on external deletion files for `fragment_ids`.
     pub fn with_explicit_paths_for(mut self, fragment_ids: impl IntoIterator<Item = u64>) -> Self {
         self.path_mode = DeletionPathMode::ExplicitForFragments(fragment_ids.into_iter().collect());
+        self
+    }
+
+    /// Store deletion vectors inline for `fragment_ids` regardless of the
+    /// manifest's `lance.deletions.inline_max_bytes` setting.
+    pub fn with_inline_for(mut self, fragment_ids: impl IntoIterator<Item = u64>) -> Self {
+        self.inline_for_fragments = fragment_ids.into_iter().collect();
         self
     }
 }
@@ -127,6 +137,17 @@ impl DeletionArtifacts {
     /// Returns `true` when no fragments were updated or removed.
     pub fn is_empty(&self) -> bool {
         self.updated.is_empty() && self.removed_fragment_ids.is_empty()
+    }
+
+    /// Relative object-store paths for every external deletion file in this batch.
+    pub fn external_relative_paths(&self) -> Vec<String> {
+        self.updated
+            .iter()
+            .filter_map(|entry| {
+                let df = entry.deletion_file.as_ref().filter(|df| !df.is_inline())?;
+                Some(relative_deletion_file_path(entry.fragment_id, df))
+            })
+            .collect()
     }
 
     /// Materialize legacy [`AppliedDeletions`] by cloning only the fragments in
@@ -262,7 +283,11 @@ pub async fn write_fragment_deletions_with_options(
 
     let read_version = options.read_version.unwrap_or_else(|| view.version_id());
 
-    let max_bytes = inline_deletions_max_bytes(view.manifest)?;
+    let max_bytes = if options.inline_for_fragments.contains(&fragment_id) {
+        usize::MAX
+    } else {
+        inline_deletions_max_bytes(view.manifest)?
+    };
     let mut deletion_file = write_deletion_file(
         &view.state.base,
         fragment_id,
@@ -803,5 +828,21 @@ mod tests {
             err.to_string().contains("absent from table version"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn write_deletions_inline_for_fragments_overrides_zero_limit() {
+        let table = test_commit_table(6, 2).await;
+        let rows = addresses(&[(0, 0), (1, 1)]);
+        let options = DeletionWriteOptions::default().with_inline_for([1]);
+        let artifacts = write_deletions(table.view(), &rows, &options)
+            .await
+            .unwrap();
+        let frag0 = artifacts.updated[0].deletion_file.as_ref().unwrap();
+        let frag1 = artifacts.updated[1].deletion_file.as_ref().unwrap();
+        assert!(!frag0.is_inline());
+        assert!(frag1.is_inline());
+        assert!(frag1.path.is_none());
+        assert_eq!(artifacts.external_relative_paths().len(), 1);
     }
 }

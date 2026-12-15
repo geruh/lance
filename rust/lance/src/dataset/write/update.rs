@@ -1169,6 +1169,7 @@ impl UpdateJob {
         let rows_updated = uncommitted.rows_updated;
         let affected_rows = uncommitted.affected_rows.clone();
         let cleanup_fragments = uncommitted.new_fragments.clone();
+        let deletion_files = uncommitted.deletions.external_relative_paths();
         let Some(transaction) = build_update_transaction(
             uncommitted,
             dataset.table_view(),
@@ -1184,7 +1185,11 @@ impl UpdateJob {
         let new_dataset = CommitBuilder::new(dataset)
             .with_affected_rows(affected_rows)
             .with_inserted_row_count(0)
-            .with_artifacts(CommitArtifacts::new().with_data_fragments(cleanup_fragments))
+            .with_artifacts(
+                CommitArtifacts::new()
+                    .with_data_fragments(cleanup_fragments)
+                    .with_deletion_files(deletion_files),
+            )
             .execute(transaction)
             .await?;
 
