@@ -70,6 +70,15 @@ impl BlobPayloadInventory {
         self.0.lock().unwrap().is_empty()
     }
 
+    /// Append every payload recorded in `other` into `self`.
+    pub fn extend_from(&self, other: &Self) {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return;
+        }
+        let other_payloads = other.0.lock().unwrap().clone();
+        self.0.lock().unwrap().extend(other_payloads);
+    }
+
     /// Delete every recorded payload and clear the inventory.
     ///
     /// Failures are logged rather than returned: the payloads are unreferenced

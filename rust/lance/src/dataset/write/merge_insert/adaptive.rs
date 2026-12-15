@@ -278,21 +278,32 @@ impl RowCompleter {
 /// from the fragments they came from.
 ///
 /// `groups` yields the source rows per target fragment in address order. They
-/// are completed one batch at a time and written through a single stream, so
-/// no more than one gathered batch is held at once, however many fragments
-/// match.
+/// Physical write settings used when [`move_rows`] rewrites matched rows into new fragments.
+pub(super) struct MoveRowsTarget<'a> {
+    pub(super) write_version: ConcreteFileVersion,
+    pub(super) write_params: &'a WriteParams,
+    pub(super) target_bases_info: &'a Option<Vec<TargetBaseInfo>>,
+    pub(super) deletion_write_options: Option<&'a DeletionWriteOptions>,
+}
+
+/// Completes matched source rows into new fragments and deletes the original rows.
 ///
-/// Like an explicit [`MergeInsertWriteMode::RewriteRows`](super::MergeInsertWriteMode::RewriteRows),
-/// the new fragments carry no index coverage, so an index over the table no
-/// longer covers the moved rows.
+/// Row-wise completion is done lazily by a single [`RowCompleter`] task across
+/// fragments, and the result is written as a single stream. Groups of `(key,
+/// batches)` with the same leading fragment ID in `key` are collected together
+/// into one gathered batch before writing, so memory usage is bounded to one
+/// fragment's worth of rewritten rows.
+///
+/// The old rows are deleted from their original fragments rather than overwritten
+/// in place. Notice this means the new rows receive newly allocated row IDs,
+/// preserving row-address semantics where applicable, and an index over the table
+/// no longer covers the moved rows.
 pub(super) async fn move_rows<S>(
     dataset: &Arc<Dataset>,
     source: &ArrowSchema,
     on: &[String],
     groups: S,
-    write_version: ConcreteFileVersion,
-    write_params: &WriteParams,
-    target_bases_info: &Option<Vec<TargetBaseInfo>>,
+    target: MoveRowsTarget<'_>,
 ) -> Result<MergeInsertWriteResult>
 where
     S: futures::Stream<Item = datafusion::error::Result<(Vec<ScalarValue>, Vec<RecordBatch>)>>
@@ -367,14 +378,14 @@ where
     let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(output, rows));
 
     let (new_fragments, _) = write_fragments_internal(
-        write_version,
+        target.write_version,
         Some(dataset.as_ref()),
         dataset.table_state.object_store.clone(),
         &dataset.table_state.base,
         table.clone(),
         rows,
-        write_params.clone(),
-        target_bases_info.clone(),
+        target.write_params.clone(),
+        target.target_bases_info.clone(),
     )
     .await?;
 
@@ -382,7 +393,9 @@ where
     match write_deletions(
         dataset.table_view(),
         &moved,
-        &DeletionWriteOptions::default(),
+        target
+            .deletion_write_options
+            .unwrap_or(&DeletionWriteOptions::default()),
     )
     .await
     {
@@ -397,7 +410,7 @@ where
             cleanup_data_fragments(
                 &dataset.table_state.object_store,
                 &dataset.table_state.base,
-                target_bases_info.as_deref(),
+                target.target_bases_info.as_deref(),
                 &new_fragments,
             )
             .await;

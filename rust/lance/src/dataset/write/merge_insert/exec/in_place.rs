@@ -481,6 +481,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 &params.on,
                 write_params,
                 false,
+                None,
             )
             .await?;
 

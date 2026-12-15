@@ -88,6 +88,11 @@ impl StagedChanges {
         &self.working
     }
 
+    /// Fragment IDs currently allocated to local tokens in this staged working manifest.
+    pub fn local_fragment_ids(&self) -> Vec<u64> {
+        self.working.local_fragment_ids().into_keys().collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
     }

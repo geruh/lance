@@ -14,12 +14,15 @@ use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::transaction::StagedChanges;
 use uuid::Uuid;
 
-use super::write::WrittenFragments;
+use super::write::{CommitArtifacts, WrittenFragments, cleanup_data_fragments};
 use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
+mod merge_insert;
+
 pub use lance_table::format::STAGED_VERSION;
+pub use merge_insert::StagedMergeInsertBuilder;
 
 /// An experimental append transaction committed as one dataset version.
 ///
@@ -131,6 +134,9 @@ impl StagedCommitBuilder {
         if requires_original_version {
             commit = commit.with_expected_latest_version(base.manifest.version);
         }
+        if !state.artifacts.is_empty() {
+            commit = commit.with_artifacts(state.artifacts);
+        }
         commit.execute(transaction).await
     }
 }
@@ -142,6 +148,7 @@ struct StagedState {
     /// `base` and advances when a staged step changes the effective write
     /// schema (for example, legacy blob promotion).
     append_base: Arc<Dataset>,
+    artifacts: CommitArtifacts,
 }
 
 pub struct StagedIndices {
@@ -217,6 +224,7 @@ impl Dataset {
                 changes,
                 staged_dataset: None,
                 append_base: base.clone(),
+                artifacts: CommitArtifacts::new(),
             },
             base,
         })
@@ -303,7 +311,18 @@ impl StagedTransaction {
             .with_params(params)
             .write_uncommitted_fragments(batches)
             .await?;
-        self.stage_append(written)
+        let fragments = written.fragments.clone();
+        if let Err(err) = self.stage_append(written) {
+            cleanup_data_fragments(
+                &self.base.table_state.object_store,
+                &self.base.table_state.base,
+                None,
+                &fragments,
+            )
+            .await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Append a stream without collecting it first.
@@ -329,7 +348,31 @@ impl StagedTransaction {
             .with_params(params)
             .write_uncommitted_fragments_stream(source)
             .await?;
-        self.stage_append(written)
+        let fragments = written.fragments.clone();
+        if let Err(err) = self.stage_append(written) {
+            cleanup_data_fragments(
+                &self.base.table_state.object_store,
+                &self.base.table_state.base,
+                None,
+                &fragments,
+            )
+            .await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Configure a merge-insert operation over the current staged table view.
+    ///
+    /// When `on` is empty, falls back to the table schema's unenforced primary key.
+    /// Does not pin the base version on its own; only reading committed row
+    /// identities or emitting provisional row IDs restricts rebasing.
+    pub fn merge_insert<I, S>(&mut self, on: I) -> Result<StagedMergeInsertBuilder<'_>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        StagedMergeInsertBuilder::try_new(self, on)
     }
 
     fn validate_append_params(&self, params: &WriteParams) -> Result<()> {
@@ -365,9 +408,13 @@ impl StagedTransaction {
         if written.fragments.is_empty() {
             return Ok(());
         }
+        let fragments = written.fragments.clone();
         self.state
             .changes
             .stage_appended_fragments(written.fragments)?;
+        self.state
+            .artifacts
+            .extend(CommitArtifacts::new().with_data_fragments(fragments));
         self.state.staged_dataset = None;
         Ok(())
     }

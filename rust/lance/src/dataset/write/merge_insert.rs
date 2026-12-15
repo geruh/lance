@@ -107,7 +107,7 @@ pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
 mod builder;
-mod exec;
+pub(in crate::dataset) mod exec;
 mod job;
 mod logical_plan;
 mod merger;
@@ -461,9 +461,9 @@ impl PartialOrd for PlanFileVersion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
-struct MergeInsertParams {
+pub(in crate::dataset) struct MergeInsertParams {
     // The column(s) to join on
-    on: Vec<String>,
+    pub(in crate::dataset) on: Vec<String>,
     // If true, then update all columns of the old data to the new data when there is a match
     when_matched: WhenMatched,
     // If true, then insert all columns of the new data when there is no match in the old data
@@ -520,7 +520,10 @@ impl MergeInsertParams {
     }
 
     /// Return ON field IDs only when they match the declared primary key.
-    fn primary_key_field_ids(&self, schema: &lance_core::datatypes::Schema) -> Option<Vec<i32>> {
+    pub(in crate::dataset) fn primary_key_field_ids(
+        &self,
+        schema: &lance_core::datatypes::Schema,
+    ) -> Option<Vec<i32>> {
         let field_ids: Vec<i32> = self
             .on
             .iter()
@@ -572,6 +575,10 @@ pub struct MergeInsertJob {
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
     uses_caller_runtime: bool,
+    // Optional overrides used by staged transactions to keep staged fragment deletions inline,
+    // stamp base read_version on deletion artifacts, and isolate updated vs inserted fragments.
+    deletion_write_options: Option<lance_table_runtime::write::DeletionWriteOptions>,
+    separate_update_and_insert_fragments: bool,
 }
 
 /// Build a merge insert operation.
