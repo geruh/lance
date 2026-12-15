@@ -65,6 +65,11 @@ impl BlobPayloadInventory {
             .push((object_store.clone(), path.clone()));
     }
 
+    /// Returns `true` when no payloads have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
     /// Delete every recorded payload and clear the inventory.
     ///
     /// Failures are logged rather than returned: the payloads are unreferenced

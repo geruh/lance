@@ -17,10 +17,9 @@
 //! Each matched fragment is priced both ways from its stored column sizes, and
 //! the merge moves only if that is cheaper in total. A tie patches.
 
-use super::PatchedFragments;
+use super::PatchOutcome;
 use crate::Dataset;
 use crate::dataset::fragment::FragReadConfig;
-use crate::dataset::transaction::UpdatedFragmentOffsets;
 use crate::dataset::write::{
     TargetBaseInfo, WriteParams, cleanup_data_fragments, write_fragments_internal,
 };
@@ -36,7 +35,7 @@ use lance_core::datatypes::{Field, Schema, format_field_path_minimal};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
+use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -293,7 +292,7 @@ pub(super) async fn move_rows<S>(
     write_version: ConcreteFileVersion,
     write_params: &WriteParams,
     target_bases_info: &Option<Vec<TargetBaseInfo>>,
-) -> Result<PatchedFragments>
+) -> Result<PatchOutcome>
 where
     S: futures::Stream<Item = datafusion::error::Result<(Vec<ScalarValue>, Vec<RecordBatch>)>>
         + Send
@@ -379,17 +378,17 @@ where
     .await?;
 
     let moved = std::mem::take(&mut *moved.lock().unwrap());
-    match apply_deletions(dataset.table_view(), &moved).await {
-        Ok(AppliedDeletions {
-            updated_fragments,
-            removed_fragment_ids,
-        }) => Ok(PatchedFragments {
-            updated_fragments,
+    match write_deletions(
+        dataset.table_view(),
+        &moved,
+        &DeletionWriteOptions::default(),
+    )
+    .await
+    {
+        Ok(deletions) => Ok(PatchOutcome::MovedRows {
+            deletions,
             new_fragments,
-            fields_modified: Vec::new(),
-            matched_offsets: UpdatedFragmentOffsets::default(),
-            removed_fragment_ids,
-            moved_rows: Some(moved),
+            moved_rows: moved,
         }),
         Err(error) => {
             cleanup_data_fragments(

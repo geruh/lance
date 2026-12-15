@@ -302,6 +302,18 @@ impl DeepSizeOf for UpdatedFragmentOffsets {
     }
 }
 
+/// Physical column-patch output for a single existing fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentColumnPatch {
+    pub fragment_id: u64,
+    pub tombstoned_fields: Vec<i32>,
+    pub added_files: Vec<DataFile>,
+    /// Physical row offsets patched in this fragment (populated when stable row IDs are enabled).
+    pub updated_row_offsets: RoaringBitmap,
+    /// True when the entire deletion-free fragment was rewritten in full coverage.
+    pub full_coverage: bool,
+}
+
 impl std::fmt::Display for Operation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
