@@ -14,6 +14,7 @@ use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::LanceFileVersion;
 use lance_table::format::Fragment;
 use lance_table::format::key_existence::{KeyExistenceFilter, KeyExistenceFilterBuilder};
+use lance_table::system_index::mem_wal::CompactedSsTable;
 use lance_table::transaction::{StagedColumnPatch, StagedDeletionUpdate, StagedRowRewrite};
 use lance_table_runtime::commit::{load_last_updated_at_lineage, load_rewrite_row_lineage};
 use lance_table_runtime::write::DeletionWriteOptions;
@@ -32,6 +33,7 @@ pub struct StagedMergeInsertBuilder<'a> {
     tx: &'a mut StagedTransaction,
     target: Arc<Dataset>,
     builder: MergeInsertBuilder,
+    mem_wal_compaction: Option<(String, Vec<CompactedSsTable>)>,
 }
 
 impl<'a> StagedMergeInsertBuilder<'a> {
@@ -47,6 +49,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
             tx,
             target,
             builder,
+            mem_wal_compaction: None,
         })
     }
 
@@ -122,6 +125,17 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         self
     }
 
+    /// Record MemWAL SSTable compaction progress (or empty-progress fencing)
+    /// against `dir_id` atomically with this merge step.
+    pub fn mark_sstables_as_compacted(
+        mut self,
+        dir_id: impl Into<String>,
+        compacted_sstables: Vec<CompactedSsTable>,
+    ) -> Self {
+        self.mem_wal_compaction = Some((dir_id.into(), compacted_sstables));
+        self
+    }
+
     /// Execute the merge-insert step over a streaming source into the owning transaction.
     pub async fn execute(mut self, source: impl StreamingWriteSource) -> Result<MergeStats> {
         let params = self.builder.params().clone();
@@ -183,6 +197,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         let stats = output.stats.clone();
         let (key_fields, key_filter) =
             resolve_pk_assertion(self.target.schema(), &params, output.inserted_rows_filter);
+        let mem_wal_compaction = self.mem_wal_compaction.take();
 
         match output.write_result {
             MergeInsertWriteResult::RewriteRows {
@@ -261,6 +276,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                         inserted_fragments,
                         key_fields,
                         key_filter,
+                        mem_wal_compaction,
                         data_change: true,
                     },
                 )?;
@@ -324,6 +340,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                         key_fields_for_fence,
                         key_fields,
                         key_filter,
+                        mem_wal_compaction,
                         data_change: true,
                     },
                 )?;

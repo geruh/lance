@@ -11,7 +11,8 @@ use lance_core::{Error, Result};
 use super::action::{
     Action, AddDataFile, AddFragment, AddFragmentParts, AssertCellsUnchanged, AssertUniqueKeys,
     CompositeOperation, FieldRef, Ref, RefreshRowVersionMetadata, RemoveFragment, RowSelection,
-    SelectedRows, SetDeletionFile, StepOutcome, TombstoneFieldData, UserStep, WorkingManifest,
+    SelectedRows, SetDeletionFile, StepOutcome, TombstoneFieldData, UpdateCompactedSsTables,
+    UserStep, WorkingManifest,
 };
 use super::row_version::resolve_rewritten_created_at_versions;
 use super::{FragmentColumnPatch, Operation, Transaction, TransactionBuilder};
@@ -20,6 +21,7 @@ use crate::format::{
     DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
 };
 use crate::rowids::version::SpilledRowLineage;
+use crate::system_index::mem_wal::CompactedSsTable;
 
 /// Deletion update targeting an existing fragment (committed or staged locally).
 #[derive(Debug, Clone)]
@@ -38,6 +40,7 @@ pub struct StagedRowRewrite {
     pub inserted_fragments: Vec<Fragment>,
     pub key_fields: Vec<i32>,
     pub key_filter: Option<KeyExistenceFilter>,
+    pub mem_wal_compaction: Option<(String, Vec<CompactedSsTable>)>,
     pub data_change: bool,
 }
 
@@ -49,6 +52,7 @@ pub struct StagedColumnPatch {
     pub key_fields_for_fence: Vec<i32>,
     pub key_fields: Vec<i32>,
     pub key_filter: Option<KeyExistenceFilter>,
+    pub mem_wal_compaction: Option<(String, Vec<CompactedSsTable>)>,
     pub data_change: bool,
 }
 
@@ -187,6 +191,21 @@ impl StagedChanges {
         Ok(refs)
     }
 
+    /// Stage a MemWAL compaction progress update (or empty-progress dir fence).
+    pub fn stage_compacted_sstables(
+        &mut self,
+        mem_wal_dir_id: String,
+        compacted_sstables: Vec<CompactedSsTable>,
+    ) -> Result<()> {
+        self.apply_step(UserStep::new(
+            "update_compacted_sstables",
+            vec![Action::UpdateCompactedSsTables(
+                UpdateCompactedSsTables::try_new_for_mem_wal(mem_wal_dir_id, compacted_sstables),
+            )],
+        ))?;
+        Ok(())
+    }
+
     /// Lower and stage a row-rewrite mutation step.
     pub fn stage_row_rewrite(
         &mut self,
@@ -198,6 +217,7 @@ impl StagedChanges {
             && rewrite.updated_fragments.is_empty()
             && rewrite.inserted_fragments.is_empty()
             && rewrite.key_filter.is_none()
+            && rewrite.mem_wal_compaction.is_none()
         {
             return Ok(Vec::new());
         }
@@ -262,6 +282,7 @@ impl StagedChanges {
             )?);
         }
         push_key_assertion(&mut actions, rewrite.key_fields, rewrite.key_filter)?;
+        push_mem_wal_compaction(&mut actions, rewrite.mem_wal_compaction);
 
         self.apply_step(UserStep::new(label, actions))?;
         Ok(refs)
@@ -276,6 +297,7 @@ impl StagedChanges {
         if patch.patched_fragments.is_empty()
             && patch.inserted_fragments.is_empty()
             && patch.key_filter.is_none()
+            && patch.mem_wal_compaction.is_none()
         {
             return Ok(Vec::new());
         }
@@ -378,6 +400,7 @@ impl StagedChanges {
             )?);
         }
         push_key_assertion(&mut actions, patch.key_fields, patch.key_filter)?;
+        push_mem_wal_compaction(&mut actions, patch.mem_wal_compaction);
 
         self.apply_step(UserStep::new(label, actions))?;
         Ok(refs)
@@ -452,6 +475,17 @@ fn push_key_assertion(
         AssertUniqueKeys::try_new_unchecked(refs, filter)?,
     ));
     Ok(())
+}
+
+fn push_mem_wal_compaction(
+    actions: &mut Vec<Action>,
+    mem_wal_compaction: Option<(String, Vec<CompactedSsTable>)>,
+) {
+    if let Some((dir_id, compacted_sstables)) = mem_wal_compaction {
+        actions.push(Action::UpdateCompactedSsTables(
+            UpdateCompactedSsTables::try_new_for_mem_wal(dir_id, compacted_sstables),
+        ));
+    }
 }
 
 /// Lower one newly written fragment into [`AddFragment`] and [`AddDataFile`]

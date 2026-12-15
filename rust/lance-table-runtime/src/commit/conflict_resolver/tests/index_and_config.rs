@@ -848,13 +848,13 @@ fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
 #[case::data_replacement(Operation::DataReplacement { replacements: vec![], data_change: true }, false)]
 #[case::data_overlay(Operation::DataOverlay { groups: vec![] }, false)]
 #[case::reserve_fragments(Operation::ReserveFragments { num_fragments: 1 }, false)]
-// Opaque: it restates the MemWAL state, which no part describes yet.
+// `UpdateMemWalState` touches only MemWAL shard progress and commutes with disjoint data tombstones.
 #[case::update_mem_wal_state(
     Operation::UpdateMemWalState {
         compacted_sstables: vec![],
         dir_id: String::new(),
     },
-    true
+    false
 )]
 #[tokio::test]
 async fn test_a_legacy_operation_against_an_action_txn(
@@ -1161,13 +1161,12 @@ async fn test_a_catch_up_is_checked_against_every_commit(
 #[tokio::test]
 async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
     let read = test_dataset(10, 2).await;
-    let named = Transaction::new_from_version(
-        read.manifest.version,
-        Operation::UpdateMemWalState {
-            compacted_sstables: vec![],
-            dir_id: String::new(),
-        },
-    );
+    let named = Transaction::try_from(lance_table::format::pb::Transaction {
+        read_version: read.manifest.version,
+        uuid: "unknown".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
     let actions = action_table_metadata_txn(read.manifest.version + 1, "b");
     let mut rebase = TransactionRebase::try_new(
         &read,
@@ -1188,7 +1187,7 @@ async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
             version, source, ..
         }) => {
             assert_eq!(version, named_version);
-            assert!(source.to_string().contains("UpdateMemWalState"), "{source}");
+            assert!(source.to_string().contains("Unknown"), "{source}");
         }
         other => panic!("expected a retryable conflict, got {other:?}"),
     }

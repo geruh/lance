@@ -497,6 +497,20 @@ message RefreshRowVersionMetadata {
  */
 message UpdateCompactedSsTables {
   repeated lance.table.CompactedSsTable compacted_sstables = 1;
+
+  /*
+   * Fencing identifier of the MemWAL directory (`MemWalIndexDetails.dir_id`)
+   * this compaction progress belongs to.
+   *
+   * When present, apply rejects with StaleMemWal unless the current manifest's
+   * `__lance_mem_wal` index carries the matching `dir_id`, and
+   * `compacted_sstables` may be empty to fence a non-advancing step against
+   * MemWAL disable/recreate races.
+   *
+   * When absent, `compacted_sstables` must be non-empty and apply checks only
+   * that a `__lance_mem_wal` index exists on the table.
+   */
+  optional string mem_wal_dir_id = 2;
 }
 
 /*

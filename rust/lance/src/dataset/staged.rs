@@ -11,6 +11,7 @@ use arrow_array::RecordBatch;
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
+use lance_table::system_index::mem_wal::CompactedSsTable;
 use lance_table::transaction::StagedChanges;
 use uuid::Uuid;
 
@@ -373,6 +374,20 @@ impl StagedTransaction {
         S: AsRef<str>,
     {
         StagedMergeInsertBuilder::try_new(self, on)
+    }
+
+    /// Record MemWAL SSTable compaction progress (or empty-progress fencing)
+    /// against `dir_id` as a step in this staged transaction.
+    pub fn mark_sstables_as_compacted(
+        &mut self,
+        dir_id: impl Into<String>,
+        compacted_sstables: Vec<CompactedSsTable>,
+    ) -> Result<()> {
+        self.state
+            .changes
+            .stage_compacted_sstables(dir_id.into(), compacted_sstables)?;
+        self.state.staged_dataset = None;
+        Ok(())
     }
 
     fn validate_append_params(&self, params: &WriteParams) -> Result<()> {
