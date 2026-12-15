@@ -3,17 +3,54 @@
 
 //! Staged change tracking and action lowering for composite transactions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_core::{Error, Result};
 
 use super::action::{
-    Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
-    StepOutcome, UserStep, WorkingManifest,
+    Action, AddDataFile, AddFragment, AddFragmentParts, AssertCellsUnchanged, AssertUniqueKeys,
+    CompositeOperation, FieldRef, Ref, RefreshRowVersionMetadata, RemoveFragment, RowSelection,
+    SelectedRows, SetDeletionFile, StepOutcome, TombstoneFieldData, UserStep, WorkingManifest,
 };
-use super::{Operation, Transaction, TransactionBuilder};
-use crate::format::{DataFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig};
+use super::row_version::resolve_rewritten_created_at_versions;
+use super::{FragmentColumnPatch, Operation, Transaction, TransactionBuilder};
+use crate::format::key_existence::KeyExistenceFilter;
+use crate::format::{
+    DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
+};
+use crate::rowids::version::SpilledRowLineage;
+
+/// Deletion update targeting an existing fragment (committed or staged locally).
+#[derive(Debug, Clone)]
+pub struct StagedDeletionUpdate {
+    pub fragment_id: u64,
+    pub deletion_file: DeletionFile,
+    pub data_change: bool,
+}
+
+/// Row-rewrite mutation inputs lowered into Transaction V2 actions by [`StagedChanges`].
+#[derive(Debug, Clone, Default)]
+pub struct StagedRowRewrite {
+    pub removed_fragment_ids: Vec<u64>,
+    pub deletion_updates: Vec<StagedDeletionUpdate>,
+    pub updated_fragments: Vec<Fragment>,
+    pub inserted_fragments: Vec<Fragment>,
+    pub key_fields: Vec<i32>,
+    pub key_filter: Option<KeyExistenceFilter>,
+    pub data_change: bool,
+}
+
+/// Column-patch mutation inputs lowered into Transaction V2 actions by [`StagedChanges`].
+#[derive(Debug, Clone, Default)]
+pub struct StagedColumnPatch {
+    pub patched_fragments: Vec<FragmentColumnPatch>,
+    pub inserted_fragments: Vec<Fragment>,
+    pub key_fields_for_fence: Vec<i32>,
+    pub key_fields: Vec<i32>,
+    pub key_filter: Option<KeyExistenceFilter>,
+    pub data_change: bool,
+}
 
 /// Staged steps and working manifest state for a [`CompositeOperation`] transaction.
 #[derive(Clone)]
@@ -117,6 +154,11 @@ impl StagedChanges {
         Ok(outcome)
     }
 
+    /// Extend spilled row lineage loaded ahead of commit for rewritten fragments.
+    pub fn extend_spilled_row_lineage(&mut self, lineage: &Arc<SpilledRowLineage>) -> Result<()> {
+        self.working.extend_spilled_row_lineage(lineage)
+    }
+
     /// Lower and stage newly written fragments as an `"append"` step.
     pub fn stage_appended_fragments(&mut self, fragments: Vec<Fragment>) -> Result<Vec<Ref>> {
         if fragments.is_empty() {
@@ -129,9 +171,210 @@ impl StagedChanges {
         for (offset, fragment) in fragments.into_iter().enumerate() {
             let frag_ref = Ref::Local(start + offset as u32);
             refs.push(frag_ref);
-            actions.extend(actions_for_new_fragment(frag_ref, fragment)?);
+            actions.extend(actions_for_new_fragment(
+                frag_ref,
+                fragment,
+                true,
+                &self.working,
+            )?);
         }
         self.apply_step(UserStep::new("append", actions))?;
+        Ok(refs)
+    }
+
+    /// Lower and stage a row-rewrite mutation step.
+    pub fn stage_row_rewrite(
+        &mut self,
+        label: impl Into<String>,
+        mut rewrite: StagedRowRewrite,
+    ) -> Result<Vec<Ref>> {
+        if rewrite.removed_fragment_ids.is_empty()
+            && rewrite.deletion_updates.is_empty()
+            && rewrite.updated_fragments.is_empty()
+            && rewrite.inserted_fragments.is_empty()
+            && rewrite.key_filter.is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let start = self.next_local_fragment_id;
+        let total_new = rewrite.updated_fragments.len() + rewrite.inserted_fragments.len();
+        let _ = allocate_local_fragment_id(start, total_new)?;
+
+        if self.working.uses_stable_row_ids() && !rewrite.updated_fragments.is_empty() {
+            let live_fragments = self.working.live_fragments()?;
+            resolve_rewritten_created_at_versions(
+                &live_fragments,
+                &mut rewrite.updated_fragments,
+                self.working.base_version() + 1,
+                self.working.spilled_row_lineage_ref(),
+            )?;
+        }
+
+        let local_frags = self.working.local_fragment_ids();
+        let mut actions = Vec::new();
+        for frag_id in rewrite.removed_fragment_ids {
+            actions.push(Action::RemoveFragment(RemoveFragment::new_unchecked(
+                ref_for_fragment(frag_id, &local_frags),
+                rewrite.data_change,
+            )));
+        }
+        for StagedDeletionUpdate {
+            fragment_id,
+            deletion_file,
+            data_change,
+        } in rewrite.deletion_updates
+        {
+            let frag_ref = ref_for_fragment(fragment_id, &local_frags);
+            let base = deletion_file
+                .base_id
+                .map(|base_id| self.working.base_ref_for_id(base_id));
+            let deletion_file = DeletionFile {
+                base_id: None,
+                ..deletion_file
+            };
+            actions.push(Action::SetDeletionFile(SetDeletionFile::try_new_unchecked(
+                frag_ref,
+                deletion_file,
+                base,
+                data_change,
+            )?));
+        }
+
+        let mut refs = Vec::with_capacity(total_new);
+        for (offset, fragment) in rewrite
+            .updated_fragments
+            .into_iter()
+            .chain(rewrite.inserted_fragments)
+            .enumerate()
+        {
+            let frag_ref = Ref::Local(start + offset as u32);
+            refs.push(frag_ref);
+            actions.extend(actions_for_new_fragment(
+                frag_ref,
+                fragment,
+                rewrite.data_change,
+                &self.working,
+            )?);
+        }
+        push_key_assertion(&mut actions, rewrite.key_fields, rewrite.key_filter)?;
+
+        self.apply_step(UserStep::new(label, actions))?;
+        Ok(refs)
+    }
+
+    /// Lower and stage a column-patch mutation step.
+    pub fn stage_column_patch(
+        &mut self,
+        label: impl Into<String>,
+        patch: StagedColumnPatch,
+    ) -> Result<Vec<Ref>> {
+        if patch.patched_fragments.is_empty()
+            && patch.inserted_fragments.is_empty()
+            && patch.key_filter.is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let start = self.next_local_fragment_id;
+        let _ = allocate_local_fragment_id(start, patch.inserted_fragments.len())?;
+
+        let local_frags = self.working.local_fragment_ids();
+        let schema = self.working.schema();
+        let assertable_fence_fields: Vec<FieldRef> = patch
+            .key_fields_for_fence
+            .iter()
+            .filter_map(|&id| {
+                let field = schema.field_by_id(id)?;
+                let is_assertable =
+                    field.parent_id < 0 && (field.children.is_empty() || field.is_packed_struct());
+                is_assertable.then_some(FieldRef::Committed(id))
+            })
+            .collect();
+
+        let mut actions = Vec::new();
+        let mut refresh_selections = Vec::new();
+        let mut fence_selections = Vec::new();
+
+        for frag in patch.patched_fragments {
+            let frag_ref = ref_for_fragment(frag.fragment_id, &local_frags);
+            let has_tombstones = !frag.tombstoned_fields.is_empty();
+            let has_added_files = !frag.added_files.is_empty();
+
+            if has_tombstones {
+                let fields = frag
+                    .tombstoned_fields
+                    .into_iter()
+                    .map(FieldRef::Committed)
+                    .collect();
+                actions.push(Action::TombstoneFieldData(
+                    TombstoneFieldData::new_unchecked(frag_ref, fields, patch.data_change),
+                ));
+            }
+            for file in frag.added_files {
+                actions.push(Action::AddDataFile(data_file_action(
+                    frag_ref,
+                    file,
+                    patch.data_change,
+                    &self.working,
+                )?));
+            }
+
+            if frag_ref.committed().is_some() {
+                let committed_frag_id = u32::try_from(frag.fragment_id).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "Committed fragment id {} exceeds u32 selection range",
+                        frag.fragment_id
+                    ))
+                })?;
+                let has_offsets = !frag.updated_row_offsets.is_empty();
+                let selected_rows = if frag.full_coverage || !has_offsets {
+                    SelectedRows::Full
+                } else {
+                    SelectedRows::Offsets(frag.updated_row_offsets)
+                };
+                if patch.data_change
+                    && self.working.uses_stable_row_ids()
+                    && (has_tombstones || has_added_files || has_offsets)
+                {
+                    refresh_selections.push(RowSelection {
+                        fragment_id: committed_frag_id,
+                        rows: selected_rows.clone(),
+                    });
+                }
+                if !has_tombstones && !has_added_files && !assertable_fence_fields.is_empty() {
+                    fence_selections.push(RowSelection {
+                        fragment_id: committed_frag_id,
+                        rows: selected_rows,
+                    });
+                }
+            }
+        }
+
+        if !refresh_selections.is_empty() {
+            actions.push(Action::RefreshRowVersionMetadata(
+                RefreshRowVersionMetadata::try_new(refresh_selections)?,
+            ));
+        }
+        if !fence_selections.is_empty() {
+            actions.push(Action::AssertCellsUnchanged(AssertCellsUnchanged::try_new(
+                assertable_fence_fields,
+                fence_selections,
+            )?));
+        }
+
+        let mut refs = Vec::with_capacity(patch.inserted_fragments.len());
+        for (offset, fragment) in patch.inserted_fragments.into_iter().enumerate() {
+            let frag_ref = Ref::Local(start + offset as u32);
+            refs.push(frag_ref);
+            actions.extend(actions_for_new_fragment(
+                frag_ref,
+                fragment,
+                patch.data_change,
+                &self.working,
+            )?);
+        }
+        push_key_assertion(&mut actions, patch.key_fields, patch.key_filter)?;
+
+        self.apply_step(UserStep::new(label, actions))?;
         Ok(refs)
     }
 
@@ -171,12 +414,52 @@ fn allocate_local_fragment_id(start: u32, added_fragments: usize) -> Result<u32>
     })
 }
 
+fn ref_for_fragment(fragment_id: u64, local_frags: &HashMap<u64, u32>) -> Ref {
+    local_frags
+        .get(&fragment_id)
+        .copied()
+        .map_or(Ref::Committed(fragment_id), Ref::Local)
+}
+
+fn push_key_assertion(
+    actions: &mut Vec<Action>,
+    key_fields: Vec<i32>,
+    key_filter: Option<KeyExistenceFilter>,
+) -> Result<()> {
+    let Some(filter) = key_filter else {
+        return Ok(());
+    };
+    let unique_fields: HashSet<i32> = key_fields.iter().copied().collect();
+    let ordered_fields = if unique_fields.len() == key_fields.len() {
+        key_fields
+    } else {
+        let mut seen = HashSet::new();
+        key_fields
+            .into_iter()
+            .filter(|id| seen.insert(*id))
+            .collect()
+    };
+    let refs = ordered_fields
+        .into_iter()
+        .map(FieldRef::Committed)
+        .collect();
+    actions.push(Action::AssertUniqueKeys(
+        AssertUniqueKeys::try_new_unchecked(refs, filter)?,
+    ));
+    Ok(())
+}
+
 /// Lower one newly written fragment into [`AddFragment`] and [`AddDataFile`]
 /// actions.
 ///
 /// The fragment is taken apart field by field so any new field on [`Fragment`]
 /// fails to compile until explicitly handled or rejected.
-fn actions_for_new_fragment(id: Ref, fragment: Fragment) -> Result<Vec<Action>> {
+fn actions_for_new_fragment(
+    id: Ref,
+    fragment: Fragment,
+    data_change: bool,
+    working: &WorkingManifest,
+) -> Result<Vec<Action>> {
     let Fragment {
         id: _,
         files,
@@ -219,37 +502,45 @@ fn actions_for_new_fragment(id: Ref, fragment: Fragment) -> Result<Vec<Action>> 
             row_id_meta,
             last_updated_at_version_meta,
             created_at_version_meta,
-            data_change: true,
+            data_change,
         },
     ))];
     for file in files {
-        actions.push(Action::AddDataFile(data_file_action(id, file)?));
+        actions.push(Action::AddDataFile(data_file_action(
+            id,
+            file,
+            data_change,
+            working,
+        )?));
     }
     Ok(actions)
 }
 
 fn unstageable_fragment(part: &str, first_path: &str) -> Error {
     Error::not_supported(format!(
-        "Staged append cannot stage a new fragment that carries {part}. Its first data file is {first_path}"
+        "Staged transaction cannot stage a new fragment that carries {part}. Its first data file is {first_path}"
     ))
 }
 
-fn data_file_action(fragment: Ref, file: DataFile) -> Result<AddDataFile> {
+fn data_file_action(
+    fragment: Ref,
+    file: DataFile,
+    data_change: bool,
+    working: &WorkingManifest,
+) -> Result<AddDataFile> {
     let field_ids = file
         .fields
         .iter()
         .copied()
         .map(FieldRef::Committed)
         .collect();
-    let base = file
-        .base_id
-        .map(|base_id| Ref::Committed(u64::from(base_id)));
+    let base = file.base_id.map(|base_id| working.base_ref_for_id(base_id));
     let file = DataFile {
         fields: Arc::<[i32]>::from([]),
         base_id: None,
         ..file
     };
-    AddDataFile::try_new_unchecked(fragment, file, field_ids, base, true)
+    AddDataFile::try_new_unchecked(fragment, file, field_ids, base, data_change)
 }
 
 #[cfg(test)]
@@ -486,5 +777,247 @@ mod tests {
             StagedChanges::new(base, Vec::new(), &ManifestBuildConfig::default()).unwrap();
         assert!(changes.is_empty());
         assert!(changes.into_transaction("id", None, None).is_none());
+    }
+
+    #[test]
+    fn test_staged_row_rewrite_preserves_created_at_across_rebase() {
+        let read_base = sample_manifest(true, 1);
+        let mut concurrent_base = read_base.as_ref().clone();
+        concurrent_base.version = 3;
+        concurrent_base.next_row_id = 10;
+
+        let mut changes = StagedChanges::new(
+            read_base.clone(),
+            Vec::new(),
+            &ManifestBuildConfig::default(),
+        )
+        .unwrap();
+
+        let mut deleted = roaring::RoaringBitmap::new();
+        deleted.insert(0);
+        let mut inline_bytes = Vec::new();
+        deleted.serialize_into(&mut inline_bytes).unwrap();
+        let dv = DeletionFile {
+            read_version: read_base.version,
+            id: 1,
+            file_type: crate::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: Some(inline_bytes.into()),
+        };
+
+        let mut updated = new_fragment("data/updated.lance", 1, ConcreteFileVersion::V2_1);
+        updated.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from(0..1)).into(),
+        ));
+        let inserted = new_fragment("data/inserted.lance", 1, ConcreteFileVersion::V2_1);
+
+        changes
+            .stage_row_rewrite(
+                "merge_insert",
+                StagedRowRewrite {
+                    deletion_updates: vec![StagedDeletionUpdate {
+                        fragment_id: 0,
+                        deletion_file: dv,
+                        data_change: true,
+                    }],
+                    updated_fragments: vec![updated],
+                    inserted_fragments: vec![inserted],
+                    data_change: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!changes.requires_original_version());
+
+        let tx = changes.into_transaction("id", None, None).unwrap();
+        let (rebased, _) = tx
+            .build_manifest(
+                Some(&concurrent_base),
+                Vec::new(),
+                "tx.txn",
+                &ManifestBuildConfig::default(),
+            )
+            .unwrap();
+
+        let upd_frag = rebased
+            .fragments
+            .iter()
+            .find(|f| f.files[0].path == "data/updated.lance")
+            .unwrap();
+        let upd_created = upd_frag
+            .created_at_version_meta
+            .as_ref()
+            .unwrap()
+            .load_sequence()
+            .unwrap();
+        let upd_updated = upd_frag
+            .last_updated_at_version_meta
+            .as_ref()
+            .unwrap()
+            .load_sequence()
+            .unwrap();
+        assert_eq!(upd_created.version_at(0), Some(1));
+        assert_eq!(upd_updated.version_at(0), Some(4));
+
+        let ins_frag = rebased
+            .fragments
+            .iter()
+            .find(|f| f.files[0].path == "data/inserted.lance")
+            .unwrap();
+        let ins_created = ins_frag
+            .created_at_version_meta
+            .as_ref()
+            .unwrap()
+            .load_sequence()
+            .unwrap();
+        assert_eq!(ins_created.version_at(0), Some(4));
+    }
+
+    #[test]
+    fn test_staged_column_patch_committed_and_local_fragments() {
+        let arrow_schema = arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("v", arrow_schema::DataType::Int32, true),
+        ]);
+        let mut schema = Schema::try_from(&arrow_schema).unwrap();
+        schema.fields[0].id = 0;
+        schema.fields[1].id = 1;
+
+        let mut base_frag = Fragment::new(0);
+        base_frag.physical_rows = Some(2);
+        base_frag.files = vec![
+            DataFile::new(
+                "data/c_id.lance",
+                vec![0],
+                vec![0],
+                ConcreteFileVersion::V2_1,
+                None,
+                None,
+            ),
+            DataFile::new(
+                "data/c_v.lance",
+                vec![1],
+                vec![0],
+                ConcreteFileVersion::V2_1,
+                None,
+                None,
+            ),
+        ];
+        base_frag.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from(0..2)).into(),
+        ));
+        let seq = RowDatasetVersionSequence::from_versions(&[1, 1]);
+        base_frag.created_at_version_meta =
+            Some(crate::format::RowDatasetVersionMeta::from_sequence(&seq).unwrap());
+        base_frag.last_updated_at_version_meta = base_frag.created_at_version_meta.clone();
+
+        let mut base = Manifest::new(
+            schema,
+            Arc::new(vec![base_frag]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_1),
+            HashMap::new(),
+        );
+        base.version = 1;
+        base.next_row_id = 2;
+        base.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        base.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+        let base = Arc::new(base);
+
+        let mut changes =
+            StagedChanges::new(base.clone(), Vec::new(), &ManifestBuildConfig::default()).unwrap();
+
+        let mut local_frag = Fragment::new(0);
+        local_frag.physical_rows = Some(2);
+        local_frag.files = vec![
+            DataFile::new(
+                "data/l_id.lance",
+                vec![0],
+                vec![0],
+                ConcreteFileVersion::V2_1,
+                None,
+                None,
+            ),
+            DataFile::new(
+                "data/l_v.lance",
+                vec![1],
+                vec![0],
+                ConcreteFileVersion::V2_1,
+                None,
+                None,
+            ),
+        ];
+        changes.stage_appended_fragments(vec![local_frag]).unwrap();
+
+        changes
+            .stage_column_patch(
+                "patch_both",
+                StagedColumnPatch {
+                    patched_fragments: vec![
+                        FragmentColumnPatch {
+                            fragment_id: 0,
+                            tombstoned_fields: vec![1],
+                            added_files: vec![DataFile::new(
+                                "data/c_v_patched.lance",
+                                vec![1],
+                                vec![0],
+                                ConcreteFileVersion::V2_1,
+                                None,
+                                None,
+                            )],
+                            updated_row_offsets: roaring::RoaringBitmap::from_iter([1u32]),
+                            full_coverage: false,
+                        },
+                        FragmentColumnPatch {
+                            fragment_id: 1,
+                            tombstoned_fields: vec![1],
+                            added_files: vec![DataFile::new(
+                                "data/l_v_patched.lance",
+                                vec![1],
+                                vec![0],
+                                ConcreteFileVersion::V2_1,
+                                None,
+                                None,
+                            )],
+                            updated_row_offsets: roaring::RoaringBitmap::from_iter([0u32]),
+                            full_coverage: false,
+                        },
+                    ],
+                    data_change: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let tx = changes.into_transaction("id", None, None).unwrap();
+        let (built, _) = tx
+            .build_manifest(
+                Some(&base),
+                Vec::new(),
+                "tx.txn",
+                &ManifestBuildConfig::default(),
+            )
+            .unwrap();
+        let c_updated = built.fragments[0]
+            .last_updated_at_version_meta
+            .as_ref()
+            .unwrap()
+            .load_sequence()
+            .unwrap();
+        assert_eq!(c_updated.version_at(0), Some(1));
+        assert_eq!(c_updated.version_at(1), Some(2));
+        assert!(
+            built.fragments[0]
+                .files
+                .iter()
+                .any(|f| f.path == "data/c_v_patched.lance")
+        );
+        assert!(
+            built.fragments[1]
+                .files
+                .iter()
+                .any(|f| f.path == "data/l_v_patched.lance")
+        );
     }
 }
