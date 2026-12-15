@@ -11,8 +11,8 @@ use lance_core::{Error, Result};
 use super::action::{
     Action, AddDataFile, AddFragment, AddFragmentParts, AssertCellsUnchanged, AssertUniqueKeys,
     CompositeOperation, FieldRef, Ref, RefreshRowVersionMetadata, RemoveFragment, RowSelection,
-    SelectedRows, SetDeletionFile, StepOutcome, TombstoneFieldData, UserStep, WorkingManifest,
-    is_assertable_field,
+    SelectedRows, SetDeletionFile, StepOutcome, TombstoneFieldData, UpdateCompactedSsTables,
+    UserStep, WorkingManifest, is_assertable_field,
 };
 use super::row_version::resolve_rewritten_created_at_versions;
 use super::{FragmentColumnRewrite, Operation, Transaction, TransactionBuilder};
@@ -21,6 +21,7 @@ use crate::format::{
     DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
 };
 use crate::rowids::version::SpilledRowLineage;
+use crate::system_index::mem_wal::CompactedSsTable;
 use lance_core::datatypes::Schema;
 
 /// Deletion update targeting an existing fragment (committed or staged locally).
@@ -184,6 +185,21 @@ impl StagedChanges {
         }
         self.apply_step(UserStep::new("append", actions))?;
         Ok(refs)
+    }
+
+    /// Stage a MemWAL compaction progress update (or empty-progress dir fence).
+    pub fn stage_compacted_sstables(
+        &mut self,
+        mem_wal_dir_id: String,
+        compacted_sstables: Vec<CompactedSsTable>,
+    ) -> Result<()> {
+        self.apply_step(UserStep::new(
+            "update_compacted_sstables",
+            vec![Action::UpdateCompactedSsTables(
+                UpdateCompactedSsTables::try_new_for_mem_wal(mem_wal_dir_id, compacted_sstables),
+            )],
+        ))?;
+        Ok(())
     }
 
     /// Lower and stage a row-rewrite mutation step.
