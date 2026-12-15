@@ -91,6 +91,42 @@ impl CommitArtifacts {
             && !self.reclaim_minted_index_dirs
     }
 
+    /// Merge the artifacts owned by `other` into `self`.
+    pub fn extend(&mut self, other: Self) {
+        self.data_fragments.extend(other.data_fragments);
+        self.data_files.extend(other.data_files);
+        if let Some(other_bases) = other.target_bases {
+            match &mut self.target_bases {
+                Some(bases) => {
+                    for base in other_bases {
+                        if !bases
+                            .iter()
+                            .any(|existing| existing.base_id == base.base_id)
+                        {
+                            bases.push(base);
+                        }
+                    }
+                }
+                None => self.target_bases = Some(other_bases),
+            }
+        }
+        if let Some(other_blobs) = other.blob_payloads
+            && !other_blobs.is_empty()
+        {
+            match &self.blob_payloads {
+                Some(existing) => existing.extend_from(&other_blobs),
+                None => {
+                    let combined = BlobPayloadInventory::default();
+                    combined.extend_from(&other_blobs);
+                    self.blob_payloads = Some(combined);
+                }
+            }
+        }
+        self.deletion_files.extend(other.deletion_files);
+        self.minted_index_dirs.extend(other.minted_index_dirs);
+        self.reclaim_minted_index_dirs |= other.reclaim_minted_index_dirs;
+    }
+
     /// Best-effort deletion of all owned uncommitted artifacts.
     ///
     /// Callers must only invoke this before attempting publication or after

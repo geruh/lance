@@ -287,6 +287,8 @@ pub struct FullSchemaMergeInsertExec {
     /// Whether the ON columns match the schema's unenforced primary key.
     /// If true, inserted_rows_filter will be included in the transaction for conflict detection.
     is_primary_key: bool,
+    deletion_write_options: Option<DeletionWriteOptions>,
+    separate_update_and_insert_fragments: bool,
 }
 
 impl FullSchemaMergeInsertExec {
@@ -322,12 +324,24 @@ impl FullSchemaMergeInsertExec {
             write_params,
             update_if_deferred: false,
             is_primary_key,
+            deletion_write_options: None,
+            separate_update_and_insert_fragments: false,
         })
     }
 
     /// Marks the `UpdateIf` condition as evaluated by `MergeConditionExec`.
     pub fn with_update_if_deferred(mut self) -> Self {
         self.update_if_deferred = true;
+        self
+    }
+
+    pub(crate) fn with_deletion_write_options(mut self, options: DeletionWriteOptions) -> Self {
+        self.deletion_write_options = Some(options);
+        self
+    }
+
+    pub(crate) fn with_separate_update_and_insert_fragments(mut self, separate: bool) -> Self {
+        self.separate_update_and_insert_fragments = separate;
         self
     }
 
@@ -758,6 +772,7 @@ impl FullSchemaMergeInsertExec {
         row_ids: &RowIdSequence,
         created_at: Option<&RowDatasetVersionSequence>,
         spill_budget: Option<usize>,
+        allow_partial: bool,
     ) -> lance_core::Result<()> {
         let sizes = fragments
             .iter()
@@ -772,16 +787,12 @@ impl FullSchemaMergeInsertExec {
                     })
             })
             .collect::<lance_core::Result<Vec<_>>>()?;
-        let row_ids = rechunk_sequences(
-            [row_ids.clone()],
-            sizes.iter().copied(),
-            spill_budget.is_none(),
-        )
-        .map_err(|error| {
-            Error::internal(format!(
-                "Captured row ids do not match merge insert output: {error}"
-            ))
-        })?;
+        let row_ids = rechunk_sequences([row_ids.clone()], sizes.iter().copied(), allow_partial)
+            .map_err(|error| {
+                Error::internal(format!(
+                    "Captured row ids do not match merge insert output: {error}"
+                ))
+            })?;
         let Some(limit) = spill_budget else {
             for (fragment, sequence) in fragments.iter_mut().zip(row_ids) {
                 fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
@@ -1140,6 +1151,8 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             write_params: self.write_params.clone(),
             update_if_deferred: self.update_if_deferred,
             is_primary_key: self.is_primary_key,
+            deletion_write_options: self.deletion_write_options.clone(),
+            separate_update_and_insert_fragments: self.separate_update_and_insert_fragments,
         }))
     }
 
@@ -1234,10 +1247,14 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             field_ids,
             self.params.source_dedupe_behavior,
         )));
-        let (write_data_streams, splitter) = if spill_budget.is_some() {
+        let separate_streams = spill_budget.is_some()
+            || (self.separate_update_and_insert_fragments
+                && self.dataset.manifest.uses_stable_row_ids());
+        let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
             // need commit-assigned ids and creation versions that can change on
-            // rebase, so they cannot share a fragment with spilled updates.
+            // rebase, so they cannot share a fragment with updated rows when
+            // separated for spilling or Transaction V2 lowering.
             let (updates, inserts, splitter) =
                 self.split_updates_and_inserts(input_stream, merge_state.clone(), true)?;
             (vec![updates, inserts], Some(splitter))
@@ -1257,6 +1274,8 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let created_blob_payloads = self.created_blob_payloads.clone();
         let caller_write_params = self.write_params.clone();
         let is_primary_key = self.is_primary_key;
+        let deletion_write_options = self.deletion_write_options.clone();
+        let allow_partial_lineage = !separate_streams;
         let updating_row_ids = {
             let state = merge_state.lock().unwrap();
             state.updating_row_ids.clone()
@@ -1313,6 +1332,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         &row_ids,
                         created_at.as_ref(),
                         spill_budget,
+                        allow_partial_lineage,
                     )
                     .await?;
                 }
@@ -1351,7 +1371,9 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let deletions = match write_deletions(
                 dataset.table_view(),
                 &delete_row_addrs_clone,
-                &DeletionWriteOptions::default(),
+                deletion_write_options
+                    .as_ref()
+                    .unwrap_or(&DeletionWriteOptions::default()),
             )
             .await
             {
@@ -1400,6 +1422,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     write_result: MergeInsertWriteResult::RewriteRows {
                         deletions,
                         new_fragments,
+                        updated_fragment_count: if separate_streams {
+                            update_fragment_count
+                        } else {
+                            0
+                        },
                         fields_for_preserving_frag_bitmap: all_preserving_field_ids(
                             dataset.schema(),
                         ),
@@ -1685,6 +1712,7 @@ mod tests {
             &row_ids,
             Some(&created_at),
             Some(limit),
+            false,
         )
         .await
         .unwrap();
@@ -1730,6 +1758,7 @@ mod tests {
             &row_ids,
             Some(&too_few),
             Some(0),
+            false,
         )
         .await
         .unwrap_err();
