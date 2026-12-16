@@ -40,7 +40,7 @@ use super::{validate_and_resolve_target_bases_with_primary, write_fragments};
 
 /// Physical fragments and schema written by [`InsertBuilder`] without
 /// wrapping them in a [`Transaction`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WrittenFragments {
     /// Newly written data fragments.
     pub fragments: Vec<Fragment>,
@@ -50,6 +50,51 @@ pub struct WrittenFragments {
     pub storage_version: ConcreteFileVersion,
     /// Effective write mode resolved against the destination.
     pub mode: WriteMode,
+    /// Resolved target bases for fragments routed outside primary storage.
+    pub(crate) target_bases: Option<Vec<TargetBaseInfo>>,
+    /// Managed Blob v2 payload objects created while writing these fragments.
+    pub(crate) created_blob_payloads: Option<BlobPayloadInventory>,
+}
+
+impl std::fmt::Debug for WrittenFragments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrittenFragments")
+            .field("fragments", &self.fragments)
+            .field("schema", &self.schema)
+            .field("storage_version", &self.storage_version)
+            .field("mode", &self.mode)
+            .field(
+                "target_bases_count",
+                &self.target_bases.as_ref().map(Vec::len),
+            )
+            .field(
+                "has_created_blob_payloads",
+                &self
+                    .created_blob_payloads
+                    .as_ref()
+                    .is_some_and(|p| !p.is_empty()),
+            )
+            .finish()
+    }
+}
+
+impl WrittenFragments {
+    /// Uncommitted storage artifacts produced by this write, for cleanup on a
+    /// failed staging step or a confirmed `NotPublished` commit conflict.
+    #[doc(hidden)]
+    pub fn commit_artifacts(&self) -> CommitArtifacts {
+        let mut artifacts = CommitArtifacts::new()
+            .with_data_fragments(self.fragments.clone())
+            .with_target_bases(self.target_bases.clone());
+        if let Some(payloads) = self
+            .created_blob_payloads
+            .as_ref()
+            .filter(|payloads| !payloads.is_empty())
+        {
+            artifacts = artifacts.with_blob_payloads(Some(payloads.clone()));
+        }
+        artifacts
+    }
 }
 
 /// Insert or create a new dataset.
@@ -438,7 +483,7 @@ impl<'a> InsertBuilder<'a> {
         // Reclaimed if the commit in this call fails conclusively. A staged
         // write hands its transaction, and the files it references, to a
         // caller that commits them itself.
-        let created_blob_payloads = if staged || self.preassigned_data_file_name.is_some() {
+        let created_blob_payloads = if self.preassigned_data_file_name.is_some() {
             None
         } else {
             Some(BlobPayloadInventory::default())
@@ -468,6 +513,8 @@ impl<'a> InsertBuilder<'a> {
             schema: written_schema,
             storage_version: context.storage_version,
             mode: context.params.mode,
+            target_bases: target_base_info.clone(),
+            created_blob_payloads: created_blob_payloads.clone(),
         };
 
         context.target_bases = target_base_info;

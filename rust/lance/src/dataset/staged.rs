@@ -14,7 +14,7 @@ use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::transaction::StagedChanges;
 use uuid::Uuid;
 
-use super::write::WrittenFragments;
+use super::write::{CommitArtifacts, WrittenFragments};
 use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
@@ -131,6 +131,9 @@ impl StagedCommitBuilder {
         if requires_original_version {
             commit = commit.with_expected_latest_version(base.manifest.version);
         }
+        if !state.artifacts.is_empty() {
+            commit = commit.with_artifacts(state.artifacts);
+        }
         commit.execute(transaction).await
     }
 }
@@ -142,6 +145,7 @@ struct StagedState {
     /// `base` and advances when a staged step changes the effective write
     /// schema (for example, legacy blob promotion).
     append_base: Arc<Dataset>,
+    artifacts: CommitArtifacts,
 }
 
 pub struct StagedIndices {
@@ -217,6 +221,7 @@ impl Dataset {
                 changes,
                 staged_dataset: None,
                 append_base: base.clone(),
+                artifacts: CommitArtifacts::new(),
             },
             base,
         })
@@ -303,7 +308,7 @@ impl StagedTransaction {
             .with_params(params)
             .write_uncommitted_fragments(batches)
             .await?;
-        self.stage_append(written)
+        self.stage_append(written).await
     }
 
     /// Append a stream without collecting it first.
@@ -329,7 +334,7 @@ impl StagedTransaction {
             .with_params(params)
             .write_uncommitted_fragments_stream(source)
             .await?;
-        self.stage_append(written)
+        self.stage_append(written).await
     }
 
     fn validate_append_params(&self, params: &WriteParams) -> Result<()> {
@@ -361,15 +366,31 @@ impl StagedTransaction {
         Ok(())
     }
 
-    fn stage_append(&mut self, written: WrittenFragments) -> Result<()> {
+    async fn stage_append(&mut self, written: WrittenFragments) -> Result<()> {
         if written.fragments.is_empty() {
             return Ok(());
         }
-        self.state
+        let artifacts = written.commit_artifacts();
+        match self
+            .state
             .changes
-            .stage_appended_fragments(written.fragments)?;
-        self.state.staged_dataset = None;
-        Ok(())
+            .stage_appended_fragments(written.fragments)
+        {
+            Ok(_) => {
+                self.state.artifacts.extend(artifacts);
+                self.state.staged_dataset = None;
+                Ok(())
+            }
+            Err(err) => {
+                artifacts
+                    .reclaim(
+                        &self.base.table_state.object_store,
+                        &self.base.table_state.base,
+                    )
+                    .await;
+                Err(err)
+            }
+        }
     }
 
     /// Set retries, timeout, properties, or a commit handler, then publish.
