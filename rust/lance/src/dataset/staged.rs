@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Append-only staged transactions.
+//! Experimental staged transactions.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,10 +12,12 @@ use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::system_index::mem_wal::CompactedSsTable;
-use lance_table::transaction::StagedChanges;
+use lance_table::transaction::action::{Action, UpdateCompactedSsTables};
+use lance_table::transaction::{StagedChanges, StagedStep};
+use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
 
-use super::write::{CommitArtifacts, WrittenFragments, cleanup_data_fragments};
+use super::write::{CommitArtifacts, WrittenFragments};
 use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
@@ -25,19 +27,18 @@ mod merge_insert;
 pub use lance_table::format::STAGED_VERSION;
 pub use merge_insert::StagedMergeInsertBuilder;
 
-/// An experimental append transaction committed as one dataset version.
+/// An experimental staged transaction committed as one dataset version.
 ///
-/// Each append sees the base plus the appends before it. Appends that have not
-/// been scanned can rebase over concurrent commits, though a concurrent legacy
-/// `Append` still conflicts until `CompositeOperation` rebases over it.
-/// [`Self::scan`] pins the
-/// base, and [`Self::commit`] then requires that version to still be the
-/// latest, so the row ids and addresses the scanner returned stay valid. That
-/// commit gets one attempt. A commit with no staged appends returns the base
-/// snapshot and does not check for a newer version. Retries reuse the files
-/// already written.
+/// Each staged operation sees the base plus the steps before it. Staged steps
+/// that have not been scanned can rebase over compatible concurrent commits,
+/// though a concurrent legacy `Append` still conflicts until
+/// `CompositeOperation` rebases over it. [`Self::scan`] pins the base, and
+/// [`Self::commit`] then requires that version to still be the latest, so the
+/// row ids and addresses the scanner returned stay valid. That commit gets one
+/// attempt. A commit with no staged steps returns the base snapshot and does
+/// not check for a newer version. Retries reuse the files already written.
 ///
-/// A failed append leaves the previous snapshot in place. Aborting or dropping
+/// A failed step leaves the previous snapshot in place. Aborting or dropping
 /// the transaction deletes nothing, so an earlier scanner can finish. Nothing
 /// protects the uncommitted files from cleanup. `delete_unverified` removes
 /// them, and any cleanup removes a staged file older than seven days. A later
@@ -117,7 +118,7 @@ impl StagedCommitBuilder {
         self
     }
 
-    /// Publish every staged append as one version.
+    /// Publish all staged steps as one version.
     ///
     /// See [`StagedTransaction::commit`] for a transaction with no staged
     /// writes, and for a commit whose outcome is unknown.
@@ -154,8 +155,8 @@ struct StagedState {
 
 pub struct StagedIndices {
     pub(crate) metadata: Arc<Vec<IndexMetadata>>,
-    // Appends preserve existing fragments. Verify their index claims against
-    // the committed history, never against the synthetic STAGED_VERSION.
+    // Staged steps preserve existing fragment identities. Verify index claims
+    // against the committed history, never against the synthetic STAGED_VERSION.
     pub(crate) base: Arc<Dataset>,
 }
 
@@ -201,7 +202,7 @@ impl Dataset {
         dataset
     }
 
-    /// Begin an experimental append transaction from this committed version.
+    /// Begin an experimental staged transaction from this committed version.
     ///
     /// See [`StagedTransaction`].
     pub async fn begin_experimental_transaction(&self) -> Result<StagedTransaction> {
@@ -312,18 +313,7 @@ impl StagedTransaction {
             .with_params(params)
             .write_uncommitted_fragments(batches)
             .await?;
-        let fragments = written.fragments.clone();
-        if let Err(err) = self.stage_append(written) {
-            cleanup_data_fragments(
-                &self.base.table_state.object_store,
-                &self.base.table_state.base,
-                None,
-                &fragments,
-            )
-            .await;
-            return Err(err);
-        }
-        Ok(())
+        self.stage_append(written).await
     }
 
     /// Append a stream without collecting it first.
@@ -349,18 +339,7 @@ impl StagedTransaction {
             .with_params(params)
             .write_uncommitted_fragments_stream(source)
             .await?;
-        let fragments = written.fragments.clone();
-        if let Err(err) = self.stage_append(written) {
-            cleanup_data_fragments(
-                &self.base.table_state.object_store,
-                &self.base.table_state.base,
-                None,
-                &fragments,
-            )
-            .await;
-            return Err(err);
-        }
-        Ok(())
+        self.stage_append(written).await
     }
 
     /// Configure a merge-insert operation over the current staged table view.
@@ -383,11 +362,64 @@ impl StagedTransaction {
         dir_id: impl Into<String>,
         compacted_sstables: Vec<CompactedSsTable>,
     ) -> Result<()> {
-        self.state
-            .changes
-            .stage_compacted_sstables(dir_id.into(), compacted_sstables)?;
+        let mut step = self.state.changes.step("update_compacted_sstables");
+        step.push_action(Action::UpdateCompactedSsTables(
+            UpdateCompactedSsTables::try_new_for_mem_wal(dir_id.into(), compacted_sstables),
+        ))?;
+        step.commit()?;
         self.state.staged_dataset = None;
         Ok(())
+    }
+
+    pub(super) fn deletion_write_options(&self) -> DeletionWriteOptions {
+        let local_fragment_ids = self.state.changes.local_fragment_ids();
+        let deletion_options =
+            DeletionWriteOptions::default().with_read_version(self.base_version());
+        if self.state.changes.working_manifest().uses_stable_row_ids() {
+            // Stable-row-id rebases need inline deleted offsets without I/O so WorkingManifest can
+            // reclaim provisional row IDs across chained staged steps.
+            deletion_options.with_inline_for(local_fragment_ids)
+        } else {
+            deletion_options.with_explicit_paths_for(local_fragment_ids)
+        }
+    }
+
+    pub(super) fn stage_deletions(
+        step: &mut StagedStep<'_>,
+        deletions: DeletionArtifacts,
+    ) -> Result<()> {
+        for frag_id in deletions.removed_fragment_ids {
+            step.remove_fragment(frag_id);
+        }
+        for entry in deletions.updated {
+            if let Some(deletion_file) = entry.deletion_file {
+                step.set_deletion_file(entry.fragment_id, deletion_file)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finalize_step<T>(
+        &mut self,
+        artifacts: CommitArtifacts,
+        result: Result<T>,
+    ) -> Result<T> {
+        match result {
+            Ok(value) => {
+                self.state.artifacts.extend(artifacts);
+                self.state.staged_dataset = None;
+                Ok(value)
+            }
+            Err(err) => {
+                artifacts
+                    .reclaim(
+                        &self.base.table_state.object_store,
+                        &self.base.table_state.base,
+                    )
+                    .await;
+                Err(err)
+            }
+        }
     }
 
     fn validate_append_params(&self, params: &WriteParams) -> Result<()> {
@@ -419,19 +451,18 @@ impl StagedTransaction {
         Ok(())
     }
 
-    fn stage_append(&mut self, written: WrittenFragments) -> Result<()> {
+    async fn stage_append(&mut self, written: WrittenFragments) -> Result<()> {
         if written.fragments.is_empty() {
             return Ok(());
         }
-        let fragments = written.fragments.clone();
-        self.state
-            .changes
-            .stage_appended_fragments(written.fragments)?;
-        self.state
-            .artifacts
-            .extend(CommitArtifacts::new().with_data_fragments(fragments));
-        self.state.staged_dataset = None;
-        Ok(())
+        let artifacts = CommitArtifacts::new().with_data_fragments(written.fragments.clone());
+        let staged = (|| {
+            let mut step = self.state.changes.step("append");
+            step.add_fragments(written.fragments)?;
+            step.commit()?;
+            Ok(())
+        })();
+        self.finalize_step(artifacts, staged).await
     }
 
     /// Set retries, timeout, properties, or a commit handler, then publish.
@@ -445,9 +476,9 @@ impl StagedTransaction {
         }
     }
 
-    /// Publish every append as one version.
+    /// Publish all staged steps as one version.
     ///
-    /// The transaction is consumed on failure. No staged appends returns the
+    /// The transaction is consumed on failure. No staged writes returns the
     /// original snapshot, including after a scan or a concurrent commit.
     pub async fn commit(self) -> Result<Dataset> {
         self.commit_with().execute().await

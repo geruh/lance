@@ -92,7 +92,7 @@ pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
 mod take;
-pub use staged::{StagedCommitBuilder, StagedTransaction};
+pub use staged::{StagedCommitBuilder, StagedMergeInsertBuilder, StagedTransaction};
 
 /// Transaction definitions for updating datasets
 ///

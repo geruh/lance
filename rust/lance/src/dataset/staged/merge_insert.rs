@@ -8,15 +8,16 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use lance_core::Result;
+use lance_core::{Error, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::LanceFileVersion;
 use lance_table::format::key_existence::KeyExistenceFilterBuilder;
-use lance_table::transaction::{StagedColumnRewrite, StagedDeletionUpdate, StagedRowRewrite};
+use lance_table::transaction::action::{
+    Action, RefreshRowVersionMetadata, RowSelection, SelectedRows,
+};
 use lance_table_runtime::commit::{
     load_last_updated_at_lineage_for_rewrites, load_rewrite_row_lineage,
 };
-use lance_table_runtime::write::DeletionWriteOptions;
 
 use super::StagedTransaction;
 use crate::Dataset;
@@ -140,21 +141,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
     }
 
     fn build_job(&mut self) -> Result<crate::dataset::write::merge_insert::MergeInsertJob> {
-        let local_fragment_ids = self.tx.state.changes.local_fragment_ids();
-        let deletion_options = DeletionWriteOptions::default().with_read_version(self.tx.base_version());
-        let deletion_options = if self
-            .tx
-            .state
-            .changes
-            .working_manifest()
-            .uses_stable_row_ids()
-        {
-            // Stable-row-id rebases need inline deleted offsets without I/O so WorkingManifest can
-            // reclaim provisional row IDs across chained staged steps.
-            deletion_options.with_inline_for(local_fragment_ids)
-        } else {
-            deletion_options.with_explicit_paths_for(local_fragment_ids)
-        };
+        let deletion_options = self.tx.deletion_write_options();
         Ok(self
             .builder
             .try_build()?
@@ -168,22 +155,8 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         output: MergeInsertOutput,
     ) -> Result<MergeStats> {
         let step_artifacts = output.commit_artifacts();
-        match self.apply_output(params, output).await {
-            Ok(stats) => {
-                self.tx.state.artifacts.extend(step_artifacts);
-                self.tx.state.staged_dataset = None;
-                Ok(stats)
-            }
-            Err(err) => {
-                step_artifacts
-                    .reclaim(
-                        &self.tx.base.table_state.object_store,
-                        &self.tx.base.table_state.base,
-                    )
-                    .await;
-                Err(err)
-            }
-        }
+        let applied = self.apply_output(params, output).await;
+        self.tx.finalize_step(step_artifacts, applied).await
     }
 
     async fn apply_output(
@@ -202,7 +175,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         match output.write_result {
             MergeInsertWriteResult::RewriteRows {
                 deletions,
-                updated_fragments,
+                mut updated_fragments,
                 inserted_fragments,
                 ..
             } => {
@@ -246,45 +219,33 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                             .changes
                             .extend_spilled_row_lineage(&Arc::new(loaded))?;
                     }
+                    self.tx
+                        .state
+                        .changes
+                        .resolve_created_at_versions(&mut updated_fragments)?;
                 }
 
-                let deletion_updates = deletions
-                    .updated
-                    .into_iter()
-                    .filter_map(|entry| {
-                        entry
-                            .deletion_file
-                            .map(|deletion_file| StagedDeletionUpdate {
-                                fragment_id: entry.fragment_id,
-                                deletion_file,
-                            })
-                    })
-                    .collect();
-
-                self.tx.state.changes.stage_row_rewrite(
-                    "merge_insert",
-                    StagedRowRewrite {
-                        removed_fragment_ids: deletions.removed_fragment_ids,
-                        deletion_updates,
-                        updated_fragments,
-                        inserted_fragments,
-                        key_filter,
-                        data_change: true,
-                    },
-                )?;
+                let mut step = self.tx.state.changes.step("merge_insert");
+                StagedTransaction::stage_deletions(&mut step, deletions)?;
+                step.add_fragments(updated_fragments)?;
+                step.add_fragments(inserted_fragments)?;
+                if let Some(key_filter) = key_filter {
+                    step.assert_unique_keys(key_filter)?;
+                }
+                step.commit()?;
             }
             MergeInsertWriteResult::RewriteColumns {
                 rewritten_fragments,
                 inserted_fragments,
                 ..
             } => {
-                if self
+                let uses_stable_row_ids = self
                     .tx
                     .state
                     .changes
                     .working_manifest()
-                    .uses_stable_row_ids()
-                {
+                    .uses_stable_row_ids();
+                if uses_stable_row_ids {
                     let skip_ids: HashSet<u64> = self
                         .tx
                         .state
@@ -320,22 +281,68 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                     }
                 }
 
-                let key_fields_for_fence = params
+                let key_fields_for_fence: Vec<i32> = params
                     .on
                     .iter()
                     .filter_map(|name| schema.field(name).map(|field| field.id))
                     .collect();
 
-                self.tx.state.changes.stage_column_rewrite(
-                    "merge_insert",
-                    StagedColumnRewrite {
-                        rewritten_fragments,
-                        inserted_fragments,
-                        key_fields_for_fence,
-                        key_filter,
-                        data_change: true,
-                    },
-                )?;
+                let mut step = self.tx.state.changes.step("merge_insert");
+                let mut refresh_selections = Vec::new();
+                let mut fence_selections = Vec::new();
+
+                for frag in rewritten_fragments {
+                    let has_tombstones = !frag.tombstoned_fields.is_empty();
+                    let has_added_files = !frag.added_files.is_empty();
+                    let is_committed = step.fragment_ref(frag.fragment_id).committed().is_some();
+
+                    if has_tombstones {
+                        step.tombstone_field_data(frag.fragment_id, frag.tombstoned_fields);
+                    }
+                    for file in frag.added_files {
+                        step.add_data_file(frag.fragment_id, file)?;
+                    }
+
+                    if is_committed {
+                        let committed_frag_id = u32::try_from(frag.fragment_id).map_err(|_| {
+                            Error::invalid_input(format!(
+                                "Committed fragment id {} exceeds u32 selection range",
+                                frag.fragment_id
+                            ))
+                        })?;
+                        let has_offsets = !frag.updated_row_offsets.is_empty();
+                        let selected_rows = if frag.full_coverage || !has_offsets {
+                            SelectedRows::Full
+                        } else {
+                            SelectedRows::Offsets(frag.updated_row_offsets)
+                        };
+                        if uses_stable_row_ids && (has_tombstones || has_added_files || has_offsets)
+                        {
+                            refresh_selections.push(RowSelection {
+                                fragment_id: committed_frag_id,
+                                rows: selected_rows.clone(),
+                            });
+                        }
+                        if !has_tombstones && !has_added_files {
+                            fence_selections.push(RowSelection {
+                                fragment_id: committed_frag_id,
+                                rows: selected_rows,
+                            });
+                        }
+                    }
+                }
+
+                if !refresh_selections.is_empty() {
+                    step.push_action(Action::RefreshRowVersionMetadata(
+                        RefreshRowVersionMetadata::try_new(refresh_selections)?,
+                    ))?;
+                }
+                step.assert_cells_unchanged(key_fields_for_fence, fence_selections)?;
+                step.add_fragments(inserted_fragments)?;
+                if let Some(key_filter) = key_filter {
+                    step.assert_unique_keys(key_filter)?;
+                }
+                step.commit()?;
             }
         }
 

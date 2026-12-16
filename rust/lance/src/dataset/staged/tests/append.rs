@@ -608,7 +608,7 @@ async fn test_rejected_append_keeps_the_previous_snapshot(
         .await
         .unwrap();
     corrupt(&mut written.fragments[0]);
-    let error = tx.stage_append(written).unwrap_err();
+    let error = tx.stage_append(written).await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains(rejection), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
@@ -1470,7 +1470,7 @@ async fn test_append_refuses_a_fragment_its_actions_cannot_express(
         .await
         .unwrap();
     carry(&mut written.fragments[0]);
-    let error = tx.stage_append(written).unwrap_err();
+    let error = tx.stage_append(written).await.unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
     assert!(error.to_string().contains(carried_part), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
@@ -1501,7 +1501,7 @@ async fn test_unreserved_row_ids_leave_the_previous_snapshot() {
     let assigned = dataset.manifest.next_row_id;
     let sequence = RowIdSequence::from(assigned..assigned + 1);
     written.fragments[0].row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
-    let error = tx.stage_append(written).unwrap_err();
+    let error = tx.stage_append(written).await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("reserved"), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));

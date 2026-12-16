@@ -807,7 +807,10 @@ async fn test_staged_local_external_deletion_explicit_path_without_stable_row_id
         .await
         .unwrap();
     concurrent.checkout_latest().await.unwrap();
-    assert_eq!(concurrent.get_fragments().len(), committed_dv_count_before + 1);
+    assert_eq!(
+        concurrent.get_fragments().len(),
+        committed_dv_count_before + 1
+    );
 
     let committed = tx.commit().await.unwrap();
     assert_eq!(
@@ -824,7 +827,11 @@ async fn test_staged_local_external_deletion_explicit_path_without_stable_row_id
         .into_iter()
         .find(|f| f.metadata().deletion_file.is_some())
         .expect("rebased local fragment must retain external deletion file");
-    let df = rebased_local_frag.metadata().deletion_file.as_ref().unwrap();
+    let df = rebased_local_frag
+        .metadata()
+        .deletion_file
+        .as_ref()
+        .unwrap();
     assert!(!df.is_inline());
     assert!(df.path.is_some());
 }
