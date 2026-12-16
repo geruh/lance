@@ -39,7 +39,7 @@ use super::{Action, CompositeOperation, FieldRef, Ref};
 use crate::format::BasePath;
 use crate::format::Manifest;
 use crate::format::key_existence::KeyExistenceFilter;
-use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
+use crate::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use crate::transaction::{Operation, Transaction, UpdateMap};
 use lance_core::datatypes::{Field, Schema};
 use roaring::RoaringTreemap;
@@ -145,6 +145,8 @@ struct Did {
     supplied_row_ids: RoaringTreemap,
     /// What it wrote into logical indices.
     index_writes: Vec<IndexWrite>,
+    /// MemWAL shard ids whose compacted SSTable generation this commit advanced.
+    mem_wal_shards: HashSet<Uuid>,
     /// Index segments it removed or edited.
     edited_segments: HashSet<Uuid>,
     /// The (fragment, field) pairs it wrote new base values for, which
@@ -204,6 +206,12 @@ enum Forbid {
     /// No write into the same index that this one cannot coexist with; see
     /// [`IndexWrite::conflicts_with`].
     IndexWrite(IndexWrite),
+    /// No concurrent compaction progress on this MemWAL shard.
+    MemWalShardProgress(Uuid),
+    /// No concurrent write or drop of the `__lance_mem_wal` index.
+    MemWalIndexChanged,
+    /// No concurrent MemWAL shard progress while rebuilding or dropping `__lance_mem_wal`.
+    MemWalProgress,
     /// No edit of this index segment.
     SegmentEdit(Uuid),
     /// No cast replaced this field, which the transaction binds in a fragment
@@ -264,6 +272,12 @@ impl Forbid {
                 .index_writes
                 .iter()
                 .any(|theirs| ours.conflicts_with(theirs)),
+            Self::MemWalShardProgress(shard) => theirs.mem_wal_shards.contains(shard),
+            Self::MemWalIndexChanged => theirs
+                .index_writes
+                .iter()
+                .any(|write| write.name == MEM_WAL_INDEX_NAME),
+            Self::MemWalProgress => !theirs.mem_wal_shards.is_empty(),
             Self::SegmentEdit(segment) => theirs.edited_segments.contains(segment),
             Self::OverlaySuperseded { fragment, field } => {
                 theirs.superseded_overlays.contains(&(*fragment, *field))
@@ -292,6 +306,10 @@ impl Forbid {
             Self::IndexOver(_) => Collision::IndexCoverageAdded,
             Self::RowIds(_) => Collision::RowIdsReused,
             Self::IndexWrite(write) => Collision::IndexWritten(write.name.clone()),
+            Self::MemWalShardProgress(shard) => Collision::MemWalShardAdvanced(*shard),
+            Self::MemWalIndexChanged | Self::MemWalProgress => {
+                Collision::IndexWritten(MEM_WAL_INDEX_NAME.to_string())
+            }
             Self::SegmentEdit(segment) => Collision::IndexSegmentEdited(*segment),
             Self::OverlaySuperseded { fragment, field } => Collision::OverlaySuperseded {
                 fragment: *fragment,
@@ -474,6 +492,8 @@ pub enum Collision {
     RowIdsReused,
     /// The index by this name was written.
     IndexWritten(String),
+    /// Compaction progress for this MemWAL shard already advanced.
+    MemWalShardAdvanced(Uuid),
     /// This index segment was removed or edited.
     IndexSegmentEdited(Uuid),
     /// New base values for this field in this fragment tombstone the
@@ -742,6 +762,29 @@ impl Footprint {
         }
     }
 
+    /// Record shard-granular MemWAL compaction progress and fencing.
+    ///
+    /// When `fenced_by_dir_id` is false, any concurrent edit to
+    /// `__lance_mem_wal` conflicts; when true, `check_mem_wal_dir_id` at
+    /// apply deterministically reports [`Error::StaleMemWal`] if the MemWAL
+    /// was removed or replaced.
+    pub(super) fn advance_mem_wal(
+        &mut self,
+        compacted_sstables: &[CompactedSsTable],
+        fenced_by_dir_id: bool,
+    ) {
+        if !self.did.reset_table {
+            self.forbid(Forbid::FieldsRedefined);
+        }
+        for sstable in compacted_sstables {
+            self.did.mem_wal_shards.insert(sstable.shard_id);
+            self.forbid(Forbid::MemWalShardProgress(sstable.shard_id));
+        }
+        if !fenced_by_dir_id {
+            self.forbid(Forbid::MemWalIndexChanged);
+        }
+    }
+
     /// Record that this transaction removes or edits the segment `uuid`.
     pub(super) fn write_segment(&mut self, uuid: Uuid) {
         self.did.edited_segments.insert(uuid);
@@ -853,6 +896,7 @@ impl Footprint {
         // keeps the rows it holds is held to the fields it read.
         if write.name == MEM_WAL_INDEX_NAME && !self.did.reset_table {
             self.forbid(Forbid::FieldsRedefined);
+            self.forbid(Forbid::MemWalProgress);
         }
         self.did.index_writes.push(write.clone());
         self.forbid(Forbid::IndexWrite(write));

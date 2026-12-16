@@ -7,7 +7,7 @@ use super::Footprint;
 use super::apply::{ApplyResult, WorkingManifest};
 use crate::format::pb;
 use crate::format::pb_actions;
-use crate::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
+use crate::system_index::mem_wal::CompactedSsTable;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
@@ -25,6 +25,7 @@ use lance_core::{Error, Result};
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct UpdateCompactedSsTables {
     compacted_sstables: Vec<CompactedSsTable>,
+    mem_wal_dir_id: Option<String>,
 }
 
 impl UpdateCompactedSsTables {
@@ -47,7 +48,24 @@ impl UpdateCompactedSsTables {
                 "UpdateCompactedSsTables names no SSTable, so there is no progress to record",
             ));
         }
-        Ok(Self { compacted_sstables })
+        Ok(Self {
+            compacted_sstables,
+            mem_wal_dir_id: None,
+        })
+    }
+
+    /// Record shard compaction progress fenced to `mem_wal_dir_id`.
+    ///
+    /// An empty `compacted_sstables` acts as a fence proving that the named
+    /// MemWAL directory is still active at commit time.
+    pub fn try_new_for_mem_wal(
+        mem_wal_dir_id: impl Into<String>,
+        compacted_sstables: Vec<CompactedSsTable>,
+    ) -> Self {
+        Self {
+            compacted_sstables,
+            mem_wal_dir_id: Some(mem_wal_dir_id.into()),
+        }
     }
 
     /// The generation each shard has been compacted through.
@@ -55,20 +73,25 @@ impl UpdateCompactedSsTables {
         &self.compacted_sstables
     }
 
+    /// The MemWAL directory identifier this update fences against, if any.
+    pub fn mem_wal_dir_id(&self) -> Option<&str> {
+        self.mem_wal_dir_id.as_deref()
+    }
+
     pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
-        state.update_compacted_sstables(self.compacted_sstables.clone())
+        state.update_compacted_sstables(
+            self.mem_wal_dir_id.as_deref(),
+            self.compacted_sstables.clone(),
+        )
     }
 
     pub(super) fn is_data_change(&self) -> bool {
         false
     }
 
-    /// A rewrite of the whole MemWAL index. Unlike a segment joining an
-    /// ordinary index, this restates the index entry outright, so a concurrent
-    /// writer touching that index at all would lose what this recorded --
-    /// which is what an unstated reach claims.
+    /// Record shard-granular MemWAL compaction progress (and MemWAL fencing).
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.rewrite_index(MEM_WAL_INDEX_NAME.to_string());
+        footprint.advance_mem_wal(&self.compacted_sstables, self.mem_wal_dir_id.is_some());
     }
 }
 
@@ -80,6 +103,7 @@ impl From<&UpdateCompactedSsTables> for pb_actions::UpdateCompactedSsTables {
                 .iter()
                 .map(pb::CompactedSsTable::from)
                 .collect(),
+            mem_wal_dir_id: value.mem_wal_dir_id.clone(),
         }
     }
 }
@@ -88,13 +112,15 @@ impl TryFrom<pb_actions::UpdateCompactedSsTables> for UpdateCompactedSsTables {
     type Error = Error;
 
     fn try_from(message: pb_actions::UpdateCompactedSsTables) -> Result<Self> {
-        Self::try_new_unchecked(
-            message
-                .compacted_sstables
-                .into_iter()
-                .map(CompactedSsTable::try_from)
-                .collect::<Result<Vec<_>>>()?,
-        )
+        let compacted_sstables = message
+            .compacted_sstables
+            .into_iter()
+            .map(CompactedSsTable::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        match message.mem_wal_dir_id {
+            Some(dir_id) => Ok(Self::try_new_for_mem_wal(dir_id, compacted_sstables)),
+            None => Self::try_new_unchecked(compacted_sstables),
+        }
     }
 }
 
@@ -102,7 +128,7 @@ impl TryFrom<pb_actions::UpdateCompactedSsTables> for UpdateCompactedSsTables {
 mod tests {
     use super::*;
     use crate::system_index::mem_wal::{
-        MemWalIndexDetails, load_mem_wal_index_details, new_mem_wal_index_meta,
+        MEM_WAL_INDEX_NAME, MemWalIndexDetails, load_mem_wal_index_details, new_mem_wal_index_meta,
     };
     use crate::transaction::action::Action;
     use crate::transaction::action::test_support::{apply_with_indices, backed_manifest};
@@ -227,5 +253,40 @@ mod tests {
         .unwrap();
 
         assert!(indices.iter().any(|index| index.uuid == kept.uuid));
+    }
+
+    #[test]
+    fn test_fenced_dir_id_roundtrips_and_allows_empty_progress() {
+        let action = UpdateCompactedSsTables::try_new_for_mem_wal("wal-dir-a", Vec::new());
+        assert_eq!(action.mem_wal_dir_id(), Some("wal-dir-a"));
+        let pb = pb_actions::UpdateCompactedSsTables::from(&action);
+        let decoded = UpdateCompactedSsTables::try_from(pb).unwrap();
+        assert_eq!(decoded, action);
+
+        let details = MemWalIndexDetails {
+            dir_id: "wal-dir-a".to_string(),
+            ..Default::default()
+        };
+        let active = new_mem_wal_index_meta(1, details).unwrap();
+        let (_, indices) = apply_with_indices(
+            &backed_manifest(),
+            vec![Action::UpdateCompactedSsTables(action.clone())],
+            vec![active],
+        )
+        .unwrap();
+        assert!(progress(&indices).is_empty());
+
+        let other_details = MemWalIndexDetails {
+            dir_id: "wal-dir-b".to_string(),
+            ..Default::default()
+        };
+        let replaced = new_mem_wal_index_meta(1, other_details).unwrap();
+        let err = apply_with_indices(
+            &backed_manifest(),
+            vec![Action::UpdateCompactedSsTables(action)],
+            vec![replaced],
+        )
+        .unwrap_err();
+        assert!(err.is_stale_mem_wal(), "unexpected error: {err:?}");
     }
 }

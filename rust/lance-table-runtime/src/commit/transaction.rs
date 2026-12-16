@@ -116,6 +116,9 @@ fn classify_failed_apply(
     commits: &[(u64, Arc<Transaction>)],
     latest: u64,
 ) -> Error {
+    if matches!(rejected, Error::StaleMemWal { .. }) {
+        return rejected;
+    }
     match replay {
         Ok(Ok(())) => {
             let Operation::CompositeOperation(submitted) = &submitted.operation else {
@@ -1136,7 +1139,8 @@ async fn commit_transaction_inner(
                 // commit future across the await.
                 let built = match built {
                     Err(ApplyError::Rejected { error, step })
-                        if dataset.manifest.version != read_version_dataset.manifest.version =>
+                        if dataset.manifest.version != read_version_dataset.manifest.version
+                            && !matches!(error, Error::StaleMemWal { .. }) =>
                     {
                         Err(Box::pin(async {
                             let replay = replay_at_read_version(

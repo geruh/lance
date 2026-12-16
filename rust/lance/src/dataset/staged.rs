@@ -11,7 +11,10 @@ use arrow_array::RecordBatch;
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
-use lance_table::transaction::action::{RowSelection, SelectedRows};
+use lance_table::system_index::mem_wal::CompactedSsTable;
+use lance_table::transaction::action::{
+    Action, RowSelection, SelectedRows, UpdateCompactedSsTables,
+};
 use lance_table::transaction::{StagedChanges, StagedStep};
 use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
@@ -417,6 +420,22 @@ impl StagedTransaction {
         StagedMergeInsertBuilder::try_new(self, on)
     }
 
+    /// Record MemWAL SSTable compaction progress (or empty-progress fencing)
+    /// against `dir_id` as a step in this staged transaction.
+    pub fn mark_sstables_as_compacted(
+        &mut self,
+        dir_id: impl Into<String>,
+        compacted_sstables: Vec<CompactedSsTable>,
+    ) -> Result<()> {
+        let mut step = self.state.changes.step("update_compacted_sstables");
+        step.push_action(Action::UpdateCompactedSsTables(
+            UpdateCompactedSsTables::try_new_for_mem_wal(dir_id.into(), compacted_sstables),
+        ))?;
+        step.commit()?;
+        self.record_committed_step(CommitArtifacts::new());
+        Ok(())
+    }
+
     pub(super) fn deletion_write_options(&self) -> DeletionWriteOptions {
         let local_fragment_ids = self.state.changes.local_fragment_ids();
         let deletion_options =
@@ -503,6 +522,11 @@ impl StagedTransaction {
         Ok(())
     }
 
+    fn record_committed_step(&mut self, artifacts: CommitArtifacts) {
+        self.state.artifacts.extend(artifacts);
+        self.state.staged_dataset = None;
+    }
+
     pub(super) async fn finalize_step<T>(
         &mut self,
         artifacts: CommitArtifacts,
@@ -510,8 +534,7 @@ impl StagedTransaction {
     ) -> Result<T> {
         match result {
             Ok(value) => {
-                self.state.artifacts.extend(artifacts);
-                self.state.staged_dataset = None;
+                self.record_committed_step(artifacts);
                 Ok(value)
             }
             Err(err) => {

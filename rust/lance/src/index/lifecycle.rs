@@ -604,6 +604,7 @@ impl Dataset {
         Transaction::apply_mem_wal_index_coverage(
             &mut speculative,
             &Transaction::logical_index_segments(indices),
+            &self.manifest.fragments,
             Some(ReadVersionState {
                 manifest: &self.manifest,
                 indices,

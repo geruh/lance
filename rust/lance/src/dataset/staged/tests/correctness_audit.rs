@@ -21,13 +21,21 @@ use futures::TryStreamExt;
 use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
+use lance_table::system_index::mem_wal::{
+    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, new_mem_wal_index_meta,
+};
+use lance_table::transaction::{Operation, Transaction};
 use lance_table_runtime::rowids::{
     INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
 };
 use rstest::rstest;
+use uuid::Uuid;
 
 use super::*;
-use crate::dataset::{MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched};
+use crate::dataset::mem_wal::DatasetMemWalExt;
+use crate::dataset::{
+    CommitBuilder, MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched,
+};
 use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 
 // ---------------------------------------------------------------------------
@@ -198,6 +206,46 @@ fn is_conflict_error(err: &Error) -> bool {
         err,
         Error::CommitConflict { .. } | Error::RetryableCommitConflict { .. }
     )
+}
+
+async fn enable_audit_mem_wal(dataset: Dataset, dir_id: &str) -> Dataset {
+    let details = MemWalIndexDetails {
+        dir_id: dir_id.to_string(),
+        ..Default::default()
+    };
+    let index = new_mem_wal_index_meta(dataset.manifest.version, details).unwrap();
+    let txn = Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![index],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(txn)
+        .await
+        .unwrap()
+}
+
+async fn disable_audit_mem_wal(dataset: Dataset) -> Dataset {
+    let mem_wal = dataset
+        .load_index_by_name(MEM_WAL_INDEX_NAME)
+        .await
+        .unwrap()
+        .expect("MemWAL index must exist");
+    let txn = Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![],
+            removed_indices: vec![mem_wal],
+        },
+        None,
+    );
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(txn)
+        .await
+        .unwrap()
 }
 
 // ===========================================================================
@@ -1260,6 +1308,148 @@ async fn test_audit_08_preserves_artifacts_on_ambiguous_publication() {
 }
 
 // ===========================================================================
+// Scenario 9: MemWAL fencing and compaction progress
+// ===========================================================================
+
+#[tokio::test]
+async fn test_audit_09_mem_wal_fencing_compaction_progress_and_dir_id_conflict() {
+    let dir = TempStrDir::default();
+    let base = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![audit_batch(
+            true,
+            &[(1, Some("v1"), Some(10)), (2, Some("v2"), Some(20))],
+        )])
+        .await
+        .unwrap();
+    let base = enable_audit_mem_wal(base, "dir-alpha").await;
+    let shard_a = Uuid::from_u128(0xAA01);
+    let shard_b = Uuid::from_u128(0xBB02);
+
+    // Part A: Atomic delete + update + merge_insert + mark_sstables_as_compacted in one commit.
+    let mut tx = base.begin_experimental_transaction().await.unwrap();
+    assert_eq!(tx.delete("id = 2").await.unwrap(), 1);
+    assert_eq!(
+        tx.update()
+            .unwrap()
+            .update_where("id = 1")
+            .unwrap()
+            .set("val", "'v1_compacted'")
+            .unwrap()
+            .execute()
+            .await
+            .unwrap(),
+        1
+    );
+    tx.merge_insert(["id"])
+        .unwrap()
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .execute_batches(vec![audit_batch(true, &[(3, Some("v3"), Some(30))])])
+        .await
+        .unwrap();
+    tx.mark_sstables_as_compacted("dir-alpha", vec![CompactedSsTable::new(shard_a, 5)])
+        .unwrap();
+
+    let committed = tx.commit().await.unwrap();
+    assert_eq!(committed.version_id(), base.version_id() + 1);
+    assert_eq!(
+        read_audit_rows(&committed).await,
+        BTreeMap::from([
+            (1, (Some("v1_compacted".into()), Some(10))),
+            (3, (Some("v3".into()), Some(30))),
+        ])
+    );
+    let details = committed.mem_wal_index_details().await.unwrap().unwrap();
+    assert_eq!(details.dir_id, "dir-alpha");
+    assert_eq!(
+        details.compacted_sstables,
+        vec![CompactedSsTable::new(shard_a, 5)]
+    );
+
+    // Part B: Concurrent dir_id change fences out stale MemWAL transaction.
+    let mut stale_tx = committed.begin_experimental_transaction().await.unwrap();
+    stale_tx
+        .append(vec![audit_batch(true, &[(99, Some("stale"), Some(99))])])
+        .await
+        .unwrap();
+    stale_tx
+        .mark_sstables_as_compacted("dir-alpha", vec![CompactedSsTable::new(shard_a, 10)])
+        .unwrap();
+
+    let disabled = disable_audit_mem_wal(committed).await;
+    let reenabled = enable_audit_mem_wal(disabled, "dir-beta").await;
+
+    let stale_err = stale_tx
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, Error::StaleMemWal { .. })
+            || is_conflict_error(&stale_err)
+            || matches!(stale_err, Error::InvalidInput { .. }),
+        "stale dir_id must be rejected on commit, got: {stale_err}"
+    );
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(latest.version_id(), reenabled.version_id());
+    assert!(!read_audit_rows(&latest).await.contains_key(&99));
+    assert_eq!(
+        latest
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id,
+        "dir-beta"
+    );
+
+    // Part C: Same-shard concurrent progress conflicts; disjoint-shard progress rebases cleanly.
+    let mut tx_same_shard = latest.begin_experimental_transaction().await.unwrap();
+    tx_same_shard
+        .mark_sstables_as_compacted("dir-beta", vec![CompactedSsTable::new(shard_a, 20)])
+        .unwrap();
+
+    let mut tx_disjoint_shard = latest.begin_experimental_transaction().await.unwrap();
+    tx_disjoint_shard
+        .mark_sstables_as_compacted("dir-beta", vec![CompactedSsTable::new(shard_b, 3)])
+        .unwrap();
+
+    let mut racer = latest.begin_experimental_transaction().await.unwrap();
+    racer
+        .mark_sstables_as_compacted("dir-beta", vec![CompactedSsTable::new(shard_a, 15)])
+        .unwrap();
+    racer.commit().await.unwrap();
+
+    let shard_err = tx_same_shard
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(
+        is_conflict_error(&shard_err),
+        "concurrent progress on the same MemWAL shard must conflict, got: {shard_err}"
+    );
+
+    let after_disjoint = tx_disjoint_shard.commit().await.unwrap();
+    let mut progress: Vec<(Uuid, u64)> = after_disjoint
+        .mem_wal_index_details()
+        .await
+        .unwrap()
+        .unwrap()
+        .compacted_sstables
+        .into_iter()
+        .map(|s| (s.shard_id, s.generation))
+        .collect();
+    progress.sort();
+    assert_eq!(progress, vec![(shard_a, 15), (shard_b, 3)]);
+}
+
+// ===========================================================================
 // Scenario 10: Atomic publication of combined operations
 // ===========================================================================
 
@@ -1595,6 +1785,9 @@ async fn test_audit_11_errors_before_finalize_and_step_reclaim_preserve_prior_ar
         err_mi.to_string().contains("found matching row"),
         "{err_mi}"
     );
+
+    // Pre-finalize error 5: mark_sstables_as_compacted without MemWAL enabled.
+    assert!(tx.mark_sstables_as_compacted("no-memwal", vec![]).is_err());
 
     // Every file from Step 1 must remain intact, and zero orphans may remain from failed steps!
     assert_eq!(list_all_files_rel(dir.as_str(), "data"), step1_data);
