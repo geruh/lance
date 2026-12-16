@@ -33,7 +33,7 @@ use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder, Up
 use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
 
 #[derive(Debug)]
-pub(super) enum MergeInsertWriteResult {
+pub(in crate::dataset) enum MergeInsertWriteResult {
     RewriteRows {
         deletions: DeletionArtifacts,
         updated_fragments: Vec<Fragment>,
@@ -50,13 +50,13 @@ pub(super) enum MergeInsertWriteResult {
 
 /// Physical outputs emitted by merge-insert execution before lowering into a
 /// legacy or staged transaction.
-pub(super) struct MergeInsertOutput {
-    pub(super) read_version: u64,
-    pub(super) write_result: MergeInsertWriteResult,
-    pub(super) inserted_rows_filter: Option<KeyExistenceFilter>,
-    pub(super) target_bases_info: Option<Vec<TargetBaseInfo>>,
-    pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
-    pub(super) stats: MergeStats,
+pub(in crate::dataset) struct MergeInsertOutput {
+    pub(in crate::dataset) read_version: u64,
+    pub(in crate::dataset) write_result: MergeInsertWriteResult,
+    pub(in crate::dataset) inserted_rows_filter: Option<KeyExistenceFilter>,
+    pub(in crate::dataset) target_bases_info: Option<Vec<TargetBaseInfo>>,
+    pub(in crate::dataset) created_blob_payloads: Option<BlobPayloadInventory>,
+    pub(in crate::dataset) stats: MergeStats,
 }
 
 impl std::fmt::Debug for MergeInsertOutput {
@@ -82,7 +82,7 @@ impl std::fmt::Debug for MergeInsertOutput {
 }
 
 impl MergeInsertOutput {
-    pub(super) fn affected_rows(&self) -> Option<&RowAddrTreeMap> {
+    pub(in crate::dataset) fn affected_rows(&self) -> Option<&RowAddrTreeMap> {
         match &self.write_result {
             MergeInsertWriteResult::RewriteRows { affected_rows, .. } => affected_rows.as_ref(),
             MergeInsertWriteResult::RewriteColumns { .. } => None,
@@ -101,7 +101,7 @@ impl MergeInsertOutput {
         }
     }
 
-    pub(super) fn commit_artifacts(&self) -> CommitArtifacts {
+    pub(in crate::dataset) fn commit_artifacts(&self) -> CommitArtifacts {
         let (data_fragments, data_files, deletion_files) = match &self.write_result {
             MergeInsertWriteResult::RewriteRows {
                 deletions,

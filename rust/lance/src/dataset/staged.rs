@@ -21,9 +21,11 @@ use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMod
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
+mod merge_insert;
 mod update;
 
 pub use lance_table::format::STAGED_VERSION;
+pub use merge_insert::StagedMergeInsertBuilder;
 pub use update::StagedUpdateBuilder;
 
 /// An experimental append transaction committed as one dataset version.
@@ -400,6 +402,19 @@ impl StagedTransaction {
     /// Configure an update operation over the current staged table view.
     pub fn update(&mut self) -> Result<StagedUpdateBuilder<'_>> {
         StagedUpdateBuilder::try_new(self)
+    }
+
+    /// Configure a merge-insert operation over the current staged table view.
+    ///
+    /// When `on` is empty, falls back to the table schema's unenforced primary key.
+    /// Does not pin the base version on its own; only reading committed row
+    /// identities or emitting provisional row IDs restricts rebasing.
+    pub fn merge_insert<I, S>(&mut self, on: I) -> Result<StagedMergeInsertBuilder<'_>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        StagedMergeInsertBuilder::try_new(self, on)
     }
 
     pub(super) fn deletion_write_options(&self) -> DeletionWriteOptions {

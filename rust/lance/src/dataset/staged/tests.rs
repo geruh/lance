@@ -76,4 +76,7 @@ fn merge_small_fragments() -> CompactionOptions {
 }
 
 mod append;
+mod correctness_audit;
 mod delete_update;
+mod merge_insert;
+mod validation_internals;
