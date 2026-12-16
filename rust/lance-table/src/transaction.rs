@@ -45,6 +45,8 @@ mod validate;
 mod mem_wal_schema_change_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod validation_benchmarks;
 
 pub use builder::{Transaction, TransactionBuilder};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
