@@ -373,6 +373,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
                     updated_fragment_count: 0,
                     fields_for_preserving_frag_bitmap: all_preserving_field_ids(dataset.schema()),
                     affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs)),
+                    written_key_batches: Vec::new(),
                 },
                 inserted_rows_filter,
                 target_bases_info: None,

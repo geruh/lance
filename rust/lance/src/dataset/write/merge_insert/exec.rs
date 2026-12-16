@@ -7,8 +7,14 @@ mod in_place;
 mod write;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use datafusion::common::{DataFusionError, Result as DFResult};
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::StreamExt;
+
+use arrow_array::RecordBatch;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use lance_core::Result;
@@ -37,6 +43,7 @@ pub(in crate::dataset) enum MergeInsertWriteResult {
         updated_fragment_count: usize,
         fields_for_preserving_frag_bitmap: Vec<u32>,
         affected_rows: Option<RowAddrTreeMap>,
+        written_key_batches: Vec<RecordBatch>,
     },
     RewriteColumns {
         column_patches: ColumnPatchArtifacts,
@@ -263,4 +270,33 @@ impl MergeInsertMetrics {
             num_skipped_duplicates,
         }
     }
+}
+
+/// Tap a DataFusion stream to capture projected join-key columns in exact write order.
+pub(in crate::dataset::write::merge_insert) fn tap_stream_keys(
+    stream: SendableRecordBatchStream,
+    key_columns: &[String],
+) -> DFResult<(SendableRecordBatchStream, Arc<Mutex<Vec<RecordBatch>>>)> {
+    let schema = stream.schema();
+    let indices = key_columns
+        .iter()
+        .map(|col| schema.index_of(col))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_ref = captured.clone();
+    let tapped = stream.map(move |batch_res| {
+        let batch = batch_res?;
+        let projected = batch.project(&indices)?;
+        if projected.num_rows() > 0 {
+            captured_ref
+                .lock()
+                .map_err(|_| DataFusionError::Execution("Key capture lock poisoned".into()))?
+                .push(projected);
+        }
+        Ok(batch)
+    });
+    Ok((
+        Box::pin(RecordBatchStreamAdapter::new(schema, tapped)),
+        captured,
+    ))
 }

@@ -179,6 +179,7 @@ impl MergeInsertJob {
             uses_caller_runtime: self.uses_caller_runtime,
             deletion_write_options: self.deletion_write_options.clone(),
             separate_update_and_insert_fragments: self.separate_update_and_insert_fragments,
+            capture_written_keys: self.capture_written_keys,
         }
     }
 
@@ -1111,6 +1112,11 @@ impl MergeInsertJob {
         self
     }
 
+    pub(crate) fn with_capture_written_keys(mut self, capture: bool) -> Self {
+        self.capture_written_keys = capture;
+        self
+    }
+
     pub(in crate::dataset) async fn execute_uncommitted_output(
         self,
         source: impl StreamingWriteSource,
@@ -1459,6 +1465,7 @@ impl MergeInsertJob {
                 write_params: self.write_params.clone(),
                 deletion_write_options: self.deletion_write_options.clone(),
                 separate_update_and_insert_fragments: self.separate_update_and_insert_fragments,
+                capture_written_keys: self.capture_written_keys,
             })]);
         // This method already does the optimization for us.
         let physical_plan = planner
@@ -1979,6 +1986,7 @@ impl MergeInsertJob {
                 updated_fragment_count: 0,
                 fields_for_preserving_frag_bitmap: all_preserving_field_ids(full_schema),
                 affected_rows: Some(RowAddrTreeMap::from(removed_row_addrs)),
+                written_key_batches: Vec::new(),
             };
             (write_result, None)
         } else if !is_full_schema {
@@ -2031,6 +2039,7 @@ impl MergeInsertJob {
                     updated_fragment_count: 0,
                     fields_for_preserving_frag_bitmap: all_preserving_field_ids(full_schema),
                     affected_rows: Some(RowAddrTreeMap::from(moved_rows)),
+                    written_key_batches: Vec::new(),
                 },
             };
             (write_result, inserted_rows_filter)
@@ -2038,83 +2047,129 @@ impl MergeInsertJob {
             let blob_inventory = analysis::scope(&self.spill_session_context)
                 .map(|scope| scope.blobs.clone())
                 .unwrap_or_default();
-            let (mut new_fragments, updated_fragment_count) = if split_legacy_full_schema {
-                let (update_stream, insert_stream) =
-                    row_ids::split_updates_and_inserts(stream, &self.spill_session_context).await?;
-                let (mut updated_fragments, _) = Box::pin(write_fragments_internal_impl(
-                    self.params.write_version(&self.dataset),
-                    Some(&self.dataset),
-                    self.dataset.table_state.object_store.clone(),
-                    &self.dataset.table_state.base,
-                    self.dataset.schema().clone(),
-                    from_datafusion_stream(update_stream),
-                    self.write_params.as_ref().clone(),
-                    target_bases_info.clone(),
-                    None,
-                    None,
-                    false,
-                    false,
-                    Some(blob_inventory.clone()),
-                    None,
-                ))
-                .await?;
-                let updated_fragment_count = updated_fragments.len();
-                let inserted_fragments = match Box::pin(write_fragments_internal_impl(
-                    self.params.write_version(&self.dataset),
-                    Some(&self.dataset),
-                    self.dataset.table_state.object_store.clone(),
-                    &self.dataset.table_state.base,
-                    self.dataset.schema().clone(),
-                    from_datafusion_stream(insert_stream),
-                    self.write_params.as_ref().clone(),
-                    target_bases_info,
-                    None,
-                    None,
-                    false,
-                    false,
-                    Some(blob_inventory.clone()),
-                    None,
-                ))
-                .await
-                {
-                    Ok((frags, _)) => frags,
-                    Err(e) => {
-                        cleanup_data_fragments(
-                            &self.dataset.table_state.object_store,
-                            &self.dataset.table_state.base,
-                            cleanup_bases.as_deref(),
-                            &updated_fragments,
-                        )
-                        .await;
-                        if !blob_inventory.is_empty() {
-                            blob_inventory.delete_all().await;
+            let (mut new_fragments, updated_fragment_count, written_key_batches) =
+                if split_legacy_full_schema {
+                    let (update_stream, insert_stream) =
+                        row_ids::split_updates_and_inserts(stream, &self.spill_session_context)
+                            .await?;
+                    let (update_stream, captured_update_keys) = if self.capture_written_keys {
+                        let (tapped, keys) =
+                            super::exec::tap_stream_keys(update_stream, &self.params.on)?;
+                        (tapped, Some(keys))
+                    } else {
+                        (update_stream, None)
+                    };
+                    let (insert_stream, captured_insert_keys) = if self.capture_written_keys {
+                        let (tapped, keys) =
+                            super::exec::tap_stream_keys(insert_stream, &self.params.on)?;
+                        (tapped, Some(keys))
+                    } else {
+                        (insert_stream, None)
+                    };
+                    let (mut updated_fragments, _) = Box::pin(write_fragments_internal_impl(
+                        self.params.write_version(&self.dataset),
+                        Some(&self.dataset),
+                        self.dataset.table_state.object_store.clone(),
+                        &self.dataset.table_state.base,
+                        self.dataset.schema().clone(),
+                        from_datafusion_stream(update_stream),
+                        self.write_params.as_ref().clone(),
+                        target_bases_info.clone(),
+                        None,
+                        None,
+                        false,
+                        false,
+                        Some(blob_inventory.clone()),
+                        None,
+                    ))
+                    .await?;
+                    let updated_fragment_count = updated_fragments.len();
+                    let inserted_fragments = match Box::pin(write_fragments_internal_impl(
+                        self.params.write_version(&self.dataset),
+                        Some(&self.dataset),
+                        self.dataset.table_state.object_store.clone(),
+                        &self.dataset.table_state.base,
+                        self.dataset.schema().clone(),
+                        from_datafusion_stream(insert_stream),
+                        self.write_params.as_ref().clone(),
+                        target_bases_info,
+                        None,
+                        None,
+                        false,
+                        false,
+                        Some(blob_inventory.clone()),
+                        None,
+                    ))
+                    .await
+                    {
+                        Ok((frags, _)) => frags,
+                        Err(e) => {
+                            cleanup_data_fragments(
+                                &self.dataset.table_state.object_store,
+                                &self.dataset.table_state.base,
+                                cleanup_bases.as_deref(),
+                                &updated_fragments,
+                            )
+                            .await;
+                            if !blob_inventory.is_empty() {
+                                blob_inventory.delete_all().await;
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
+                    };
+                    updated_fragments.extend(inserted_fragments);
+                    let mut keys = Vec::new();
+                    if let Some(captured) = captured_update_keys {
+                        keys.extend(std::mem::take(
+                            &mut *captured
+                                .lock()
+                                .map_err(|_| Error::internal("Key capture lock poisoned"))?,
+                        ));
                     }
+                    if let Some(captured) = captured_insert_keys {
+                        keys.extend(std::mem::take(
+                            &mut *captured
+                                .lock()
+                                .map_err(|_| Error::internal("Key capture lock poisoned"))?,
+                        ));
+                    }
+                    (updated_fragments, updated_fragment_count, keys)
+                } else {
+                    let (stream, captured_keys) = if self.capture_written_keys {
+                        let (tapped, keys) = super::exec::tap_stream_keys(stream, &self.params.on)?;
+                        (tapped, Some(keys))
+                    } else {
+                        (stream, None)
+                    };
+                    // Bound the merge future's size as diagnostic writing adds another writer state.
+                    let written = Box::pin(write_fragments_internal_impl(
+                        self.params.write_version(&self.dataset),
+                        Some(&self.dataset),
+                        self.dataset.table_state.object_store.clone(),
+                        &self.dataset.table_state.base,
+                        self.dataset.schema().clone(),
+                        from_datafusion_stream(stream),
+                        self.write_params.as_ref().clone(),
+                        target_bases_info,
+                        None,
+                        None,
+                        false,
+                        false,
+                        Some(blob_inventory.clone()),
+                        None,
+                    ))
+                    .await?;
+                    let keys = captured_keys
+                        .map(|captured| {
+                            captured
+                                .lock()
+                                .map(|mut guard| std::mem::take(&mut *guard))
+                                .map_err(|_| Error::internal("Key capture lock poisoned"))
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    (written.0, 0, keys)
                 };
-                updated_fragments.extend(inserted_fragments);
-                (updated_fragments, updated_fragment_count)
-            } else {
-                // Bound the merge future's size as diagnostic writing adds another writer state.
-                let written = Box::pin(write_fragments_internal_impl(
-                    self.params.write_version(&self.dataset),
-                    Some(&self.dataset),
-                    self.dataset.table_state.object_store.clone(),
-                    &self.dataset.table_state.base,
-                    self.dataset.schema().clone(),
-                    from_datafusion_stream(stream),
-                    self.write_params.as_ref().clone(),
-                    target_bases_info,
-                    None,
-                    None,
-                    false,
-                    false,
-                    Some(blob_inventory.clone()),
-                    None,
-                ))
-                .await?;
-                (written.0, 0)
-            };
             if !blob_inventory.is_empty() {
                 created_blob_payloads = Some(blob_inventory);
             }
@@ -2214,6 +2269,7 @@ impl MergeInsertJob {
                 updated_fragment_count,
                 fields_for_preserving_frag_bitmap: all_preserving_field_ids(full_schema),
                 affected_rows: Some(RowAddrTreeMap::from(removed_row_addrs)),
+                written_key_batches,
             };
             (write_result, inserted_rows_filter)
         };

@@ -2485,6 +2485,32 @@ pub(crate) async fn remap_vector_index(
     }
 }
 
+/// Remap an already-opened v3 vector index segment into `dest_dataset`'s
+/// `_indices/{new_uuid}` directory (used when reusing an SSTable segment).
+#[cfg(test)]
+pub(crate) async fn remap_vector_index_segment(
+    dest_dataset: &Dataset,
+    column: &str,
+    source_index: Arc<dyn VectorIndex>,
+    new_uuid: &Uuid,
+    mapping: &RowAddrTranslator,
+) -> Result<Vec<IndexFile>> {
+    if source_index.as_any().downcast_ref::<IVFIndex>().is_some() {
+        return Err(Error::not_supported_source(
+            "Cross-dataset vector segment reuse requires a v3 IVF index".into(),
+        ));
+    }
+    remap_index_file_v3(
+        dest_dataset,
+        new_uuid,
+        source_index,
+        mapping,
+        column.to_string(),
+        None,
+    )
+    .await
+}
+
 /// Open the Vector index on dataset, specified by the `uuid`.
 #[instrument(level = "debug", skip(dataset, vec_idx, reader))]
 pub(crate) async fn open_vector_index(

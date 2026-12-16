@@ -599,6 +599,7 @@ pub struct MergeInsertJob {
     // stamp base read_version on deletion artifacts, and isolate updated vs inserted fragments.
     deletion_write_options: Option<lance_table_runtime::write::DeletionWriteOptions>,
     separate_update_and_insert_fragments: bool,
+    capture_written_keys: bool,
 }
 
 /// Build a merge insert operation.

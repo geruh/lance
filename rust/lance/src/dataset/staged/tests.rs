@@ -78,3 +78,4 @@ fn merge_small_fragments() -> CompactionOptions {
 mod append;
 mod mem_wal;
 mod merge_insert;
+mod sstable_hnsw_reuse;

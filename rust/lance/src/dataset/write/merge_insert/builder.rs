@@ -482,6 +482,7 @@ impl MergeInsertBuilder {
             uses_caller_runtime,
             deletion_write_options: None,
             separate_update_and_insert_fragments: false,
+            capture_written_keys: false,
         })
     }
 }

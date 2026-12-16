@@ -337,6 +337,7 @@ pub struct MergeInsertPlanner {
     pub(crate) write_params: Arc<WriteParams>,
     pub(crate) deletion_write_options: Option<lance_table_runtime::write::DeletionWriteOptions>,
     pub(crate) separate_update_and_insert_fragments: bool,
+    pub(crate) capture_written_keys: bool,
 }
 
 impl MergeInsertPlanner {
@@ -425,6 +426,9 @@ impl ExtensionPlanner for MergeInsertPlanner {
                     }
                     if self.separate_update_and_insert_fragments {
                         exec = exec.with_separate_update_and_insert_fragments(true);
+                    }
+                    if self.capture_written_keys {
+                        exec = exec.with_capture_written_keys(true);
                     }
                     match update_if_deferred {
                         true => Arc::new(exec.with_update_if_deferred()),

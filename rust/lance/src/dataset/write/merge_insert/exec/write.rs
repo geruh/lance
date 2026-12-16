@@ -289,6 +289,7 @@ pub struct FullSchemaMergeInsertExec {
     is_primary_key: bool,
     deletion_write_options: Option<DeletionWriteOptions>,
     separate_update_and_insert_fragments: bool,
+    capture_written_keys: bool,
 }
 
 impl FullSchemaMergeInsertExec {
@@ -326,6 +327,7 @@ impl FullSchemaMergeInsertExec {
             is_primary_key,
             deletion_write_options: None,
             separate_update_and_insert_fragments: false,
+            capture_written_keys: false,
         })
     }
 
@@ -342,6 +344,11 @@ impl FullSchemaMergeInsertExec {
 
     pub(crate) fn with_separate_update_and_insert_fragments(mut self, separate: bool) -> Self {
         self.separate_update_and_insert_fragments = separate;
+        self
+    }
+
+    pub(crate) fn with_capture_written_keys(mut self, capture: bool) -> Self {
+        self.capture_written_keys = capture;
         self
     }
 
@@ -651,6 +658,7 @@ impl FullSchemaMergeInsertExec {
     /// A failed writer closes the splitter and waits for its sibling so every
     /// completed file is available for cleanup before the error is returned.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn write_groups(
         dataset: &Dataset,
         params: &MergeInsertParams,
@@ -660,12 +668,13 @@ impl FullSchemaMergeInsertExec {
         source_blob_columns: &[String],
         target_bases: Option<Vec<TargetBaseInfo>>,
         created_blob_payloads: &BlobPayloadInventory,
-    ) -> lance_core::Result<(Vec<Fragment>, usize)> {
+        capture_written_keys: bool,
+    ) -> lance_core::Result<(Vec<Fragment>, usize, Vec<RecordBatch>)> {
         let writes = streams.into_iter().map(|stream| {
             let splitter = splitter.clone();
             let target_bases = target_bases.clone();
             async move {
-                let result: lance_core::Result<Vec<Fragment>> = async {
+                let result: lance_core::Result<(Vec<Fragment>, Vec<RecordBatch>)> = async {
                     // Existing target references can be outside the current
                     // bases. Validate only source-provided blob columns.
                     let stream = if source_blob_columns.is_empty() {
@@ -704,6 +713,12 @@ impl FullSchemaMergeInsertExec {
                         Box::pin(RecordBatchStreamAdapter::new(schema, validated))
                             as SendableRecordBatchStream
                     };
+                    let (stream, captured_keys) = if capture_written_keys {
+                        let (tapped, keys) = super::tap_stream_keys(stream, &params.on)?;
+                        (tapped, Some(keys))
+                    } else {
+                        (stream, None)
+                    };
                     let (fragments, _) = write_fragments_internal_impl(
                         params.write_version(dataset),
                         Some(dataset),
@@ -721,7 +736,15 @@ impl FullSchemaMergeInsertExec {
                         None,
                     )
                     .await?;
-                    Ok(fragments)
+                    let key_batches = captured_keys
+                        .map(|keys| {
+                            keys.lock()
+                                .map(|mut guard| std::mem::take(&mut *guard))
+                                .map_err(|_| Error::internal("Key capture lock poisoned"))
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    Ok((fragments, key_batches))
                 }
                 .await;
                 if result.is_err()
@@ -738,11 +761,15 @@ impl FullSchemaMergeInsertExec {
         // lose track of files it already completed.
         let results = futures::future::join_all(writes).await;
         let mut fragments = Vec::new();
+        let mut written_key_batches = Vec::new();
         let mut update_fragment_count = 0;
         let mut write_error = None;
         for (group, result) in results.into_iter().enumerate() {
             match result {
-                Ok(group_fragments) => fragments.extend(group_fragments),
+                Ok((group_fragments, group_keys)) => {
+                    fragments.extend(group_fragments);
+                    written_key_batches.extend(group_keys);
+                }
                 Err(error) if write_error.is_none() => write_error = Some(error),
                 Err(_) => {}
             }
@@ -760,7 +787,7 @@ impl FullSchemaMergeInsertExec {
             .await;
             return Err(error);
         }
-        Ok((fragments, update_fragment_count))
+        Ok((fragments, update_fragment_count, written_key_batches))
     }
 
     /// Place only lineage carried by updated rows. With spilling disabled,
@@ -1153,6 +1180,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             is_primary_key: self.is_primary_key,
             deletion_write_options: self.deletion_write_options.clone(),
             separate_update_and_insert_fragments: self.separate_update_and_insert_fragments,
+            capture_written_keys: self.capture_written_keys,
         }))
     }
 
@@ -1276,6 +1304,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let is_primary_key = self.is_primary_key;
         let deletion_write_options = self.deletion_write_options.clone();
         let allow_partial_lineage = !separate_streams;
+        let capture_written_keys = self.capture_written_keys;
         let updating_row_ids = {
             let state = merge_state.lock().unwrap();
             state.updating_row_ids.clone()
@@ -1304,17 +1333,19 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             } else {
                 &source_blob_columns
             };
-            let (mut new_fragments, update_fragment_count) = Self::write_groups(
-                &dataset,
-                &params,
-                write_data_streams,
-                splitter,
-                &write_params,
-                checked_source_blob_columns,
-                target_bases_info,
-                &created_blob_payloads,
-            )
-            .await?;
+            let (mut new_fragments, update_fragment_count, written_key_batches) =
+                Self::write_groups(
+                    &dataset,
+                    &params,
+                    write_data_streams,
+                    splitter,
+                    &write_params,
+                    checked_source_blob_columns,
+                    target_bases_info,
+                    &created_blob_payloads,
+                    capture_written_keys,
+                )
+                .await?;
             let lineage_result: lance_core::Result<()> = async {
                 let (row_ids, created_at) = {
                     let captured = updating_row_ids.lock().map_err(|e| {
@@ -1431,6 +1462,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                             dataset.schema(),
                         ),
                         affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs_clone)),
+                        written_key_batches,
                     },
                     inserted_rows_filter,
                     target_bases_info: cleanup_bases,
@@ -1653,6 +1685,7 @@ mod tests {
                 &[],
                 None,
                 &BlobPayloadInventory::default(),
+                false,
             ),
         )
         .await

@@ -98,6 +98,15 @@ impl StagedChanges {
         self.working.local_fragment_ids().into_keys().collect()
     }
 
+    /// Resolve a `Ref::Local(token)` assigned during this staged transaction to its
+    /// materialized fragment ID.
+    pub fn resolve_local_fragment_id(&self, token: u32) -> Option<u64> {
+        self.working
+            .local_fragment_ids()
+            .into_iter()
+            .find_map(|(frag_id, frag_token)| (frag_token == token).then_some(frag_id))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
     }

@@ -13,6 +13,10 @@ use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::system_index::mem_wal::CompactedSsTable;
 use lance_table::transaction::StagedChanges;
+#[cfg(test)]
+use lance_table::transaction::action::Ref;
+#[cfg(test)]
+use object_store::path::Path;
 use uuid::Uuid;
 
 use super::write::{CommitArtifacts, WrittenFragments, cleanup_data_fragments};
@@ -150,6 +154,10 @@ struct StagedState {
     /// schema (for example, legacy blob promotion).
     append_base: Arc<Dataset>,
     artifacts: CommitArtifacts,
+    #[cfg(test)]
+    last_merge_written_keys: Vec<RecordBatch>,
+    #[cfg(test)]
+    last_merge_new_fragment_refs: Vec<Ref>,
 }
 
 pub struct StagedIndices {
@@ -226,6 +234,10 @@ impl Dataset {
                 staged_dataset: None,
                 append_base: base.clone(),
                 artifacts: CommitArtifacts::new(),
+                #[cfg(test)]
+                last_merge_written_keys: Vec::new(),
+                #[cfg(test)]
+                last_merge_new_fragment_refs: Vec::new(),
             },
             base,
         })
@@ -246,6 +258,25 @@ impl StagedTransaction {
     /// Committed version this transaction started from.
     pub fn base_version(&self) -> u64 {
         self.base.manifest.version
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_last_merge_provenance(&mut self) -> (Vec<RecordBatch>, Vec<Ref>) {
+        (
+            std::mem::take(&mut self.state.last_merge_written_keys),
+            std::mem::take(&mut self.state.last_merge_new_fragment_refs),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changes_mut(&mut self) -> &mut StagedChanges {
+        &mut self.state.changes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_minted_index_dir(&mut self, dir: Path) {
+        self.state.artifacts.push_minted_index_dir(dir);
+        self.state.staged_dataset = None;
     }
 
     fn staged_dataset(&mut self) -> Result<Arc<Dataset>> {

@@ -34,6 +34,7 @@ pub struct StagedMergeInsertBuilder<'a> {
     target: Arc<Dataset>,
     builder: MergeInsertBuilder,
     mem_wal_compaction: Option<(String, Vec<CompactedSsTable>)>,
+    capture_written_keys: bool,
 }
 
 impl<'a> StagedMergeInsertBuilder<'a> {
@@ -50,6 +51,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
             target,
             builder,
             mem_wal_compaction: None,
+            capture_written_keys: false,
         })
     }
 
@@ -136,6 +138,12 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn capture_written_keys(mut self) -> Self {
+        self.capture_written_keys = true;
+        self
+    }
+
     /// Execute the merge-insert step over a streaming source into the owning transaction.
     pub async fn execute(mut self, source: impl StreamingWriteSource) -> Result<MergeStats> {
         let params = self.builder.params().clone();
@@ -162,7 +170,8 @@ impl<'a> StagedMergeInsertBuilder<'a> {
             .builder
             .try_build()?
             .with_deletion_write_options(deletion_options)
-            .with_separate_update_and_insert_fragments(true))
+            .with_separate_update_and_insert_fragments(true)
+            .with_capture_written_keys(self.capture_written_keys))
     }
 
     async fn finish_execution(
@@ -204,6 +213,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                 deletions,
                 new_fragments,
                 updated_fragment_count,
+                written_key_batches,
                 ..
             } => {
                 let mut iter = new_fragments.into_iter();
@@ -267,7 +277,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                     })
                     .collect();
 
-                self.tx.state.changes.stage_row_rewrite(
+                let new_refs = self.tx.state.changes.stage_row_rewrite(
                     "merge_insert",
                     StagedRowRewrite {
                         removed_fragment_ids: deletions.removed_fragment_ids,
@@ -280,6 +290,13 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                         data_change: true,
                     },
                 )?;
+                #[cfg(test)]
+                {
+                    self.tx.state.last_merge_written_keys = written_key_batches;
+                    self.tx.state.last_merge_new_fragment_refs = new_refs;
+                }
+                #[cfg(not(test))]
+                let _ = (written_key_batches, new_refs);
             }
             MergeInsertWriteResult::RewriteColumns {
                 column_patches,
@@ -344,6 +361,11 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                         data_change: true,
                     },
                 )?;
+                #[cfg(test)]
+                {
+                    self.tx.state.last_merge_written_keys.clear();
+                    self.tx.state.last_merge_new_fragment_refs.clear();
+                }
             }
         }
 
