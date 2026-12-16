@@ -25,7 +25,8 @@ use crate::dataset::WriteParams;
 use crate::dataset::write::merge_insert::exec::{MergeInsertOutput, MergeInsertWriteResult};
 use crate::dataset::write::merge_insert::{
     MergeInsertBuilder, MergeInsertParams, MergeInsertWriteMode, MergeStats, SourceDedupeBehavior,
-    WhenMatched, WhenNotMatched, WhenNotMatchedBySource,
+    WhenMatched, WhenNotMatched, WhenNotMatchedBySource, parse_delete_condition,
+    parse_update_condition,
 };
 
 /// Builder for executing a merge-insert step inside a [`StagedTransaction`].
@@ -171,6 +172,12 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                 .inserted_rows_filter
                 .unwrap_or_else(|| KeyExistenceFilterBuilder::new(pk_ids).build())
         });
+        let mut read_fields_for_fence: Vec<i32> = params
+            .on
+            .iter()
+            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .collect();
+        read_fields_for_fence.extend(target_condition_field_ids(&params, schema)?);
 
         match output.write_result {
             MergeInsertWriteResult::RewriteRows {
@@ -225,7 +232,19 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                         .resolve_created_at_versions(&mut updated_fragments)?;
                 }
 
+                let fenced_fields = if updated_fragments.is_empty() {
+                    read_fields_for_fence
+                } else {
+                    // Row-rewrite updates copy unmodified columns from touched fragments into
+                    // new fragments, so concurrent column rewrites on any column in those
+                    // fragments must conflict.
+                    schema.fields.iter().map(|field| field.id).collect()
+                };
+
                 let mut step = self.tx.state.changes.step("merge_insert");
+                let fence_selections =
+                    StagedTransaction::committed_deletion_selections(&step, &deletions)?;
+                step.assert_cells_unchanged(fenced_fields, fence_selections)?;
                 StagedTransaction::stage_deletions(&mut step, deletions)?;
                 step.add_fragments(updated_fragments)?;
                 step.add_fragments(inserted_fragments)?;
@@ -281,12 +300,6 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                     }
                 }
 
-                let key_fields_for_fence: Vec<i32> = params
-                    .on
-                    .iter()
-                    .filter_map(|name| schema.field(name).map(|field| field.id))
-                    .collect();
-
                 let mut step = self.tx.state.changes.step("merge_insert");
                 let mut refresh_selections = Vec::new();
                 let mut fence_selections = Vec::new();
@@ -323,12 +336,10 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                                 rows: selected_rows.clone(),
                             });
                         }
-                        if !has_tombstones && !has_added_files {
-                            fence_selections.push(RowSelection {
-                                fragment_id: committed_frag_id,
-                                rows: selected_rows,
-                            });
-                        }
+                        fence_selections.push(RowSelection {
+                            fragment_id: committed_frag_id,
+                            rows: selected_rows,
+                        });
                     }
                 }
 
@@ -337,7 +348,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                         RefreshRowVersionMetadata::try_new(refresh_selections)?,
                     ))?;
                 }
-                step.assert_cells_unchanged(key_fields_for_fence, fence_selections)?;
+                step.assert_cells_unchanged(read_fields_for_fence, fence_selections)?;
                 step.add_fragments(inserted_fragments)?;
                 if let Some(key_filter) = key_filter {
                     step.assert_unique_keys(key_filter)?;
@@ -348,4 +359,45 @@ impl<'a> StagedMergeInsertBuilder<'a> {
 
         Ok(stats)
     }
+}
+
+fn target_condition_field_ids(
+    params: &MergeInsertParams,
+    schema: &lance_core::datatypes::Schema,
+) -> Result<Vec<i32>> {
+    let arrow_schema: arrow_schema::Schema = schema.into();
+    let mut field_ids = Vec::new();
+    for condition in [
+        parse_update_condition(params, &arrow_schema)?,
+        parse_delete_condition(params)?,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for col in condition.column_refs() {
+            let top_level_name = match col.relation.as_ref() {
+                None => Some(col.name.as_str()),
+                Some(datafusion::common::TableReference::Bare { table })
+                    if table.as_ref() == "target" =>
+                {
+                    Some(col.name.as_str())
+                }
+                Some(datafusion::common::TableReference::Partial { schema, table })
+                    if schema.as_ref() == "target" =>
+                {
+                    Some(table.as_ref())
+                }
+                Some(datafusion::common::TableReference::Full {
+                    catalog, schema, ..
+                }) if catalog.as_ref() == "target" => Some(schema.as_ref()),
+                _ => None,
+            };
+            if let Some(name) = top_level_name
+                && let Some(field) = schema.field_case_insensitive(name)
+            {
+                field_ids.push(field.id);
+            }
+        }
+    }
+    Ok(field_ids)
 }

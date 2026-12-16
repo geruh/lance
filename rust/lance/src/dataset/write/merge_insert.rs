@@ -106,6 +106,7 @@ mod adaptive;
 pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
+pub(in crate::dataset) use assign_action::{parse_delete_condition, parse_update_condition};
 mod builder;
 pub(in crate::dataset) mod exec;
 mod job;

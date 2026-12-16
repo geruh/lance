@@ -12,7 +12,9 @@ use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::system_index::mem_wal::CompactedSsTable;
-use lance_table::transaction::action::{Action, UpdateCompactedSsTables};
+use lance_table::transaction::action::{
+    Action, RowSelection, SelectedRows, UpdateCompactedSsTables,
+};
 use lance_table::transaction::{StagedChanges, StagedStep};
 use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
@@ -348,7 +350,27 @@ impl StagedTransaction {
     ///
     /// Returns the number of rows deleted.
     pub async fn delete(&mut self, predicate: impl Into<String>) -> Result<u64> {
+        let predicate = predicate.into();
         let target = self.staged_dataset()?;
+        let mut filter_scanner = target.scan();
+        filter_scanner.with_row_id();
+        filter_scanner.filter(&predicate)?;
+        let predicate_field_ids: Vec<i32> = filter_scanner
+            .get_expr_filter()?
+            .into_iter()
+            .flat_map(|expr| {
+                expr.column_refs()
+                    .into_iter()
+                    .filter_map(|col| {
+                        target
+                            .schema()
+                            .field_case_insensitive(&col.name)
+                            .map(|field| field.id)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
         let deletion_options = self.deletion_write_options();
         let (deletions, num_deleted_rows) = DeleteBuilder::new(target, predicate)
             .with_deletion_options(deletion_options)
@@ -361,6 +383,8 @@ impl StagedTransaction {
             CommitArtifacts::new().with_deletion_files(deletions.external_relative_paths());
         let staged = (|| {
             let mut step = self.state.changes.step("delete");
+            let fence_selections = Self::committed_deletion_selections(&step, &deletions)?;
+            step.assert_cells_unchanged(predicate_field_ids, fence_selections)?;
             Self::stage_deletions(&mut step, deletions)?;
             step.commit()?;
             Ok(num_deleted_rows)
@@ -413,6 +437,35 @@ impl StagedTransaction {
         } else {
             deletion_options.with_explicit_paths_for(local_fragment_ids)
         }
+    }
+
+    pub(super) fn committed_deletion_selections(
+        step: &StagedStep<'_>,
+        deletions: &DeletionArtifacts,
+    ) -> Result<Vec<RowSelection>> {
+        let mut frag_ids: Vec<u64> = deletions
+            .removed_fragment_ids
+            .iter()
+            .copied()
+            .chain(deletions.updated.iter().map(|entry| entry.fragment_id))
+            .filter(|&frag_id| step.fragment_ref(frag_id).committed().is_some())
+            .collect();
+        frag_ids.sort_unstable();
+        frag_ids.dedup();
+        frag_ids
+            .into_iter()
+            .map(|frag_id| {
+                let fragment_id = u32::try_from(frag_id).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "Committed fragment id {frag_id} exceeds u32 selection range"
+                    ))
+                })?;
+                Ok(RowSelection {
+                    fragment_id,
+                    rows: SelectedRows::Full,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn stage_deletions(
