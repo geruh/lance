@@ -17,15 +17,17 @@ use lance_table::transaction::{StagedChanges, StagedStep};
 use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
 
-use super::write::{CommitArtifacts, WrittenFragments};
+use super::write::{CommitArtifacts, DeleteBuilder, WrittenFragments};
 use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
 mod merge_insert;
+mod update;
 
 pub use lance_table::format::STAGED_VERSION;
 pub use merge_insert::StagedMergeInsertBuilder;
+pub use update::StagedUpdateBuilder;
 
 /// An experimental staged transaction committed as one dataset version.
 ///
@@ -340,6 +342,35 @@ impl StagedTransaction {
             .write_uncommitted_fragments_stream(source)
             .await?;
         self.stage_append(written).await
+    }
+
+    /// Delete rows matching `predicate` from the current staged table view.
+    ///
+    /// Returns the number of rows deleted.
+    pub async fn delete(&mut self, predicate: impl Into<String>) -> Result<u64> {
+        let target = self.staged_dataset()?;
+        let deletion_options = self.deletion_write_options();
+        let (deletions, num_deleted_rows) = DeleteBuilder::new(target, predicate)
+            .with_deletion_options(deletion_options)
+            .execute_uncommitted_artifacts()
+            .await?;
+        if deletions.is_empty() {
+            return Ok(num_deleted_rows);
+        }
+        let artifacts =
+            CommitArtifacts::new().with_deletion_files(deletions.external_relative_paths());
+        let staged = (|| {
+            let mut step = self.state.changes.step("delete");
+            Self::stage_deletions(&mut step, deletions)?;
+            step.commit()?;
+            Ok(num_deleted_rows)
+        })();
+        self.finalize_step(artifacts, staged).await
+    }
+
+    /// Configure an update operation over the current staged table view.
+    pub fn update(&mut self) -> Result<StagedUpdateBuilder<'_>> {
+        StagedUpdateBuilder::try_new(self)
     }
 
     /// Configure a merge-insert operation over the current staged table view.

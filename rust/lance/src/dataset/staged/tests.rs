@@ -76,5 +76,6 @@ fn merge_small_fragments() -> CompactionOptions {
 }
 
 mod append;
+mod delete_update;
 mod mem_wal;
 mod merge_insert;
