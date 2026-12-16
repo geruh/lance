@@ -244,6 +244,9 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             }
             Collision::RowIdsReused => "rows were added with some of the same row ids".to_string(),
             Collision::IndexWritten(name) => format!("index '{name}' was changed"),
+            Collision::MemWalShardAdvanced(shard) => {
+                format!("MemWAL shard {shard} compaction progress already advanced")
+            }
             Collision::IndexSegmentEdited(_) => "the same index segment was changed".to_string(),
             Collision::OverlaySuperseded {
                 fragment,

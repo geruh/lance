@@ -47,8 +47,8 @@ use crate::system_index::frag_reuse::FragReuseActionInputs;
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
     CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, UnsupportedSchemaChange,
-    advance_compacted_sstables, check_distinct_compacted_shards, load_mem_wal_index_details,
-    mem_wal_index_position_for_progress, new_mem_wal_index_meta,
+    advance_compacted_sstables, check_distinct_compacted_shards, check_mem_wal_dir_id,
+    load_mem_wal_index_details, mem_wal_index_position_for_progress, new_mem_wal_index_meta,
 };
 use crate::transaction::manifest_build::{apply_range_segments, check_blob_nesting};
 use crate::transaction::row_version::advance_row_id_counter;
@@ -912,6 +912,7 @@ impl WorkingManifest {
                     pos,
                     details,
                     segments_before,
+                    &fragments,
                     read_version_state.map(|read| read.manifest),
                     read_details,
                     new_version,
@@ -1136,8 +1137,15 @@ impl WorkingManifest {
     /// no one built is rejected rather than inventing the metadata.
     pub(super) fn update_compacted_sstables(
         &mut self,
+        mem_wal_dir_id: Option<&str>,
         compacted_sstables: Vec<CompactedSsTable>,
     ) -> ApplyResult<()> {
+        if let Some(dir_id) = mem_wal_dir_id {
+            check_mem_wal_dir_id(&self.indices, dir_id).map_err(ApplyError::rejection)?;
+        }
+        if compacted_sstables.is_empty() {
+            return Ok(());
+        }
         check_distinct_compacted_shards(&compacted_sstables).map_err(ApplyError::rejection)?;
         let position =
             mem_wal_index_position_for_progress(&self.indices).map_err(ApplyError::rejection)?;

@@ -476,6 +476,7 @@ impl Transaction {
     pub fn apply_mem_wal_index_coverage(
         final_indices: &mut [IndexMetadata],
         segments_before: &LogicalIndexSegments,
+        final_fragments: &[Fragment],
         read_version_state: Option<ReadVersionState<'_>>,
         new_version: u64,
     ) -> Result<()> {
@@ -509,6 +510,7 @@ impl Transaction {
             pos,
             details,
             segments_before,
+            final_fragments,
             read_version_state.map(|state| state.manifest),
             read_details,
             new_version,
@@ -518,11 +520,13 @@ impl Transaction {
     /// The rest of [`Self::apply_mem_wal_index_coverage`], given decoded MemWAL
     /// details that [track coverage](MemWalIndexDetails::tracks_coverage).
     /// Fails only encoding the rewritten details.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn rederive_mem_wal_coverage(
         final_indices: &mut [IndexMetadata],
         pos: usize,
         mut details: MemWalIndexDetails,
         segments_before: &LogicalIndexSegments,
+        final_fragments: &[Fragment],
         read_manifest: Option<&Manifest>,
         read_details: Option<MemWalIndexDetails>,
         new_version: u64,
@@ -556,9 +560,8 @@ impl Transaction {
             })
             .collect();
 
-        // Every fragment live when the transaction read the table. An index
-        // spanning all of them holds every row compacted by then. An empty
-        // table is trivially covered: every compacted row has been deleted.
+        // Every fragment live when the transaction read the table, and every
+        // fragment live at this commit.
         let read_fragments: Option<RoaringBitmap> = read_manifest.map(|manifest| {
             manifest
                 .fragments
@@ -566,11 +569,12 @@ impl Transaction {
                 .map(|fragment| fragment.id as u32)
                 .collect()
         });
+        let final_fragments_bitmap: RoaringBitmap = final_fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
 
-        let covers_read_version = |segments: &[CoverageIdentity]| -> bool {
-            let Some(required) = read_fragments.as_ref() else {
-                return false;
-            };
+        let covers = |required: &RoaringBitmap, segments: &[CoverageIdentity]| -> bool {
             let mut covered = RoaringBitmap::new();
             for segment in segments {
                 match segment.fragment_bitmap.as_ref() {
@@ -592,11 +596,14 @@ impl Transaction {
             let carried = unchanged
                 .then(|| catchup_before.iter().find(|e| e.index_name == *name))
                 .flatten();
-            let proven = covers_read_version(after);
+            let proven_final = read_manifest.is_some() && covers(&final_fragments_bitmap, after);
+            let proven_read = read_fragments
+                .as_ref()
+                .is_some_and(|required| covers(required, after));
 
-            if carried.is_none() && !proven {
-                // Changed, and nothing shows the new index covers the read
-                // version. No entry: a missing one reads as "not caught up".
+            if carried.is_none() && !proven_final && !proven_read {
+                // Changed, and nothing shows the new index covers the read or
+                // committed table. No entry: a missing one reads as "not caught up".
                 continue;
             }
 
@@ -606,7 +613,13 @@ impl Transaction {
                     let prior = carried
                         .and_then(|entry| entry.caught_up_generation_for_shard(&shard_id))
                         .unwrap_or(0);
-                    let credited = if proven { creditable } else { 0 };
+                    let credited = if proven_final {
+                        committed
+                    } else if proven_read {
+                        creditable
+                    } else {
+                        0
+                    };
                     // Takes the better of what this commit proves and what an
                     // unchanged index already held, so a commit reading an older
                     // version does not lower a position it cannot re-prove. The
@@ -1964,6 +1977,7 @@ impl Transaction {
             Self::apply_mem_wal_index_coverage(
                 &mut final_indices,
                 segments_before,
+                &final_fragments,
                 read_version_state,
                 new_version,
             )?;
@@ -7351,11 +7365,23 @@ mod tests {
             read_frags: &[u32],
             read_indices: &[IndexMetadata],
         ) -> Result<()> {
+            apply_with_final(after, before, read_frags, read_frags, read_indices)
+        }
+
+        fn apply_with_final(
+            after: &mut [IndexMetadata],
+            before: &[IndexMetadata],
+            read_frags: &[u32],
+            final_frags: &[u32],
+            read_indices: &[IndexMetadata],
+        ) -> Result<()> {
             let manifest = manifest_with(read_frags);
+            let final_manifest = manifest_with(final_frags);
             let segments_before = Transaction::logical_index_segments(before);
             Transaction::apply_mem_wal_index_coverage(
                 after,
                 &segments_before,
+                &final_manifest.fragments,
                 Some(ReadVersionState {
                     manifest: &manifest,
                     indices: read_indices,
@@ -7540,11 +7566,22 @@ mod tests {
         #[test]
         fn credit_never_reaches_past_the_read_version() {
             let shard = Uuid::new_v4();
-            // Read at generation 2; generation 5 landed while this ran.
+            // Read at generation 2; generation 5 landed while this ran into fragment 1.
             let read = table(&[0], Uuid::new_v4(), progress(shard, 2));
             let mut after = table(&[0], Uuid::new_v4(), progress(shard, 5));
-            apply(&mut after, &read, &[0], &read).unwrap();
+            apply_with_final(&mut after, &read, &[0], &[0, 1], &read).unwrap();
             assert_eq!(coverage_for(&after, "idx"), Some(compacted(shard, 2)));
+        }
+
+        #[test]
+        fn same_commit_covering_all_final_fragments_credits_committed_generation() {
+            let shard = Uuid::new_v4();
+            let read = table(&[0], Uuid::new_v4(), progress(shard, 2));
+            // This commit added fragment 1, advanced compacted progress to 5,
+            // and extended the index over [0, 1].
+            let mut after = table(&[0, 1], Uuid::new_v4(), progress(shard, 5));
+            apply_with_final(&mut after, &read, &[0], &[0, 1], &read).unwrap();
+            assert_eq!(coverage_for(&after, "idx"), Some(compacted(shard, 5)));
         }
 
         /// One segment with an unknown bitmap makes the whole index unproven,
@@ -7689,7 +7726,7 @@ mod tests {
             let before = table(&[0], uuid, progress_with_catchup(shard, 5, 5));
             let mut after = before.clone();
             let segments_before = Transaction::logical_index_segments(&before);
-            Transaction::apply_mem_wal_index_coverage(&mut after, &segments_before, None, 2)
+            Transaction::apply_mem_wal_index_coverage(&mut after, &segments_before, &[], None, 2)
                 .unwrap();
             assert_eq!(coverage_for(&after, "idx"), Some(compacted(shard, 5)));
         }
@@ -7734,7 +7771,7 @@ mod tests {
             let read = table(&[0], uuid, old);
             let head = table(&[0], uuid, new);
             let mut after = head.clone();
-            apply(&mut after, &head, &[0], &read).unwrap();
+            apply_with_final(&mut after, &head, &[0], &[0, 1], &read).unwrap();
             assert_eq!(coverage_for(&after, "idx"), None);
         }
 
@@ -7765,7 +7802,7 @@ mod tests {
                 }),
             ];
             let mut after = vec![user_index("idx", uuid, &[0]), mem_wal_index(details(10))];
-            apply(&mut after, &read, &[0], &read).unwrap();
+            apply_with_final(&mut after, &read, &[0], &[0, 1], &read).unwrap();
 
             let mut coverage = coverage_for(&after, "idx").expect("credited");
             coverage.sort_unstable_by_key(|sstable| sstable.shard_id);
@@ -7908,7 +7945,7 @@ mod tests {
             let before = table(&[0, 1], Uuid::new_v4(), progress_with_catchup(shard, 5, 5));
             let mut after = table(&[0], Uuid::new_v4(), progress_with_catchup(shard, 5, 5));
             let segments_before = Transaction::logical_index_segments(&before);
-            Transaction::apply_mem_wal_index_coverage(&mut after, &segments_before, None, 2)
+            Transaction::apply_mem_wal_index_coverage(&mut after, &segments_before, &[], None, 2)
                 .unwrap();
             assert_eq!(coverage_for(&after, "idx"), None);
         }

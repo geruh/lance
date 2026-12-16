@@ -906,21 +906,20 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts
 )]
 // An operation whose footprint cannot be stated conflicts with everything.
-#[case::an_opaque_operation(Operation::UpdateMemWalState { compacted_sstables: vec![], dir_id: String::new() }, config("k"), Conflicts, Conflicts)]
+#[case::an_opaque_operation(Operation::Unknown {}, config("k"), Conflicts, Conflicts)]
 fn test_pairs(
     #[case] ours: Operation,
     #[case] theirs: Operation,
     #[case] ours_over_theirs: Outcome,
     #[case] theirs_over_ours: Outcome,
 ) {
-    // A MemWAL state update cannot be built without a MemWAL.
-    if !matches!(ours, Operation::UpdateMemWalState { .. }) {
-        assert_eq!(
-            outcome(&theirs, &ours),
-            theirs_over_ours,
-            "theirs over ours"
-        );
-    }
+    // Unknown cannot be applied as a committed manifest; check its reverse via footprints.
+    let reverse = if matches!(ours, Operation::Unknown {}) {
+        by_footprints(&theirs, &ours)
+    } else {
+        outcome(&theirs, &ours)
+    };
+    assert_eq!(reverse, theirs_over_ours, "theirs over ours");
     assert_eq!(
         outcome(&ours, &theirs),
         ours_over_theirs,
@@ -2184,10 +2183,7 @@ fn test_a_collision_names_the_commit_that_tripped_it(#[case] committed: Vec<Oper
 
 /// A named operation that cannot state what it did.
 fn opaque_operation() -> Operation {
-    Operation::UpdateMemWalState {
-        compacted_sstables: vec![],
-        dir_id: String::new(),
-    }
+    Operation::Unknown {}
 }
 
 /// A commit is named only when no other could be at fault: not when several
@@ -2514,4 +2510,40 @@ fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
         found.cause,
         ConflictCause::Changed(Part::FieldDefinition(A))
     );
+}
+
+#[test]
+fn test_memwal_shard_progress_disjoint_commutes_and_overlapping_conflicts() {
+    use crate::system_index::mem_wal::CompactedSsTable;
+
+    let shard_a = Uuid::from_u128(0xAA);
+    let shard_b = Uuid::from_u128(0xBB);
+
+    let v2_shard_a = set(vec![Action::UpdateCompactedSsTables(
+        UpdateCompactedSsTables::new_for_mem_wal("dir-1", vec![CompactedSsTable::new(shard_a, 2)]),
+    )]);
+    let v2_shard_b = set(vec![Action::UpdateCompactedSsTables(
+        UpdateCompactedSsTables::new_for_mem_wal("dir-1", vec![CompactedSsTable::new(shard_b, 3)]),
+    )]);
+    let v1_mem_wal_a = Operation::UpdateMemWalState {
+        compacted_sstables: vec![CompactedSsTable::new(shard_a, 5)],
+        dir_id: "dir-1".to_string(),
+    };
+    let v1_mem_wal_b = Operation::UpdateMemWalState {
+        compacted_sstables: vec![CompactedSsTable::new(shard_b, 5)],
+        dir_id: "dir-1".to_string(),
+    };
+    let v2_empty_fence = set(vec![Action::UpdateCompactedSsTables(
+        UpdateCompactedSsTables::new_for_mem_wal("dir-1", Vec::new()),
+    )]);
+
+    assert_eq!(by_footprints(&v2_shard_a, &v2_shard_b), Lands);
+    assert_eq!(by_footprints(&v2_shard_a, &v1_mem_wal_b), Lands);
+    assert_eq!(by_footprints(&v1_mem_wal_b, &v2_shard_a), Lands);
+    assert_eq!(by_footprints(&v2_empty_fence, &v2_shard_a), Lands);
+    assert_eq!(by_footprints(&v2_shard_a, &v2_empty_fence), Lands);
+
+    assert_eq!(by_footprints(&v2_shard_a, &v2_shard_a), Conflicts);
+    assert_eq!(by_footprints(&v2_shard_a, &v1_mem_wal_a), Conflicts);
+    assert_eq!(by_footprints(&v1_mem_wal_a, &v2_shard_a), Conflicts);
 }

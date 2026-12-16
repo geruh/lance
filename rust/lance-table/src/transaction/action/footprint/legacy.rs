@@ -19,7 +19,7 @@ use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::{Fragment, IndexMetadata, Manifest, RowIdMeta};
 use crate::rowids::read_row_ids;
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
-use crate::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
+use crate::system_index::mem_wal::CompactedSsTable;
 use crate::transaction::action::{AddOverlays, ConfigUpdate};
 use crate::transaction::{Operation, RewriteGroup, RewrittenIndex};
 use lance_core::datatypes::Schema;
@@ -52,6 +52,7 @@ impl Footprint {
                 new_fragments,
                 fields_modified,
                 compacted_sstables,
+                mem_wal_dir_id,
                 inserted_rows_filter,
                 ..
             } => {
@@ -78,7 +79,11 @@ impl Footprint {
                     );
                 }
                 footprint.append(new_fragments);
-                footprint.update_facts(inserted_rows_filter.as_ref(), compacted_sstables);
+                footprint.update_facts(
+                    inserted_rows_filter.as_ref(),
+                    compacted_sstables,
+                    mem_wal_dir_id.is_some(),
+                );
             }
             // The replacement swaps files in the fragment as it is at commit,
             // not in a post-image of it.
@@ -204,11 +209,12 @@ impl Footprint {
                 footprint.tightenings(&read.schema, schema);
                 footprint.schema_installed(&read.schema, schema);
             }
-            // The MemWAL state is checked against the data it compacted, which
-            // no part describes yet. An unknown operation may touch anything.
-            Operation::UpdateMemWalState { .. } | Operation::Unknown { .. } => {
-                footprint.mark_opaque()
-            }
+            // `UpdateMemWalState` is shard-granular and fenced by its `dir_id`.
+            Operation::UpdateMemWalState {
+                compacted_sstables, ..
+            } => footprint.advance_mem_wal(compacted_sstables, true),
+            // An unknown operation may touch anything.
+            Operation::Unknown { .. } => footprint.mark_opaque(),
         }
         footprint
     }
@@ -289,12 +295,13 @@ impl Footprint {
         &mut self,
         inserted_rows_filter: Option<&KeyExistenceFilter>,
         compacted_sstables: &[CompactedSsTable],
+        fenced_by_dir_id: bool,
     ) {
         if let Some(filter) = inserted_rows_filter {
             self.assert_unique_keys(field_refs(&filter.field_ids).collect(), filter.clone());
         }
-        if !compacted_sstables.is_empty() {
-            self.rewrite_index(MEM_WAL_INDEX_NAME.to_string());
+        if !compacted_sstables.is_empty() || fenced_by_dir_id {
+            self.advance_mem_wal(compacted_sstables, fenced_by_dir_id);
         }
     }
 

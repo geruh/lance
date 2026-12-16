@@ -14,7 +14,10 @@ use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
-use lance_table::transaction::action::{RowSelection, SelectedRows};
+use lance_table::system_index::mem_wal::CompactedSsTable;
+use lance_table::transaction::action::{
+    Action, RowSelection, SelectedRows, UpdateCompactedSsTables,
+};
 use lance_table::transaction::{StagedChanges, StagedStep};
 use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
@@ -110,6 +113,12 @@ impl StagedCommitBuilder {
     /// opened with.
     pub fn with_commit_handler(mut self, commit_handler: Arc<dyn CommitHandler>) -> Self {
         self.commit = self.commit.with_commit_handler(commit_handler);
+        self
+    }
+
+    /// Skip automatic version cleanup after publishing this commit.
+    pub fn with_skip_auto_cleanup(mut self, skip_auto_cleanup: bool) -> Self {
+        self.commit = self.commit.with_skip_auto_cleanup(skip_auto_cleanup);
         self
     }
 
@@ -409,6 +418,22 @@ impl StagedTransaction {
         StagedMergeInsertBuilder::try_new(self, on)
     }
 
+    /// Record MemWAL SSTable compaction progress (or empty-progress fencing)
+    /// against `dir_id` as a step in this staged transaction.
+    pub fn mark_sstables_as_compacted(
+        &mut self,
+        dir_id: impl Into<String>,
+        compacted_sstables: Vec<CompactedSsTable>,
+    ) -> Result<()> {
+        let mut step = self.state.changes.step("update_compacted_sstables");
+        step.push_action(Action::UpdateCompactedSsTables(
+            UpdateCompactedSsTables::new_for_mem_wal(dir_id.into(), compacted_sstables),
+        ))?;
+        step.commit()?;
+        self.record_committed_step(CommitArtifacts::new());
+        Ok(())
+    }
+
     pub(super) fn deletion_write_options(&self) -> DeletionWriteOptions {
         DeletionWriteOptions::default()
             .with_read_version(self.base_version())
@@ -444,6 +469,11 @@ impl StagedTransaction {
         Ok(())
     }
 
+    fn record_committed_step(&mut self, artifacts: CommitArtifacts) {
+        self.state.artifacts.extend(artifacts);
+        self.state.staged_dataset = None;
+    }
+
     pub(super) async fn finalize_step<T>(
         &mut self,
         artifacts: CommitArtifacts,
@@ -451,8 +481,7 @@ impl StagedTransaction {
     ) -> Result<T> {
         match result {
             Ok(value) => {
-                self.state.artifacts.extend(artifacts);
-                self.state.staged_dataset = None;
+                self.record_committed_step(artifacts);
                 Ok(value)
             }
             Err(err) => {

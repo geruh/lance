@@ -147,4 +147,5 @@ fn managed_blob_batch(schema: Arc<arrow_schema::Schema>, rows: &[(i32, &[u8])]) 
 
 mod append;
 mod delete_update;
+mod mem_wal;
 mod merge_insert;
