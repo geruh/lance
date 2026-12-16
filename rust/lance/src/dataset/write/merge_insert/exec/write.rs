@@ -125,6 +125,9 @@ struct MergeState {
     metrics: MergeInsertMetrics,
     /// Whether the dataset uses stable row ids.
     stable_row_ids: bool,
+    /// When set, matched rows with `row_id >= threshold` are rewritten without
+    /// preserving row IDs or `created_at` versions.
+    preserve_row_lineage_below: Option<u64>,
     /// Set to track non-null keys of rows inserted by FirstSeen mode
     processed_insert_keys: InsertedKeyTracker,
     /// The "on" column names for merge operation
@@ -147,10 +150,21 @@ impl MergeState {
             inserted_rows_filter: KeyExistenceFilterBuilder::new(field_ids),
             metrics,
             stable_row_ids,
+            preserve_row_lineage_below: None,
             processed_insert_keys: InsertedKeyTracker::default(),
             on_columns,
             source_dedupe_behavior,
         }
+    }
+
+    fn with_preserve_row_lineage_below(mut self, limit: Option<u64>) -> Self {
+        self.preserve_row_lineage_below = limit;
+        self
+    }
+
+    fn preserves_row_lineage(&self, row_id: u64) -> bool {
+        self.preserve_row_lineage_below
+            .is_none_or(|limit| row_id < limit)
     }
 
     /// Process a single row based on its action, updating internal state
@@ -218,7 +232,7 @@ impl MergeState {
                         }
                     }
 
-                    if self.stable_row_ids {
+                    if self.stable_row_ids && self.preserves_row_lineage(row_id) {
                         self.updating_row_ids.lock().unwrap().capture(&[row_id])?;
                     }
                     // Don't count as actual delete - this is an update
@@ -287,6 +301,9 @@ pub struct FullSchemaMergeInsertExec {
     /// Whether the ON columns match the schema's unenforced primary key.
     /// If true, inserted_rows_filter will be included in the transaction for conflict detection.
     is_primary_key: bool,
+    deletion_write_options: Option<DeletionWriteOptions>,
+    separate_update_and_insert_fragments: bool,
+    preserve_row_lineage_below: Option<u64>,
 }
 
 impl FullSchemaMergeInsertExec {
@@ -322,12 +339,30 @@ impl FullSchemaMergeInsertExec {
             write_params,
             update_if_deferred: false,
             is_primary_key,
+            deletion_write_options: None,
+            separate_update_and_insert_fragments: false,
+            preserve_row_lineage_below: None,
         })
     }
 
     /// Marks the `UpdateIf` condition as evaluated by `MergeConditionExec`.
     pub fn with_update_if_deferred(mut self) -> Self {
         self.update_if_deferred = true;
+        self
+    }
+
+    pub(crate) fn with_deletion_write_options(mut self, options: DeletionWriteOptions) -> Self {
+        self.deletion_write_options = Some(options);
+        self
+    }
+
+    pub(crate) fn with_separate_update_and_insert_fragments(mut self, separate: bool) -> Self {
+        self.separate_update_and_insert_fragments = separate;
+        self
+    }
+
+    pub(crate) fn with_preserve_row_lineage_below(mut self, limit: Option<u64>) -> Self {
+        self.preserve_row_lineage_below = limit;
         self
     }
 
@@ -771,6 +806,7 @@ impl FullSchemaMergeInsertExec {
         row_ids: &RowIdSequence,
         created_at: Option<&RowDatasetVersionSequence>,
         spill_budget: Option<usize>,
+        allow_partial: bool,
     ) -> lance_core::Result<()> {
         let sizes = fragments
             .iter()
@@ -785,16 +821,12 @@ impl FullSchemaMergeInsertExec {
                     })
             })
             .collect::<lance_core::Result<Vec<_>>>()?;
-        let row_ids = rechunk_sequences(
-            [row_ids.clone()],
-            sizes.iter().copied(),
-            spill_budget.is_none(),
-        )
-        .map_err(|error| {
-            Error::internal(format!(
-                "Captured row ids do not match merge insert output: {error}"
-            ))
-        })?;
+        let row_ids = rechunk_sequences([row_ids.clone()], sizes.iter().copied(), allow_partial)
+            .map_err(|error| {
+                Error::internal(format!(
+                    "Captured row ids do not match merge insert output: {error}"
+                ))
+            })?;
         let Some(limit) = spill_budget else {
             for (fragment, sequence) in fragments.iter_mut().zip(row_ids) {
                 fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
@@ -1016,18 +1048,24 @@ impl FullSchemaMergeInsertExec {
                 {
                     match action {
                         Action::UpdateAll => {
-                            update_indices.push(row_idx as u32);
-                            if let Some(created_at) = created_at {
-                                if created_at.is_null(row_idx) {
-                                    return Err(DataFusionError::Internal(
-                                        "Updated row has a null created-at version".to_string(),
-                                    ));
+                            let preserve_lineage = row_addr_array.is_null(row_idx)
+                                || merge_state.preserves_row_lineage(row_id_array.value(row_idx));
+                            if preserve_lineage {
+                                update_indices.push(row_idx as u32);
+                                if let Some(created_at) = created_at {
+                                    if created_at.is_null(row_idx) {
+                                        return Err(DataFusionError::Internal(
+                                            "Updated row has a null created-at version".to_string(),
+                                        ));
+                                    }
+                                    merge_state
+                                        .updating_row_ids
+                                        .lock()
+                                        .map_err(|e| DataFusionError::Internal(e.to_string()))?
+                                        .capture_created_at(&[created_at.value(row_idx)]);
                                 }
-                                merge_state
-                                    .updating_row_ids
-                                    .lock()
-                                    .map_err(|e| DataFusionError::Internal(e.to_string()))?
-                                    .capture_created_at(&[created_at.value(row_idx)]);
+                            } else {
+                                insert_indices.push(row_idx as u32);
                             }
                         }
                         Action::Insert => insert_indices.push(row_idx as u32),
@@ -1153,6 +1191,9 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             write_params: self.write_params.clone(),
             update_if_deferred: self.update_if_deferred,
             is_primary_key: self.is_primary_key,
+            deletion_write_options: self.deletion_write_options.clone(),
+            separate_update_and_insert_fragments: self.separate_update_and_insert_fragments,
+            preserve_row_lineage_below: self.preserve_row_lineage_below,
         }))
     }
 
@@ -1240,18 +1281,25 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             .iter()
             .filter_map(|name| self.dataset.schema().field(name).map(|f| f.id))
             .collect();
-        let merge_state = Arc::new(Mutex::new(MergeState::new(
-            MergeInsertMetrics::new(&self.metrics, partition),
-            self.dataset.manifest.uses_stable_row_ids(),
-            self.params.on.clone(),
-            field_ids,
-            self.params.source_dedupe_behavior,
-        )));
-        let separate_streams = spill_budget.is_some();
+        let merge_state = Arc::new(Mutex::new(
+            MergeState::new(
+                MergeInsertMetrics::new(&self.metrics, partition),
+                self.dataset.manifest.uses_stable_row_ids(),
+                self.params.on.clone(),
+                field_ids,
+                self.params.source_dedupe_behavior,
+            )
+            .with_preserve_row_lineage_below(self.preserve_row_lineage_below),
+        ));
+        let separate_streams = spill_budget.is_some()
+            || ((self.separate_update_and_insert_fragments
+                || self.preserve_row_lineage_below.is_some())
+                && self.dataset.manifest.uses_stable_row_ids());
         let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
             // need commit-assigned ids and creation versions that can change on
-            // rebase, so they cannot share a fragment with spilled updates.
+            // rebase, so they cannot share a fragment with updated rows when
+            // separated for spilling or Transaction V2 lowering.
             let (updates, inserts, splitter) =
                 self.split_updates_and_inserts(input_stream, merge_state.clone(), true)?;
             (vec![updates, inserts], Some(splitter))
@@ -1271,6 +1319,8 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let created_blob_payloads = self.created_blob_payloads.clone();
         let caller_write_params = self.write_params.clone();
         let is_primary_key = self.is_primary_key;
+        let deletion_write_options = self.deletion_write_options.clone();
+        let allow_partial_lineage = !separate_streams;
         let updating_row_ids = {
             let state = merge_state.lock().unwrap();
             state.updating_row_ids.clone()
@@ -1341,6 +1391,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         &row_ids,
                         created_at.as_ref(),
                         spill_budget,
+                        allow_partial_lineage,
                     )
                     .await?;
                 }
@@ -1386,7 +1437,9 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let deletions = match write_deletions(
                 dataset.table_view(),
                 &delete_row_addrs_clone,
-                &DeletionWriteOptions::default(),
+                deletion_write_options
+                    .as_ref()
+                    .unwrap_or(&DeletionWriteOptions::default()),
             )
             .await
             {
@@ -1446,6 +1499,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs_clone)),
                     },
                     inserted_rows_filter,
+                    condition_target_columns: Vec::new(),
                     target_bases_info: cleanup_bases,
                     created_blob_payloads: (!created_blob_payloads.is_empty())
                         .then_some(created_blob_payloads),
@@ -1725,6 +1779,7 @@ mod tests {
             &row_ids,
             Some(&created_at),
             Some(limit),
+            false,
         )
         .await
         .unwrap();
@@ -1770,6 +1825,7 @@ mod tests {
             &row_ids,
             Some(&too_few),
             Some(0),
+            false,
         )
         .await
         .unwrap_err();
