@@ -708,7 +708,6 @@ fn restore_nested_nullability(
 
 impl UpdateJob {
     /// Configure how deletion artifacts for source fragments are written.
-    #[cfg(test)]
     pub(crate) fn with_deletion_options(mut self, deletion_options: DeletionWriteOptions) -> Self {
         self.deletion_options = deletion_options;
         self
