@@ -28,7 +28,6 @@ use crate::caches::{
     RowVersionSequenceKey,
 };
 use crate::fragment::FragmentReadContext;
-use crate::io::deletion::read_table_deletion_file;
 
 #[doc(hidden)]
 pub use capture::{CapturedRowIds, make_rowid_capture_stream};
@@ -39,17 +38,18 @@ pub use spill::write::{
     CarriedRowLineage, DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES,
     INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, PlacedRowLineage, RowLineage, RowLineagePlan,
     RowLineageSpill, SPILL_ROW_LINEAGE_CONFIG_KEY, inline_row_lineage_max_bytes,
-    place_carried_row_lineage, place_row_lineage, plan_row_lineage_spill,
+    inline_row_lineage_max_bytes_for_manifest, place_carried_row_lineage,
+    place_carried_row_lineage_with_storage, place_row_lineage, plan_row_lineage_spill,
 };
 pub use spill::{
     read_spilled_row_ids, read_spilled_row_ids_from_context, read_spilled_versions,
     read_spilled_versions_from_context,
 };
-pub(crate) use take::resolve_take_row_ids;
 #[doc(hidden)]
 pub use take::{
     INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, InlineRowIdSpanEntry, cached_inline_row_id_spans,
-    try_resolve_point_take_row_id,
+    cached_inline_row_id_spans_with_context, resolve_take_row_ids_with_context,
+    try_resolve_point_take_row_id, try_resolve_point_take_row_id_with_context,
 };
 pub use validate::validate_stable_row_ids;
 
@@ -133,21 +133,20 @@ async fn read_row_id_sequence_from_context(
 /// An index owns its sequences so each cache pays for its own allocations.
 /// Copy a warm spilled sequence to save a file read. On a miss, decode directly
 /// so building an index does not also populate the sequence cache.
-async fn read_row_id_sequence_for_index(
-    table: &Table,
+async fn read_row_id_sequence_for_index_from_context(
+    ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<RowIdSequence> {
-    let ctx = table.read_context();
     if matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
         && let Some(sequence) = ctx
             .storage()
             .metadata_cache
-            .get_with_key(&row_id_sequence_key(&ctx, fragment)?)
+            .get_with_key(&row_id_sequence_key(ctx, fragment)?)
             .await
     {
         return Ok((*sequence).clone());
     }
-    read_row_id_sequence_from_context(&ctx, fragment).await
+    read_row_id_sequence_from_context(ctx, fragment).await
 }
 
 /// Which of a fragment's two per-row version sequences is meant.
@@ -205,10 +204,19 @@ pub async fn load_row_version_sequence_from_context(
                     ),
                 )
             })?;
+            let base = data_file
+                .base_id
+                .map(|id| {
+                    ctx.base_paths()
+                        .get(&id)
+                        .ok_or_else(|| Error::invalid_input(format!("base_path id {id} not found")))
+                })
+                .transpose()?;
             let key = RowVersionSequenceKey {
                 fragment_id: fragment.id,
                 field_id: kind.field_id(),
                 data_file,
+                base,
             };
             ctx.storage()
                 .metadata_cache
@@ -239,39 +247,31 @@ pub async fn load_row_version_sequence(
     load_row_version_sequence_from_context(&table.read_context(), fragment, kind).await
 }
 
-/// Read ahead every lineage sequence of `fragments` that lives outside the
-/// manifest, for a commit that will need to consult them.
-///
-/// Building a manifest is synchronous and cannot read a data file. Callers
-/// hand the result over in `ManifestBuildConfig::spilled_row_lineage`.
-/// Only spilled sequences are loaded.
+/// Load spilled lineage sequences using a commit-free [`FragmentReadContext`].
 #[doc(hidden)]
-pub async fn load_spilled_row_lineage<'a>(
-    table: &Table,
+pub async fn load_spilled_row_lineage_from_context<'a>(
+    ctx: &FragmentReadContext,
     fragments: impl IntoIterator<Item = &'a Fragment>,
 ) -> Result<Arc<SpilledRowLineage>> {
-    // A `for` loop rather than `map`: a closure returning a future that borrows
-    // its argument trips the higher-ranked lifetime check on the outer future.
     let mut loads = Vec::new();
     for fragment in fragments {
         if fragment.has_spilled_row_lineage() {
-            loads.push(load_fragment_spilled_lineage(table, fragment));
+            loads.push(load_fragment_spilled_lineage_from_context(ctx, fragment));
         }
     }
     let loaded: SpilledRowLineage = futures::stream::iter(loads)
-        .buffer_unordered(table.state.object_store.io_parallelism())
+        .buffer_unordered(ctx.storage().object_store.io_parallelism())
         .try_collect()
         .await?;
     Ok(Arc::new(loaded))
 }
 
-/// The spilled sequences of one fragment, for [`load_spilled_row_lineage`].
-async fn load_fragment_spilled_lineage(
-    table: &Table,
+async fn load_fragment_spilled_lineage_from_context(
+    ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<(u64, LoadedRowLineage)> {
     let row_ids = match &fragment.row_id_meta {
-        Some(RowIdMeta::Column) => Some(load_row_id_sequence(table, fragment).await?),
+        Some(RowIdMeta::Column) => Some(load_row_id_sequence_from_context(ctx, fragment).await?),
         _ => None,
     };
     let mut versions = [None, None];
@@ -280,7 +280,7 @@ async fn load_fragment_spilled_lineage(
         .zip([RowVersionKind::CreatedAt, RowVersionKind::LastUpdatedAt])
     {
         if let Some(RowDatasetVersionMeta::Column) = kind.meta(fragment) {
-            *slot = load_row_version_sequence(table, fragment, kind).await?;
+            *slot = load_row_version_sequence_from_context(ctx, fragment, kind).await?;
         }
     }
     let [created_at, last_updated_at] = versions;
@@ -292,6 +292,44 @@ async fn load_fragment_spilled_lineage(
             last_updated_at,
         },
     ))
+}
+
+/// Read ahead every lineage sequence of `fragments` that lives outside the
+/// manifest, for a commit that will need to consult them.
+///
+/// Building a manifest is synchronous and cannot read a data file. Callers
+/// hand the result over in `ManifestBuildConfig::spilled_row_lineage`.
+/// Only spilled sequences are loaded.
+#[doc(hidden)]
+pub async fn load_spilled_row_lineage<'a>(
+    table: &Table,
+    fragments: impl IntoIterator<Item = &'a Fragment>,
+) -> Result<Arc<SpilledRowLineage>> {
+    load_spilled_row_lineage_from_context(&table.read_context(), fragments).await
+}
+
+/// Load the stable row id index for a commit-free [`FragmentReadContext`].
+#[doc(hidden)]
+pub async fn get_row_id_index_with_context(
+    ctx: &FragmentReadContext,
+    with_deletions: bool,
+    cache: &LanceCache,
+) -> Result<Option<Arc<RowIdIndex>>> {
+    if !ctx.uses_stable_row_ids() {
+        return Ok(None);
+    }
+    let (cache, e_tag) = ctx.row_visibility_cache(cache);
+    let key = RowIdIndexKey {
+        version: ctx.version(),
+        with_deletions,
+        e_tag,
+    };
+    let index = cache
+        .get_or_insert_with_key(key, || {
+            load_row_id_index_for_fragments_from_context(ctx, ctx.fragments(), with_deletions)
+        })
+        .await?;
+    Ok(Some(index))
 }
 
 /// Load the stable row id index for this snapshot, if it uses stable row ids.
@@ -316,48 +354,21 @@ pub async fn get_row_id_index_with_cache(
     with_deletions: bool,
     cache: &LanceCache,
 ) -> Result<Option<Arc<RowIdIndex>>> {
-    if !table.manifest.uses_stable_row_ids() {
-        return Ok(None);
-    }
-    let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
-    let key = RowIdIndexKey {
-        version: table.manifest.version,
-        with_deletions,
-        e_tag,
-    };
-    let index = cache
-        .get_or_insert_with_key(key, || load_row_id_index(table, with_deletions))
-        .await?;
-    Ok(Some(index))
-}
-
-/// The index is keyed by manifest generation. Only sequences identified by
-/// fragment content can be reused across versions; visibility is rebuilt.
-async fn load_row_id_index(table: &Table, with_deletions: bool) -> Result<RowIdIndex> {
-    load_row_id_index_for_fragments(table, &table.manifest.fragments, with_deletions).await
+    get_row_id_index_with_context(&table.read_context(), with_deletions, cache).await
 }
 
 /// Build a row id index covering only `fragments`, not the whole table.
-///
-/// A caller that already knows the row ids it will look up were all read from
-/// a known, small set of fragments -- compaction rewriting a handful of
-/// fragments out of a much larger table, for instance -- gets no benefit from
-/// [`get_row_id_index`]'s whole-dataset index and pays for reading every other
-/// fragment's row id sequence and deletion vector for nothing. This builds an
-/// index scoped to just those fragments instead.
-async fn load_row_id_index_for_fragments(
-    table: &Table,
+async fn load_row_id_index_for_fragments_from_context(
+    ctx: &FragmentReadContext,
     fragments: &[Fragment],
     with_deletions: bool,
 ) -> Result<RowIdIndex> {
-    // A `for` loop rather than `map`: a closure returning a future that borrows
-    // its argument trips the higher-ranked lifetime check on the outer future.
     let mut loads = Vec::with_capacity(fragments.len());
     for fragment in fragments.iter() {
-        loads.push(read_row_id_sequence_for_index(table, fragment).map_ok(Arc::new));
+        loads.push(read_row_id_sequence_for_index_from_context(ctx, fragment).map_ok(Arc::new));
     }
     let sequences: Vec<Arc<RowIdSequence>> = futures::stream::iter(loads)
-        .buffered(table.state.object_store.io_parallelism())
+        .buffered(ctx.storage().object_store.io_parallelism())
         .try_collect()
         .await?;
 
@@ -377,9 +388,10 @@ async fn load_row_id_index_for_fragments(
     {
         loads.push(async move {
             let deletion_vector = match &fragment.deletion_file {
-                Some(deletion_file) if needs_deletions => {
-                    read_table_deletion_file(table, fragment.id, deletion_file).await?
-                }
+                Some(_) if needs_deletions => ctx
+                    .get_deletion_vector(fragment)
+                    .await?
+                    .unwrap_or_else(|| Arc::new(DeletionVector::default())),
                 _ => Arc::new(DeletionVector::default()),
             };
             Ok::<_, Error>(FragmentRowIdIndex {
@@ -390,7 +402,7 @@ async fn load_row_id_index_for_fragments(
         });
     }
     let fragment_indices: Vec<FragmentRowIdIndex> = futures::stream::iter(loads)
-        .buffer_unordered(table.state.object_store.io_parallelism())
+        .buffer_unordered(ctx.storage().object_store.io_parallelism())
         .try_collect()
         .await?;
     RowIdIndex::new(&fragment_indices)

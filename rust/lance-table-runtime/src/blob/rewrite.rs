@@ -29,11 +29,15 @@ use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobKind, BlobV2Layout, Field as LanceField,
 };
 use lance_core::{Error, Result};
+use lance_table::format::Manifest;
 
-use super::managed::preserve_managed_descriptors_with_reservation;
-use super::{collect_blob_v2_descriptor_files, read_blob_files};
-use crate::Table;
+use super::managed::{
+    ManagedDescriptorSlice, preserve_managed_descriptors_with_reservation_on_storage,
+};
+use super::sidecar::SidecarPrepareInput;
+use super::{collect_blob_v2_descriptor_files_on_storage, read_blob_files};
 use crate::optimize::budget::ActiveBatchReservation;
+use crate::{Table, TableStorage};
 
 /// Classification for one blob v2 row during rewrite.
 ///
@@ -177,21 +181,34 @@ fn external_blob_uri(base_uri: &str, relative_path: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+struct LogicalBlobInput<'a> {
+    blob_field_id: u32,
+    struct_arr: &'a StructArray,
+    descriptor: &'a BlobV2Descriptor<'a>,
+    classification: &'a RowClassification,
+    row_addrs: &'a [u64],
+    field_name: &'a str,
+    batch_reservation: Option<&'a ActiveBatchReservation>,
+}
+
 /// Convert a blob v2 descriptor into the logical writer representation.
 ///
 /// Reads blob data lazily using row addresses to avoid materializing all blob
 /// payloads in memory at once.
-#[allow(clippy::too_many_arguments)]
 async fn descriptor_to_logical_blob_array(
-    dataset: &Table,
-    blob_field_id: u32,
-    struct_arr: &StructArray,
-    descriptor: &BlobV2Descriptor<'_>,
-    classification: &RowClassification,
-    row_addrs: &[u64],
-    field_name: &str,
-    batch_reservation: Option<&ActiveBatchReservation>,
+    storage: &TableStorage,
+    manifest: &Manifest,
+    input: LogicalBlobInput<'_>,
 ) -> Result<StructArray> {
+    let LogicalBlobInput {
+        blob_field_id,
+        struct_arr,
+        descriptor,
+        classification,
+        row_addrs,
+        field_name,
+        batch_reservation,
+    } = input;
     if struct_arr.len() != row_addrs.len() {
         return Err(Error::internal(format!(
             "Blob v2 field '{}' row count {} did not match row address count {}",
@@ -223,8 +240,14 @@ async fn descriptor_to_logical_blob_array(
             .iter()
             .map(|index| row_addrs[*index])
             .collect::<Vec<_>>();
-        collect_blob_v2_descriptor_files(dataset, blob_field_id, descriptions, &data_row_addrs)
-            .await?
+        collect_blob_v2_descriptor_files_on_storage(
+            storage,
+            manifest,
+            blob_field_id,
+            descriptions,
+            &data_row_addrs,
+        )
+        .await?
     };
     let data_capacity =
         classification
@@ -287,7 +310,7 @@ async fn descriptor_to_logical_blob_array(
                 if base_id == 0 {
                     uri_builder.append_value(uri_val);
                 } else {
-                    let base = dataset.manifest().base_paths.get(&base_id).ok_or_else(|| {
+                    let base = manifest.base_paths.get(&base_id).ok_or_else(|| {
                         Error::internal(format!(
                             "External blob in column '{}' references unknown base_id {}",
                             field_name, base_id
@@ -543,7 +566,8 @@ impl BlobV2FieldRewritePlan {
 
     fn transform<'a>(
         &'a self,
-        dataset: &'a Table,
+        storage: &'a TableStorage,
+        manifest: &'a Manifest,
         array: ArrayRef,
         row_addrs: Arc<[u64]>,
         batch_reservation: Option<&'a ActiveBatchReservation>,
@@ -564,24 +588,30 @@ impl BlobV2FieldRewritePlan {
                             if matches!(output_field.data_type(), ArrowDataType::Struct(fields) if BlobV2Layout::classify(fields) == Some(BlobV2Layout::Prepared)) {
                                 if let Some(sidecars) = sidecars {
                                     return sidecars
-                                        .prepare(
-                                            dataset,
-                                            *field_id,
-                                            struct_arr,
-                                            &row_addrs,
-                                            output_field,
-                                            batch_reservation,
+                                        .prepare_on_storage(
+                                            storage,
+                                            manifest,
+                                            SidecarPrepareInput {
+                                                field_id: *field_id,
+                                                values: struct_arr,
+                                                rows: &row_addrs,
+                                                field: output_field,
+                                                batch_reservation,
+                                            },
                                         )
                                         .await;
                                 }
-                                return preserve_managed_descriptors_with_reservation(
-                                    dataset,
-                                    *field_id,
-                                    struct_arr,
-                                    &row_addrs,
-                                    output_field,
-                                    None,
-                                    batch_reservation,
+                                return preserve_managed_descriptors_with_reservation_on_storage(
+                                    storage,
+                                    manifest,
+                                    ManagedDescriptorSlice {
+                                        field_id: *field_id,
+                                        values: struct_arr,
+                                        row_addrs: &row_addrs,
+                                        field: output_field,
+                                        target_base_id: None,
+                                        batch_reservation,
+                                    },
                                 )
                                 .await;
                             }
@@ -590,14 +620,17 @@ impl BlobV2FieldRewritePlan {
                             let classification =
                                 classify_rows(struct_arr, &descriptor, field_name)?;
                             let logical = descriptor_to_logical_blob_array(
-                                dataset,
-                                *field_id,
-                                struct_arr,
-                                &descriptor,
-                                &classification,
-                                row_addrs.as_ref(),
-                                field_name,
-                                batch_reservation,
+                                storage,
+                                manifest,
+                                LogicalBlobInput {
+                                    blob_field_id: *field_id,
+                                    struct_arr,
+                                    descriptor: &descriptor,
+                                    classification: &classification,
+                                    row_addrs: row_addrs.as_ref(),
+                                    field_name,
+                                    batch_reservation,
+                                },
                             )
                             .await?;
                             Ok(Arc::new(logical) as ArrayRef)
@@ -634,7 +667,8 @@ impl BlobV2FieldRewritePlan {
                         child_arrays.push(
                             child
                                 .transform(
-                                    dataset,
+                                    storage,
+                                    manifest,
                                     child_array.clone(),
                                     row_addrs.clone(),
                                     batch_reservation,
@@ -659,7 +693,8 @@ impl BlobV2FieldRewritePlan {
                     field_name, child, ..
                 } => {
                     transform_blob_v2_list_array::<i32>(
-                        dataset,
+                        storage,
+                        manifest,
                         field_name,
                         child,
                         array.as_list::<i32>(),
@@ -672,7 +707,8 @@ impl BlobV2FieldRewritePlan {
                     field_name, child, ..
                 } => {
                     transform_blob_v2_list_array::<i64>(
-                        dataset,
+                        storage,
+                        manifest,
                         field_name,
                         child,
                         array.as_list::<i64>(),
@@ -688,7 +724,8 @@ impl BlobV2FieldRewritePlan {
 }
 
 async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
-    dataset: &Table,
+    storage: &TableStorage,
+    manifest: &Manifest,
     field_name: &str,
     child: &BlobV2FieldRewritePlan,
     list_array: &GenericListArray<O>,
@@ -738,7 +775,8 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
     let values = list_array.values().slice(values_start, values_len);
     let values = child
         .transform(
-            dataset,
+            storage,
+            manifest,
             values,
             Arc::<[u64]>::from(child_row_addrs),
             batch_reservation,
@@ -853,16 +891,11 @@ impl BlobV2BatchRewritePlan {
         &self.output_schema
     }
 
-    /// Rewrite a batch using Blob payloads from `dataset`.
-    ///
-    /// `batch` must match the planned schema and contain valid, non-null `UInt64`
-    /// row addresses from this dataset snapshot. These preconditions are not
-    /// validated. Keep the snapshot alive until the output is committed.
-    ///
-    /// May read from storage. Batches can be transformed concurrently.
-    pub async fn transform_batch(
+    /// Commit-free variant of [`Self::transform_batch`].
+    pub async fn transform_batch_on_storage(
         &self,
-        dataset: &Table,
+        storage: &TableStorage,
+        manifest: &Manifest,
         batch: RecordBatch,
     ) -> Result<RecordBatch> {
         let row_addrs: Arc<[u64]> = batch
@@ -878,7 +911,8 @@ impl BlobV2BatchRewritePlan {
             output_columns.push(
                 field_plan
                     .transform(
-                        dataset,
+                        storage,
+                        manifest,
                         batch.column(*column_idx).clone(),
                         row_addrs.clone(),
                         self.batch_reservation.as_ref(),
@@ -894,6 +928,37 @@ impl BlobV2BatchRewritePlan {
             &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
         )?)
     }
+
+    /// Rewrite a batch using Blob payloads from `dataset`.
+    ///
+    /// `batch` must match the planned schema and contain valid, non-null `UInt64`
+    /// row addresses from this dataset snapshot. These preconditions are not
+    /// validated. Keep the snapshot alive until the output is committed.
+    ///
+    /// May read from storage. Batches can be transformed concurrently.
+    pub async fn transform_batch(
+        &self,
+        dataset: &Table,
+        batch: RecordBatch,
+    ) -> Result<RecordBatch> {
+        let storage = dataset.state.to_storage();
+        self.transform_batch_on_storage(&storage, &dataset.manifest, batch)
+            .await
+    }
+}
+
+/// Commit-free variant of [`transform_blob_v2_batch`].
+pub async fn transform_blob_v2_batch_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
+    schema: &lance_core::datatypes::Schema,
+    batch: RecordBatch,
+    keep_row_addr: bool,
+) -> Result<RecordBatch> {
+    let plan =
+        BlobV2BatchRewritePlan::try_new(schema, batch.schema().as_ref(), keep_row_addr, false)?;
+    plan.transform_batch_on_storage(storage, manifest, batch)
+        .await
 }
 
 pub async fn transform_blob_v2_batch(
@@ -902,9 +967,9 @@ pub async fn transform_blob_v2_batch(
     batch: RecordBatch,
     keep_row_addr: bool,
 ) -> Result<RecordBatch> {
-    let plan =
-        BlobV2BatchRewritePlan::try_new(schema, batch.schema().as_ref(), keep_row_addr, false)?;
-    plan.transform_batch(dataset, batch).await
+    let storage = dataset.state.to_storage();
+    transform_blob_v2_batch_on_storage(&storage, &dataset.manifest, schema, batch, keep_row_addr)
+        .await
 }
 
 #[cfg(test)]

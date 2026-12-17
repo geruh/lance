@@ -446,6 +446,24 @@ async fn visit_managed_column(
     Ok(())
 }
 
+/// Commit-free variant of [`managed_references`].
+#[doc(hidden)]
+pub async fn managed_references_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
+    stream: SendableRecordBatchStream,
+    include_registered_sidecars: bool,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    collect_managed_references_on_storage(
+        storage,
+        manifest,
+        stream,
+        include_registered_sidecars,
+        None,
+    )
+    .await
+}
+
 /// Discover referenced objects from stored descriptors without reading payloads.
 #[doc(hidden)]
 pub async fn managed_references(
@@ -453,7 +471,25 @@ pub async fn managed_references(
     stream: SendableRecordBatchStream,
     include_registered_sidecars: bool,
 ) -> Result<HashSet<(Option<u32>, String)>> {
-    collect_managed_references(table, stream, include_registered_sidecars, None).await
+    let storage = table.state.to_storage();
+    managed_references_on_storage(
+        &storage,
+        &table.manifest,
+        stream,
+        include_registered_sidecars,
+    )
+    .await
+}
+
+/// Commit-free variant of [`managed_clone_references`].
+#[doc(hidden)]
+pub async fn managed_clone_references_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
+    stream: SendableRecordBatchStream,
+    external_base_ids: Option<&mut RoaringBitmap>,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    collect_managed_references_on_storage(storage, manifest, stream, true, external_base_ids).await
 }
 
 /// Discover payloads to copy and retain the IDs of bases used by External Blobs
@@ -464,25 +500,26 @@ pub async fn managed_clone_references(
     stream: SendableRecordBatchStream,
     external_base_ids: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
-    collect_managed_references(table, stream, true, external_base_ids).await
+    let storage = table.state.to_storage();
+    managed_clone_references_on_storage(&storage, &table.manifest, stream, external_base_ids).await
 }
 
-async fn collect_managed_references(
-    table: &Table,
+async fn collect_managed_references_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
     mut stream: SendableRecordBatchStream,
     include_registered_sidecars: bool,
     mut external_base_ids: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
-    let storage = table.state.to_storage();
     let mut checked = HashSet::new();
-    let leaves = blob_leaf_paths(table.schema());
+    let leaves = blob_leaf_paths(&manifest.schema);
     let mut references = HashSet::new();
     if leaves.is_empty() {
         return Ok(references);
     }
     while let Some(batch) = stream.try_next().await? {
         for (id, ancestry) in &leaves {
-            let mut locator = BlobLocator::new(table, *id as u32);
+            let mut locator = BlobLocator::from_storage(storage.clone(), manifest, *id as u32);
             for row in stored_blob_rows(&batch, ancestry)? {
                 let (addr, blob) = row?;
                 match blob {
@@ -490,14 +527,8 @@ async fn collect_managed_references(
                         // Ordinary sidecars may live on nested data bases. Validate
                         // Managed references before merging the two sets.
                         let id = locator.managed_base(base_id, addr)?;
-                        validate_payload_path(
-                            &mut checked,
-                            &storage,
-                            &table.manifest.base_paths,
-                            id,
-                            uri,
-                        )
-                        .await?;
+                        validate_payload_path(&mut checked, storage, &manifest.base_paths, id, uri)
+                            .await?;
                         references.insert((id, uri.to_owned()));
                     }
                     StoredBlob::Packed { blob_id, .. } | StoredBlob::Dedicated { blob_id, .. }
@@ -518,6 +549,40 @@ async fn collect_managed_references(
         }
     }
     Ok(references)
+}
+
+pub(super) struct ManagedDescriptorSlice<'a> {
+    pub(super) field_id: u32,
+    pub(super) values: &'a StructArray,
+    pub(super) row_addrs: &'a [u64],
+    pub(super) field: &'a ArrowField,
+    pub(super) target_base_id: Option<u32>,
+    pub(super) batch_reservation: Option<&'a ActiveBatchReservation>,
+}
+
+/// Commit-free variant of [`preserve_managed_descriptors`].
+pub async fn preserve_managed_descriptors_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
+    field_id: u32,
+    values: &StructArray,
+    row_addrs: &[u64],
+    field: &ArrowField,
+    target_base_id: Option<u32>,
+) -> Result<ArrayRef> {
+    preserve_managed_descriptors_with_reservation_on_storage(
+        storage,
+        manifest,
+        ManagedDescriptorSlice {
+            field_id,
+            values,
+            row_addrs,
+            field,
+            target_base_id,
+            batch_reservation: None,
+        },
+    )
+    .await
 }
 
 /// Preserve Managed references and adopt Packed/Dedicated objects in place.
@@ -559,27 +624,32 @@ pub async fn preserve_managed_descriptors(
     field: &ArrowField,
     target_base_id: Option<u32>,
 ) -> Result<ArrayRef> {
-    preserve_managed_descriptors_with_reservation(
-        dataset,
+    let storage = dataset.state.to_storage();
+    preserve_managed_descriptors_on_storage(
+        &storage,
+        &dataset.manifest,
         field_id,
         values,
         row_addrs,
         field,
         target_base_id,
-        None,
     )
     .await
 }
 
-pub(super) async fn preserve_managed_descriptors_with_reservation(
-    dataset: &Table,
-    field_id: u32,
-    values: &StructArray,
-    row_addrs: &[u64],
-    field: &ArrowField,
-    target_base_id: Option<u32>,
-    batch_reservation: Option<&ActiveBatchReservation>,
+pub(super) async fn preserve_managed_descriptors_with_reservation_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
+    slice: ManagedDescriptorSlice<'_>,
 ) -> Result<ArrayRef> {
+    let ManagedDescriptorSlice {
+        field_id,
+        values,
+        row_addrs,
+        field,
+        target_base_id,
+        batch_reservation,
+    } = slice;
     if values.len() != row_addrs.len() {
         return Err(Error::invalid_input(format!(
             "Blob descriptor count {} does not match row address count {}",
@@ -595,18 +665,17 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     }
     let source_field = i32::try_from(field_id)
         .ok()
-        .and_then(|id| dataset.schema().field_by_id(id));
+        .and_then(|id| manifest.schema.field_by_id(id));
     if !source_field.is_some_and(|field| field.is_blob_v2()) {
         return Err(Error::invalid_input(format!(
             "Source field {field_id} is not a Blob v2 field"
         )));
     }
-    dataset.view().blob_base_path(target_base_id)?;
-    let primary_base_id = dataset
-        .manifest
+    storage.blob_base_path(target_base_id, &manifest.base_paths)?;
+    let primary_base_id = manifest
         .base_paths
         .values()
-        .find(|base| base.path == dataset.uri())
+        .find(|base| base.path == storage.uri)
         .map(|base| base.id);
     let preserve_base = |source_base_id: Option<u32>| -> Result<Option<u32>> {
         match (source_base_id, target_base_id) {
@@ -614,7 +683,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
                 Error::invalid_input(format!(
                     "Cannot preserve primary-storage blob references in target base {target}: \
                      dataset URI '{}' has no registered base",
-                    dataset.uri()
+                    storage.uri
                 ))
             }),
             _ => Ok(source_base_id),
@@ -625,7 +694,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         field.is_nullable(),
         field.metadata().clone(),
     );
-    let mut locator = BlobLocator::new(dataset, field_id);
+    let mut locator = BlobLocator::from_storage(storage.clone(), manifest, field_id);
     // Inline payloads are copied into the output. Read them in one planned
     // read, which coalesces neighbours, instead of a round trip per row.
     let mut inline_files = Vec::new();

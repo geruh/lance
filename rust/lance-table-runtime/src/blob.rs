@@ -27,24 +27,31 @@ pub use external::{
     ExternalBaseResolver, live_list_items, validate_external_blob_references,
     validate_updated_external_blob_references,
 };
-pub use managed::preserve_managed_descriptors;
 #[doc(hidden)]
 pub use managed::{
-    blob_leaf_paths, field_contains_blob, managed_clone_references, managed_column_references,
-    managed_references, stored_blob_rows,
+    blob_leaf_paths, field_contains_blob, managed_clone_references,
+    managed_clone_references_on_storage, managed_column_references, managed_references,
+    managed_references_on_storage, stored_blob_rows,
 };
+pub use managed::{preserve_managed_descriptors, preserve_managed_descriptors_on_storage};
 pub use materialize::{
     BlobMaterializationAdmission, BlobMaterializationContext, MaterializedBlobBatch,
     blob_v2_descriptor_schema, materialize_blob_v2_binary_batch,
-    materialize_blob_v2_binary_batch_with_admission, materialize_blob_v2_binary_batch_with_context,
-    public_blob_v2_binary_output_schema, schema_has_blob_v2_binary_view, split_batch_by_bytes,
+    materialize_blob_v2_binary_batch_on_storage, materialize_blob_v2_binary_batch_with_admission,
+    materialize_blob_v2_binary_batch_with_admission_on_storage,
+    materialize_blob_v2_binary_batch_with_context,
+    materialize_blob_v2_binary_batch_with_context_on_storage, public_blob_v2_binary_output_schema,
+    schema_has_blob_v2_binary_view, split_batch_by_bytes,
 };
 pub(crate) use materialize::{
     collect_batch_buffers, split_and_dictionary_memory_size, split_batch_by_bytes_with_observer,
     unique_batch_memory_size,
 };
 pub use prepared::{prepared_blob_batch_to_descriptors, prepared_blob_ids, prepared_sidecar_bytes};
-pub use rewrite::{BlobV2BatchRewritePlan, field_contains_blob_v2, transform_blob_v2_batch};
+pub use rewrite::{
+    BlobV2BatchRewritePlan, field_contains_blob_v2, transform_blob_v2_batch,
+    transform_blob_v2_batch_on_storage,
+};
 #[doc(hidden)]
 pub use sidecar::SidecarRewrite;
 #[doc(hidden)]
@@ -67,7 +74,11 @@ pub use write_sources::BlobWriteSources;
 mod test_util;
 
 pub use file::BlobFile;
-use locate::collect_blob_v2_descriptor_files;
+#[doc(hidden)]
+pub use locate::{
+    BlobLocator, collect_blob_files_v1_on_storage, collect_blob_v2_descriptor_files,
+    collect_blob_v2_descriptor_files_on_storage,
+};
 pub use read::{
     BlobRangeRequest, BlobReadRange, ReadBlob, ReadBlobFile, ReadBlobFilesBuilder,
     ReadBlobFilesStream, ReadBlobRange, ReadBlobRangesBuilder, ReadBlobRangesStream,

@@ -75,13 +75,17 @@ pub const INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY: &str = "lance.row_lineage.inl
 /// columns only there, since a legacy v1 file has no `column_indices` to locate
 /// them by.
 pub fn inline_row_lineage_max_bytes(dataset: &Table) -> Result<Option<usize>> {
-    let config = &dataset.manifest.config;
+    inline_row_lineage_max_bytes_for_manifest(&dataset.manifest)
+}
+
+pub fn inline_row_lineage_max_bytes_for_manifest(
+    manifest: &lance_table::format::Manifest,
+) -> Result<Option<usize>> {
+    let config = &manifest.config;
     let enabled = config
         .get(SPILL_ROW_LINEAGE_CONFIG_KEY)
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-    if !enabled
-        || dataset.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
-    {
+    if !enabled || manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1 {
         return Ok(None);
     }
     let Some(value) = config.get(INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY) else {
@@ -400,6 +404,24 @@ pub async fn place_carried_row_lineage(
     row_ids: &RowIdSequence,
     created_at: &RowDatasetVersionSequence,
 ) -> Result<CarriedRowLineage> {
+    let storage = dataset.state.to_storage();
+    place_carried_row_lineage_with_storage(
+        &storage,
+        dataset.manifest.data_storage_format.version,
+        limit,
+        row_ids,
+        created_at,
+    )
+    .await
+}
+
+pub async fn place_carried_row_lineage_with_storage(
+    storage: &crate::TableStorage,
+    file_version: ConcreteFileVersion,
+    limit: usize,
+    row_ids: &RowIdSequence,
+    created_at: &RowDatasetVersionSequence,
+) -> Result<CarriedRowLineage> {
     let inline_row_ids = write_row_ids(row_ids);
     let inline_created_at = write_dataset_versions(created_at);
     let spill_row_ids = inline_row_ids.len() > limit;
@@ -427,7 +449,7 @@ pub async fn place_carried_row_lineage(
             Arc::new(versions),
         ));
     }
-    let file = write_lineage_file(dataset, &columns).await?;
+    let file = write_lineage_file_with_storage(storage, file_version, &columns).await?;
 
     Ok(CarriedRowLineage {
         row_ids: if spill_row_ids {
@@ -450,9 +472,22 @@ async fn write_lineage_file(
     dataset: &Table,
     columns: &[(i32, &str, ArrayRef)],
 ) -> Result<DataFile> {
-    let file_version = dataset.manifest.data_storage_format.version;
+    let storage = dataset.state.to_storage();
+    write_lineage_file_with_storage(
+        &storage,
+        dataset.manifest.data_storage_format.version,
+        columns,
+    )
+    .await
+}
+
+async fn write_lineage_file_with_storage(
+    storage: &crate::TableStorage,
+    file_version: ConcreteFileVersion,
+    columns: &[(i32, &str, ArrayRef)],
+) -> Result<DataFile> {
     let filename = format!("{}.lance", generate_random_filename());
-    let full_path = dataset.data_dir().join(filename.as_str());
+    let full_path = storage.data_dir().join(filename.as_str());
 
     let arrow_schema = Arc::new(ArrowSchema::new(
         columns
@@ -461,7 +496,7 @@ async fn write_lineage_file(
             .collect::<Vec<_>>(),
     ));
     let schema = Schema::try_from(arrow_schema.as_ref())?;
-    let object_writer = dataset.state.object_store.create(&full_path).await?;
+    let object_writer = storage.object_store.create(&full_path).await?;
     let mut writer = versions::create_writer(
         file_version,
         object_writer,

@@ -11,8 +11,9 @@ use lance_core::datatypes::{OnMissing, OnTypeMismatch, Projectable, Projection, 
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{ROW_ADDR, ROW_OFFSET, ROW_OFFSET_FIELD, Result, is_system_column};
 
-use super::{TakeOptions, TakeSelection};
-use crate::TableView;
+use super::{TakeOptions, TakeSelection, take_physical_with_context};
+use crate::{FragmentReadContext, TableView};
+use lance_core::cache::LanceCache;
 
 /// A resolved schema for a point take, preserving the requested column order.
 ///
@@ -79,15 +80,36 @@ impl TakeProjection {
         options: TakeOptions,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<RecordBatch> {
-        let physical_batch = view
-            .take_physical_with_io_stats(
-                selection,
-                &self.physical,
-                self.with_row_offset,
-                options,
-                io_stats,
-            )
-            .await?;
+        let ctx = view.read_context();
+        let cache = view
+            .state
+            .session
+            .index_cache()
+            .with_key_prefix(&view.state.uri);
+        self.take_with_context(&ctx, &cache, selection, options, io_stats)
+            .await
+    }
+
+    /// Execute this resolved take projection over a commit-free [`FragmentReadContext`].
+    #[doc(hidden)]
+    pub async fn take_with_context(
+        &self,
+        ctx: &FragmentReadContext,
+        index_cache: &LanceCache,
+        selection: TakeSelection<'_>,
+        options: TakeOptions,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<RecordBatch> {
+        let physical_batch = take_physical_with_context(
+            ctx,
+            index_cache,
+            selection,
+            &self.physical,
+            self.with_row_offset,
+            options,
+            io_stats,
+        )
+        .await?;
 
         let batch = match physical_batch {
             Some(batch) => batch,

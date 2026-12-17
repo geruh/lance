@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::Table;
 use crate::caches::FragReuseDetailsKey;
 use crate::commit::load_all_indices;
+use crate::fragment::FragmentReadContext;
 
 /// `dataset_version` stamps both the new reuse version and the entry, which must agree.
 pub async fn build_new_frag_reuse_index(
@@ -71,6 +72,16 @@ pub async fn load_frag_reuse_index_details(
     dataset: &Table,
     index: &IndexMetadata,
 ) -> lance_core::Result<Arc<FragReuseIndexDetails>> {
+    let read_ctx = dataset.view().read_context();
+    load_frag_reuse_index_details_with_context(&read_ctx, dataset.index_cache(), index).await
+}
+
+/// Load fragment reuse index details from index metadata using a commit-free read context.
+pub async fn load_frag_reuse_index_details_with_context(
+    read_ctx: &FragmentReadContext,
+    index_cache: &lance_core::cache::LanceCache,
+    index: &IndexMetadata,
+) -> lance_core::Result<Arc<FragReuseIndexDetails>> {
     if index.index_version != 0 {
         return Err(Error::not_supported(format!(
             "This operation requires interpreting FRI index_version {}; tagged FRI maintenance is not supported by this client. Upgrade to a client supporting this operation",
@@ -97,9 +108,9 @@ pub async fn load_frag_reuse_index_details(
             Ok(Arc::new(FragReuseIndexDetails::try_from(content.clone())?))
         }
         Some(Content::External(external_file)) => {
-            let (store, path) = fri_external_location(dataset, index, external_file).await?;
-            dataset
-                .index_cache()
+            let (store, path) =
+                fri_external_location_with_context(read_ctx, index, external_file).await?;
+            index_cache
                 .get_or_insert_with_key(
                     FragReuseDetailsKey {
                         store_identity: &store.store_prefix,
@@ -126,12 +137,20 @@ async fn fri_external_location(
     index: &IndexMetadata,
     file: &ExternalFile,
 ) -> lance_core::Result<(Arc<ObjectStore>, Path)> {
-    let path = dataset
-        .view()
+    let read_ctx = dataset.view().read_context();
+    fri_external_location_with_context(&read_ctx, index, file).await
+}
+
+async fn fri_external_location_with_context(
+    read_ctx: &FragmentReadContext,
+    index: &IndexMetadata,
+    file: &ExternalFile,
+) -> lance_core::Result<(Arc<ObjectStore>, Path)> {
+    let path = read_ctx
         .indice_files_dir(index)?
         .join(index.uuid.to_string())
         .join(file.path.as_str());
-    Ok((dataset.object_store(index.base_id).await?, path))
+    Ok((read_ctx.object_store_for_index(index).await?, path))
 }
 
 async fn read_fri_external_range(

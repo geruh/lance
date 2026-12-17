@@ -112,7 +112,70 @@ impl TableView<'_> {
     }
 }
 
+/// Read-only index-metadata catalog bound to a committed table snapshot.
+///
+/// Exposes only read-side index metadata loading, branch-incarnation verification,
+/// and branch-scoped listing cache resolution — never commit, publication, or ref
+/// mutation methods.
+#[derive(Clone)]
+pub struct CommittedIndexCatalog {
+    table: Arc<Table>,
+}
+
+impl std::fmt::Debug for CommittedIndexCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommittedIndexCatalog")
+            .field("uri", &self.table.state.uri)
+            .field("version", &self.table.manifest.version)
+            .finish()
+    }
+}
+
+impl CommittedIndexCatalog {
+    /// Wrap a committed [`Table`] snapshot as a read-only index catalog.
+    pub fn from_table(table: Arc<Table>) -> Self {
+        Self { table }
+    }
+
+    /// Load the complete index metadata listing for this committed snapshot.
+    pub async fn load_all_indices(
+        &self,
+        hook: Option<&dyn CommitIndexHook>,
+    ) -> Result<Arc<Vec<IndexMetadata>>> {
+        load_all_indices(self.table.as_ref(), hook).await
+    }
+
+    /// Validate that the branch incarnation behind this snapshot still exists.
+    pub async fn ensure_branch_exists_for_index_read(&self) -> Result<()> {
+        self.table.ensure_branch_exists_for_index_read().await
+    }
+
+    /// Resolve the branch-scoped listing cache for `manifest`, if cacheable.
+    pub fn index_listing_cache_for_manifest<'a>(
+        &self,
+        manifest: &Arc<Manifest>,
+        parent: &'a LanceCache,
+    ) -> Option<Cow<'a, LanceCache>> {
+        self.table
+            .index_listing_cache_for_manifest(manifest, parent)
+    }
+}
+
 impl Table {
+    #[doc(hidden)]
+    pub fn index_listing_cache_for_manifest<'a>(
+        &self,
+        manifest: &Arc<Manifest>,
+        parent: &'a LanceCache,
+    ) -> Option<Cow<'a, LanceCache>> {
+        self.state.index_listing_cache(manifest, parent)
+    }
+
+    #[doc(hidden)]
+    pub async fn ensure_branch_exists_for_index_read(&self) -> Result<()> {
+        self.view().ensure_branch_exists_for_index_read().await
+    }
+
     /// Read every index entry stored in this snapshot's manifest, including
     /// entries for unknown index implementations and opaque system metadata.
     ///

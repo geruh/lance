@@ -10,10 +10,9 @@ use lance_core::utils::{
     address::RowAddress,
     deletion::{DeletionVector, OffsetMapper},
 };
-use lance_table::format::Fragment;
 use lance_table::rowids::FragmentRowOffset;
 
-use crate::fragment::{FragmentReadContext, trusted_manifest_physical_rows};
+use crate::fragment::FragmentReadContext;
 use crate::{FileFragment, Table, TableView};
 
 async fn map_row_offsets_to_row_addresses<T, CountFut, DelFut>(
@@ -79,46 +78,31 @@ where
     Ok(addresses)
 }
 
-async fn view_fragment_live_rows(
+/// Convert logical row offsets into physical row addresses using a commit-free
+/// [`FragmentReadContext`].
+pub async fn row_offsets_to_row_addresses_with_context(
     ctx: &FragmentReadContext,
-    manifest: &lance_table::format::Manifest,
-    fragment: &Fragment,
-) -> Result<usize> {
-    if let Some(live_rows) =
-        trusted_manifest_physical_rows(manifest, fragment).and_then(|_| fragment.num_rows())
-    {
-        return Ok(live_rows);
-    }
-    ctx.live_rows(fragment).await
+    row_indices: &[u64],
+) -> Result<Vec<u64>> {
+    map_row_offsets_to_row_addresses(
+        ctx.fragments().iter(),
+        row_indices,
+        |fragment| fragment.id as u32,
+        |fragment| async move {
+            if let Some(live_rows) = ctx
+                .trusted_physical_rows(fragment)
+                .and_then(|_| fragment.num_rows())
+            {
+                return Ok(live_rows as u64);
+            }
+            Ok(ctx.live_rows(fragment).await? as u64)
+        },
+        |fragment| ctx.get_deletion_vector(fragment),
+    )
+    .await
 }
 
 impl TableView<'_> {
-    pub(super) async fn row_offsets_to_row_addresses(
-        &self,
-        row_indices: &[u64],
-    ) -> Result<Vec<u64>> {
-        let view = *self;
-        let ctx = self.read_context();
-        map_row_offsets_to_row_addresses(
-            self.manifest.fragments.iter(),
-            row_indices,
-            |fragment| fragment.id as u32,
-            |fragment| {
-                let ctx = &ctx;
-                async move { Ok(view_fragment_live_rows(ctx, view.manifest, fragment).await? as u64) }
-            },
-            |fragment| async move {
-                match fragment.deletion_file.as_ref() {
-                    Some(deletion_file) => {
-                        Ok(Some(view.read_deletion_file(fragment.id, deletion_file).await?))
-                    }
-                    None => Ok(None),
-                }
-            },
-        )
-        .await
-    }
-
     pub(super) async fn fragment_row_offsets(&self) -> Result<HashMap<u32, FragmentRowOffset>> {
         self.read_context()
             .fragment_row_offsets(&self.manifest.fragments)

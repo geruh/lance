@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
 use std::num::NonZero;
 use std::ops::Range;
 use std::pin::Pin;
@@ -31,7 +32,7 @@ use lance_io::traits::Writer;
 use lance_io::utils::CachedFileSize;
 use lance_table::{
     feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled},
-    format::DataFile,
+    format::{BasePath, DataFile},
     io::manifest::ManifestDescribing,
 };
 use object_store::ObjectStoreExt;
@@ -40,16 +41,16 @@ use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_f
 
 use tokio::io::AsyncWrite;
 
-use super::bases::{PRIMARY_BASE_ID, TargetBaseInfo, blob_v2_external_base_resolver};
+use super::bases::{PRIMARY_BASE_ID, TargetBaseInfo, blob_base_resolver_for_storage};
 use super::schema::validate_decimal32_and_decimal64;
 use super::schema_adapter::SchemaAdapter;
 use super::{ExternalBlobMode, WriteParams};
-use crate::Table;
 use crate::blob::{
     BlobPayloadInventory, BlobPreprocessor, BlobWriteSources, ExternalBaseResolver, SidecarRewrite,
 };
 use crate::fragment::write::generate_random_filename;
 use crate::paths::DATA_DIR;
+use crate::{Table, TableStorage};
 
 #[lance_derive::async_trait]
 pub trait GenericWriter: Send {
@@ -933,6 +934,155 @@ pub async fn open_writer(
     }
 }
 
+/// Commit-free table metadata and storage bindings needed to open a column
+/// update or repack data file writer without constructing a [`Table`].
+#[derive(Clone, Copy)]
+pub struct UpdateWriterContext<'a> {
+    pub storage: &'a TableStorage,
+    pub schema: &'a Schema,
+    pub base_paths: &'a HashMap<u32, BasePath>,
+    pub max_field_id: i32,
+    pub has_managed_blobs: bool,
+}
+
+pub async fn open_update_writer_on_context(
+    version: ConcreteFileVersion,
+    ctx: UpdateWriterContext<'_>,
+    schema: &Schema,
+    allow_external_blob_outside_bases: bool,
+    file_writer_options: FileWriterOptions,
+) -> Result<Box<dyn GenericWriter>> {
+    open_update_writer_in_base_on_context(
+        version,
+        ctx,
+        schema,
+        allow_external_blob_outside_bases,
+        file_writer_options,
+        None,
+    )
+    .await
+}
+
+/// Open a data file writer for updating or repacking columns of an existing
+/// fragment using commit-free storage and manifest metadata, optionally
+/// targeting a registered non-primary base.
+pub async fn open_update_writer_in_base_on_context(
+    version: ConcreteFileVersion,
+    ctx: UpdateWriterContext<'_>,
+    schema: &Schema,
+    allow_external_blob_outside_bases: bool,
+    file_writer_options: FileWriterOptions,
+    target_base: Option<&TargetBaseInfo>,
+) -> Result<Box<dyn GenericWriter>> {
+    if let Some(base_info) = target_base {
+        if version == ConcreteFileVersion::V1 {
+            return Err(Error::not_supported_source(
+                format!(
+                    "Writing column files to registered base ID {} requires a V2 file version",
+                    base_info.base_id
+                )
+                .into(),
+            ));
+        }
+        if schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() || field.is_blob_v2())
+        {
+            return Err(Error::not_supported_source(
+                format!(
+                    "Writing Blob columns to registered base ID {} is unsupported",
+                    base_info.base_id
+                )
+                .into(),
+            ));
+        }
+    }
+    // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
+    // does. The promoted children take ids above the table's so the file's
+    // schema reuses none of them; the commit assigns the manifest's own.
+    // On unflagged tables, force `lance.blob.managed` to match the committed
+    // table schema so update/column writers cannot stage Managed payloads that
+    // cleanup would miss. On already-flagged tables, inherit the table setting
+    // when omitted while allowing explicit overrides (such as deep-clone
+    // rebinding of existing Managed descriptors after an opt-out).
+    let needs_promotion = writes_blob_v2(version)
+        && schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() && !field.is_blob_v2());
+    let dataset_managed = ctx.schema.metadata.get(MANAGED_BLOBS_META_KEY);
+    let sync_managed_policy = if ctx.has_managed_blobs {
+        !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY) && dataset_managed.is_some()
+    } else {
+        schema.metadata.get(MANAGED_BLOBS_META_KEY) != dataset_managed
+    };
+    let adjusted;
+    let schema = if needs_promotion || sync_managed_policy {
+        let mut schema = schema.clone();
+        if needs_promotion {
+            for field in &mut schema.fields {
+                field.promote_blob_v2()?;
+            }
+            schema.try_set_field_id(Some(ctx.max_field_id))?;
+        }
+        if sync_managed_policy {
+            match dataset_managed {
+                Some(value) => {
+                    schema
+                        .metadata
+                        .insert(MANAGED_BLOBS_META_KEY.to_string(), value.clone());
+                }
+                None => {
+                    schema.metadata.remove(MANAGED_BLOBS_META_KEY);
+                }
+            }
+        }
+        adjusted = schema;
+        &adjusted
+    } else {
+        schema
+    };
+    let external_base_resolver = match version {
+        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
+            blob_base_resolver_for_storage(
+                Some(ctx.storage),
+                Some(ctx.base_paths),
+                &WriteParams::default(),
+                schema,
+                Some((ctx.storage.object_store.as_ref(), &ctx.storage.base)),
+            )
+            .await?
+        }
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
+    };
+    let mut options = WriterOptions::update(
+        ctx.storage.store_registry(),
+        external_base_resolver,
+        allow_external_blob_outside_bases,
+        file_writer_options,
+    );
+    if let Some(base_info) = target_base {
+        options.add_data_dir = base_info.is_dataset_root;
+        options.base_id = (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id);
+        open_writer(
+            version,
+            &base_info.object_store,
+            schema,
+            &base_info.base_dir,
+            options,
+        )
+        .await
+    } else {
+        open_writer(
+            version,
+            &ctx.storage.object_store,
+            schema,
+            &ctx.storage.base,
+            options,
+        )
+        .await
+    }
+}
+
 pub async fn open_update_writer(
     version: ConcreteFileVersion,
     dataset: &Table,
@@ -977,106 +1127,22 @@ pub async fn open_update_writer_in_base_with_options(
     file_writer_options: FileWriterOptions,
     target_base: Option<&TargetBaseInfo>,
 ) -> Result<Box<dyn GenericWriter>> {
-    if let Some(base_info) = target_base {
-        if version == ConcreteFileVersion::V1 {
-            return Err(Error::not_supported_source(
-                format!(
-                    "Writing column files to registered base ID {} requires a V2 file version",
-                    base_info.base_id
-                )
-                .into(),
-            ));
-        }
-        if schema
-            .fields_pre_order()
-            .any(|field| field.is_blob() || field.is_blob_v2())
-        {
-            return Err(Error::not_supported_source(
-                format!(
-                    "Writing Blob columns to registered base ID {} is unsupported",
-                    base_info.base_id
-                )
-                .into(),
-            ));
-        }
-    }
-    // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
-    // does. The promoted children take ids above the table's so the file's
-    // schema reuses none of them; the commit assigns the manifest's own.
-    // On unflagged tables, force `lance.blob.managed` to match the committed
-    // table schema so update/column writers cannot stage Managed payloads that
-    // cleanup would miss. On already-flagged tables, inherit the table setting
-    // when omitted while allowing explicit overrides (such as deep-clone
-    // rebinding of existing Managed descriptors after an opt-out).
-    let needs_promotion = writes_blob_v2(version)
-        && schema
-            .fields_pre_order()
-            .any(|field| field.is_blob() && !field.is_blob_v2());
-    let dataset_managed = dataset.schema().metadata.get(MANAGED_BLOBS_META_KEY);
-    let sync_managed_policy = if dataset.manifest.has_managed_blobs() {
-        !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY) && dataset_managed.is_some()
-    } else {
-        schema.metadata.get(MANAGED_BLOBS_META_KEY) != dataset_managed
-    };
-    let adjusted;
-    let schema = if needs_promotion || sync_managed_policy {
-        let mut schema = schema.clone();
-        if needs_promotion {
-            for field in &mut schema.fields {
-                field.promote_blob_v2()?;
-            }
-            schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
-        }
-        if sync_managed_policy {
-            match dataset_managed {
-                Some(value) => {
-                    schema
-                        .metadata
-                        .insert(MANAGED_BLOBS_META_KEY.to_string(), value.clone());
-                }
-                None => {
-                    schema.metadata.remove(MANAGED_BLOBS_META_KEY);
-                }
-            }
-        }
-        adjusted = schema;
-        &adjusted
-    } else {
-        schema
-    };
-    let external_base_resolver = match version {
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            blob_v2_external_base_resolver(Some(dataset), &WriteParams::default(), schema).await?
-        }
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
-    };
-    let mut options = WriterOptions::update(
-        dataset.session().store_registry(),
-        external_base_resolver,
+    let storage = dataset.state.to_storage();
+    open_update_writer_in_base_on_context(
+        version,
+        UpdateWriterContext {
+            storage: &storage,
+            schema: dataset.schema(),
+            base_paths: &dataset.manifest.base_paths,
+            max_field_id: dataset.manifest.max_field_id(),
+            has_managed_blobs: dataset.manifest.has_managed_blobs(),
+        },
+        schema,
         allow_external_blob_outside_bases,
         file_writer_options,
-    );
-    if let Some(base_info) = target_base {
-        options.add_data_dir = base_info.is_dataset_root;
-        options.base_id = (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id);
-        open_writer(
-            version,
-            &base_info.object_store,
-            schema,
-            &base_info.base_dir,
-            options,
-        )
-        .await
-    } else {
-        open_writer(
-            version,
-            &dataset.state.object_store,
-            schema,
-            &dataset.state.base,
-            options,
-        )
-        .await
-    }
+        target_base,
+    )
+    .await
 }
 
 /// Whether `version` writes blob columns in the Blob v2 layout. Earlier

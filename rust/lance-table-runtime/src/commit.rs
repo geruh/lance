@@ -7,6 +7,7 @@ mod artifacts;
 mod builder;
 mod create;
 mod detached;
+mod history;
 mod hooks;
 pub(crate) mod index;
 mod lineage;
@@ -29,11 +30,12 @@ pub use builder::{
 #[doc(hidden)]
 pub use builder::{can_retry_on_conflict, resolve_commit_handler, run_decision_loop};
 pub use create::{assign_new_table_field_ids, commit_new_dataset};
+pub use history::CommitHistory;
 pub use hooks::CommitIndexHook;
 #[doc(hidden)]
 pub use hooks::{CommitHooks, CommitLifecycleHook};
 #[doc(hidden)]
-pub use index::{load_all_indices, load_all_indices_from_metadata};
+pub use index::{CommittedIndexCatalog, load_all_indices, load_all_indices_from_metadata};
 #[doc(hidden)]
 pub use lineage::{load_last_updated_at_lineage_for_rewrites, load_rewrite_row_lineage};
 #[doc(hidden)]

@@ -11,11 +11,12 @@ use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, StructArray, UInt64Array};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_io::object_store::ObjectStore;
-use lance_table::format::DataFile;
+use lance_table::format::{DataFile, Manifest};
 use object_store::path::Path;
 
 use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
 
+use crate::base::TableStorage;
 use crate::session::UnregisteredExternalBlobPolicy;
 use crate::{Table, TableView};
 use lance_core::datatypes::{BLOB_DESC_FIELDS, BlobKind, BlobV2Layout, BlobVersion};
@@ -173,9 +174,10 @@ impl<'a> StoredBlob<'a> {
     }
 }
 
-/// Resolve blob v1 descriptors without dropping null selection slots.
-pub(super) async fn collect_blob_files_v1(
-    view: TableView<'_>,
+/// Commit-free variant of [`collect_blob_files_v1`].
+pub async fn collect_blob_files_v1_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
     blob_field_id: u32,
     descriptions: &StructArray,
     row_addrs: &UInt64Array,
@@ -211,19 +213,25 @@ pub(super) async fn collect_blob_files_v1(
 
         let row_addr = row_addrs.value(selection_index);
         let frag_id = RowAddress::from(row_addr).fragment_id();
-        let frag = view.find_fragment(u64::from(frag_id)).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Blob row address {} references missing fragment {}",
-                row_addr, frag_id
-            ))
-        })?;
+        let frag = manifest
+            .fragments
+            .iter()
+            .find(|fragment| fragment.id == u64::from(frag_id))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Blob row address {} references missing fragment {}",
+                    row_addr, frag_id
+                ))
+            })?;
         let data_file = frag.data_file_for_field(blob_field_id).ok_or_else(|| {
             Error::invalid_input(format!(
                 "Blob field {} has no data file in fragment {} for row address {}",
                 blob_field_id, frag_id, row_addr
             ))
         })?;
-        let (store, data_file_path) = view.resolve_data_file_location(data_file).await?;
+        let (store, data_file_path) = storage
+            .resolve_data_file_location(data_file, &manifest.base_paths)
+            .await?;
         files.push(Some(
             BlobFile::with_source(
                 shared_blob_source(&mut source_cache, store, &data_file_path),
@@ -238,9 +246,28 @@ pub(super) async fn collect_blob_files_v1(
     Ok(files)
 }
 
-/// Resolve blob v2 descriptors to lazy handles without materializing their payloads.
-pub async fn collect_blob_v2_descriptor_files(
-    table: &Table,
+/// Resolve blob v1 descriptors without dropping null selection slots.
+pub(super) async fn collect_blob_files_v1(
+    view: TableView<'_>,
+    blob_field_id: u32,
+    descriptions: &StructArray,
+    row_addrs: &UInt64Array,
+) -> Result<Vec<Option<BlobFile>>> {
+    let storage = view.storage();
+    collect_blob_files_v1_on_storage(
+        &storage,
+        view.manifest,
+        blob_field_id,
+        descriptions,
+        row_addrs,
+    )
+    .await
+}
+
+/// Commit-free variant of [`collect_blob_v2_descriptor_files`].
+pub async fn collect_blob_v2_descriptor_files_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
     blob_field_id: u32,
     descriptions: &StructArray,
     row_addrs: &[u64],
@@ -252,7 +279,7 @@ pub async fn collect_blob_v2_descriptor_files(
             row_addrs.len()
         )));
     }
-    let mut locator = BlobLocator::new(table, blob_field_id);
+    let mut locator = BlobLocator::from_storage(storage.clone(), manifest, blob_field_id);
     locator.prefetch_external_sizes(descriptions).await?;
     let mut files = Vec::with_capacity(row_addrs.len());
     for (selection_index, row_addr) in row_addrs.iter().enumerate() {
@@ -263,6 +290,24 @@ pub async fn collect_blob_v2_descriptor_files(
         files.push(file);
     }
     Ok(files)
+}
+
+/// Resolve blob v2 descriptors to lazy handles without materializing their payloads.
+pub async fn collect_blob_v2_descriptor_files(
+    table: &Table,
+    blob_field_id: u32,
+    descriptions: &StructArray,
+    row_addrs: &[u64],
+) -> Result<Vec<Option<BlobFile>>> {
+    let storage = table.state.to_storage();
+    collect_blob_v2_descriptor_files_on_storage(
+        &storage,
+        &table.manifest,
+        blob_field_id,
+        descriptions,
+        row_addrs,
+    )
+    .await
 }
 
 /// Object lengths of External blobs that were written without a size, keyed by
@@ -286,7 +331,8 @@ struct BlobReadLocation {
 /// sources are cached, so a locator should be reused across the rows of a
 /// batch.
 pub struct BlobLocator<'a> {
-    view: TableView<'a>,
+    storage: TableStorage,
+    manifest: &'a Manifest,
     field_id: u32,
     locations: HashMap<(u32, Option<usize>), BlobReadLocation>,
     base_roots: HashMap<u32, Path>,
@@ -298,9 +344,10 @@ pub struct BlobLocator<'a> {
 }
 
 impl<'a> BlobLocator<'a> {
-    pub fn new(view: impl Into<TableView<'a>>, field_id: u32) -> Self {
+    pub fn from_storage(storage: TableStorage, manifest: &'a Manifest, field_id: u32) -> Self {
         Self {
-            view: view.into(),
+            storage,
+            manifest,
             field_id,
             locations: HashMap::new(),
             base_roots: HashMap::new(),
@@ -310,6 +357,11 @@ impl<'a> BlobLocator<'a> {
             sources: HashMap::new(),
             external_sizes: HashMap::new(),
         }
+    }
+
+    pub fn new(view: impl Into<TableView<'a>>, field_id: u32) -> Self {
+        let view = view.into();
+        Self::from_storage(view.storage(), view.manifest, field_id)
     }
 
     /// Start from External blob lengths that an earlier locator already
@@ -357,7 +409,7 @@ impl<'a> BlobLocator<'a> {
                 let size = source.object_store.size(&source.path).await?;
                 Ok::<_, Error>((key, size))
             })
-            .buffer_unordered(self.view.state.object_store.io_parallelism())
+            .buffer_unordered(self.storage.object_store.io_parallelism())
             .try_collect()
             .await?;
         self.external_sizes.extend(sizes);
@@ -365,14 +417,13 @@ impl<'a> BlobLocator<'a> {
     }
 
     fn ensure_unregistered_external_allowed(&self, uri: &str) -> Result<()> {
-        if self.view.state.session.unregistered_external_blob_policy()
-            == UnregisteredExternalBlobPolicy::Deny
+        if self.storage.unregistered_external_blob_policy() == UnregisteredExternalBlobPolicy::Deny
         {
             return Err(Error::invalid_input(
                 "External blob with base_id=0 is not allowed by this session; external blobs must reference a registered storage base",
             ));
         }
-        if !self.view.state.allow_external_blob_outside_bases {
+        if !self.storage.allow_external_blob_outside_bases() {
             return Err(Error::invalid_input(format!(
                 "External blob '{}' with base_id=0 is outside registered storage bases. \
                  Register a storage base, or open trusted legacy tables with \
@@ -394,7 +445,7 @@ impl<'a> BlobLocator<'a> {
             if let Some(target) = self.unregistered_targets.get(uri) {
                 return Ok(target.clone());
             }
-            let target = self.view.unregistered_blob_target(uri).await?;
+            let target = self.storage.unregistered_blob_target(uri).await?;
             // Keep wrapped stores within this locator, including across size
             // discovery and the payload reads that follow it.
             self.unregistered_targets
@@ -533,11 +584,16 @@ impl<'a> BlobLocator<'a> {
     fn data_file(&mut self, row_addr: u64) -> Result<&BlobReadLocation> {
         let address = RowAddress::from(row_addr);
         let frag_id = address.fragment_id();
-        let frag = self.view.find_fragment(u64::from(frag_id)).ok_or_else(|| {
-            Error::internal(format!(
-                "Blob row address {row_addr} references missing fragment {frag_id}"
-            ))
-        })?;
+        let frag = self
+            .manifest
+            .fragments
+            .iter()
+            .find(|fragment| fragment.id == u64::from(frag_id))
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "Blob row address {row_addr} references missing fragment {frag_id}"
+                ))
+            })?;
         // Merged descriptors retain the base row address. Match the overlay
         // reader's newest-wins rule independently for each field and offset.
         let mut provider = None;
@@ -566,7 +622,9 @@ impl<'a> BlobLocator<'a> {
                     ))
                 })?,
             };
-            let data_file_dir = self.view.data_file_dir_for_base(data_file.base_id)?;
+            let data_file_dir = self
+                .storage
+                .data_file_dir_for_base(data_file.base_id, &self.manifest.base_paths)?;
             let location = BlobReadLocation {
                 base_id: data_file.base_id,
                 data_file_relative_path: data_file.path.clone(),
@@ -580,12 +638,14 @@ impl<'a> BlobLocator<'a> {
 
     fn base_root(&mut self, base_id: Option<u32>) -> Result<Path> {
         let Some(base_id) = base_id else {
-            return Ok(self.view.state.base.clone());
+            return Ok(self.storage.base.clone());
         };
         if let Some(root) = self.base_roots.get(&base_id) {
             return Ok(root.clone());
         }
-        let root = self.view.blob_base_path(Some(base_id))?;
+        let root = self
+            .storage
+            .blob_base_path(Some(base_id), &self.manifest.base_paths)?;
         self.base_roots.insert(base_id, root.clone());
         Ok(root)
     }
@@ -603,12 +663,15 @@ impl<'a> BlobLocator<'a> {
 
     async fn store(&mut self, base_id: Option<u32>) -> Result<Arc<ObjectStore>> {
         let Some(base_id) = base_id else {
-            return Ok(self.view.state.object_store.clone());
+            return Ok(self.storage.object_store.clone());
         };
         if let Some(store) = self.stores.get(&base_id) {
             return Ok(store.clone());
         }
-        let store = self.view.object_store(Some(base_id)).await?;
+        let store = self
+            .storage
+            .object_store(Some(base_id), &self.manifest.base_paths)
+            .await?;
         self.stores.insert(base_id, store.clone());
         Ok(store)
     }

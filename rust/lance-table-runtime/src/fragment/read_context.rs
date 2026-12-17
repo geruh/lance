@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -13,7 +14,8 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, future, stream};
 use lance_arrow::RecordBatchExt;
 use lance_arrow::json::convert_lance_json_to_arrow;
-use lance_core::datatypes::{OnMissing, OnTypeMismatch, Schema};
+use lance_core::cache::LanceCache;
+use lance_core::datatypes::{OnMissing, OnTypeMismatch, Projectable, Schema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -23,13 +25,17 @@ use lance_core::{
 };
 use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_table::format::{BasePath, DeletionFile, Fragment, Manifest};
+use lance_table::format::{BasePath, DeletionFile, Fragment, IndexMetadata, Manifest, pb};
 use lance_table::rowids::{FragmentRowOffset, compute_row_offset_array};
 use object_store::path::Path;
+use prost::Message;
+use roaring::RoaringBitmap;
 
 use crate::base::TableStorage;
+use crate::caches::CacheScope;
 use crate::fragment::{BaseSchedulers, FragReadConfig, FragmentOpenCache, FragmentReader};
 use crate::io::deletion::read_deletion_file_from_storage;
 use crate::{Table, TableView};
@@ -95,8 +101,17 @@ pub struct FragmentReadContext {
     trust_physical_rows: bool,
     data_storage_format: ConcreteFileVersion,
     manifest_path: Path,
+    fragment_bitmap: Arc<RoaringBitmap>,
+    cache_scope: CacheScope,
+    row_visibility_fingerprint: Arc<OnceLock<String>>,
     file_reader_options: Option<Arc<FileReaderOptions>>,
     read_budget: Option<Arc<ReadMemoryBudget>>,
+}
+
+impl Projectable for FragmentReadContext {
+    fn schema(&self) -> &Schema {
+        self.schema()
+    }
 }
 
 /// Options for [`scan_fragments`].
@@ -156,6 +171,9 @@ impl FragmentReadContext {
             trust_physical_rows,
             data_storage_format,
             manifest_path,
+            fragment_bitmap: Arc::new(RoaringBitmap::new()),
+            cache_scope: CacheScope::new_uncommitted(),
+            row_visibility_fingerprint: Arc::new(OnceLock::new()),
             file_reader_options: None,
             read_budget: None,
         }
@@ -170,6 +188,7 @@ impl FragmentReadContext {
         let uses_stable_row_ids = manifest.uses_stable_row_ids();
         let trust_physical_rows = manifest.writer_version.is_some();
         let data_storage_format = manifest.data_storage_format.lance_file_format();
+        let fragment_bitmap = Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect());
         Self {
             storage,
             metadata: ReadMetadata::Manifest(manifest),
@@ -178,8 +197,209 @@ impl FragmentReadContext {
             trust_physical_rows,
             data_storage_format,
             manifest_path,
+            fragment_bitmap,
+            cache_scope: CacheScope::Committed {
+                version,
+                e_tag: None,
+            },
+            row_visibility_fingerprint: Arc::new(OnceLock::new()),
             file_reader_options: None,
             read_budget: None,
+        }
+    }
+
+    /// Construct a commit-free read context over an uncommitted working [`Manifest`].
+    ///
+    /// Allocates a fresh process-unique [`CacheScope::Uncommitted`] so derived
+    /// row-visibility and row-ID caches never collide with committed snapshots
+    /// or with earlier uncommitted states.
+    pub fn from_uncommitted(
+        storage: Arc<TableStorage>,
+        manifest: Arc<Manifest>,
+        file_reader_options: Option<Arc<FileReaderOptions>>,
+        read_budget: Option<Arc<ReadMemoryBudget>>,
+    ) -> Self {
+        let manifest_path = storage.base.clone();
+        let version = manifest.version;
+        let uses_stable_row_ids = manifest.uses_stable_row_ids();
+        let trust_physical_rows = manifest.writer_version.is_some();
+        let data_storage_format = manifest.data_storage_format.lance_file_format();
+        let fragment_bitmap = Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect());
+        Self {
+            storage,
+            metadata: ReadMetadata::Manifest(manifest),
+            version,
+            uses_stable_row_ids,
+            trust_physical_rows,
+            data_storage_format,
+            manifest_path,
+            fragment_bitmap,
+            cache_scope: CacheScope::new_uncommitted(),
+            row_visibility_fingerprint: Arc::new(OnceLock::new()),
+            file_reader_options,
+            read_budget,
+        }
+    }
+
+    pub fn with_file_reader_options(mut self, options: Option<Arc<FileReaderOptions>>) -> Self {
+        self.file_reader_options = options;
+        self
+    }
+
+    pub fn with_read_budget(mut self, read_budget: Option<Arc<ReadMemoryBudget>>) -> Self {
+        self.read_budget = read_budget;
+        self
+    }
+
+    pub fn manifest(&self) -> Option<&Arc<Manifest>> {
+        match &self.metadata {
+            ReadMetadata::Manifest(manifest) => Some(manifest),
+            ReadMetadata::Standalone { .. } => None,
+        }
+    }
+
+    pub fn require_manifest(&self) -> Result<&Arc<Manifest>> {
+        self.manifest().ok_or_else(|| {
+            Error::internal("FragmentReadContext requires a Manifest for this operation")
+        })
+    }
+
+    pub fn fragments(&self) -> &[Fragment] {
+        self.manifest()
+            .map(|m| m.fragments.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn fragments_arc(&self) -> Arc<Vec<Fragment>> {
+        self.manifest()
+            .map(|m| m.fragments.clone())
+            .unwrap_or_default()
+    }
+
+    /// Look up a fragment by ID in this context's manifest.
+    pub fn find_fragment(&self, fragment_id: u64) -> Option<&Fragment> {
+        let fragments = self.fragments();
+        fragments
+            .binary_search_by_key(&fragment_id, |f| f.id)
+            .ok()
+            .map(|idx| &fragments[idx])
+            .or_else(|| fragments.iter().find(|f| f.id == fragment_id))
+    }
+
+    /// Count total live rows across all fragments in this context's manifest.
+    pub async fn count_rows(&self) -> Result<usize> {
+        let fragments = self.fragments();
+        let mut total = 0usize;
+        let mut io_fragments = Vec::new();
+        for fragment in fragments {
+            if let Some(live) = self
+                .trusted_physical_rows(fragment)
+                .and_then(|_| fragment.num_rows())
+            {
+                total += live;
+            } else {
+                io_fragments.push(fragment);
+            }
+        }
+        if !io_fragments.is_empty() {
+            let mut loads = Vec::with_capacity(io_fragments.len());
+            for fragment in io_fragments {
+                loads.push(self.live_rows(fragment));
+            }
+            let counts: Vec<usize> = stream::iter(loads)
+                .buffer_unordered(self.storage.object_store.io_parallelism())
+                .try_collect()
+                .await?;
+            total += counts.into_iter().sum::<usize>();
+        }
+        Ok(total)
+    }
+
+    pub fn fragment_bitmap(&self) -> &Arc<RoaringBitmap> {
+        &self.fragment_bitmap
+    }
+
+    pub fn cache_scope(&self) -> &CacheScope {
+        &self.cache_scope
+    }
+
+    pub fn is_committed(&self) -> bool {
+        self.cache_scope.is_committed()
+    }
+
+    pub fn committed_location(&self) -> Option<(&str, u64)> {
+        match &self.cache_scope {
+            CacheScope::Committed { version, .. } => Some((&self.storage.uri, *version)),
+            CacheScope::Uncommitted(_) => None,
+        }
+    }
+
+    pub fn committed_e_tag(&self) -> Option<&str> {
+        match &self.cache_scope {
+            CacheScope::Committed { e_tag, .. } => e_tag.as_deref(),
+            CacheScope::Uncommitted(_) => None,
+        }
+    }
+
+    /// Scope caches for row visibility and stable row addresses to this read context.
+    ///
+    /// Committed contexts with an e-tag share the cache directly; committed contexts
+    /// without an e-tag use a content fingerprint; uncommitted contexts use their
+    /// monotonic `uncommitted:{id}` prefix so they never contaminate committed entries.
+    pub fn row_visibility_cache<'a>(
+        &'a self,
+        cache: &'a LanceCache,
+    ) -> (Cow<'a, LanceCache>, Option<&'a str>) {
+        match &self.cache_scope {
+            CacheScope::Committed {
+                e_tag: Some(e_tag), ..
+            } => (Cow::Borrowed(cache), Some(e_tag.as_str())),
+            CacheScope::Uncommitted(scope_id) => {
+                let prefix = format!("uncommitted:{scope_id}");
+                (Cow::Owned(cache.with_key_prefix(&prefix)), None)
+            }
+            CacheScope::Committed { e_tag: None, .. } => {
+                let fingerprint = self.row_visibility_fingerprint.get_or_init(|| {
+                    let mut hash = blake3::Hasher::new();
+                    let mut write_bytes = |bytes: &[u8]| {
+                        hash.update(&(bytes.len() as u64).to_le_bytes());
+                        hash.update(bytes);
+                    };
+                    write_bytes(self.storage.object_store.store_prefix.as_bytes());
+                    write_bytes(self.storage.base.as_ref().as_bytes());
+                    if let Some(manifest) = self.manifest() {
+                        write_bytes(&manifest.timestamp_nanos.to_le_bytes());
+                        write_bytes(
+                            manifest
+                                .transaction_file
+                                .as_deref()
+                                .unwrap_or_default()
+                                .as_bytes(),
+                        );
+                        write_bytes(&[u8::from(manifest.uses_stable_row_ids())]);
+                        let mut bases = manifest.base_paths.iter().collect::<Vec<_>>();
+                        bases.sort_unstable_by_key(|(id, _)| **id);
+                        write_bytes(&(bases.len() as u64).to_le_bytes());
+                        for (id, base) in bases {
+                            write_bytes(&id.to_le_bytes());
+                            write_bytes(base.path.as_bytes());
+                            write_bytes(&[u8::from(base.is_dataset_root)]);
+                        }
+                        for fragment in manifest.fragments.iter() {
+                            let mut fragment = pb::DataFragment::from(fragment);
+                            fragment.metadata.clear();
+                            write_bytes(&fragment.encode_to_vec());
+                        }
+                    } else {
+                        write_bytes(&self.version.to_le_bytes());
+                    }
+                    format!("row-visibility:{}", hash.finalize().to_hex())
+                });
+                (
+                    Cow::Owned(cache.with_key_prefix(fingerprint.as_str())),
+                    None,
+                )
+            }
         }
     }
 
@@ -210,19 +430,37 @@ impl FragmentReadContext {
         self.uses_stable_row_ids
     }
 
-    pub(crate) fn data_storage_format(&self) -> ConcreteFileVersion {
+    pub fn trust_physical_rows(&self) -> bool {
+        self.trust_physical_rows
+    }
+
+    pub fn data_storage_format(&self) -> ConcreteFileVersion {
         self.data_storage_format
     }
 
-    pub(crate) fn manifest_path(&self) -> &Path {
+    pub fn manifest_path(&self) -> &Path {
         &self.manifest_path
     }
 
-    pub(crate) fn file_reader_options(&self) -> Option<&Arc<FileReaderOptions>> {
+    pub fn indices_dir(&self) -> Path {
+        self.storage.indices_dir()
+    }
+
+    pub fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
+        self.storage.indice_files_dir(index, self.base_paths())
+    }
+
+    pub async fn object_store_for_index(&self, index: &IndexMetadata) -> Result<Arc<ObjectStore>> {
+        self.storage
+            .object_store(index.base_id, self.base_paths())
+            .await
+    }
+
+    pub fn file_reader_options(&self) -> Option<&Arc<FileReaderOptions>> {
         self.file_reader_options.as_ref()
     }
 
-    pub(crate) fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
+    pub fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
         self.read_budget.as_ref()
     }
 
@@ -237,6 +475,21 @@ impl FragmentReadContext {
             .flatten()
     }
 
+    /// Read and cache a specific deletion file for `fragment_id`.
+    pub async fn read_deletion_file(
+        &self,
+        fragment_id: u64,
+        deletion_file: &DeletionFile,
+    ) -> Result<Arc<DeletionVector>> {
+        read_deletion_file_from_storage(
+            &self.storage,
+            fragment_id,
+            deletion_file,
+            self.base_paths(),
+        )
+        .await
+    }
+
     /// Read and cache the deletion vector for `fragment`, if any.
     pub async fn get_deletion_vector(
         &self,
@@ -245,13 +498,7 @@ impl FragmentReadContext {
         let Some(deletion_file) = fragment.deletion_file.as_ref() else {
             return Ok(None);
         };
-        let dv = read_deletion_file_from_storage(
-            &self.storage,
-            fragment.id,
-            deletion_file,
-            self.base_paths(),
-        )
-        .await?;
+        let dv = self.read_deletion_file(fragment.id, deletion_file).await?;
         Ok(Some(dv))
     }
 
@@ -309,6 +556,63 @@ impl FragmentReadContext {
                 ),
             )
         })
+    }
+
+    /// Take physical row offsets from `fragment` under `projection` without a committed [`Table`].
+    pub async fn take_fragment_rows(
+        &self,
+        fragment: &Fragment,
+        row_offsets: &[u32],
+        projection: &Schema,
+        read_config: super::FragReadConfig,
+    ) -> Result<arrow_array::RecordBatch> {
+        super::FragmentReader::open(self, fragment, projection, read_config)
+            .await?
+            .take_rows(row_offsets)
+            .await
+    }
+
+    /// Per-field byte storage statistics for `fragment`, sorted by field ID.
+    pub async fn fragment_storage_stats(&self, fragment: &Fragment) -> Result<Vec<(u32, u64)>> {
+        let schema = self.schema();
+        if self.data_storage_format() == ConcreteFileVersion::V1 {
+            let mut totals: Vec<(u32, u64)> = schema
+                .field_ids()
+                .into_iter()
+                .map(|id| (id as u32, 0))
+                .collect();
+            totals.sort_unstable_by_key(|(field_id, _)| *field_id);
+            return Ok(totals);
+        }
+        let scan_scheduler = ScanScheduler::new(
+            self.storage.object_store.clone(),
+            SchedulerConfig::max_bandwidth(self.storage.object_store.as_ref()),
+        );
+        let read_config = super::FragReadConfig::default().with_scan_scheduler(scan_scheduler);
+        let mut stats = Vec::new();
+        for reader in self
+            .open_readers_with_full_metadata(fragment, schema, &read_config)
+            .await?
+        {
+            stats.extend(reader.storage_stats()?);
+        }
+        let overlay_readers = future::try_join_all(fragment.overlays.iter().map(|overlay| {
+            self.open_reader_with_full_metadata(&overlay.data_file, Some(schema), &read_config)
+        }))
+        .await?;
+        for reader in overlay_readers.into_iter().flatten() {
+            stats.extend(reader.storage_stats()?);
+        }
+        let mut totals =
+            HashMap::<u32, u64>::from_iter(schema.field_ids().into_iter().map(|id| (id as u32, 0)));
+        for (field_id, bytes) in stats {
+            if let Some(total) = totals.get_mut(&field_id) {
+                *total += bytes;
+            }
+        }
+        let mut totals: Vec<(u32, u64)> = totals.into_iter().collect();
+        totals.sort_unstable_by_key(|(field_id, _)| *field_id);
+        Ok(totals)
     }
 
     /// Compute starting logical offsets and deletion vectors across `fragments` in order.
@@ -642,6 +946,31 @@ impl TableView<'_> {
     /// Extract a commit-free [`FragmentReadContext`] capturing this view's
     /// metadata and storage bindings for fragment reads and deferred loads.
     pub fn read_context(&self) -> FragmentReadContext {
+        let is_same_manifest = self.state.is_same_manifest(self.manifest.as_ref());
+        let fragment_bitmap = if is_same_manifest {
+            self.state.fragment_bitmap.clone()
+        } else {
+            Arc::new(
+                self.manifest
+                    .fragments
+                    .iter()
+                    .map(|f| f.id as u32)
+                    .collect(),
+            )
+        };
+        let cache_scope = if self.state.is_manifest_view() {
+            CacheScope::new_uncommitted()
+        } else {
+            let e_tag = (is_same_manifest
+                && (self.state.catch_up_snapshot.is_none()
+                    || self.state.commit_handler.version_tag_resolver().is_none()))
+            .then(|| self.state.manifest_location.e_tag.clone())
+            .flatten();
+            CacheScope::Committed {
+                version: self.manifest.version,
+                e_tag,
+            }
+        };
         FragmentReadContext {
             storage: Arc::new(self.storage()),
             metadata: ReadMetadata::Manifest(self.manifest.clone()),
@@ -650,8 +979,29 @@ impl TableView<'_> {
             trust_physical_rows: self.manifest.writer_version.is_some(),
             data_storage_format: self.manifest.data_storage_format.lance_file_format(),
             manifest_path: self.state.manifest_location.path.clone(),
+            fragment_bitmap,
+            cache_scope,
+            row_visibility_fingerprint: if is_same_manifest {
+                self.state.row_visibility_fingerprint.clone()
+            } else {
+                Arc::new(OnceLock::new())
+            },
             file_reader_options: self.state.file_reader_options.clone(),
             read_budget: self.state.session.read_budget().cloned(),
+        }
+    }
+
+    /// Extract a read-only [`CommitHistory`](crate::CommitHistory) pinned to
+    /// this view's committed version.
+    pub fn commit_history(&self) -> crate::CommitHistory {
+        crate::CommitHistory {
+            storage: Arc::new(self.storage()),
+            commit_handler: self.state.commit_handler.clone(),
+            base_version: self.manifest.version,
+            base_manifest: self.manifest.clone(),
+            branch: self.manifest.branch.clone(),
+            branch_identifier: self.state.branch_identifier.clone(),
+            manifest_location: self.state.manifest_location.clone(),
         }
     }
 }
@@ -661,6 +1011,12 @@ impl Table {
     /// metadata and storage bindings for fragment reads and deferred loads.
     pub fn read_context(&self) -> FragmentReadContext {
         self.view().read_context()
+    }
+
+    /// Extract a read-only [`CommitHistory`](crate::CommitHistory) pinned to
+    /// this table's committed version.
+    pub fn commit_history(&self) -> crate::CommitHistory {
+        self.view().commit_history()
     }
 }
 

@@ -30,10 +30,7 @@ use super::conflict_resolver::AppendIdempotencyKey;
 use super::create::commit_new_dataset_with_publication;
 use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
-use super::transaction::{
-    ConcurrentVersion, check_versions_since_read, commit_attempt_budget,
-    ensure_prepared_on_published,
-};
+use super::transaction::{ConcurrentVersion, check_versions_since_read, commit_attempt_budget};
 use super::{
     CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
     ManifestPublication, ReclaimOnLoss, commit_transaction,
@@ -915,7 +912,6 @@ impl<'a> CommitBuilder<'a> {
                  transaction cannot have read version 0",
             ));
         }
-        ensure_prepared_on_published(&transaction)?;
         let hooks = CommitHooks {
             index: self.index_hook.as_deref(),
             lifecycle,
@@ -1335,10 +1331,6 @@ impl<'a> CommitBuilder<'a> {
             return Err(Error::not_supported_source(
                 "Only append transactions are supported in batch commits".into(),
             ));
-        }
-
-        for tx in &transactions {
-            ensure_prepared_on_published(tx)?;
         }
 
         // A keyed batch extends the keyed-append mechanism to the merged

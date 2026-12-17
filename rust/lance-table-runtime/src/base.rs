@@ -21,6 +21,7 @@ use tokio::sync::OnceCell;
 use crate::caches::DSMetadataCache;
 use crate::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use crate::refs::Refs;
+use crate::session::UnregisteredExternalBlobPolicy;
 use crate::{Table, TableState, TableView};
 
 /// Coalesces concurrent first resolutions into one store build. Keyed by
@@ -43,6 +44,7 @@ pub struct TableStorage {
     store_params: Option<Box<ObjectStoreParams>>,
     base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     allow_external_blob_outside_bases: bool,
+    unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     base_object_stores: BaseObjectStores,
 }
 
@@ -57,6 +59,7 @@ impl Clone for TableStorage {
             store_params: self.store_params.clone(),
             base_store_params: self.base_store_params.clone(),
             allow_external_blob_outside_bases: self.allow_external_blob_outside_bases,
+            unregistered_external_blob_policy: self.unregistered_external_blob_policy,
             // Copy-on-write clones always isolate resolved base stores so a
             // handle rebinding wrappers or params cannot leak across scopes.
             base_object_stores: Default::default(),
@@ -86,6 +89,7 @@ impl TableStorage {
             store_params: None,
             base_store_params: None,
             allow_external_blob_outside_bases: false,
+            unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
             base_object_stores: Default::default(),
         }
     }
@@ -107,6 +111,14 @@ impl TableStorage {
         self
     }
 
+    pub fn store_params(&self) -> Option<&ObjectStoreParams> {
+        self.store_params.as_deref()
+    }
+
+    pub fn base_store_params(&self) -> Option<&HashMap<String, ObjectStoreParams>> {
+        self.base_store_params.as_deref()
+    }
+
     pub fn with_base_store_params(
         mut self,
         base_store_params: HashMap<String, ObjectStoreParams>,
@@ -122,14 +134,78 @@ impl TableStorage {
         self
     }
 
+    pub fn with_unregistered_external_blob_policy(
+        mut self,
+        policy: UnregisteredExternalBlobPolicy,
+    ) -> Self {
+        self.unregistered_external_blob_policy = policy;
+        self
+    }
+
+    pub fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+        self.store_registry.clone()
+    }
+
+    pub fn allow_external_blob_outside_bases(&self) -> bool {
+        self.allow_external_blob_outside_bases
+    }
+
+    pub fn unregistered_external_blob_policy(&self) -> UnregisteredExternalBlobPolicy {
+        self.unregistered_external_blob_policy
+    }
+
+    pub fn store_params_for_base(&self, base_path: Option<&BasePath>) -> ObjectStoreParams {
+        if let Some(bp) = base_path {
+            if let Ok(Some(params)) =
+                matching_base_params(&bp.path, self.base_store_params.as_deref())
+            {
+                return params;
+            }
+            if is_same_registered_base_authority(
+                &self.uri,
+                self.initial_storage_options(),
+                &bp.path,
+            )
+            .unwrap_or(false)
+            {
+                let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
+                return match default_params.scoped_to_base(Some(bp.id)) {
+                    Cow::Owned(scoped_params) => scoped_params,
+                    Cow::Borrowed(_) => default_params,
+                };
+            }
+            return independent_external_store_params(self.store_params.as_deref());
+        }
+        let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
+        match default_params.scoped_to_base(None) {
+            Cow::Owned(scoped_params) => scoped_params,
+            Cow::Borrowed(_) => default_params,
+        }
+    }
+
     fn clear_base_object_stores(&mut self) {
         self.base_object_stores = Default::default();
     }
 
-    fn initial_storage_options(&self) -> Option<&HashMap<String, String>> {
+    pub fn initial_storage_options(&self) -> Option<&HashMap<String, String>> {
         self.store_params
             .as_ref()
             .and_then(|params| params.storage_options())
+    }
+
+    pub fn storage_options_accessor(&self) -> Option<Arc<StorageOptionsAccessor>> {
+        self.store_params
+            .as_ref()
+            .and_then(|params| params.get_accessor())
+    }
+
+    pub async fn latest_storage_options(&self) -> Result<Option<StorageOptions>> {
+        if let Some(accessor) = self.storage_options_accessor() {
+            let options = accessor.get_storage_options().await?;
+            return Ok(Some(options));
+        }
+
+        Ok(self.initial_storage_options().cloned().map(StorageOptions))
     }
 
     fn resolve_base_binding(&self, base_path: &BasePath) -> Result<BaseBinding> {
@@ -247,11 +323,11 @@ impl TableStorage {
         Ok(())
     }
 
-    fn data_dir(&self) -> Path {
+    pub fn data_dir(&self) -> Path {
         self.base.clone().join(DATA_DIR)
     }
 
-    fn indices_dir(&self) -> Path {
+    pub fn indices_dir(&self) -> Path {
         self.base.clone().join(INDICES_DIR)
     }
 
@@ -532,6 +608,7 @@ impl TableState {
             store_params: self.store_params.clone(),
             base_store_params: self.base_store_params.clone(),
             allow_external_blob_outside_bases: self.allow_external_blob_outside_bases,
+            unregistered_external_blob_policy: self.session.unregistered_external_blob_policy(),
             base_object_stores: self.base_object_stores.clone(),
         }
     }
@@ -668,13 +745,6 @@ impl TableView<'_> {
     /// Extract commit-free, ref-free [`TableStorage`] bindings for this view.
     pub fn storage(&self) -> TableStorage {
         self.state.to_storage()
-    }
-
-    pub(crate) async fn unregistered_blob_target(
-        &self,
-        uri: &str,
-    ) -> Result<(Arc<ObjectStore>, Path)> {
-        self.storage().unregistered_blob_target(uri).await
     }
 
     #[doc(hidden)]

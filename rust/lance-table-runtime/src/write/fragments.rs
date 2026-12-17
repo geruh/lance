@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -9,39 +9,48 @@ use std::sync::atomic::AtomicUsize;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use futures::{StreamExt, TryStreamExt};
+use lance_arrow::{
+    ARROW_EXT_NAME_KEY, BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
+    BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY, BLOB_V2_EXT_NAME,
+};
 use lance_core::utils::tracing::{
     AUDIT_MODE_CREATE, AUDIT_MODE_DELETE, AUDIT_TYPE_DATA, TRACE_FILE_AUDIT,
 };
 use lance_core::{
     Error, Result,
-    datatypes::{Field, Schema},
+    datatypes::{Field, NullabilityComparison, OnMissing, OnTypeMismatch, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
 use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::{DataFile, Fragment};
+use lance_table::format::{BasePath, DataFile, Fragment};
 use object_store::path::Path;
 use tracing::info;
 
-use super::bases::blob_base_resolver;
+use super::bases::{blob_base_resolver, blob_base_resolver_for_storage};
 use super::dictionary_budget::DictionaryValueBudget;
 use super::file::{GenericWriter, WriterOptions, open_writer};
 use super::schema::{
-    prepare_write_schema, promote_legacy_blob_schema_for_version, split_row_lineage_fields,
-    validate_external_blob_write_params, validate_format_and_blob_schema, validate_row_limits,
+    blob_write_comparison_schemas, prepare_write_schema, promote_legacy_blob_schema_for_version,
+    schema_compare_options, split_row_lineage_fields, validate_external_blob_write_params,
+    validate_format_and_blob_schema, validate_row_limits,
 };
 use super::schema_adapter::SchemaAdapter;
 use super::seeds::{SeedCollector, WriteSeedHook};
 use super::{PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats};
-use crate::Table;
+use crate::blob::thresholds::{
+    blob_dedicated_threshold_from_metadata, blob_inline_threshold_from_metadata,
+    blob_pack_file_threshold_from_metadata,
+};
 use crate::blob::{
     BlobPayloadInventory, ExternalBaseResolver, SidecarRewrite, prepared_to_logical_blob_schema,
 };
 use crate::commit::assign_new_table_field_ids;
 use crate::paths::DATA_DIR;
+use crate::{Table, TableStorage};
 
 /// Operation-specific controls for writing uncommitted fragments.
 #[derive(Default)]
@@ -55,6 +64,134 @@ pub struct FragmentWriteOptions<'a> {
     pub created_blob_payloads: Option<BlobPayloadInventory>,
     pub sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     pub seed_hook: Option<&'a dyn WriteSeedHook>,
+    /// Pre-resolved seed collector for commit-free writes without a [`Table`].
+    pub seed_collector: Option<SeedCollector>,
+    /// Override the target table's effective schema when appending without a
+    /// full [`Table`] / [`Manifest`] (e.g., staged blind appends).
+    pub existing_schema: Option<&'a Schema>,
+    /// Override storage and base paths for commit-free writes without a [`Table`].
+    pub existing_storage: Option<(&'a TableStorage, &'a HashMap<u32, BasePath>)>,
+}
+
+fn validate_blob_threshold_metadata_for_existing_schema(
+    input_schema: &Schema,
+    existing_schema: &Schema,
+) -> Result<()> {
+    fn validate_field(input_field: &Field, dataset_field: &Field) -> Result<()> {
+        let input_is_blob_v2 = input_field
+            .metadata
+            .get(ARROW_EXT_NAME_KEY)
+            .is_some_and(|extension_name| extension_name == BLOB_V2_EXT_NAME);
+        let dataset_is_blob_v2 = dataset_field
+            .metadata
+            .get(ARROW_EXT_NAME_KEY)
+            .is_some_and(|extension_name| extension_name == BLOB_V2_EXT_NAME);
+        if input_is_blob_v2 || dataset_is_blob_v2 {
+            for (key, read_threshold) in [
+                (
+                    BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+                    blob_inline_threshold_from_metadata
+                        as fn(&HashMap<String, String>, &str) -> Result<usize>,
+                ),
+                (
+                    BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
+                    blob_dedicated_threshold_from_metadata,
+                ),
+                (
+                    BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
+                    blob_pack_file_threshold_from_metadata,
+                ),
+            ] {
+                if !input_field.metadata.contains_key(key) {
+                    continue;
+                }
+                let input_value = read_threshold(&input_field.metadata, &input_field.name)?;
+                let dataset_value = read_threshold(&dataset_field.metadata, &dataset_field.name)?;
+                if input_value != dataset_value {
+                    return Err(Error::invalid_input(format!(
+                        "Cannot append data with blob threshold metadata {key}={input_value} for \
+                         field '{}'; the dataset schema has effective value {dataset_value}. Blob \
+                         thresholds for existing columns are stored in the dataset schema.",
+                        input_field.name,
+                    )));
+                }
+            }
+        }
+        for input_child in &input_field.children {
+            let Some(dataset_child) = dataset_field.child(&input_child.name) else {
+                continue;
+            };
+            validate_field(input_child, dataset_child)?;
+        }
+        Ok(())
+    }
+
+    for input_field in &input_schema.fields {
+        let Some(dataset_field) = existing_schema.field(&input_field.name) else {
+            continue;
+        };
+        validate_field(input_field, dataset_field)?;
+    }
+    Ok(())
+}
+
+fn prepare_append_write_schema(
+    existing_schema: &Schema,
+    normalized_converted_schema: Schema,
+    version: ConcreteFileVersion,
+) -> Result<Schema> {
+    let mut compare_options = schema_compare_options(version);
+    compare_options.compare_nullability = NullabilityComparison::Ignore;
+    compare_options.allow_missing_if_nullable = true;
+    compare_options.ignore_field_order = true;
+    validate_blob_threshold_metadata_for_existing_schema(
+        &normalized_converted_schema,
+        existing_schema,
+    )?;
+    if normalized_converted_schema
+        .check_compatible(existing_schema, &compare_options)
+        .is_ok()
+    {
+        return existing_schema.project_by_schema(
+            &normalized_converted_schema,
+            OnMissing::Error,
+            OnTypeMismatch::Error,
+        );
+    }
+    let (comparison_schema, promoted_target) =
+        blob_write_comparison_schemas(&normalized_converted_schema, existing_schema, version)?;
+    comparison_schema.check_compatible(&promoted_target, &compare_options)?;
+    let mut projected = promoted_target.project_by_schema(
+        &comparison_schema,
+        OnMissing::Error,
+        OnTypeMismatch::Error,
+    )?;
+    // Inputs for 2.2+ were already promoted before schema preparation.
+    // Remaining byte inputs retain the legacy physical layout and the table's field IDs.
+    fn restore_legacy_blob_inputs(field: &mut Field, input: &Field) {
+        if input.is_blob() && !input.is_blob_v2() {
+            field.logical_type = input.logical_type.clone();
+            field.children = input.children.clone();
+            field.metadata = input.metadata.clone();
+            field.encoding = input.encoding.clone();
+        } else if !field.is_blob() {
+            for child in &mut field.children {
+                if let Some(input) = input.children.iter().find(|input| input.name == child.name) {
+                    restore_legacy_blob_inputs(child, input);
+                }
+            }
+        }
+    }
+    for field in &mut projected.fields {
+        if let Some(input) = normalized_converted_schema
+            .fields
+            .iter()
+            .find(|input| input.name == field.name)
+        {
+            restore_legacy_blob_inputs(field, input);
+        }
+    }
+    Ok(projected)
 }
 
 fn take_batch_rows(batches: &mut VecDeque<RecordBatch>, max_rows: usize) -> Vec<RecordBatch> {
@@ -98,7 +235,7 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
 #[allow(clippy::too_many_arguments)]
 async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     version: ConcreteFileVersion,
-    dataset: Option<&Table>,
+    source_store_registry: Option<Arc<ObjectStoreRegistry>>,
     object_store: Arc<ObjectStore>,
     base_dir: &Path,
     schema: &Schema,
@@ -127,9 +264,7 @@ where
     let caps_rows_within_a_file = !matches!(version, ConcreteFileVersion::V1);
     let local_blob_payloads = (!has_preassigned_file_name).then(BlobPayloadInventory::default);
     let options = WriterOptions {
-        source_store_registry: dataset
-            .map(|ds| ds.session().store_registry())
-            .unwrap_or_else(|| params.store_registry()),
+        source_store_registry: source_store_registry.unwrap_or_else(|| params.store_registry()),
         preassigned_data_file_name,
         created_blob_payloads: local_blob_payloads.clone(),
         ..WriterOptions::from_params(&params, external_base_resolver)
@@ -713,7 +848,11 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         created_blob_payloads,
         sidecar_rewrite,
         seed_hook,
+        seed_collector,
+        existing_schema,
+        existing_storage,
     } = options;
+    let resolved_existing_schema = existing_schema.or_else(|| dataset.map(Table::schema));
     params.max_rows_per_group = params.max_rows_per_group.min(params.max_rows_per_file);
     validate_external_blob_write_params(&params)?;
     let normalized_schema = prepared_to_logical_blob_schema(&schema)?;
@@ -724,27 +863,37 @@ pub async fn write_fragments_with_v1_buffer_accounting(
     // put them back on the schema that is written. This has to come before
     // the blob promotion, which gives every negative field id a new one.
     let (mut normalized_schema, lineage_fields) = split_row_lineage_fields(normalized_schema)?;
-    if dataset.is_none() {
+    if resolved_existing_schema.is_none() {
         assign_new_table_field_ids(&mut normalized_schema, inherited_field_ids)?;
     }
     let normalized_schema = promote_legacy_blob_schema_for_version(version, normalized_schema)?;
-    let mut schema = prepare_write_schema(
-        dataset,
-        normalized_schema,
-        &params,
-        version,
-        inherited_field_ids,
-    )?;
+    let mut schema = if let Some(existing_schema) = existing_schema
+        && matches!(params.mode, WriteMode::Append | WriteMode::Create)
+    {
+        prepare_append_write_schema(existing_schema, normalized_schema, version)?
+    } else {
+        prepare_write_schema(
+            dataset,
+            normalized_schema,
+            &params,
+            version,
+            inherited_field_ids,
+        )?
+    };
     schema.fields.extend(lineage_fields);
     validate_format_and_blob_schema(&schema, version)?;
     let seeds = if !matches!(params.mode, WriteMode::Overwrite) {
-        SeedCollector::for_write(version, dataset, &schema, seed_hook).await?
+        match seed_collector {
+            Some(seeds) => seeds,
+            None => SeedCollector::for_write(version, dataset, &schema, seed_hook).await?,
+        }
     } else {
         SeedCollector::disabled()
     };
-    let fragments = Box::pin(write_fragments_direct_with_v1_buffer_accounting(
+    let fragments = Box::pin(write_fragments_direct_with_options(
         version,
         dataset,
+        existing_storage,
         object_store,
         base_dir,
         &schema,
@@ -780,9 +929,10 @@ pub async fn write_fragments_direct(
     disable_dictionary_split: bool,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
 ) -> Result<Vec<Fragment>> {
-    write_fragments_direct_with_v1_buffer_accounting(
+    write_fragments_direct_with_options(
         version,
         dataset,
+        None,
         object_store,
         base_dir,
         schema,
@@ -801,9 +951,10 @@ pub async fn write_fragments_direct(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_fragments_direct_with_v1_buffer_accounting(
+async fn write_fragments_direct_with_options(
     version: ConcreteFileVersion,
     dataset: Option<&Table>,
+    existing_storage: Option<(&TableStorage, &HashMap<u32, BasePath>)>,
     object_store: Arc<ObjectStore>,
     base_dir: &Path,
     schema: &Schema,
@@ -879,10 +1030,25 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     };
     let external_base_resolver = match version {
         ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            blob_base_resolver(dataset, &params, schema, Some((&object_store, base_dir))).await?
+            if let Some((storage, base_paths)) = existing_storage {
+                blob_base_resolver_for_storage(
+                    Some(storage),
+                    Some(base_paths),
+                    &params,
+                    schema,
+                    Some((&object_store, base_dir)),
+                )
+                .await?
+            } else {
+                blob_base_resolver(dataset, &params, schema, Some((&object_store, base_dir)))
+                    .await?
+            }
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
+    let source_store_registry = dataset
+        .map(|ds| ds.session().store_registry())
+        .or_else(|| existing_storage.map(|(storage, _)| storage.store_registry()));
     // The 2.0 writer stores a null as one more dictionary value and keeps its own key-type
     // check, so its files are not split here. Neither is a write that must produce one
     // file, the preassigned one or a MemWAL generation's; the encoder's key-type check
@@ -899,7 +1065,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     };
     do_write_fragments_impl(
         version,
-        dataset,
+        source_store_registry,
         object_store,
         base_dir,
         schema,
