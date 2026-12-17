@@ -48,7 +48,9 @@ use super::{
     AnnIndexMetrics, LateSearchBudget, restrict_to_segment, retain_rows_with_vectors,
     segment_owns_rows,
 };
-use crate::dataset::Dataset;
+use lance_table_runtime::fragment::FragmentReadContext;
+
+use crate::index::loading::IndexCaches;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::search_memory::{SegmentSearchMemory, with_search_memory};
 
@@ -436,7 +438,7 @@ pub(super) async fn late_search(
     pre_filter: Arc<DatasetPreFilter>,
     candidates: &mut [TopHits],
     metrics: &AnnIndexMetrics,
-    vector_column: Option<(&Dataset, &str)>,
+    vector_column: Option<(&Arc<FragmentReadContext>, &IndexCaches, &str)>,
 ) -> DataFusionResult<()> {
     let query_count = candidates.len();
     let needs_late: Vec<bool> = (0..query_count)
@@ -470,7 +472,7 @@ pub(super) async fn late_search(
         }
         if stop.emits_unseen_rows(found[query_index])
             && allowed_with_vectors.is_none()
-            && let Some((dataset, column)) = vector_column
+            && let Some((read_ctx, caches, column)) = vector_column
         {
             // The shortcut below returns at most k allowed rows; read them once.
             let rows = prefilter_mask
@@ -480,7 +482,7 @@ pub(super) async fn late_search(
                 .map(u64::from)
                 .collect();
             allowed_with_vectors = Some(
-                retain_rows_with_vectors(dataset, column, rows)
+                retain_rows_with_vectors(read_ctx, caches, column, rows)
                     .await?
                     .into_iter()
                     .collect(),

@@ -28,7 +28,7 @@ use crate::Dataset;
 use crate::pb;
 
 use super::knn::{ANNIvfPartitionExec, ANNIvfSubIndexExec};
-use super::table_identifier::{resolve_dataset, table_identifier_from_dataset};
+use super::table_identifier::{resolve_dataset, table_identifier_from_read_context};
 use super::utils::PreFilterSource;
 
 // =============================================================================
@@ -255,7 +255,7 @@ async fn resolve_ann_dataset(
 pub async fn ann_ivf_partition_exec_to_proto(
     exec: &ANNIvfPartitionExec,
 ) -> Result<pb::AnnIvfPartitionExecProto> {
-    let table = table_identifier_from_dataset(&exec.dataset).await?;
+    let table = table_identifier_from_read_context(exec.read_context()).await?;
     let query = query_to_proto(&exec.query)?;
 
     Ok(pb::AnnIvfPartitionExecProto {
@@ -317,7 +317,7 @@ pub async fn ann_ivf_sub_index_exec_to_proto(
         ));
     }
 
-    let table = table_identifier_from_dataset(exec.dataset()).await?;
+    let table = table_identifier_from_read_context(exec.read_context()).await?;
     let query = query_to_proto(exec.query())?;
 
     let indices: Vec<table_pb::IndexMetadata> =
@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(back.query.minimum_nprobes, 2);
         assert_eq!(back.query.refine_factor, Some(2));
         assert_eq!(back.index_uuids.len(), indices.len());
-        assert_eq!(back.dataset.uri(), dataset.uri());
+        assert_eq!(back.read_context().storage().uri, dataset.uri());
     }
 
     #[tokio::test]

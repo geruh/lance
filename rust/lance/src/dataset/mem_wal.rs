@@ -43,6 +43,7 @@
 //! `dir_id`; manifest build rejects them with [`lance_core::Error::StaleMemWal`]
 //! when the manifest carries no MemWAL or another one.
 
+pub(crate) use api::mem_wal_index_details_with_context;
 mod api;
 mod hnsw;
 pub mod index;

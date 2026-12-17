@@ -59,9 +59,10 @@ use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
-use crate::dataset::fragment_slice::has_repeated_fragment_ids;
+use crate::dataset::fragment_slice::{has_repeated_fragment_ids, validate_physical_rows_with_context};
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
+use crate::index::loading::scalar_index_info_for_filter_with_context;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
 use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_index_field};
 use crate::io::exec::{
@@ -135,7 +136,7 @@ impl Scanner {
             let filter_schema = self.filterable_schema()?;
             let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
             Ok(Some(filter.to_datafusion_with_arrow(
-                self.dataset.schema(),
+                self.read_ctx.schema(),
                 || Ok(filter_schema),
                 &derived_columns,
             )?))
@@ -152,7 +153,7 @@ impl Scanner {
                 &filter_schema,
             );
             Ok(Some(filter.to_datafusion_with_arrow_unoptimized(
-                self.dataset.schema(),
+                self.read_ctx.schema(),
                 || Ok(filter_schema),
                 &derived_columns,
             )?))
@@ -206,8 +207,12 @@ impl Scanner {
         &self,
         fts_document_granularity: Option<DocumentGranularity>,
     ) -> Result<SchemaRef> {
-        self.dataset
-            .filterable_schema(&self.extra_columns(fts_document_granularity))
+        let extra = self.extra_columns(fts_document_granularity);
+        if let Some(dataset) = &self.committed_dataset {
+            dataset.filterable_schema(&extra)
+        } else {
+            super::filter_schema::filterable_schema_for_read_context(&self.read_ctx, &extra)
+        }
     }
 
     /// This takes the current output, and the user's requested projection, and calculates the
@@ -496,7 +501,7 @@ impl Scanner {
                 }
 
                 let byte_width = field.data_type().byte_width_opt();
-                let is_cloud = self.dataset.table_state.object_store.as_ref().is_cloud();
+                let is_cloud = self.read_ctx.storage().object_store.as_ref().is_cloud();
                 if is_cloud {
                     byte_width.is_some_and(|bw| bw < 1000)
                 } else {
@@ -522,8 +527,7 @@ impl Scanner {
             let columns = expr
                 .map(|expr| filter_read_columns(expr, desired_projection))
                 .unwrap_or_default();
-            self.dataset
-                .empty_projection()
+            self.empty_projection()
                 .union_columns(columns, OnMissing::Error)
         };
         let requested_filter =
@@ -536,7 +540,7 @@ impl Scanner {
         let use_eager_deleted_rows = self.include_deleted_rows
             && matches!(self.materialization_style, MaterializationStyle::Heuristic);
         if !use_eager_deleted_rows {
-            for field in self.dataset.schema().fields.iter() {
+            for field in self.read_ctx.schema().fields.iter() {
                 self.collect_late_field_ids(field, false, &mut late_ids);
             }
         }
@@ -575,7 +579,7 @@ impl Scanner {
             return handling.clone();
         }
         let binary_ids = self
-            .dataset
+            .read_ctx
             .schema()
             .fields_pre_order()
             .filter(|field| {
@@ -588,8 +592,7 @@ impl Scanner {
 
     pub(super) fn ordering_descriptor_schema(&self) -> Schema {
         // Descriptor children such as `size` may be absent from the stored schema.
-        self.dataset
-            .full_projection()
+        self.full_projection()
             .with_blob_handling(BlobHandling::AllDescriptions)
             .into_schema()
     }
@@ -611,7 +614,6 @@ impl Scanner {
         let descriptor_schema = self.ordering_descriptor_schema();
         let mut descriptor_ids = HashSet::new();
         let mut content = self
-            .dataset
             .empty_projection()
             .with_blob_handling(self.blob_handling.clone());
         for column in ordering {
@@ -623,7 +625,6 @@ impl Scanner {
         }
         let handling = self.blob_handling_with_descriptors(&self.blob_handling, &descriptor_ids);
         let projection = self
-            .dataset
             .empty_projection()
             .with_blob_handling(handling)
             .union_columns(
@@ -641,7 +642,7 @@ impl Scanner {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (ordering_projection, content_projection) = self.ordering_projections(ordering)?;
         let ordering_schema = ordering_projection.to_bare_schema();
-        let needs_both_representations = self.dataset.schema().fields_pre_order().any(|field| {
+        let needs_both_representations = self.read_ctx.schema().fields_pre_order().any(|field| {
             field.is_blob_v2()
                 && content_projection.contains_field_id(field.id)
                 && !content_projection.blob_handling.returns_description(field)
@@ -867,7 +868,7 @@ impl Scanner {
                     "with_physical_row_addr_prefilter is not supported for vector, full-text or MinHash search",
                 ));
             }
-            if !self.dataset.supports_physical_row_selection() {
+            if !self.supports_physical_row_selection() {
                 return Err(Error::not_supported(
                     "with_physical_row_addr_prefilter is not supported on legacy-storage datasets",
                 ));
@@ -927,22 +928,24 @@ impl Scanner {
             let planner = Planner::new(filter_schema.clone());
             let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
             let expr = planner.optimize_expr(filter.to_datafusion_with_arrow(
-                self.dataset.schema(),
+                self.read_ctx.schema(),
                 || Ok(filter_schema.clone()),
                 &derived_columns,
             )?)?;
             let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
-            let index_info = self
-                .dataset
-                .scalar_index_info_for_filter(
-                    &early_expr,
-                    self.scalar_index_selection
-                        .as_ref()
-                        .map(|selection| selection.segments.as_slice()),
-                    &self.ignored_scalar_index_names,
-                    use_scalar_index,
-                )
-                .await?;
+            let index_info = scalar_index_info_for_filter_with_context(
+                &self.read_ctx,
+                &self.catalog,
+                &self.caches,
+                self.history.as_ref(),
+                &early_expr,
+                self.scalar_index_selection
+                    .as_ref()
+                    .map(|selection| selection.segments.as_slice()),
+                &self.ignored_scalar_index_names,
+                use_scalar_index,
+            )
+            .await?;
             let filter_plan =
                 create_filter_plan(early_expr.clone(), &index_info, use_scalar_index)?;
 
@@ -950,9 +953,9 @@ impl Scanner {
             // If they are then we cannot use scalar indices
             let filter_plan = if filter_plan.index_query.is_some() {
                 let fragments = if let Some(fragments) = self.fragments.as_ref() {
-                    fragments
+                    fragments.as_slice()
                 } else {
-                    self.dataset.fragments()
+                    self.read_ctx.fragments()
                 };
                 let mut has_missing_row_count = false;
                 for frag in fragments {
@@ -1021,12 +1024,12 @@ impl Scanner {
     }
 
     fn plan_metadata_scan_range(&self) -> Option<ScanRangePlan> {
-        self.dataset.manifest().writer_version.as_ref()?;
+        self.read_ctx.manifest()?.writer_version.as_ref()?;
 
         let fragments = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .unwrap_or_else(|| self.read_ctx.fragments());
         let mut visible_prefix = Vec::with_capacity(fragments.len() + 1);
         visible_prefix.push(0_u64);
 
@@ -1087,16 +1090,12 @@ impl Scanner {
             let fragments = self
                 .fragments
                 .as_deref()
-                .unwrap_or_else(|| self.dataset.fragments());
+                .unwrap_or_else(|| self.read_ctx.fragments());
             let has_deletions = fragments
                 .iter()
                 .any(|fragment| fragment.deletion_file.is_some());
-            let is_v1 = self
-                .dataset
-                .manifest()
-                .data_storage_format
-                .lance_file_format()
-                == lance_file::version::ConcreteFileVersion::V1;
+            let is_v1 =
+                self.read_ctx.data_storage_format() == lance_file::version::ConcreteFileVersion::V1;
 
             // The V2 reader stores one range set per fragment ID. A page that
             // covers several occurrences can need a different range for each.
@@ -1114,11 +1113,11 @@ impl Scanner {
             // Keep V1 behavior unchanged. For V2 fragments with deletions, incomplete metadata
             // cannot safely locate the requested visible ordinals, so retain the non-pushdown
             // fallback instead of guessing.
-            if has_deletions && (!is_v1 || self.dataset.manifest().uses_stable_row_ids()) {
+            if has_deletions && (!is_v1 || self.read_ctx.uses_stable_row_ids()) {
                 return Ok(None);
             }
 
-            let total_rows = u64::try_from(self.dataset.count_all_rows().await?).map_err(|_| {
+            let total_rows = u64::try_from(self.read_ctx.count_rows().await?).map_err(|_| {
                 Error::internal("Dataset row count does not fit in u64".to_string())
             })?;
             Ok(self
@@ -1214,7 +1213,7 @@ impl Scanner {
         log::trace!("creating scanner plan");
         self.validate_options()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
-            crate::dataset::fragment_slice::validate_physical_rows(&self.dataset, rows).await?;
+            validate_physical_rows_with_context(&self.read_ctx, rows).await?;
         }
 
         let full_text_query = match &self.full_text_query {
@@ -1236,12 +1235,7 @@ impl Scanner {
         // V2 can scan deleted rows that may be missing from a scalar index. Keep the
         // legacy indexed-scan error because its filter pushdown skips deleted rows.
         let scan_deleted_storage_rows = self.include_deleted_rows
-            && self
-                .dataset
-                .manifest()
-                .data_storage_format
-                .lance_file_format()
-                != ConcreteFileVersion::V1;
+            && self.read_ctx.data_storage_format() != ConcreteFileVersion::V1;
         let use_scalar_index = self.use_scalar_index
             && !scan_deleted_storage_rows
             && (self.prefilter || self.nearest.is_none());
@@ -1442,10 +1436,16 @@ impl Scanner {
 
         // Refine against the descriptor view before fetching content sort keys.
         if filter_plan.has_refine() || has_deferred_filter {
-            let mut pre_filter_projection = self.dataset.empty_projection();
+            let mut pre_filter_projection = self.empty_projection();
             if filter_plan.has_refine() {
                 pre_filter_projection = pre_filter_projection.union_columns(
-                    filter_plan.refine_columns(&self.dataset).await?,
+                    filter_plan
+                        .refine_columns_with_context(
+                            &self.read_ctx,
+                            &self.catalog,
+                            &self.caches,
+                        )
+                        .await?,
                     OnMissing::Ignore,
                 )?;
             }
@@ -1460,7 +1460,9 @@ impl Scanner {
         }
 
         if has_deferred_filter {
-            plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
+            plan = Arc::new(
+                AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?,
+            );
         }
 
         // Filter
@@ -1472,10 +1474,9 @@ impl Scanner {
             // For COUNT(*), this is empty. For SUM(x), this is just [x].
             let required_columns = agg.required_columns();
             let agg_projection = if required_columns.is_empty() {
-                self.dataset.empty_projection()
+                self.empty_projection()
             } else {
-                self.dataset
-                    .empty_projection()
+                self.empty_projection()
                     .union_columns(&required_columns, OnMissing::Error)?
             };
             plan = self.take(plan, agg_projection)?;
@@ -1520,8 +1521,11 @@ impl Scanner {
             && self.filter.query_filter.is_none()
             && !filter_plan.expr_filter_plan.has_refine()
         {
-            plan = FtsCoveringExec::plan(
-                self.dataset.clone(),
+            plan = FtsCoveringExec::plan_with_context(
+                self.read_ctx.clone(),
+                &self.catalog,
+                self.caches.clone(),
+                self.history.clone(),
                 plan,
                 projection,
                 query,
@@ -1549,8 +1553,8 @@ impl Scanner {
                     .map(|k| k as usize)
                     .or_else(|| self.nearest.as_ref().map(|query| query.k));
             }
-            plan = Arc::new(FilteredReadExec::try_new(
-                self.dataset.clone(),
+            plan = Arc::new(FilteredReadExec::try_new_with_context(
+                self.read_ctx.clone(),
                 options,
                 Some(page),
             )?);
@@ -1558,7 +1562,9 @@ impl Scanner {
 
         // Add system columns, if requested
         if self.projection_plan.must_add_row_offset && !has_deferred_filter {
-            plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
+            plan = Arc::new(
+                AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?,
+            );
         }
 
         // Final projection
@@ -1644,13 +1650,17 @@ impl Scanner {
             Ok(TreeNodeRecursion::Continue)
         })
         .ok();
-        let measured = column_width::resolve(
-            &self.dataset.table_state.metadata_cache,
-            self.dataset.manifest().version,
-            self.dataset.table_state.manifest_location.e_tag.as_deref(),
-            fields.iter().map(|field| field.as_ref()),
-        )
-        .await;
+        let measured = if self.read_ctx.is_committed() {
+            column_width::resolve(
+                &self.read_ctx.storage().metadata_cache,
+                self.read_ctx.version(),
+                self.read_ctx.committed_e_tag(),
+                fields.iter().map(|field| field.as_ref()),
+            )
+            .await
+        } else {
+            Default::default()
+        };
         if measured.is_empty() && self.decoded_column_widths.is_none() {
             return plan;
         }
@@ -1660,8 +1670,8 @@ impl Scanner {
             self.decoded_column_widths
                 .as_ref()
                 .filter(|_| {
-                    read_ctx.storage().uri == self.dataset.uri()
-                        && read_ctx.version() == self.dataset.manifest().version
+                    read_ctx.storage().uri == self.read_ctx.storage().uri
+                        && read_ctx.cache_scope() == self.read_ctx.cache_scope()
                 })
                 .cloned()
         };
@@ -2888,7 +2898,7 @@ mod tests {
     }
 
     fn uncached_filterable_schema(scan: &Scanner) -> ArrowSchema {
-        let schema = Projection::full(scan.dataset.clone())
+        let schema = Projection::full(scan.read_ctx.clone())
             .with_row_id()
             .with_row_addr()
             .with_row_last_updated_at_version()

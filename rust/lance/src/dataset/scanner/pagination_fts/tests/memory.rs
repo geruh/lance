@@ -18,6 +18,7 @@ use object_store::list::PaginatedListStore;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::builder::DatasetBuilder;
+use crate::index::loading::DatasetIndexInternalExt;
 
 use super::*;
 

@@ -133,7 +133,15 @@ pub fn load_row_id_sequences<'a>(
     dataset: &'a Dataset,
     fragments: &'a [Fragment],
 ) -> impl Stream<Item = Result<(u32, Arc<RowIdSequence>)>> + 'a {
-    let read_ctx = Arc::new(dataset.table_view().read_context());
+    let read_ctx = dataset.read_context();
+    load_row_id_sequences_with_context(read_ctx, fragments)
+}
+
+pub(crate) fn load_row_id_sequences_with_context<'a>(
+    read_ctx: Arc<FragmentReadContext>,
+    fragments: &'a [Fragment],
+) -> impl Stream<Item = Result<(u32, Arc<RowIdSequence>)>> + 'a {
+    let io_parallelism = read_ctx.storage().object_store.io_parallelism();
     futures::stream::iter(fragments)
         .map(move |fragment| {
             let read_ctx = read_ctx.clone();
@@ -143,7 +151,7 @@ pub fn load_row_id_sequences<'a>(
                     .await
             }
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(io_parallelism)
 }
 
 pub async fn get_row_id_index(dataset: &Dataset) -> Result<Option<Arc<RowIdIndex>>> {
@@ -909,10 +917,21 @@ pub(crate) async fn row_addrs_to_row_ids_with_context(
 /// # }
 /// ```
 pub async fn row_ids_to_row_addrs(dataset: &Dataset, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    row_ids_to_row_addrs_with_context(&read_ctx, &caches, row_ids).await
+}
+
+pub(crate) async fn row_ids_to_row_addrs_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    row_ids: &[u64],
+) -> Result<Vec<Option<u64>>> {
     if row_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(index) = get_row_id_index(dataset).await? else {
+    let Some(index) = get_row_id_index_with_context(read_ctx, true, &caches.index_cache).await?
+    else {
         return Ok(row_ids.iter().copied().map(Some).collect());
     };
     Ok(index

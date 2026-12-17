@@ -21,7 +21,7 @@ use lance_index::scalar::inverted::{DOC_INDEX_COL, SCORE_COL};
 use lance_io::stream::RecordBatchStream;
 
 use super::{DatasetRecordBatchStream, Scanner};
-use crate::dataset::mem_wal::DatasetMemWalExt;
+use crate::dataset::mem_wal::mem_wal_index_details_with_context;
 use crate::{Error, Result};
 
 /// Precision requested for the number of distinct visible matches before paging.
@@ -410,7 +410,10 @@ impl Scanner {
                 "total_hits requires a visible row-level scalar or simple lexical scan".into(),
             ));
         }
-        if self.dataset.mem_wal_index_details().await?.is_some() {
+        if mem_wal_index_details_with_context(&self.catalog, &self.caches)
+            .await?
+            .is_some()
+        {
             return Err(MetadataExecutionError::UnsupportedMetadata(
                 "total_hits on MemWAL requires a fenced overlay view".into(),
             ));
@@ -419,7 +422,7 @@ impl Scanner {
             let mut seen = std::collections::HashSet::new();
             for fragment in fragments {
                 if !seen.insert(fragment.id)
-                    || self.dataset.find_fragment(fragment.id) != Some(fragment)
+                    || self.read_ctx.find_fragment(fragment.id) != Some(fragment)
                 {
                     return Err(MetadataExecutionError::UnsupportedMetadata(
                         "fragment scope must contain unique fragments from this read view".into(),
@@ -507,17 +510,12 @@ impl Scanner {
                 let fragments = scope
                     .fragments
                     .as_deref()
-                    .unwrap_or(scope.dataset.fragments());
+                    .unwrap_or(scope.read_ctx.fragments());
                 let mut count = 0;
                 for fragment in fragments {
                     count += match fragment.num_rows() {
                         Some(rows) => rows,
-                        None => {
-                            scope
-                                .dataset
-                                .count_rows_in_fragments(&[fragment.id as u32])
-                                .await?
-                        }
+                        None => scope.read_ctx.live_rows(fragment).await?,
                     } as u64;
                     if matches!(mode, TrackTotalHits::UpTo(cap) if count >= cap.get()) {
                         break;

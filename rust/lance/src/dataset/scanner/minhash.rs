@@ -25,8 +25,6 @@ use lance_index::scalar::minhash_lsh::{MinHashLshIndexParams, MinHashQuery};
 use lance_index::vector::DIST_COL;
 use lance_table::format::Fragment;
 
-use crate::index::DatasetIndexExt;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::knn_empty_result_schema;
 use crate::io::exec::{
@@ -106,7 +104,6 @@ impl Scanner {
             })?;
 
         let index = self
-            .dataset
             .load_scalar_index(
                 IndexCriteria::default()
                     .for_column(&query.column)
@@ -119,7 +116,7 @@ impl Scanner {
                     query.column
                 ))
             })?;
-        let segments = self.dataset.load_indices_by_name(&index.name).await?;
+        let segments = self.load_indices_by_name(&index.name).await?;
         let details = segments
             .first()
             .and_then(|segment| segment.index_details.as_deref())
@@ -134,19 +131,22 @@ impl Scanner {
         let target_fragments: &[Fragment] = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .unwrap_or_else(|| self.read_ctx.fragments());
         if target_fragments.is_empty() {
             return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
         }
         let unindexed_fragments =
-            self.retain_target_fragments(self.dataset.unindexed_fragments(&index.name).await?);
+            self.retain_target_fragments(self.unindexed_fragments(&index.name).await?);
         let all_unindexed = unindexed_fragments.len() == target_fragments.len();
 
         // Rows whose value was replaced by a data overlay newer than the index
         // have stale signatures: the index branch blocks them and the flat
         // branch re-scores them from their current value.
-        let stale_rows =
-            IndexVisibility::from_segments(self.dataset.clone(), &segments, target_fragments)?;
+        let stale_rows = IndexVisibility::from_segments_with_context(
+            self.read_ctx.clone(),
+            &segments,
+            target_fragments,
+        )?;
 
         let indexed_plan = if all_unindexed {
             None
@@ -155,8 +155,11 @@ impl Scanner {
             let prefilter_source = self
                 .prefilter_source(filter_plan, self.get_indexed_frags(&segments))
                 .await?;
-            Some(Arc::new(MinHashSearchExec::new(
-                self.dataset.clone(),
+            Some(Arc::new(MinHashSearchExec::new_with_context(
+                self.read_ctx.clone(),
+                self.catalog.clone(),
+                self.caches.clone(),
+                self.history.clone(),
                 query.clone(),
                 search_limit,
                 segments,
@@ -248,8 +251,8 @@ impl Scanner {
             columns.extend(Planner::column_names_in_expr(filter_expr));
         }
         let scan_projection = match identity {
-            UncoveredRowIdentity::RowId => self.dataset.empty_projection().with_row_id(),
-            UncoveredRowIdentity::RowAddr => self.dataset.empty_projection().with_row_addr(),
+            UncoveredRowIdentity::RowId => self.empty_projection().with_row_id(),
+            UncoveredRowIdentity::RowAddr => self.empty_projection().with_row_addr(),
         }
         .union_columns(&columns, OnMissing::Error)?;
 

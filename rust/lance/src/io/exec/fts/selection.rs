@@ -17,14 +17,18 @@ use lance_index::metrics::MetricsCollector;
 use lance_index::scalar::inverted::{DocumentGranularity, is_inverted_details_type};
 use lance_io::read_budget::BudgetReader;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use uuid::Uuid;
 
-use crate::Dataset;
-use crate::index::DatasetIndexExt;
 use crate::index::field_dependencies::input_field_ids;
-use crate::index::scalar::fetch_index_details;
+use crate::index::loading::{
+    IndexCaches, IndexCatalog, load_indices_by_name_with_context, load_indices_with_context,
+};
+use crate::index::provenance::verify_fts_coverage_with_context;
+use crate::index::scalar::fetch_index_details_with_context;
 use crate::index::scalar::inverted::{
-    load_segment_details, load_segments_with_index_name, resolve_fts_field,
+    load_segment_details_with_context, load_segments_with_index_name_with_context, resolve_fts_field,
 };
 use crate::io::exec::utils::IndexMetrics;
 use crate::session::Session;
@@ -134,7 +138,10 @@ impl FtsSegmentSelection {
 
     pub(super) async fn covers_all_committed(
         &self,
-        dataset: &Dataset,
+        read_ctx: &FragmentReadContext,
+        catalog: &IndexCatalog,
+        caches: &IndexCaches,
+        history: Option<&CommitHistory>,
         resolved: &[IndexMetadata],
     ) -> DataFusionResult<bool> {
         // Any intra-segment partition scope narrows the search to a subset of
@@ -151,7 +158,14 @@ impl FtsSegmentSelection {
         };
         // Exact selections can belong to a different logical index than the
         // unnamed query default. Only that selected index defines completeness.
-        let committed = dataset.load_indices_by_name(&first.name).await?;
+        let committed = load_indices_by_name_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            &first.name,
+        )
+        .await?;
         let selected = resolved
             .iter()
             .map(|segment| segment.uuid)
@@ -173,16 +187,23 @@ impl FtsSegmentSelection {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn resolve(
         &self,
-        dataset: &Dataset,
+        read_ctx: &FragmentReadContext,
+        catalog: &IndexCatalog,
+        caches: &IndexCaches,
+        history: Option<&CommitHistory>,
         column: &str,
         document_granularity: DocumentGranularity,
         segment_bind_duration: &Time,
     ) -> DataFusionResult<Arc<[IndexMetadata]>> {
         let segments = match &self.mode {
-            FtsSegmentSelectionMode::AllCommitted => load_segments_with_index_name(
-                dataset,
+            FtsSegmentSelectionMode::AllCommitted => load_segments_with_index_name_with_context(
+                read_ctx,
+                catalog,
+                caches,
+                history,
                 column,
                 document_granularity,
                 self.index_name(),
@@ -190,26 +211,47 @@ impl FtsSegmentSelection {
             .await?
             .map(Arc::from)
             .ok_or_else(|| {
-                DataFusionError::Execution(
-                    format!("No Inverted index found for column {}", column,),
-                )
+                DataFusionError::Execution(format!(
+                    "No Inverted index found for column {}",
+                    column,
+                ))
             }),
             FtsSegmentSelectionMode::ExactResolved(segments) => {
                 if self.partition_scopes.is_some() {
                     let uuids: Vec<Uuid> = segments.iter().map(|segment| segment.uuid).collect();
-                    resolve_exact_uuids(dataset, column, &uuids, segment_bind_duration).await
+                    resolve_exact_uuids(
+                        read_ctx,
+                        catalog,
+                        caches,
+                        history,
+                        column,
+                        &uuids,
+                        segment_bind_duration,
+                    )
+                    .await
                 } else {
                     Ok(segments.clone())
                 }
             }
             FtsSegmentSelectionMode::ExactUuids(uuids) => {
-                resolve_exact_uuids(dataset, column, uuids, segment_bind_duration).await
+                resolve_exact_uuids(
+                    read_ctx,
+                    catalog,
+                    caches,
+                    history,
+                    column,
+                    uuids,
+                    segment_bind_duration,
+                )
+                .await
             }
         }?;
         if let Some(index_name) = self.index_name() {
             validate_index_name(index_name, Some(&segments))?;
         }
-        let details = load_segment_details(dataset, column, &segments).await?;
+        let details =
+            load_segment_details_with_context(read_ctx, caches, column, &segments)
+                .await?;
         let indexed_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         if indexed_granularity != document_granularity {
             return Err(DataFusionError::Execution(format!(
@@ -221,14 +263,18 @@ impl FtsSegmentSelection {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_exact_uuids(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     column: &str,
     uuids: &[Uuid],
     segment_bind_duration: &Time,
 ) -> DataFusionResult<Arc<[IndexMetadata]>> {
     let _timer = segment_bind_duration.timer();
-    let dataset_version = dataset.version_id();
+    let dataset_version = read_ctx.version();
     if uuids.is_empty() {
         return Err(DataFusionError::Execution(format!(
             "Exact FTS segment selection for column {} at dataset version {} \
@@ -237,7 +283,7 @@ async fn resolve_exact_uuids(
         )));
     }
 
-    let field = resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
+    let field = resolve_fts_field(read_ctx.schema(), column, DocumentGranularity::Row)?;
     let requested = uuids.iter().copied().collect::<HashSet<_>>();
     if requested.len() != uuids.len() {
         return Err(DataFusionError::Execution(format!(
@@ -246,7 +292,7 @@ async fn resolve_exact_uuids(
             column, dataset_version
         )));
     }
-    let committed_segments = dataset.load_indices().await?;
+    let committed_segments = load_indices_with_context(read_ctx, catalog, caches).await?;
     let mut segments_by_uuid = HashMap::with_capacity(uuids.len());
     for segment in committed_segments
         .iter()
@@ -271,7 +317,13 @@ async fn resolve_exact_uuids(
                 uuid, column, dataset_version
             ))
         })?;
-        let details = fetch_index_details(dataset, &field.canonical_path, segment).await?;
+        let details = fetch_index_details_with_context(
+            read_ctx,
+            caches,
+            &field.canonical_path,
+            segment,
+        )
+        .await?;
         if !is_inverted_details_type(&details.type_url) {
             return Err(DataFusionError::Execution(format!(
                 "Requested FTS segment UUID {uuid} from index {} for column {column} \
@@ -309,7 +361,7 @@ async fn resolve_exact_uuids(
         }
         resolved.push((*segment).clone());
     }
-    dataset.verify_fts_coverage(&mut resolved).await?;
+    verify_fts_coverage_with_context(read_ctx, catalog, caches, history, &mut resolved).await?;
     Ok(Arc::from(resolved))
 }
 

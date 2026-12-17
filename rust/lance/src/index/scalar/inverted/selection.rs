@@ -10,15 +10,19 @@ use lance_index::scalar::inverted::{
 };
 use lance_table::format::IndexMetadata;
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_table_runtime::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use super::{
-    ResolvedFtsField, load_segment_details, load_segments, resolve_fts_field,
-    resolve_fts_field_by_id,
+    ResolvedFtsField, load_segment_details_with_context, load_segment_params_with_context,
+    load_segments_with_context, resolve_fts_field, resolve_fts_field_by_id,
 };
-use crate::index::DatasetIndexExt;
 use crate::index::field_dependencies::input_field_ids;
-use crate::index::loading::load_all_indices;
-use crate::index::scalar::{fetch_index_details, index_matches_criteria};
+use crate::index::lifecycle::{
+    load_indices_by_name_with_context, load_scalar_index_meta_with_context,
+};
+use crate::index::loading::{IndexCaches, IndexCatalog, load_all_indices_with_catalog};
+use crate::index::scalar::{fetch_index_details_with_context, index_matches_criteria};
 use crate::index::segment::{index_is_usable, segment_has_inverted_details};
 use crate::{Dataset, Error, Result};
 
@@ -37,7 +41,17 @@ impl ResolvedFtsIndex {
         column: &str,
         document_granularity: DocumentGranularity,
     ) -> Result<()> {
-        let field = resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
+        let read_ctx = dataset.read_context();
+        self.validate_target_with_context(&read_ctx, column, document_granularity)
+    }
+
+    pub fn validate_target_with_context(
+        &self,
+        read_ctx: &FragmentReadContext,
+        column: &str,
+        document_granularity: DocumentGranularity,
+    ) -> Result<()> {
+        let field = resolve_fts_field(read_ctx.schema(), column, DocumentGranularity::Row)?;
         if field.final_field_id != self.field.final_field_id
             || document_granularity != self.field.document_granularity
         {
@@ -45,7 +59,7 @@ impl ResolvedFtsIndex {
                 "FTS index '{}' at dataset version {} indexes column '{}' with {:?} document \
                  granularity, but the query requests column '{column}' with {document_granularity:?}",
                 self.segments[0].name,
-                dataset.version_id(),
+                read_ctx.version(),
                 self.field.canonical_path,
                 self.field.document_granularity,
             )));
@@ -58,14 +72,30 @@ pub(crate) async fn resolve_named_fts_index(
     dataset: &Dataset,
     index_name: &str,
 ) -> Result<ResolvedFtsIndex> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    resolve_named_fts_index_with_context(&read_ctx, &catalog, &caches, Some(&history), index_name)
+        .await
+}
+
+pub(crate) async fn resolve_named_fts_index_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    index_name: &str,
+) -> Result<ResolvedFtsIndex> {
     if index_name.is_empty() {
         return Err(Error::invalid_input("FTS index_name must not be empty"));
     }
-    let segments = dataset.load_indices_by_name(index_name).await?;
+    let segments =
+        load_indices_by_name_with_context(read_ctx, catalog, caches, history, index_name).await?;
     let first = segments.first().ok_or_else(|| {
         Error::invalid_input(format!(
             "FTS index '{index_name}' does not exist at dataset version {}",
-            dataset.version_id()
+            read_ctx.version()
         ))
     })?;
     for segment in &segments {
@@ -90,9 +120,11 @@ pub(crate) async fn resolve_named_fts_index(
             "FTS index '{index_name}' must have one input field, got {inputs:?}"
         )));
     };
-    let field = resolve_fts_field_by_id(dataset.schema(), *field_id, DocumentGranularity::Row)?;
+    let field = resolve_fts_field_by_id(read_ctx.schema(), *field_id, DocumentGranularity::Row)?;
     for segment in &segments {
-        let details = fetch_index_details(dataset, &field.canonical_path, segment).await?;
+        let details =
+            fetch_index_details_with_context(read_ctx, caches, &field.canonical_path, segment)
+                .await?;
         if !is_inverted_details_type(&details.type_url) {
             return Err(Error::invalid_input(format!(
                 "Index '{index_name}' segment {} is not an FTS index (details type {})",
@@ -100,24 +132,29 @@ pub(crate) async fn resolve_named_fts_index(
             )));
         }
     }
-    let details = load_segment_details(dataset, &field.canonical_path, &segments).await?;
+    let details =
+        load_segment_details_with_context(read_ctx, caches, &field.canonical_path, &segments)
+            .await?;
     let granularity = DocumentGranularity::try_from(details.document_granularity)?;
-    let field = resolve_fts_field_by_id(dataset.schema(), *field_id, granularity)?;
-    let selected = dataset
-        .load_scalar_index(
-            IndexCriteria::default()
-                .with_name(index_name)
-                .for_column(&field.canonical_path)
-                .supports_fts()
-                .with_fts_document_granularity(granularity),
-        )
-        .await?;
+    let field = resolve_fts_field_by_id(read_ctx.schema(), *field_id, granularity)?;
+    let selected = load_scalar_index_meta_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        IndexCriteria::default()
+            .with_name(index_name)
+            .for_column(&field.canonical_path)
+            .supports_fts()
+            .with_fts_document_granularity(granularity),
+    )
+    .await?;
     if selected.is_none() {
         return Err(Error::invalid_input(format!(
             "FTS index '{index_name}' is incompatible with column '{}' and {granularity:?} \
              document granularity at dataset version {}",
             field.canonical_path,
-            dataset.version_id()
+            read_ctx.version()
         )));
     }
     Ok(ResolvedFtsIndex {
@@ -151,11 +188,49 @@ pub async fn load_segments_with_index_name(
     document_granularity: DocumentGranularity,
     index_name: Option<&str>,
 ) -> Result<Option<Vec<IndexMetadata>>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    load_segments_with_index_name_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        document_granularity,
+        index_name,
+    )
+    .await
+}
+
+pub(crate) async fn load_segments_with_index_name_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    document_granularity: DocumentGranularity,
+    index_name: Option<&str>,
+) -> Result<Option<Vec<IndexMetadata>>> {
     match index_name {
-        None => load_segments(dataset, column, document_granularity).await,
+        None => {
+            load_segments_with_context(
+                read_ctx,
+                catalog,
+                caches,
+                history,
+                column,
+                document_granularity,
+            )
+            .await
+        }
         Some(index_name) => {
-            let selected = resolve_named_fts_index(dataset, index_name).await?;
-            selected.validate_target(dataset, column, document_granularity)?;
+            let selected = resolve_named_fts_index_with_context(
+                read_ctx, catalog, caches, history, index_name,
+            )
+            .await?;
+            selected.validate_target_with_context(read_ctx, column, document_granularity)?;
             Ok(Some(selected.segments.to_vec()))
         }
     }
@@ -191,16 +266,51 @@ pub(crate) async fn load_fts_tokenizer_params(
     document_granularity: DocumentGranularity,
     index_name: Option<&str>,
 ) -> Result<Option<InvertedIndexParams>> {
-    if let Some(segments) =
-        load_segments_with_index_name(dataset, column, document_granularity, index_name).await?
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    load_fts_tokenizer_params_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        document_granularity,
+        index_name,
+    )
+    .await
+}
+
+pub(crate) async fn load_fts_tokenizer_params_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    document_granularity: DocumentGranularity,
+    index_name: Option<&str>,
+) -> Result<Option<InvertedIndexParams>> {
+    if let Some(segments) = load_segments_with_index_name_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        column,
+        document_granularity,
+        index_name,
+    )
+    .await?
     {
         let segment = segments
             .first()
             .ok_or_else(|| Error::internal("FTS tokenizer metadata has no segment"))?;
-        return super::load_segment_params(dataset, segment).await.map(Some);
+        return load_segment_params_with_context(read_ctx, segment)
+            .await
+            .map(Some);
     }
 
-    let stored = load_all_indices(dataset).await?;
+    let stored = load_all_indices_with_catalog(catalog, caches).await?;
     let criteria = IndexCriteria::default()
         .for_column(column)
         .supports_fts()
@@ -208,12 +318,14 @@ pub(crate) async fn load_fts_tokenizer_params(
     for index in withdrawn_fts_definitions(&stored) {
         let Some(field) = index
             .keyed_field()
-            .and_then(|id| dataset.schema().field_by_id(id))
+            .and_then(|id| read_ctx.schema().field_by_id(id))
         else {
             continue;
         };
-        if index_matches_criteria(index, &criteria, &[field], true, dataset.schema())? {
-            return super::load_segment_params(dataset, index).await.map(Some);
+        if index_matches_criteria(index, &criteria, &[field], true, read_ctx.schema())? {
+            return load_segment_params_with_context(read_ctx, index)
+                .await
+                .map(Some);
         }
     }
     Ok(None)

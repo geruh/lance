@@ -113,6 +113,20 @@ impl TableView<'_> {
 }
 
 impl Table {
+    #[doc(hidden)]
+    pub fn index_listing_cache_for_manifest<'a>(
+        &self,
+        manifest: &Arc<Manifest>,
+        parent: &'a LanceCache,
+    ) -> Option<Cow<'a, LanceCache>> {
+        self.state.index_listing_cache(manifest, parent)
+    }
+
+    #[doc(hidden)]
+    pub async fn ensure_branch_exists_for_index_read(&self) -> Result<()> {
+        self.view().ensure_branch_exists_for_index_read().await
+    }
+
     /// Read every index entry stored in this snapshot's manifest, including
     /// entries for unknown index implementations and opaque system metadata.
     ///

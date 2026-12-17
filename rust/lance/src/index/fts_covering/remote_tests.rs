@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::index::LanceIndexStoreExt;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{RecordBatchIterator, StringArray};
@@ -14,6 +15,7 @@ use lance_index::{
     scalar::{
         IndexStore, InvertedIndexParams,
         inverted::{InvertedIndex, InvertedIndexPlugin},
+        lance_format::LanceIndexStore,
     },
 };
 use lance_io::object_store::{ObjectStoreParams, uri_to_url};
@@ -23,7 +25,15 @@ use std::time::Duration;
 use crate::io::exec::fts::{FTS_DOC_LOCATION, MatchQueryExec};
 use crate::{dataset::WriteParams, index::DatasetIndexExt};
 
-async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
+async fn fixture(
+    rows: usize,
+) -> Result<(
+    Arc<Dataset>,
+    Payload,
+    Uuid,
+    u64,
+    Arc<ThrottledStore<InMemory>>,
+)> {
     fixture_with_columns(rows, &["id"], false).await
 }
 
@@ -31,7 +41,13 @@ async fn fixture_with_columns(
     rows: usize,
     columns: &[&str],
     stable_row_ids: bool,
-) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
+) -> Result<(
+    Arc<Dataset>,
+    Payload,
+    Uuid,
+    u64,
+    Arc<ThrottledStore<InMemory>>,
+)> {
     let uri = "s3://example-bucket/remote-covering-test";
     let backing = Arc::new(ThrottledStore::new(InMemory::new(), Default::default()));
     #[allow(deprecated)]
@@ -97,22 +113,26 @@ async fn fixture_with_columns(
                 .ok()
         })
         .expect("index contains a docs file");
-    let field = dataset.schema().field("id").unwrap();
+    let field = dataset.schema().field("id").unwrap().clone();
+    let dataset = Arc::new(dataset);
     let payload = Payload {
-        field: Field::from(field),
+        field: Field::from(&field),
         id: field.id,
-        dataset: Arc::new(dataset),
+        read_ctx: dataset.read_context(),
+        caches: dataset.index_caches(),
+        history: Some(dataset.commit_history()),
         files: PayloadFiles {
             indices: Arc::new(indices),
             segments: vec![0],
         },
     };
-    Ok((payload, uuid, partition, backing))
+    Ok((dataset, payload, uuid, partition, backing))
 }
 
 #[tokio::test]
 async fn undeclared_column_withdraws_the_whole_document_file() -> Result<()> {
-    let (mut payload, uuid, partition, _) = fixture_with_columns(12, &["id", "tag"], false).await?;
+    let (dataset, mut payload, uuid, partition, _) =
+        fixture_with_columns(12, &["id", "tag"], false).await?;
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let metrics = Arc::new(CoveringMetrics::default());
     let stage = CoveringOutput::new(&pool, &metrics);
@@ -145,11 +165,11 @@ async fn undeclared_column_withdraws_the_whole_document_file() -> Result<()> {
     );
 
     let segment = &payload.files.indices[0];
-    let source = LanceIndexStore::from_dataset_for_existing(&payload.dataset, segment).await?;
+    let source = LanceIndexStore::from_dataset_for_existing(&dataset, segment).await?;
     let index = InvertedIndex::load(Arc::new(source), None, &LanceCache::no_cache())
         .in_domain_of_version(segment.index_version as u32)
         .await?;
-    let dest = LanceIndexStore::from_dataset_for_new(&payload.dataset, &Uuid::new_v4())?;
+    let dest = LanceIndexStore::from_dataset_for_new(&dataset, &Uuid::new_v4())?;
     let delete = RowAddrRemap::direct([(0, None)].into());
     index
         .remap_with_columns((&delete).into(), &dest, &segment.covering_fields)
@@ -168,9 +188,9 @@ async fn undeclared_column_withdraws_the_whole_document_file() -> Result<()> {
 async fn remap_preserves_covering_values_and_source_with_and_without_deletions(
     #[values(false, true)] stable_row_ids: bool,
 ) -> Result<()> {
-    let (payload, _, partition, _) = fixture_with_columns(3, &["id"], stable_row_ids).await?;
+    let (dataset, payload, _, partition, _) = fixture_with_columns(3, &["id"], stable_row_ids).await?;
     let segment = &payload.files.indices[0];
-    let source = LanceIndexStore::from_dataset_for_existing(&payload.dataset, segment).await?;
+    let source = LanceIndexStore::from_dataset_for_existing(&dataset, segment).await?;
     let path = format!("part_{partition}_docs.lance");
     let original = source.open_index_file(&path).await?;
     let snapshot = &original.schema().metadata[COVERING_SOURCE];
@@ -180,7 +200,7 @@ async fn remap_preserves_covering_values_and_source_with_and_without_deletions(
         .in_domain_of_version(segment.index_version as u32)
         .await?;
     for delete_middle in [false, true] {
-        let dest = LanceIndexStore::from_dataset_for_new(&payload.dataset, &Uuid::new_v4())?;
+        let dest = LanceIndexStore::from_dataset_for_new(&dataset, &Uuid::new_v4())?;
         let mapping = RowAddrRemap::direct(
             [
                 (0, Some(2)),
@@ -215,7 +235,7 @@ async fn remap_preserves_covering_values_and_source_with_and_without_deletions(
 
 #[tokio::test]
 async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
-    let (payload, uuid, partition, backing) = fixture(12).await?;
+    let (dataset, payload, uuid, partition, backing) = fixture(12).await?;
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let metrics = Arc::new(CoveringMetrics::default());
     let offsets: Vec<u64> = (0..12).collect();
@@ -237,7 +257,7 @@ async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
 
     // Delay actual object reads at the point offsets. Cancelling a query stops
     // further launches and retains coverage for the four already-issued reads.
-    payload.dataset.session.set_index_cache_capacity(0)?;
+    dataset.session.set_index_cache_capacity(0)?;
     backing.config_mut(|c| c.wait_get_per_call = Duration::from_millis(60));
     let stage = CoveringOutput::new(&pool, &metrics);
     let mut reading = Box::pin(payload.read(uuid, partition, &offsets, &pool, &metrics, &stage));
@@ -265,9 +285,8 @@ async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
 
 #[tokio::test]
 async fn covering_match_keeps_locations_charged_to_the_callers_pool() -> Result<()> {
-    let (payload, uuid, partition, _) = fixture(1).await?;
-    let plan = payload
-        .dataset
+    let (dataset, _payload, uuid, partition, _) = fixture(1).await?;
+    let plan = dataset
         .scan()
         .full_text_search(FullTextSearchQuery::new("rare".into()))?
         .project(&["id"])?
@@ -312,8 +331,8 @@ async fn covering_match_keeps_locations_charged_to_the_callers_pool() -> Result<
 
 #[tokio::test]
 async fn large_cloud_winner_pages_take_in_rank_order() -> Result<()> {
-    let (payload, _, _, _) = fixture(128).await?;
-    let ds = &payload.dataset;
+    let (ds, _payload, _, _, _) = fixture(128).await?;
+    let ds = &ds;
     let run = |query: &'static str, k: i64| async move {
         let mut scan = ds.scan();
         scan.full_text_search(FullTextSearchQuery::new(query.into()))
@@ -365,9 +384,9 @@ async fn cloud_take_preserves_the_ranked_page_before_strict_output_batching() ->
     use datafusion::prelude::SessionConfig;
 
     const ROWS: usize = 16_384;
-    let (payload, _, _, _) = fixture(ROWS).await?;
-    payload.dataset.session.set_index_cache_capacity(0)?;
-    let mut scan = payload.dataset.scan();
+    let (dataset, _payload, _, _, _) = fixture(ROWS).await?;
+    dataset.session.set_index_cache_capacity(0)?;
+    let mut scan = dataset.scan();
     scan.full_text_search(FullTextSearchQuery::new("match".into()))?
         .with_row_id()
         .project(&["id", "_score"])?

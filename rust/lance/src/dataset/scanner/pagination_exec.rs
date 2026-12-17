@@ -57,7 +57,7 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
-use crate::dataset::mem_wal::DatasetMemWalExt;
+use crate::dataset::mem_wal::mem_wal_index_details_with_context;
 use crate::io::exec::{AddRowOffsetExec, get_physical_optimizer};
 use crate::{Error, Result};
 
@@ -1271,7 +1271,7 @@ struct ResolvedOrderColumn {
 impl Scanner {
     fn has_materialized_blob_projection(&self) -> bool {
         let proj = &self.projection_plan.physical_projection;
-        self.dataset.schema().fields_pre_order().any(|field| {
+        self.read_ctx.schema().fields_pre_order().any(|field| {
             field.is_blob()
                 && proj.contains_field_id(field.id)
                 && !proj.blob_handling.returns_description(field)
@@ -1474,30 +1474,31 @@ impl Scanner {
                 "total_hits is not supported with fast_search".into(),
             ));
         }
-        if self
-            .dataset
-            .manifest()
-            .data_storage_format
-            .lance_file_format()
-            == ConcreteFileVersion::V1
-        {
+        if self.read_ctx.data_storage_format() == ConcreteFileVersion::V1 {
             return Err(unsupported(
                 "cursor pagination is not supported on legacy V1 storage format datasets",
             ));
         }
-        if self.dataset.mem_wal_index_details().await?.is_some() {
+        if mem_wal_index_details_with_context(&self.catalog, &self.caches)
+            .await?
+            .is_some()
+        {
             return Err(unsupported(
                 "cursor pagination is not supported on Realtime/MemWAL datasets in Phase 2",
             ));
         }
 
         // 3. Validate snapshot identity.
-        let snapshot_id = self.dataset.snapshot_identity().ok_or_else(|| {
-            unsupported(
-                "dataset snapshot lacks a non-reused transaction identity required for cursor pagination",
-            )
-        })?;
-        let snapshot_version = self.dataset.manifest().version;
+        let snapshot_id = self
+            .committed_dataset
+            .as_ref()
+            .and_then(|ds| ds.snapshot_identity())
+            .ok_or_else(|| {
+                unsupported(
+                    "dataset snapshot lacks a non-reused transaction identity required for cursor pagination",
+                )
+            })?;
+        let snapshot_version = self.read_ctx.version();
 
         // 4. Certify deterministic row-level predicate BEFORE constant folding
         // (so SQL/Substrait `now()`, `current_timestamp()`, etc. are rejected rather than
@@ -1852,7 +1853,7 @@ impl Scanner {
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> std::result::Result<QueryResult, MetadataExecutionError> {
-        let manifest_frags = self.dataset.fragments();
+        let manifest_frags = self.read_ctx.fragments();
         let frag_id_to_ord: HashMap<u64, u32> = manifest_frags
             .iter()
             .enumerate()
@@ -1862,7 +1863,7 @@ impl Scanner {
         // Validate resume coordinates and prune preceding fragments.
         let (selected_frags, boundary_prefilter): (Vec<Fragment>, Option<Arc<RowAddrTreeMap>>) =
             match resume {
-                None => (manifest_frags.as_ref().clone(), None),
+                None => (manifest_frags.to_vec(), None),
                 Some(pt) => {
                     let Some(frag) = manifest_frags.get(pt.frag_ord as usize) else {
                         return Err(pagination_err(PaginationError::InvalidPageToken {
@@ -2285,7 +2286,7 @@ impl Scanner {
         let (ordering_projection, content_projection) =
             base_scanner.ordering_projections(&orderings)?;
         let ordering_schema = ordering_projection.to_bare_schema();
-        let needs_both_representations = self.dataset.schema().fields_pre_order().any(|field| {
+        let needs_both_representations = self.read_ctx.schema().fields_pre_order().any(|field| {
             field.is_blob_v2()
                 && content_projection.contains_field_id(field.id)
                 && !content_projection.blob_handling.returns_description(field)
@@ -2467,7 +2468,9 @@ impl Scanner {
         let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
         let mut desc_plan = self.take(source.clone(), desc_proj)?;
         if self.projection_plan.must_add_row_offset {
-            desc_plan = Arc::new(AddRowOffsetExec::try_new(desc_plan, self.dataset.clone()).await?);
+            desc_plan = Arc::new(
+                AddRowOffsetExec::try_new_with_context(desc_plan, &self.read_ctx).await?,
+            );
         }
         let desc_schema = desc_plan.schema();
 
@@ -2478,8 +2481,10 @@ impl Scanner {
         // hydrated types while keeping column indices aligned with `desc_batches`.
         let mut hydrated_plan = self.take(source, orig_proj.clone())?;
         if self.projection_plan.must_add_row_offset {
-            hydrated_plan =
-                Arc::new(AddRowOffsetExec::try_new(hydrated_plan, self.dataset.clone()).await?);
+            hydrated_plan = Arc::new(
+                AddRowOffsetExec::try_new_with_context(hydrated_plan, &self.read_ctx)
+                    .await?,
+            );
         }
         let hydrated_plan_schema = hydrated_plan.schema();
         let hydrated_fields: Vec<Arc<arrow_schema::Field>> = desc_schema
@@ -2668,7 +2673,9 @@ impl Scanner {
 
         let mut plan = self.take(source, self.projection_plan.physical_projection.clone())?;
         if self.projection_plan.must_add_row_offset {
-            plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
+            plan = Arc::new(
+                AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?,
+            );
         }
         let final_projection = self.calculate_final_projection(plan.schema().as_ref())?;
         plan = Arc::new(DFProjectionExec::try_new(final_projection, plan)?);
@@ -2724,8 +2731,10 @@ impl Scanner {
                 let mut take_plan =
                     self.take(source, self.projection_plan.physical_projection.clone())?;
                 if self.projection_plan.must_add_row_offset {
-                    take_plan =
-                        Arc::new(AddRowOffsetExec::try_new(take_plan, self.dataset.clone()).await?);
+                    take_plan = Arc::new(
+                        AddRowOffsetExec::try_new_with_context(take_plan, &self.read_ctx)
+                            .await?,
+                    );
                 }
                 let final_projection =
                     self.calculate_final_projection(take_plan.schema().as_ref())?;
@@ -2815,8 +2824,10 @@ impl Scanner {
                 let mut take_plan =
                     self.take(source, self.projection_plan.physical_projection.clone())?;
                 if self.projection_plan.must_add_row_offset {
-                    take_plan =
-                        Arc::new(AddRowOffsetExec::try_new(take_plan, self.dataset.clone()).await?);
+                    take_plan = Arc::new(
+                        AddRowOffsetExec::try_new_with_context(take_plan, &self.read_ctx)
+                            .await?,
+                    );
                 }
                 let final_projection =
                     self.calculate_final_projection(take_plan.schema().as_ref())?;

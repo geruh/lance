@@ -99,8 +99,19 @@ pub async fn evaluate_scoped_exact_scalar_filter(
         });
     }
 
-    let loader =
-        ScopedScalarIndexLoader::for_expr(&index_expr, dataset, scope_fragments, segment_uuids);
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    let loader = ScopedScalarIndexLoader::for_expr_with_context(
+        &index_expr,
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        scope_fragments,
+        segment_uuids,
+    );
     let result = index_expr
         .evaluate_nullable(&loader, &NoOpMetricsCollector)
         .await?;

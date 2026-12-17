@@ -154,7 +154,10 @@ mod streaming_hamming;
 pub mod v2;
 
 pub use compatibility::VectorQueryContract;
-pub(crate) use compatibility::validate_committed_vector_segments;
+pub(crate) use compatibility::{
+    validate_committed_vector_segments, vector_index_capabilities_for_segments_with_context,
+    vector_index_types_for_segments_with_context,
+};
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
 
 // Cache wrapper for vector index trait objects

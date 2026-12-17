@@ -6,7 +6,9 @@
 mod selection;
 pub use selection::load_segments_with_index_name;
 pub(crate) use selection::{
-    ResolvedFtsIndex, load_fts_tokenizer_params, resolve_named_fts_index, withdrawn_fts_definitions,
+    ResolvedFtsIndex, load_fts_tokenizer_params_with_context,
+    load_segments_with_index_name_with_context, resolve_named_fts_index,
+    resolve_named_fts_index_with_context, withdrawn_fts_definitions,
 };
 
 use std::{
@@ -731,28 +733,39 @@ pub(crate) fn resolve_fts_field_by_id(
 /// Return the persisted FTS document granularity for each logical index on a
 /// public field path. Multiple physical segments with the same index name are
 /// collapsed after validating that their metadata agrees.
-pub(crate) async fn indexed_fts_document_granularities(
-    dataset: &Dataset,
+pub(crate) async fn indexed_fts_document_granularities_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    catalog: &crate::index::loading::IndexCatalog,
+    caches: &crate::index::loading::IndexCaches,
     column: &str,
 ) -> Result<Vec<(String, DocumentGranularity)>> {
-    let resolved = resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
+    let resolved = resolve_fts_field(read_ctx.schema(), column, DocumentGranularity::Row)?;
     let mut by_name = BTreeMap::new();
 
-    for index in dataset.load_indices().await?.iter() {
+    for index in crate::index::lifecycle::load_indices_with_context(read_ctx, catalog, caches)
+        .await?
+        .iter()
+    {
         // A covered FTS index still answers for its keyed column; only the
         // keyed prefix decides whether this index matches, not the full
         // `fields` vector including carried columns.
         if index.keyed_field() != Some(resolved.final_field_id) {
             continue;
         }
-        let details_any = fetch_index_details(dataset, &resolved.canonical_path, index).await?;
+        let details_any = crate::index::scalar::fetch_index_details_with_context(
+            read_ctx,
+            caches,
+            &resolved.canonical_path,
+            index,
+        )
+        .await?;
         if !is_inverted_details_type(&details_any.type_url) {
             continue;
         }
         let details =
             InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|error| {
                 Error::corrupt_file(
-                    dataset.indices_dir().join(index.uuid.to_string()),
+                    read_ctx.indices_dir().join(index.uuid.to_string()),
                     format!(
                         "failed to decode InvertedIndexDetails for FTS index '{}': {error}",
                         index.name
@@ -764,7 +777,7 @@ pub(crate) async fn indexed_fts_document_granularities(
             && existing != document_granularity
         {
             return Err(Error::corrupt_file(
-                dataset.indices_dir().join(index.uuid.to_string()),
+                read_ctx.indices_dir().join(index.uuid.to_string()),
                 format!(
                     "FTS index '{}' has inconsistent document granularity across segments: \
                      {existing:?} and {document_granularity:?}",
@@ -775,6 +788,16 @@ pub(crate) async fn indexed_fts_document_granularities(
     }
 
     Ok(by_name.into_iter().collect())
+}
+
+pub(crate) async fn indexed_fts_document_granularities(
+    dataset: &Dataset,
+    column: &str,
+) -> Result<Vec<(String, DocumentGranularity)>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    indexed_fts_document_granularities_with_context(&read_ctx, &catalog, &caches, column).await
 }
 
 /// The effective [`InvertedIndexParams`] of every persisted FTS index on
@@ -835,7 +858,22 @@ pub(crate) async fn resolve_query_document_granularity(
     column: &str,
     requested: Option<DocumentGranularity>,
 ) -> Result<DocumentGranularity> {
-    let indices = indexed_fts_document_granularities(dataset, column).await?;
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    resolve_query_document_granularity_with_context(&read_ctx, &catalog, &caches, column, requested)
+        .await
+}
+
+pub(crate) async fn resolve_query_document_granularity_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    catalog: &crate::index::loading::IndexCatalog,
+    caches: &crate::index::loading::IndexCaches,
+    column: &str,
+    requested: Option<DocumentGranularity>,
+) -> Result<DocumentGranularity> {
+    let indices =
+        indexed_fts_document_granularities_with_context(read_ctx, catalog, caches, column).await?;
     let mut available = indices
         .iter()
         .map(|(_, document_granularity)| *document_granularity)
@@ -874,7 +912,7 @@ pub(crate) async fn resolve_query_document_granularity(
         }
     };
 
-    resolve_fts_field(dataset.schema(), column, resolved)?;
+    resolve_fts_field(read_ctx.schema(), column, resolved)?;
     Ok(resolved)
 }
 
@@ -897,7 +935,20 @@ pub(crate) async fn validate_combined_fields_target_column(
     dataset: &Dataset,
     column: &str,
 ) -> Result<()> {
-    let indices = indexed_fts_document_granularities(dataset, column).await?;
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    validate_combined_fields_target_column_with_context(&read_ctx, &catalog, &caches, column).await
+}
+
+pub(crate) async fn validate_combined_fields_target_column_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    catalog: &crate::index::loading::IndexCatalog,
+    caches: &crate::index::loading::IndexCaches,
+    column: &str,
+) -> Result<()> {
+    let indices =
+        indexed_fts_document_granularities_with_context(read_ctx, catalog, caches, column).await?;
     if !indices.is_empty()
         && indices
             .iter()
@@ -913,7 +964,7 @@ pub(crate) async fn validate_combined_fields_target_column(
              index on every target column, but '{column}' only has: {indexed}"
         )));
     }
-    resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
+    resolve_fts_field(read_ctx.schema(), column, DocumentGranularity::Row)?;
     Ok(())
 }
 
@@ -1502,6 +1553,16 @@ pub(in crate::index) async fn prove_fts_document_coverage(
     fragments: HashMap<u32, u32>,
     budget: &mut FtsDocumentProofBudget,
 ) -> Result<RoaringBitmap> {
+    let read_ctx = dataset.read_context();
+    prove_fts_document_coverage_with_context(&read_ctx, index, fragments, budget).await
+}
+
+pub(in crate::index) async fn prove_fts_document_coverage_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    index: &IndexMetadata,
+    fragments: HashMap<u32, u32>,
+    budget: &mut FtsDocumentProofBudget,
+) -> Result<RoaringBitmap> {
     if fragments.is_empty() || budget.rows == 0 {
         return Ok(RoaringBitmap::new());
     }
@@ -1532,7 +1593,7 @@ pub(in crate::index) async fn prove_fts_document_coverage(
     }
     budget.file_bytes = remaining_bytes;
 
-    let store = uncached_index_store_for_existing(dataset, index).await?;
+    let store = uncached_index_store_for_existing_with_context(read_ctx, index).await?;
     let reader = store.open_index_file(METADATA_FILE).await?;
     let metadata = decode_fts_segment_metadata(reader.as_ref()).await?;
     let mut candidates: HashMap<_, _> = fragments
@@ -1674,11 +1735,19 @@ async fn uncached_index_store_for_existing(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<Arc<dyn IndexStore>> {
-    let index_dir = dataset
+    let read_ctx = dataset.read_context();
+    uncached_index_store_for_existing_with_context(&read_ctx, segment).await
+}
+
+async fn uncached_index_store_for_existing_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    segment: &IndexMetadata,
+) -> Result<Arc<dyn IndexStore>> {
+    let index_dir = read_ctx
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
-    let format_version = crate::dataset::index::dataset_format_version(dataset);
-    let object_store = dataset.object_store_for_index(segment).await?;
+    let format_version = crate::dataset::index::context_format_version(read_ctx);
+    let object_store = read_ctx.object_store_for_index(segment).await?;
     let store = LanceIndexStore::with_format_version(
         object_store,
         index_dir,
@@ -1879,12 +1948,15 @@ where
         let index_store = uncached_index_store_for_existing(state.dataset, segment)
             .await
             .map_err(|err| (state.map_error)(segment, err))?;
+        let read_ctx = state.dataset.read_context();
+        let caches = state.dataset.index_caches();
         let super::PreparedScalarOpen {
             frag_reuse_index,
             batch_remapping,
             ..
         } = super::prepare_scalar_open_state(
-            state.dataset,
+            &read_ctx,
+            &caches,
             segment,
             &resolved,
             &InvertedIndexPlugin,
@@ -2049,19 +2121,52 @@ pub async fn load_segments(
     column: &str,
     document_granularity: DocumentGranularity,
 ) -> Result<Option<Vec<IndexMetadata>>> {
-    let Some(index_meta) = dataset
-        .load_scalar_index(
-            lance_index::IndexCriteria::default()
-                .for_column(column)
-                .supports_fts()
-                .with_fts_document_granularity(document_granularity),
-        )
-        .await?
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    load_segments_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        document_granularity,
+    )
+    .await
+}
+
+pub(crate) async fn load_segments_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    catalog: &crate::index::loading::IndexCatalog,
+    caches: &crate::index::loading::IndexCaches,
+    history: Option<&lance_table_runtime::CommitHistory>,
+    column: &str,
+    document_granularity: DocumentGranularity,
+) -> Result<Option<Vec<IndexMetadata>>> {
+    let Some(index_meta) = crate::index::lifecycle::load_scalar_index_meta_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        lance_index::IndexCriteria::default()
+            .for_column(column)
+            .supports_fts()
+            .with_fts_document_granularity(document_granularity),
+    )
+    .await?
     else {
         return Ok(None);
     };
 
-    let indices = dataset.load_indices_by_name(&index_meta.name).await?;
+    let indices = crate::index::lifecycle::load_indices_by_name_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        &index_meta.name,
+    )
+    .await?;
     if indices.is_empty() {
         return Ok(None);
     }
@@ -2120,9 +2225,22 @@ pub async fn load_segment_details(
     column: &str,
     segments: &[IndexMetadata],
 ) -> Result<InvertedIndexDetails> {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    load_segment_details_with_context(&read_ctx, &caches, column, segments).await
+}
+
+pub(crate) async fn load_segment_details_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    caches: &crate::index::loading::IndexCaches,
+    column: &str,
+    segments: &[IndexMetadata],
+) -> Result<InvertedIndexDetails> {
     let mut expected_details: Option<InvertedIndexDetails> = None;
     for meta in segments {
-        let details_any = fetch_index_details(dataset, column, meta).await?;
+        let details_any =
+            crate::index::scalar::fetch_index_details_with_context(read_ctx, caches, column, meta)
+                .await?;
         let details =
             InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|err| {
                 Error::io(format!(
@@ -2179,15 +2297,25 @@ pub async fn load_segment_params(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<InvertedIndexParams> {
-    let params = dataset
-        .table_state
+    let read_ctx = dataset.read_context();
+    load_segment_params_with_context(&read_ctx, segment).await
+}
+
+pub(crate) async fn load_segment_params_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    segment: &IndexMetadata,
+) -> Result<InvertedIndexParams> {
+    let params = read_ctx
+        .storage()
         .metadata_cache
         .get_or_insert_with_key(
             InvertedIndexParamsKey {
                 uuid: &segment.uuid,
             },
             || async {
-                let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+                let store =
+                    crate::dataset::index::open_index_store_with_context(read_ctx, segment, None)
+                        .await?;
                 InvertedIndex::load_params(&store).await
             },
         )

@@ -29,10 +29,10 @@ use super::batch::ANNIvfBatchExec;
 use super::refine::{ChunkRefiner, EXACT_WORK_BYTES};
 use super::{
     AnnIndexMetrics, SegmentPreFilter, batch_probe, cached_quantized_partition,
-    capped_cpu_pool_size, check_segment_contract, delta_segment_efs, knn_empty_result_schema,
-    normalize_query_for_index, quantized_top_k, restrict_to_segment, segment_ownership_mask,
+    capped_cpu_pool_size, check_segment_contract, delta_segment_efs_with_context,
+    knn_empty_result_schema, normalize_query_for_index, quantized_top_k, restrict_to_segment,
+    segment_ownership_mask_with_context,
 };
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::{
     VectorQueryContract,
@@ -183,17 +183,28 @@ impl QuantizedBatchSearch {
         quantized_metrics: QuantizedMetrics,
     ) -> DataFusionResult<Self> {
         let query = exec.query();
-        let dataset = exec.dataset();
+        let read_ctx = exec.read_context();
+        let catalog = exec.catalog();
+        let caches = exec.caches();
+        let history = exec.history();
         let indices = exec.indices();
         let mut segments = Vec::with_capacity(indices.len());
         let mut contract = None;
-        let segment_efs = delta_segment_efs(dataset, indices, query)?;
+        let segment_efs = delta_segment_efs_with_context(read_ctx, indices, query)?;
         for metadata in indices {
             let index = {
                 let _timer = IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                dataset
-                    .open_vector_index(&query.column, &metadata.uuid, &metrics.index_metrics)
-                    .await?
+                crate::index::loading::open_vector_index_with_context(
+                    read_ctx,
+                    catalog,
+                    caches,
+                    history,
+                    &query.column,
+                    &metadata.uuid,
+                    &metrics.index_metrics,
+                    crate::index::frag_reuse::OpenPurpose::Query,
+                )
+                .await?
             };
             check_segment_contract(
                 &mut contract,
@@ -201,7 +212,8 @@ impl QuantizedBatchSearch {
                 VectorQueryContract::of_index(index.as_ref()),
             )?;
             quantized_metrics.ownership_checks.add(1);
-            let restriction = segment_ownership_mask(dataset, metadata).await?;
+            let restriction =
+                segment_ownership_mask_with_context(read_ctx, caches, metadata).await?;
             let segment_filter: Arc<dyn PreFilter> = match &restriction {
                 Some(mask) => Arc::new(SegmentPreFilter::new(pre_filter.clone(), mask.clone())),
                 None => pre_filter.clone(),
@@ -219,7 +231,10 @@ impl QuantizedBatchSearch {
                 continue;
             }
             let cache = if let Some(cache) = options.cache {
-                QuantizedRefinementCache::segment_identity(dataset, metadata, cache).await?
+                QuantizedRefinementCache::segment_identity_with_context(
+                    read_ctx, caches, metadata, cache,
+                )
+                .await?
             } else {
                 None
             };

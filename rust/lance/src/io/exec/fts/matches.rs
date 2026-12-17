@@ -195,13 +195,14 @@ pub(super) async fn native_scored_documents_batch(
     rerank: bool,
     limit: Option<usize>,
     memory: Option<&FtsSearchMemory>,
-    stable_row_id_dataset: Option<&Dataset>,
+    stable_row_id_context: Option<&FragmentReadContext>,
 ) -> Result<RecordBatch> {
-    if let Some(dataset) = stable_row_id_dataset {
-        let order = stable_row_id_rank_order(dataset, &documents.rows, limit, memory, |doc| {
-            (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
-        })
-        .await?;
+    if let Some(read_ctx) = stable_row_id_context {
+        let order =
+            stable_row_id_rank_order_with_context(read_ctx, &documents.rows, limit, memory, |doc| {
+                (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
+            })
+            .await?;
         let selected = order.iter().map(|&(index, _)| &documents[index]);
         return match memory {
             Some(memory) => build_reserved_documents_batch(schema, selected, memory),

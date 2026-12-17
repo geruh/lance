@@ -42,24 +42,38 @@ use lance_index::vector::DIST_COL;
 use lance_index::vector::graph::OrderedFloat;
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use tracing::instrument;
 
 use super::PreFilterSource;
 use super::knn::KNN_INDEX_SCHEMA;
-use super::utils::{IndexMetrics, PreFilterMasks, build_prefilter};
+use super::utils::{IndexMetrics, PreFilterMasks, build_prefilter_with_context};
 use crate::Dataset;
-use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
-use crate::index::{loading::DatasetIndexInternalExt, segment::validate_segment_params_compatible};
+use crate::dataset::rowids::live_row_addr_to_row_id_lookup_with_context;
+use crate::index::loading::{IndexCaches, IndexCatalog, open_scalar_index_with_context};
+use crate::index::segment::validate_segment_params_compatible;
 
 async fn open_minhash_segment(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     column: &str,
     segment: &IndexMetadata,
     metrics: &IndexMetrics,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let index = dataset
-        .open_scalar_index(column, &segment.uuid, metrics)
-        .await?;
+    let index = open_scalar_index_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        column,
+        &segment.uuid,
+        metrics,
+        crate::index::frag_reuse::OpenPurpose::Query,
+    )
+    .await?;
     if index.as_any().downcast_ref::<MinHashLshIndex>().is_none() {
         return Err(Error::invalid_input(format!(
             "Index segment {} on column {column} is a {} index, not a MinHash LSH index",
@@ -84,7 +98,10 @@ fn minhash_segment(index: &dyn ScalarIndex) -> DataFusionResult<&MinHashLshIndex
 /// ascending distance.
 #[derive(Debug)]
 pub struct MinHashSearchExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
     query: MinHashQuery,
     limit: usize,
     segments: Arc<[IndexMetadata]>,
@@ -107,6 +124,33 @@ impl MinHashSearchExec {
         overlay_block: Option<RowAddrMask>,
         external_mask: Option<Arc<RowAddrMask>>,
     ) -> Self {
+        Self::new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            query,
+            limit,
+            segments,
+            prefilter_source,
+            overlay_block,
+            external_mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        query: MinHashQuery,
+        limit: usize,
+        segments: Vec<IndexMetadata>,
+        prefilter_source: PreFilterSource,
+        overlay_block: Option<RowAddrMask>,
+        external_mask: Option<Arc<RowAddrMask>>,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new_with_orderings(KNN_INDEX_SCHEMA.clone(), [rank_order()]),
             Partitioning::RoundRobinBatch(1),
@@ -114,7 +158,10 @@ impl MinHashSearchExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             query,
             limit,
             segments: Arc::from(segments),
@@ -199,7 +246,10 @@ impl ExecutionPlan for MinHashSearchExec {
             }
         };
         Ok(Arc::new(Self {
-            dataset: self.dataset.clone(),
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             query: self.query.clone(),
             limit: self.limit,
             segments: self.segments.clone(),
@@ -217,7 +267,10 @@ impl ExecutionPlan for MinHashSearchExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let query = self.query.clone();
         let limit = self.limit;
         let segments = self.segments.clone();
@@ -227,7 +280,7 @@ impl ExecutionPlan for MinHashSearchExec {
         let metrics = self.metrics.clone();
         let index_metrics = Arc::new(
             IndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
         let stream = stream::once(async move {
@@ -238,7 +291,15 @@ impl ExecutionPlan for MinHashSearchExec {
             // commit-time validation (for example written by external tools).
             validate_segment_params_compatible(&[], &segments)?;
             let indices = try_join_all(segments.iter().map(|segment| {
-                open_minhash_segment(&dataset, &query.column, segment, &index_metrics)
+                open_minhash_segment(
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
+                    &query.column,
+                    segment,
+                    &index_metrics,
+                )
             }))
             .await?;
             // The prefilter and the output are in the row-id domain, which on a
@@ -247,7 +308,7 @@ impl ExecutionPlan for MinHashSearchExec {
             // filtering them.
             let row_addr_to_row_ids =
                 try_join_all(indices.iter().zip(segments.iter()).map(|(index, segment)| {
-                    segment_row_addr_to_row_id(&dataset, index.as_ref(), segment)
+                    segment_row_addr_to_row_id(&read_ctx, index.as_ref(), segment)
                 }))
                 .await?;
             let Some(first_index) = indices.first() else {
@@ -260,11 +321,11 @@ impl ExecutionPlan for MinHashSearchExec {
                 return empty();
             };
             let query_signature = Arc::new(query_signature);
-            let pre_filter = build_prefilter(
+            let pre_filter = build_prefilter_with_context(
                 context,
                 partition,
                 &prefilter_source,
-                dataset,
+                read_ctx,
                 &segments,
                 PreFilterMasks {
                     overlay_block,
@@ -355,23 +416,22 @@ fn rank_order() -> LexOrdering {
 /// The translation from `segment`'s stored row addresses to row ids, or
 /// `None` when the two coincide (no stable row ids).
 async fn segment_row_addr_to_row_id(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     index: &dyn ScalarIndex,
     segment: &IndexMetadata,
 ) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !index.results_are_row_addresses() || !dataset.manifest.uses_stable_row_ids() {
+    if !index.results_are_row_addresses() || !read_ctx.uses_stable_row_ids() {
         return Ok(None);
     }
     let fragment_ids = match &segment.fragment_bitmap {
         Some(fragment_bitmap) => fragment_bitmap.iter().collect::<Vec<_>>(),
-        None => dataset
-            .manifest
-            .fragments
+        None => read_ctx
+            .fragments()
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect(),
     };
-    let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
+    let lookup = live_row_addr_to_row_id_lookup_with_context(read_ctx, fragment_ids).await?;
     Ok(Some(Arc::new(lookup)))
 }
 

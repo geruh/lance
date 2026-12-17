@@ -21,12 +21,12 @@ use datafusion_physical_plan::ExecutionPlanProperties;
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_index::scalar::inverted::query::Operator;
 use lance_index::scalar::inverted::{CombinedFieldsBM25Scorer, MemBM25Scorer, PreparedBm25Query};
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use super::{
     CombinedFieldsQueryExec, FlatCombinedFieldsExec, FlatMatchQueryExec, MatchQueryExec,
     PhraseQueryExec,
 };
-use crate::Dataset;
 
 /// The two branches sharing statistics within one [`SharedFtsScorerExec`].
 ///
@@ -255,7 +255,7 @@ impl SharedFtsCorpus {
             producer.downcast_ref::<FlatMatchQueryExec>(),
             consumer.downcast_ref::<MatchQueryExec>(),
         ) {
-            require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_same_snapshot(producer.read_context(), consumer.read_context())?;
             require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query() != consumer.query()
                 || producer.document_granularity() != consumer.document_granularity()
@@ -271,7 +271,7 @@ impl SharedFtsCorpus {
             producer.downcast_ref::<FlatMatchQueryExec>(),
             consumer.downcast_ref::<PhraseQueryExec>(),
         ) {
-            require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_same_snapshot(producer.read_context(), consumer.read_context())?;
             require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query().terms != consumer.query().terms
                 || producer.query().column != consumer.query().column
@@ -291,7 +291,7 @@ impl SharedFtsCorpus {
             producer.downcast_ref::<FlatCombinedFieldsExec>(),
             consumer.downcast_ref::<CombinedFieldsQueryExec>(),
         ) {
-            require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_same_snapshot(producer.read_context(), consumer.read_context())?;
             require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query() != consumer.query() {
                 return Err(DataFusionError::Plan(
@@ -323,21 +323,30 @@ fn require_compatible_index_names(
     Ok(())
 }
 
-fn require_same_snapshot(producer: &Dataset, consumer: &Dataset) -> DataFusionResult<()> {
+fn require_same_snapshot(
+    producer: &FragmentReadContext,
+    consumer: &FragmentReadContext,
+) -> DataFusionResult<()> {
     // A URI/version pair does not distinguish in-memory manifest views or
-    // different object-store contexts. A shallow Dataset clone preserves these
-    // handles; a decoder resolves the pinned table once for the whole corpus.
-    if producer.uri() != consumer.uri()
-        || !Arc::ptr_eq(&producer.manifest, &consumer.manifest)
+    // different object-store contexts. A shallow Dataset clone or shared
+    // transaction read snapshot preserves these handles; a decoder resolves
+    // the pinned table once for the whole corpus.
+    let same_manifest = match (producer.manifest(), consumer.manifest()) {
+        (Some(p), Some(c)) => Arc::ptr_eq(p, c),
+        (None, None) => true,
+        _ => false,
+    };
+    if producer.storage().uri != consumer.storage().uri
+        || !same_manifest
         || !Arc::ptr_eq(
-            &producer.table_state.object_store,
-            &consumer.table_state.object_store,
+            &producer.storage().object_store,
+            &consumer.storage().object_store,
         )
     {
         return Err(DataFusionError::Plan(format!(
             "FTS corpus branches must share an opened dataset snapshot (producer version {}, consumer version {})",
-            producer.version_id(),
-            consumer.version_id(),
+            producer.version(),
+            consumer.version(),
         )));
     }
     Ok(())

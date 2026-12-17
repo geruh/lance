@@ -28,15 +28,18 @@ use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
 use lance_index::vector::Query;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
-use super::super::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
+use super::super::utils::{PreFilterMasks, PreFilterSource, build_prefilter_with_context};
 use super::batch_quantized::{QuantizedBatchOptions, QuantizedBatchSearch};
 use super::{
     AnnIndexMetrics, LateSearchBudget, batch_probe, check_segment_contract,
     explicit_target_partitions, knn_empty_result_schema, normalize_batch_query_for_index,
-    prefilter_for_segment, segment_ownership_mask,
+    prefilter_for_segment_with_context, segment_ownership_mask_with_context,
 };
 use crate::dataset::Dataset;
+use crate::index::loading::{IndexCaches, IndexCatalog, open_vector_index_for_query_with_context};
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::ivf::search_memory::{PartitionSearchMemory, SegmentSearchMemory};
 use crate::{Error, Result};
@@ -58,6 +61,33 @@ pub fn new_knn_batch_exec(
         query_count,
         prefilter_source,
     )?))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_knn_batch_exec_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    committed_dataset: Option<Arc<Dataset>>,
+    indices: &[IndexMetadata],
+    query: &Query,
+    query_count: usize,
+    prefilter_source: PreFilterSource,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    Ok(Arc::new(
+        ANNIvfBatchExec::try_new_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            indices.to_vec(),
+            query.clone(),
+            query_count,
+            prefilter_source,
+        )?
+        .with_committed_dataset(committed_dataset),
+    ))
 }
 
 /// [ExecutionPlan] for batch (multi-query) IVF vector search.
@@ -88,7 +118,11 @@ pub fn new_knn_batch_exec(
 /// the `batch_probe` module. With fixed nprobes the late search never runs.
 #[derive(Clone, Debug)]
 pub struct ANNIvfBatchExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     indices: Vec<IndexMetadata>,
     /// Vector query whose `key` holds all `query_count` vectors concatenated.
     query: Query,
@@ -102,6 +136,30 @@ pub struct ANNIvfBatchExec {
 impl ANNIvfBatchExec {
     pub fn try_new(
         dataset: Arc<Dataset>,
+        indices: Vec<IndexMetadata>,
+        query: Query,
+        query_count: usize,
+        prefilter_source: PreFilterSource,
+    ) -> Result<Self> {
+        Ok(Self::try_new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            indices,
+            query,
+            query_count,
+            prefilter_source,
+        )?
+        .with_committed_dataset(Some(dataset)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
         indices: Vec<IndexMetadata>,
         query: Query,
         query_count: usize,
@@ -125,7 +183,11 @@ impl ANNIvfBatchExec {
             Boundedness::Bounded,
         ));
         Ok(Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            dataset: None,
             indices,
             query,
             query_count,
@@ -134,6 +196,11 @@ impl ANNIvfBatchExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    pub(crate) fn with_committed_dataset(mut self, dataset: Option<Arc<Dataset>>) -> Self {
+        self.dataset = dataset;
+        self
     }
 
     pub(crate) fn with_quantized_refinement(mut self, options: QuantizedBatchOptions) -> Self {
@@ -161,11 +228,11 @@ impl ANNIvfBatchExec {
             DataFusionError::Internal("Quantized execution requires refinement options".into())
         })?;
         let target_partitions = explicit_target_partitions(context.session_config());
-        let pre_filter = build_prefilter(
+        let pre_filter = build_prefilter_with_context(
             context.clone(),
             partition,
             &self.prefilter_source,
-            self.dataset.clone(),
+            self.read_ctx.clone(),
             &self.indices,
             PreFilterMasks {
                 overlay_block: None,
@@ -175,7 +242,7 @@ impl ANNIvfBatchExec {
         )?;
         let metrics = Arc::new(
             AnnIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let metrics_clone = metrics.clone();
         let vector_partitions_loaded = self
@@ -250,7 +317,25 @@ impl ANNIvfBatchExec {
 
     /// Returns a reference to the dataset.
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("ANNIvfBatchExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
+    }
+
+    pub(super) fn catalog(&self) -> &IndexCatalog {
+        &self.catalog
+    }
+
+    pub(super) fn caches(&self) -> &IndexCaches {
+        &self.caches
+    }
+
+    pub(super) fn history(&self) -> Option<&CommitHistory> {
+        self.history.as_ref()
     }
 
     /// Returns a reference to the index metadata.
@@ -359,6 +444,10 @@ impl ExecutionPlan for ANNIvfBatchExec {
             }
         };
         Ok(Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             indices: self.indices.clone(),
             query: self.query.clone(),
@@ -382,14 +471,17 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 self.execute_quantized(partition, context, None)?,
             )));
         }
-        let ds = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let column = self.query.column.clone();
         let indices = self.indices.clone();
         let query = self.query.clone();
         let query_count = self.query_count;
         let metrics = Arc::new(
             AnnIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let metrics_clone = metrics.clone();
         let timer = Instant::now();
@@ -405,11 +497,11 @@ impl ExecutionPlan for ANNIvfBatchExec {
 
         // All segments and late probe rounds share one admission budget.
         let memory = PartitionSearchMemory::for_pool(context.memory_pool());
-        let pre_filter = build_prefilter(
+        let pre_filter = build_prefilter_with_context(
             context,
             partition,
             &self.prefilter_source,
-            ds.clone(),
+            read_ctx.clone(),
             &indices,
             // Batch queries have no overlay or external row-address mask.
             PreFilterMasks {
@@ -435,22 +527,26 @@ impl ExecutionPlan for ANNIvfBatchExec {
             // Early search: every delta probes each query's initial budget in one
             // shared scan, mirroring the single-query initial search.
             for index_meta in &indices {
-                // A segment's index file may still hold rows for fragments pruned from
-                // its fragment_bitmap (e.g. after an in-place `update_columns`) that a
-                // newer delta now owns. As in the single-query path, search with the
-                // segment's ownership prefilter and drop any unowned row, so the stale
-                // copy is never returned next to the fresh one.
-                let segment_pre_filter =
-                    prefilter_for_segment(ds.clone(), index_meta, pre_filter.clone()).await?;
+                let segment_pre_filter = prefilter_for_segment_with_context(
+                    read_ctx.clone(),
+                    &caches,
+                    index_meta,
+                    pre_filter.clone(),
+                )
+                .await?;
                 let seg_mask = if has_segment_bitmaps {
-                    segment_ownership_mask(&ds, index_meta).await?
+                    segment_ownership_mask_with_context(&read_ctx, &caches, index_meta).await?
                 } else {
                     None
                 };
                 let index = {
                     let _open_timer =
                         IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                    ds.open_vector_index_for_query(
+                    open_vector_index_for_query_with_context(
+                        &read_ctx,
+                        &catalog,
+                        &caches,
+                        history.as_ref(),
                         &column,
                         &index_meta.uuid,
                         &metrics.index_metrics,
@@ -537,7 +633,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 pre_filter.clone(),
                 &mut candidates,
                 &metrics,
-                Some((ds.as_ref(), column.as_str())),
+                Some((&read_ctx, &caches, column.as_str())),
             )
             .await?;
             // Per-query top-k merge across deltas, tagged with query_index.

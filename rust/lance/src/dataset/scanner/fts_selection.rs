@@ -11,9 +11,8 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::Scanner;
-use crate::index::DatasetIndexExt;
 use crate::index::scalar::inverted::{
-    ResolvedFtsIndex, fts_index_fragment_bitmap, load_segments, resolve_named_fts_index,
+    ResolvedFtsIndex, load_segments_with_context, resolve_named_fts_index_with_context,
 };
 use crate::{Error, Result};
 
@@ -72,7 +71,15 @@ impl Scanner {
             None => Ok(None),
             Some(selection) => selection
                 .resolved
-                .get_or_try_init(|| resolve_named_fts_index(&self.dataset, &selection.name))
+                .get_or_try_init(|| {
+                    resolve_named_fts_index_with_context(
+                        &self.read_ctx,
+                        &self.catalog,
+                        &self.caches,
+                        self.history.as_ref(),
+                        &selection.name,
+                    )
+                })
                 .await
                 .map(Some),
         }
@@ -84,17 +91,16 @@ impl Scanner {
         document_granularity: DocumentGranularity,
     ) -> Result<Option<IndexMetadata>> {
         if let Some(index) = self.named_fts_index().await? {
-            index.validate_target(&self.dataset, column, document_granularity)?;
+            index.validate_target_with_context(&self.read_ctx, column, document_granularity)?;
             return Ok(index.segments.first().cloned());
         }
-        self.dataset
-            .load_scalar_index(
-                IndexCriteria::default()
-                    .for_column(column)
-                    .supports_fts()
-                    .with_fts_document_granularity(document_granularity),
-            )
-            .await
+        self.load_scalar_index(
+            IndexCriteria::default()
+                .for_column(column)
+                .supports_fts()
+                .with_fts_document_granularity(document_granularity),
+        )
+        .await
     }
 
     pub(super) async fn fts_segments(
@@ -103,10 +109,18 @@ impl Scanner {
         document_granularity: DocumentGranularity,
     ) -> Result<Option<Vec<IndexMetadata>>> {
         if let Some(index) = self.named_fts_index().await? {
-            index.validate_target(&self.dataset, column, document_granularity)?;
+            index.validate_target_with_context(&self.read_ctx, column, document_granularity)?;
             return Ok(Some(index.segments.to_vec()));
         }
-        load_segments(&self.dataset, column, document_granularity).await
+        load_segments_with_context(
+            &self.read_ctx,
+            &self.catalog,
+            &self.caches,
+            self.history.as_ref(),
+            column,
+            document_granularity,
+        )
+        .await
     }
 
     pub(super) async fn fts_fragment_bitmap(
@@ -114,9 +128,6 @@ impl Scanner {
         column: &str,
         document_granularity: DocumentGranularity,
     ) -> Result<Option<RoaringBitmap>> {
-        if self.fts_index_selection.is_none() {
-            return fts_index_fragment_bitmap(&self.dataset, column, document_granularity).await;
-        }
         let Some(segments) = self.fts_segments(column, document_granularity).await? else {
             return Ok(None);
         };
@@ -151,7 +162,7 @@ impl Scanner {
                 let granularity = query
                     .document_granularity
                     .unwrap_or(index.field.document_granularity);
-                index.validate_target(&self.dataset, column, granularity)?;
+                index.validate_target_with_context(&self.read_ctx, column, granularity)?;
                 query.column = Some(index.field.canonical_path.clone());
                 query.document_granularity = Some(granularity);
             }
@@ -163,7 +174,7 @@ impl Scanner {
                 let granularity = query
                     .document_granularity
                     .unwrap_or(index.field.document_granularity);
-                index.validate_target(&self.dataset, column, granularity)?;
+                index.validate_target_with_context(&self.read_ctx, column, granularity)?;
                 if !index.details.with_position {
                     return Err(Error::invalid_input(format!(
                         "FTS index '{}' has no positions required by the phrase query on column '{column}'",
@@ -196,7 +207,7 @@ impl Scanner {
                     let granularity = child
                         .document_granularity
                         .unwrap_or(index.field.document_granularity);
-                    index.validate_target(&self.dataset, column, granularity)?;
+                    index.validate_target_with_context(&self.read_ctx, column, granularity)?;
                     child.column = Some(index.field.canonical_path.clone());
                     child.document_granularity = Some(granularity);
                 }
@@ -210,7 +221,7 @@ impl Scanner {
                     )));
                 }
                 for column in query.column_names() {
-                    index.validate_target(&self.dataset, column, DocumentGranularity::Row)?;
+                    index.validate_target_with_context(&self.read_ctx, column, DocumentGranularity::Row)?;
                 }
                 *query = CombinedFieldsQuery::try_new(
                     query.terms().to_owned(),

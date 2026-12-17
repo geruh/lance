@@ -26,15 +26,19 @@ use lance_index::scalar::inverted::{
 };
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Dataset;
-use crate::dataset::rowids::get_row_id_index;
+use crate::dataset::rowids::get_row_id_index_with_context;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain_with_context};
 
 use super::MatchQueryExec;
 use super::segments::{
-    fts_segments_are_address_domain, open_fts_segments, segments_the_prefilter_may_match,
+    fts_segments_are_address_domain_with_context, open_fts_segments_with_partitions,
+    segments_the_prefilter_may_match,
 };
 use super::selection::FtsIndexMetrics;
 
@@ -93,11 +97,53 @@ pub async fn execute_indexed_fts_search_after(
     external_mask: Option<Arc<RowAddrMask>>,
     context: Arc<TaskContext>,
 ) -> Result<Option<FtsSearchResults<(u64, f32)>>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    execute_indexed_fts_search_after_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        Some(history),
+        column,
+        leaf,
+        segments,
+        prefilter_source,
+        limit,
+        after,
+        shared_scorer_override,
+        external_mask,
+        context,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_indexed_fts_search_after_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    column: &str,
+    leaf: IndexedFtsLeaf<'_>,
+    segments: &[IndexMetadata],
+    prefilter_source: &PreFilterSource,
+    limit: usize,
+    after: Option<FtsSearchAfter>,
+    shared_scorer_override: Option<SharedScorerOverride>,
+    external_mask: Option<Arc<RowAddrMask>>,
+    context: Arc<TaskContext>,
+) -> Result<Option<FtsSearchResults<(u64, f32)>>> {
     if limit == 0 || segments.is_empty() {
         return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
     }
 
-    let Some(search) = IndexedFtsSearch::open(&dataset, column, segments, context).await? else {
+    let Some(search) = IndexedFtsSearch::open_with_context(
+        read_ctx, catalog, caches, history, column, segments, context,
+    )
+    .await?
+    else {
         return Ok(None);
     };
     search
@@ -116,7 +162,10 @@ pub async fn execute_indexed_fts_search_after(
 /// The opened indexed arm of a direct cursor page. Legacy segments decline
 /// this path before a mixed page starts retaining hits from the flat arm.
 pub struct IndexedFtsSearch<'a> {
-    dataset: &'a Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
     #[cfg(test)]
     column: &'a str,
     segments: &'a [IndexMetadata],
@@ -135,16 +184,51 @@ impl<'a> IndexedFtsSearch<'a> {
         segments: &'a [IndexMetadata],
         context: Arc<TaskContext>,
     ) -> Result<Option<Self>> {
+        Self::open_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            column,
+            segments,
+            context,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        column: &'a str,
+        segments: &'a [IndexMetadata],
+        context: Arc<TaskContext>,
+    ) -> Result<Option<Self>> {
         let metrics_set = ExecutionPlanMetricsSet::new();
         let metrics = Arc::new(FtsIndexMetrics::new(&metrics_set, 0));
-        let address_domain = fts_segments_are_address_domain(dataset, segments)?;
-        let indices = open_fts_segments(dataset, column, segments, &metrics.index_metrics).await?;
+        let address_domain = fts_segments_are_address_domain_with_context(&read_ctx, segments)?;
+        let indices = open_fts_segments_with_partitions(
+            &read_ctx,
+            &catalog,
+            &caches,
+            history.as_ref(),
+            column,
+            segments,
+            None,
+            &metrics.index_metrics,
+        )
+        .await?;
         if indices.iter().any(|index| index.is_legacy()) {
             return Ok(None);
         }
         let memory = FtsSearchMemory::for_pool(context.memory_pool());
         Ok(Some(Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             #[cfg(test)]
             column,
             segments,
@@ -171,7 +255,10 @@ impl<'a> IndexedFtsSearch<'a> {
         external_mask: Option<Arc<RowAddrMask>>,
     ) -> Result<FtsSearchResults<(u64, f32)>> {
         let Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             #[cfg(test)]
             column,
             segments,
@@ -186,11 +273,12 @@ impl<'a> IndexedFtsSearch<'a> {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         };
         let memory_pool = Some(Arc::clone(context.memory_pool()));
-        let mut pre_filter = build_prefilter_in_domain(
+        let mut pre_filter = build_prefilter_in_domain_with_context(
             context,
             0,
             prefilter_source,
-            dataset.clone(),
+            read_ctx.clone(),
+            caches.clone(),
             segments,
             PreFilterMasks {
                 overlay_block: None,
@@ -269,7 +357,10 @@ impl<'a> IndexedFtsSearch<'a> {
 
         pre_filter.wait_for_ready().await?;
         let surviving_indices = segments_the_prefilter_may_match(
-            dataset,
+            &read_ctx,
+            &catalog,
+            &caches,
+            history.as_ref(),
             &indices,
             segments,
             pre_filter.as_ref(),
@@ -287,12 +378,15 @@ impl<'a> IndexedFtsSearch<'a> {
         // inside `bm25_search_prepared_after` so every segment's local collector orders
         // and prunes in the canonical `(score DESC, _rowaddr ASC)` domain.
         let row_id_to_addr: Option<RowIdToAddrFn> =
-            if !address_domain && dataset.manifest.uses_stable_row_ids() {
-                let row_id_index = get_row_id_index(dataset).await?.ok_or_else(|| {
-                    Error::internal(
-                        "stable_row_ids dataset is missing row_id_index for FTS search-after",
-                    )
-                })?;
+            if !address_domain && read_ctx.uses_stable_row_ids() {
+                let row_id_index =
+                    get_row_id_index_with_context(&read_ctx, true, &caches.index_cache)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::internal(
+                            "stable_row_ids dataset is missing row_id_index for FTS search-after",
+                        )
+                    })?;
                 Some(Arc::new(move |row_id: u64| {
                     row_id_index.get(row_id).map(|addr| addr.map(u64::from))
                 }))

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow_schema::DataType;
 use async_recursion::async_recursion;
@@ -18,18 +19,340 @@ use lance_index::scalar::expression::{ScalarIndexExpr, ScalarIndexSearch, create
 use lance_io::scheduler::SchedulerConfig;
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::{overlaid_fragments, overlay_affects_index};
+use lance_table_runtime::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::Dataset;
 use super::index::IndexReadSchedulers;
 use super::scanner::{ExprFilter, TakeOperation};
-use crate::index::DatasetIndexExt;
-use crate::index::frag_reuse::resolve_query_segment_coverages_from_metadata;
-use crate::index::loading::{ScalarIndexInfo, load_all_indices};
-use crate::index::scalar::{
-    IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
+use crate::index::frag_reuse::resolve_query_segment_coverages_from_metadata_with_context;
+use crate::index::loading::{
+    IndexCaches, IndexCatalog, ScalarIndexInfo, load_all_indices_with_catalog,
+    load_indices_with_context, scalar_index_info_for_segments_ignoring_with_context,
 };
+use crate::index::scalar::{
+    IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning_with_context,
+};
+
+pub(crate) async fn candidate_fragment_ids_with_context(
+    read_ctx: &Arc<FragmentReadContext>,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    schema: arrow_schema::SchemaRef,
+    filter: ExprFilter,
+) -> Result<RoaringBitmap> {
+    let expr = filter.to_datafusion_with_arrow(
+        read_ctx.schema(),
+        || Ok(schema.clone()),
+        &HashMap::new(),
+    )?;
+    let df_schema = DFSchema::try_from(schema.clone())?;
+    if expr.get_type(&df_schema)? != DataType::Boolean {
+        return Err(Error::invalid_input(format!(
+            "The filter {expr} does not return a boolean"
+        )));
+    }
+    let all_fragments = read_ctx.fragment_bitmap().as_ref();
+    if all_fragments.is_empty() || read_ctx.data_storage_format() == ConcreteFileVersion::V1 {
+        return Ok(all_fragments.clone());
+    }
+
+    let expr = Planner::new(schema).optimize_expr(expr)?;
+    evaluate_fragment_filter_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        &expr,
+        &OnceCell::new(),
+    )
+    .await
+}
+
+async fn fragment_pruning_index_info_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+) -> Result<(Vec<IndexMetadata>, ScalarIndexInfo)> {
+    let indices = load_indices_with_context(read_ctx, catalog, caches).await?;
+    let pruning_indices: Vec<_> = indices
+        .iter()
+        .filter(|index| {
+            index.fragment_bitmap.is_some()
+                && index.index_details.as_ref().is_some_and(|details| {
+                    IndexDetails(details.clone())
+                        .get_plugin()
+                        .is_ok_and(|plugin| plugin.supports_fragment_pruning())
+                })
+        })
+        .cloned()
+        .collect();
+    let index_info = scalar_index_info_for_segments_ignoring_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        &pruning_indices,
+        &HashSet::new(),
+    )
+    .await?;
+    Ok((pruning_indices, index_info))
+}
+
+#[async_recursion]
+async fn evaluate_fragment_filter_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    expr: &Expr,
+    indices: &OnceCell<(Vec<IndexMetadata>, ScalarIndexInfo)>,
+) -> Result<RoaringBitmap> {
+    let all_fragments = read_ctx.fragment_bitmap().as_ref();
+    let columns = expr.column_refs();
+    if columns.iter().any(|column| column.name == ROW_ADDR) {
+        // Keep address and scalar predicates in the same boolean tree so a
+        // mixed OR can use the candidates from both sides.
+        if let Expr::BinaryExpr(binary) = expr {
+            match binary.op {
+                Operator::And => {
+                    let left = evaluate_fragment_filter_with_context(
+                        read_ctx,
+                        catalog,
+                        caches,
+                        history,
+                        &binary.left,
+                        indices,
+                    )
+                    .await?;
+                    if left.is_empty() {
+                        return Ok(left);
+                    }
+                    return Ok(left
+                        & evaluate_fragment_filter_with_context(
+                            read_ctx,
+                            catalog,
+                            caches,
+                            history,
+                            &binary.right,
+                            indices,
+                        )
+                        .await?);
+                }
+                Operator::Or => {
+                    let left = evaluate_fragment_filter_with_context(
+                        read_ctx,
+                        catalog,
+                        caches,
+                        history,
+                        &binary.left,
+                        indices,
+                    )
+                    .await?;
+                    if &left == all_fragments {
+                        return Ok(left);
+                    }
+                    return Ok(left
+                        | evaluate_fragment_filter_with_context(
+                            read_ctx,
+                            catalog,
+                            caches,
+                            history,
+                            &binary.right,
+                            indices,
+                        )
+                        .await?);
+                }
+                _ => {}
+            }
+        }
+        if let Some((TakeOperation::RowAddrs(addresses), None)) = TakeOperation::try_from_expr(expr)
+        {
+            return Ok(addresses
+                .into_iter()
+                .map(|address| RowAddress::from(address).fragment_id())
+                .filter(|id| all_fragments.contains(*id))
+                .collect());
+        }
+        return Ok(all_fragments.clone());
+    }
+
+    let (pruning_indices, index_info) = indices
+        .get_or_try_init(|| {
+            fragment_pruning_index_info_with_context(read_ctx, catalog, caches, history)
+        })
+        .await?;
+    let Some(query) = create_filter_plan(expr.clone(), index_info, true)?.index_query else {
+        return Ok(all_fragments.clone());
+    };
+    evaluate_fragment_query_with_context(read_ctx, catalog, caches, history, &query, pruning_indices)
+        .await
+}
+
+#[async_recursion]
+async fn evaluate_fragment_query_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    query: &ScalarIndexExpr,
+    indices: &[IndexMetadata],
+) -> Result<RoaringBitmap> {
+    Ok(match query {
+        ScalarIndexExpr::Query(search) => {
+            fragment_candidates_for_search_with_context(
+                read_ctx, catalog, caches, history, search, indices,
+            )
+            .await?
+        }
+        ScalarIndexExpr::And(left, right) => {
+            let left = evaluate_fragment_query_with_context(
+                read_ctx, catalog, caches, history, left, indices,
+            )
+            .await?;
+            if left.is_empty() {
+                return Ok(left);
+            }
+            left & evaluate_fragment_query_with_context(
+                read_ctx, catalog, caches, history, right, indices,
+            )
+            .await?
+        }
+        ScalarIndexExpr::Or(left, right) => {
+            let left = evaluate_fragment_query_with_context(
+                read_ctx, catalog, caches, history, left, indices,
+            )
+            .await?;
+            if &left == read_ctx.fragment_bitmap().as_ref() {
+                return Ok(left);
+            }
+            left | evaluate_fragment_query_with_context(
+                read_ctx, catalog, caches, history, right, indices,
+            )
+            .await?
+        }
+        // A fragment may contain both matching and nonmatching rows.
+        ScalarIndexExpr::Not(_) => read_ctx.fragment_bitmap().as_ref().clone(),
+    })
+}
+
+async fn fragment_candidates_for_search_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    search: &ScalarIndexSearch,
+    indices: &[IndexMetadata],
+) -> Result<RoaringBitmap> {
+    // Four in-flight segments overlap index I/O while bounding per-predicate work.
+    const MAX_CONCURRENT_SEGMENT_READS: usize = 4;
+
+    let segments: Vec<_> = indices
+        .iter()
+        .filter(|index| index.name == search.index_name)
+        .collect();
+    let all_fragments = read_ctx.fragment_bitmap().as_ref();
+    let overlaid = overlaid_fragments(read_ctx.fragments());
+    let mut unknown = RoaringBitmap::new();
+    // Segment remapping must reuse this listing because a manifest without
+    // an ETag can require a storage read on every metadata lookup.
+    let stored = load_all_indices_with_catalog(catalog, caches).await?;
+    let stored = stored.as_slice();
+    let coverages = resolve_query_segment_coverages_from_metadata_with_context(
+        read_ctx, catalog, caches, history, &segments, stored,
+    )
+    .await?;
+    let mut fresh_segments = Vec::with_capacity(segments.len());
+    for (segment_idx, (segment, coverage)) in segments.iter().zip(coverages).enumerate() {
+        let mut fresh_coverage = coverage & all_fragments;
+        let fields = segment.dependency_fields();
+        for (&id, fragment) in &overlaid {
+            if fresh_coverage.contains(id)
+                && fragment.overlays.iter().any(|overlay| {
+                    overlay_affects_index(
+                        overlay,
+                        &fields,
+                        segment.dataset_version,
+                        read_ctx.schema(),
+                    )
+                })
+            {
+                fresh_coverage.remove(id);
+                unknown.insert(id);
+            }
+        }
+        if !fresh_coverage.is_empty() {
+            fresh_segments.push((segment_idx, fresh_coverage));
+        }
+    }
+
+    // Size probes and fragment-reuse reads run outside the range-read
+    // scheduler. The lite queue also has no request-count limit.
+    let schedulers = IndexReadSchedulers::default();
+    let scheduler_override = SchedulerConfig::new(0).use_lite_scheduler;
+    let shared = (fresh_segments.len() > 1
+        && !stored
+            .iter()
+            .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        && fresh_segments.iter().all(|(segment_idx, _)| {
+            let segment = segments[*segment_idx];
+            fragment_pruning_has_file_size(segment)
+                // An unresolved base must be opened in traversal order.
+                && read_ctx
+                    .storage()
+                    .resolved_object_store(segment.base_id, read_ctx.base_paths())
+                    .is_some_and(|store| {
+                        !scheduler_override.unwrap_or_else(|| store.prefers_lite_scheduler())
+                    })
+        }))
+    .then_some(&schedulers);
+    let segments = segments.as_slice();
+    let probe = |(segment_idx, coverage)| async move {
+        let index = open_scalar_index_for_pruning_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            &search.column,
+            segments[segment_idx],
+            stored,
+            shared,
+        )
+        .await?;
+        index
+            .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)
+            .await
+            .map(|matches| (coverage, matches))
+    };
+    let mut covered = RoaringBitmap::new();
+    let mut hits = RoaringBitmap::new();
+    let mut merge = |(coverage, matches): (RoaringBitmap, Option<RoaringBitmap>)| {
+        if let Some(matches) = matches {
+            hits |= matches & &coverage;
+            covered |= coverage;
+        } else {
+            unknown |= coverage;
+        }
+    };
+
+    if shared.is_none() {
+        for segment in fresh_segments {
+            merge(probe(segment).await?);
+        }
+    } else {
+        // Yield in segment order so the first error matches serial traversal.
+        let mut results = stream::iter(fresh_segments.into_iter().map(probe))
+            .buffered(MAX_CONCURRENT_SEGMENT_READS);
+        while let Some(result) = results.try_next().await? {
+            merge(result);
+        }
+    }
+    Ok((all_fragments - &covered) | hits | unknown)
+}
 
 impl Dataset {
     /// Return the physical fragment IDs that may contain rows matching `filter`
@@ -60,236 +383,19 @@ impl Dataset {
     /// ```
     pub async fn candidate_fragment_ids(&self, filter: ExprFilter) -> Result<RoaringBitmap> {
         let schema = self.scan().filterable_schema()?;
-        let expr = filter.to_datafusion_with_arrow(
-            self.schema(),
-            || Ok(schema.clone()),
-            &HashMap::new(),
-        )?;
-        let df_schema = DFSchema::try_from(schema.clone())?;
-        if expr.get_type(&df_schema)? != DataType::Boolean {
-            return Err(Error::invalid_input(format!(
-                "The filter {expr} does not return a boolean"
-            )));
-        }
-        let all_fragments = self.fragment_bitmap().as_ref();
-        if all_fragments.is_empty()
-            || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
-        {
-            return Ok(all_fragments.clone());
-        }
-
-        let expr = Planner::new(schema).optimize_expr(expr)?;
-        self.evaluate_fragment_filter(&expr, &OnceCell::new()).await
-    }
-
-    async fn fragment_pruning_index_info(&self) -> Result<(Vec<IndexMetadata>, ScalarIndexInfo)> {
-        let indices = self.load_indices().await?;
-        let pruning_indices: Vec<_> = indices
-            .iter()
-            .filter(|index| {
-                index.fragment_bitmap.is_some()
-                    && index.index_details.as_ref().is_some_and(|details| {
-                        IndexDetails(details.clone())
-                            .get_plugin()
-                            .is_ok_and(|plugin| plugin.supports_fragment_pruning())
-                    })
-            })
-            .cloned()
-            .collect();
-        let index_info = self
-            .scalar_index_info_for_segments_ignoring(&pruning_indices, &HashSet::new())
-            .await?;
-        Ok((pruning_indices, index_info))
-    }
-
-    #[async_recursion]
-    async fn evaluate_fragment_filter(
-        &self,
-        expr: &Expr,
-        indices: &OnceCell<(Vec<IndexMetadata>, ScalarIndexInfo)>,
-    ) -> Result<RoaringBitmap> {
-        let all_fragments = self.fragment_bitmap().as_ref();
-        let columns = expr.column_refs();
-        if columns.iter().any(|column| column.name == ROW_ADDR) {
-            // Keep address and scalar predicates in the same boolean tree so a
-            // mixed OR can use the candidates from both sides.
-            if let Expr::BinaryExpr(binary) = expr {
-                match binary.op {
-                    Operator::And => {
-                        let left = self.evaluate_fragment_filter(&binary.left, indices).await?;
-                        if left.is_empty() {
-                            return Ok(left);
-                        }
-                        return Ok(left
-                            & self
-                                .evaluate_fragment_filter(&binary.right, indices)
-                                .await?);
-                    }
-                    Operator::Or => {
-                        let left = self.evaluate_fragment_filter(&binary.left, indices).await?;
-                        if &left == all_fragments {
-                            return Ok(left);
-                        }
-                        return Ok(left
-                            | self
-                                .evaluate_fragment_filter(&binary.right, indices)
-                                .await?);
-                    }
-                    _ => {}
-                }
-            }
-            if let Some((TakeOperation::RowAddrs(addresses), None)) =
-                TakeOperation::try_from_expr(expr)
-            {
-                return Ok(addresses
-                    .into_iter()
-                    .map(|address| RowAddress::from(address).fragment_id())
-                    .filter(|id| all_fragments.contains(*id))
-                    .collect());
-            }
-            return Ok(all_fragments.clone());
-        }
-
-        let (pruning_indices, index_info) = indices
-            .get_or_try_init(|| self.fragment_pruning_index_info())
-            .await?;
-        let Some(query) = create_filter_plan(expr.clone(), index_info, true)?.index_query else {
-            return Ok(all_fragments.clone());
-        };
-        self.evaluate_fragment_query(&query, pruning_indices).await
-    }
-
-    #[async_recursion]
-    async fn evaluate_fragment_query(
-        &self,
-        query: &ScalarIndexExpr,
-        indices: &[IndexMetadata],
-    ) -> Result<RoaringBitmap> {
-        Ok(match query {
-            ScalarIndexExpr::Query(search) => {
-                self.fragment_candidates_for_search(search, indices).await?
-            }
-            ScalarIndexExpr::And(left, right) => {
-                let left = self.evaluate_fragment_query(left, indices).await?;
-                if left.is_empty() {
-                    return Ok(left);
-                }
-                left & self.evaluate_fragment_query(right, indices).await?
-            }
-            ScalarIndexExpr::Or(left, right) => {
-                let left = self.evaluate_fragment_query(left, indices).await?;
-                if &left == self.fragment_bitmap().as_ref() {
-                    return Ok(left);
-                }
-                left | self.evaluate_fragment_query(right, indices).await?
-            }
-            // A fragment may contain both matching and nonmatching rows.
-            ScalarIndexExpr::Not(_) => self.fragment_bitmap().as_ref().clone(),
-        })
-    }
-
-    async fn fragment_candidates_for_search(
-        &self,
-        search: &ScalarIndexSearch,
-        indices: &[IndexMetadata],
-    ) -> Result<RoaringBitmap> {
-        // Four in-flight segments overlap index I/O while bounding per-predicate work.
-        const MAX_CONCURRENT_SEGMENT_READS: usize = 4;
-
-        let segments: Vec<_> = indices
-            .iter()
-            .filter(|index| index.name == search.index_name)
-            .collect();
-        let all_fragments = self.fragment_bitmap().as_ref();
-        let overlaid = overlaid_fragments(self.fragments());
-        let mut unknown = RoaringBitmap::new();
-        // Segment remapping must reuse this listing because a manifest without
-        // an ETag can require a storage read on every metadata lookup.
-        let stored = load_all_indices(self).await?;
-        let stored = stored.as_slice();
-        let coverages =
-            resolve_query_segment_coverages_from_metadata(self, &segments, stored).await?;
-        let mut fresh_segments = Vec::with_capacity(segments.len());
-        for (segment_idx, (segment, coverage)) in segments.iter().zip(coverages).enumerate() {
-            let mut fresh_coverage = coverage & all_fragments;
-            let fields = segment.dependency_fields();
-            for (&id, fragment) in &overlaid {
-                if fresh_coverage.contains(id)
-                    && fragment.overlays.iter().any(|overlay| {
-                        overlay_affects_index(
-                            overlay,
-                            &fields,
-                            segment.dataset_version,
-                            self.schema(),
-                        )
-                    })
-                {
-                    fresh_coverage.remove(id);
-                    unknown.insert(id);
-                }
-            }
-            if !fresh_coverage.is_empty() {
-                fresh_segments.push((segment_idx, fresh_coverage));
-            }
-        }
-
-        // Size probes and fragment-reuse reads run outside the range-read
-        // scheduler. The lite queue also has no request-count limit.
-        let schedulers = IndexReadSchedulers::default();
-        let scheduler_override = SchedulerConfig::new(0).use_lite_scheduler;
-        let table = self.table_view();
-        let shared = (fresh_segments.len() > 1
-            && !stored
-                .iter()
-                .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
-            && fresh_segments.iter().all(|(segment_idx, _)| {
-                let segment = segments[*segment_idx];
-                fragment_pruning_has_file_size(segment)
-                    // An unresolved base must be opened in traversal order.
-                    && table.resolved_object_store(segment.base_id).is_some_and(|store| {
-                        !scheduler_override.unwrap_or_else(|| store.prefers_lite_scheduler())
-                    })
-            }))
-        .then_some(&schedulers);
-        let segments = segments.as_slice();
-        let probe = |(segment_idx, coverage)| async move {
-            let index = open_scalar_index_for_pruning(
-                self,
-                &search.column,
-                segments[segment_idx],
-                stored,
-                shared,
-            )
-            .await?;
-            index
-                .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)
-                .await
-                .map(|matches| (coverage, matches))
-        };
-        let mut covered = RoaringBitmap::new();
-        let mut hits = RoaringBitmap::new();
-        let mut merge = |(coverage, matches): (RoaringBitmap, Option<RoaringBitmap>)| {
-            if let Some(matches) = matches {
-                hits |= matches & &coverage;
-                covered |= coverage;
-            } else {
-                unknown |= coverage;
-            }
-        };
-
-        if shared.is_none() {
-            for segment in fresh_segments {
-                merge(probe(segment).await?);
-            }
-        } else {
-            // Yield in segment order so the first error matches serial traversal.
-            let mut results = stream::iter(fresh_segments.into_iter().map(probe))
-                .buffered(MAX_CONCURRENT_SEGMENT_READS);
-            while let Some(result) = results.try_next().await? {
-                merge(result);
-            }
-        }
-        Ok((all_fragments - &covered) | hits | unknown)
+        let read_ctx = self.read_context();
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        let history = self.commit_history();
+        candidate_fragment_ids_with_context(
+            &read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
+            schema,
+            filter,
+        )
+        .await
     }
 }
 
@@ -298,6 +404,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    use crate::index::DatasetIndexExt;
+    use crate::index::loading::load_all_indices;
 
     use arrow_array::{
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray,

@@ -33,16 +33,23 @@ use uuid::Uuid;
 
 use crate::index::DatasetIndexExt;
 use crate::index::create::CreateIndexBuilder;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{
+    DatasetIndexInternalExt, IndexCaches, IndexCatalog, load_index_with_purpose_context,
+    open_scalar_index_with_context,
+};
 use crate::index::vector::details::is_vector_details_type;
 use crate::session::index_caches::ProstAny;
 use crate::{
     Dataset,
     dataset::{
-        index::{IndexReadSchedulers, LanceIndexStoreExt, open_index_store},
+        index::{
+            IndexReadSchedulers, LanceIndexStoreExt, open_index_store_with_context,
+        },
         scanner::{ColumnOrdering, RowAddrMask, RowAddrTreeMap},
     },
 };
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use arrow_schema::DataType;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -985,9 +992,20 @@ pub async fn fetch_index_details(
     column: &str,
     index: &IndexMetadata,
 ) -> Result<Arc<prost_types::Any>> {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    fetch_index_details_with_context(&read_ctx, &caches, column, index).await
+}
+
+pub(crate) async fn fetch_index_details_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    column: &str,
+    index: &IndexMetadata,
+) -> Result<Arc<prost_types::Any>> {
     let index_details = match index.index_details.as_ref() {
         Some(details) => details.clone(),
-        None => infer_scalar_index_details(dataset, column, index).await?,
+        None => infer_scalar_index_details_with_context(read_ctx, caches, column, index).await?,
     };
 
     if is_inverted_details_type(&index_details.type_url) {
@@ -1090,13 +1108,13 @@ pub async fn load_scalar_segment_params(
         .derive_index_params()
 }
 
-async fn validate_label_list_index_compatibility(
-    dataset: &Dataset,
+async fn validate_label_list_index_compatibility_with_context(
+    read_ctx: &FragmentReadContext,
     column: &str,
     index: &IndexMetadata,
     index_store: &dyn IndexStore,
 ) -> Result<()> {
-    let Some(field) = dataset.schema().field(column) else {
+    let Some(field) = read_ctx.schema().field(column) else {
         return Ok(());
     };
 
@@ -1151,13 +1169,13 @@ struct PreparedScalarOpen {
 }
 
 fn scalar_index_cache(
-    dataset: &Dataset,
+    caches: &IndexCaches,
     index: &IndexMetadata,
     resolved: &Option<(Uuid, ResolvedRemapping)>,
 ) -> lance_core::cache::LanceCache {
     let cache_id = super::frag_reuse::fri_cache_id(resolved);
-    let index_cache =
-        super::frag_reuse::scoped_index_cache(dataset, resolved).for_index(&index.uuid, cache_id);
+    let index_cache = super::frag_reuse::scoped_index_cache_from_cache(&caches.index_cache, resolved)
+        .for_index(&index.uuid, cache_id);
     match super::local_fragment_aliases::alias_cache_namespace(index) {
         Some(namespace) => index_cache.with_key_prefix(&namespace),
         None => index_cache,
@@ -1165,12 +1183,13 @@ fn scalar_index_cache(
 }
 
 fn prepare_scalar_open_state(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     index: &IndexMetadata,
     resolved: &Option<(Uuid, ResolvedRemapping)>,
     plugin: &dyn ScalarIndexPlugin,
 ) -> Result<PreparedScalarOpen> {
-    let index_cache = scalar_index_cache(dataset, index, resolved);
+    let index_cache = scalar_index_cache(caches, index, resolved);
     let (frag_reuse_index, batch_remapping) =
         match resolved.as_ref().map(|(_, remapping)| remapping) {
             Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
@@ -1195,7 +1214,7 @@ fn prepare_scalar_open_state(
                 plugin.name()
             )));
         }
-        if dataset.manifest.uses_stable_row_ids() && !index.results_are_row_addrs() {
+        if read_ctx.uses_stable_row_ids() && !index.results_are_row_addrs() {
             return Err(Error::not_supported(format!(
                 "Index segment {} stores logical row ids, and provisional fragment ids cannot retarget those",
                 index.uuid
@@ -1234,11 +1253,42 @@ pub(crate) async fn open_scalar_index_with_plan(
     purpose: super::frag_reuse::OpenPurpose,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
-        dataset, index, staged, purpose, metrics,
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    open_scalar_index_with_plan_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        index,
+        staged,
+        purpose,
+        metrics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_scalar_index_with_plan_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    index: &IndexMetadata,
+    staged: Option<&super::frag_reuse::SegmentRemappingPlan>,
+    purpose: super::frag_reuse::OpenPurpose,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let resolved = super::frag_reuse::open_row_id_remapping_with_plan_context(
+        read_ctx, catalog, caches, history, index, staged, purpose, metrics,
     )
     .await?;
-    open_scalar_index_with_remapping(dataset, column, index, resolved, metrics).await
+    open_scalar_index_with_remapping_context(read_ctx, caches, column, index, resolved, metrics)
+        .await
 }
 
 /// These pruning plugins open one file. A known size avoids the HEAD request
@@ -1270,9 +1320,40 @@ pub(crate) async fn open_scalar_index_for_pruning(
     stored: &[IndexMetadata],
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<Arc<dyn ScalarIndex>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    open_scalar_index_for_pruning_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        index,
+        stored,
+        shared,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_scalar_index_for_pruning_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<Arc<dyn ScalarIndex>> {
     let metrics = &NoOpMetricsCollector;
-    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
-        dataset,
+    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
         index,
         stored,
         None,
@@ -1280,8 +1361,8 @@ pub(crate) async fn open_scalar_index_for_pruning(
         metrics,
     )
     .await?;
-    let store = open_index_store(dataset, index, shared).await?;
-    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+    let store = open_index_store_with_context(read_ctx, index, shared).await?;
+    load_scalar_index_with_context(read_ctx, caches, column, index, resolved, metrics, store).await
 }
 
 pub(super) async fn open_scalar_index_with_remapping(
@@ -1291,12 +1372,27 @@ pub(super) async fn open_scalar_index_with_remapping(
     resolved: Option<(Uuid, ResolvedRemapping)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
-    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    open_scalar_index_with_remapping_context(&read_ctx, &caches, column, index, resolved, metrics)
+        .await
 }
 
-async fn load_scalar_index(
-    dataset: &Dataset,
+pub(super) async fn open_scalar_index_with_remapping_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    column: &str,
+    index: &IndexMetadata,
+    resolved: Option<(Uuid, ResolvedRemapping)>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let store = open_index_store_with_context(read_ctx, index, None).await?;
+    load_scalar_index_with_context(read_ctx, caches, column, index, resolved, metrics, store).await
+}
+
+async fn load_scalar_index_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     column: &str,
     index: &IndexMetadata,
     resolved: Option<(Uuid, ResolvedRemapping)>,
@@ -1306,9 +1402,10 @@ async fn load_scalar_index(
     let index_uuid = index.uuid;
     let index_store = Arc::new(store);
 
-    let mut index_details = fetch_index_details(dataset, column, index).await?;
+    let mut index_details =
+        fetch_index_details_with_context(read_ctx, caches, column, index).await?;
     if list_element::is_list_element(&index_details) {
-        index_details = list_element::details_for_open(dataset.schema(), index, index_details)?;
+        index_details = list_element::details_for_open(read_ctx.schema(), index, index_details)?;
     }
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(index_details.as_ref())?;
 
@@ -1316,7 +1413,7 @@ async fn load_scalar_index(
         index_cache,
         frag_reuse_index,
         batch_remapping,
-    } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
+    } = prepare_scalar_open_state(read_ctx, caches, index, &resolved, plugin)?;
 
     // Runs only on a cold miss, and at most once even under concurrent opens
     // (the plugin coalesces). The compat check lives here because a warm hit was
@@ -1329,8 +1426,8 @@ async fn load_scalar_index(
         let index_details = index_details.clone();
         Box::pin(async move {
             if index_details.type_url.ends_with("LabelListIndexDetails") {
-                validate_label_list_index_compatibility(
-                    dataset,
+                validate_label_list_index_compatibility_with_context(
+                    read_ctx,
                     column,
                     index,
                     index_store.as_ref(),
@@ -1439,13 +1536,47 @@ pub async fn open_inverted_index_partitions(
     partition_ids: Option<&[u64]>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<InvertedIndex>> {
-    let index = dataset
-        .load_index_with_purpose(uuid, super::frag_reuse::OpenPurpose::Query)
-        .await?
-        .ok_or_else(|| Error::index(format!("Index {uuid} not found")))?;
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    open_inverted_index_partitions_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        uuid,
+        partition_ids,
+        metrics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_inverted_index_partitions_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    uuid: &Uuid,
+    partition_ids: Option<&[u64]>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<InvertedIndex>> {
+    let index = load_index_with_purpose_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        uuid,
+        super::frag_reuse::OpenPurpose::Query,
+    )
+    .await?
+    .ok_or_else(|| Error::index(format!("Index {uuid} not found")))?;
 
     let field = inverted::resolve_fts_field(
-        dataset.schema(),
+        read_ctx.schema(),
         column,
         lance_index::scalar::inverted::DocumentGranularity::Row,
     )?;
@@ -1458,7 +1589,8 @@ pub async fn open_inverted_index_partitions(
         )));
     }
 
-    let index_details = fetch_index_details(dataset, &field.canonical_path, &index).await?;
+    let index_details =
+        fetch_index_details_with_context(read_ctx, caches, &field.canonical_path, &index).await?;
     if !is_inverted_details_type(&index_details.type_url) {
         return Err(Error::invalid_input(format!(
             "Index for column {column} and segment {uuid} is not an inverted index (details type {})",
@@ -1467,9 +1599,17 @@ pub async fn open_inverted_index_partitions(
     }
 
     let Some(raw_ids) = partition_ids else {
-        let index = dataset
-            .open_scalar_index(&field.canonical_path, uuid, metrics)
-            .await?;
+        let index = open_scalar_index_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            &field.canonical_path,
+            uuid,
+            metrics,
+            super::frag_reuse::OpenPurpose::Query,
+        )
+        .await?;
         let inverted = index
             .as_any()
             .downcast_ref::<InvertedIndex>()
@@ -1492,8 +1632,11 @@ pub async fn open_inverted_index_partitions(
     sorted_ids.sort_unstable();
     sorted_ids.dedup();
 
-    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
-        dataset,
+    let resolved = super::frag_reuse::open_row_id_remapping_with_plan_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
         &index,
         None,
         super::frag_reuse::OpenPurpose::Query,
@@ -1501,13 +1644,14 @@ pub async fn open_inverted_index_partitions(
     )
     .await?;
 
-    let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, &index).await?);
+    let index_store = Arc::new(open_index_store_with_context(read_ctx, &index, None).await?);
     let PreparedScalarOpen {
         index_cache: segment_cache,
         frag_reuse_index,
         batch_remapping,
     } = prepare_scalar_open_state(
-        dataset,
+        read_ctx,
+        caches,
         &index,
         &resolved,
         &lance_index::scalar::inverted::InvertedIndexPlugin,
@@ -1587,7 +1731,8 @@ pub(crate) async fn cached_scalar_index_container(
     let resolved = super::frag_reuse::open_row_id_remapping(dataset, index, &NoOpMetricsCollector)
         .await
         .ok()?;
-    let index_cache = scalar_index_cache(dataset, index, &resolved);
+    let caches = dataset.index_caches();
+    let index_cache = scalar_index_cache(&caches, index, &resolved);
     index_cache
         .get_unsized_with_key(&ScalarIndexCacheKey)
         .await
@@ -1599,18 +1744,29 @@ pub(crate) async fn infer_scalar_index_details(
     column: &str,
     index: &IndexMetadata,
 ) -> Result<Arc<prost_types::Any>> {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    infer_scalar_index_details_with_context(&read_ctx, &caches, column, index).await
+}
+
+pub(crate) async fn infer_scalar_index_details_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    column: &str,
+    index: &IndexMetadata,
+) -> Result<Arc<prost_types::Any>> {
     let type_key = crate::session::index_caches::ScalarIndexDetailsKey { uuid: &index.uuid };
-    if let Some(index_details) = dataset.index_cache.get_with_key(&type_key).await {
+    if let Some(index_details) = caches.index_cache.get_with_key(&type_key).await {
         return Ok(index_details.0.clone());
     }
 
-    let index_dir = dataset
+    let index_dir = read_ctx
         .indice_files_dir(index)?
         .join(index.uuid.to_string());
     let col = index
         .keyed_field()
-        .and_then(|id| dataset.schema().field_by_id(id))
-        .or_else(|| dataset.schema().field(column))
+        .and_then(|id| read_ctx.schema().field_by_id(id))
+        .or_else(|| read_ctx.schema().field(column))
         .ok_or_else(|| {
             Error::internal(format!(
                 "Index refers to column {} which does not exist in dataset schema",
@@ -1618,7 +1774,7 @@ pub(crate) async fn infer_scalar_index_details(
             ))
         })?;
 
-    let object_store = dataset.object_store_for_index(index).await?;
+    let object_store = read_ctx.object_store_for_index(index).await?;
     let has_index_file = |file_name: &'static str| {
         let index_dir = index_dir.clone();
         let object_store = &object_store;
@@ -1637,7 +1793,7 @@ pub(crate) async fn infer_scalar_index_details(
         // Fall back to defaults if anything goes wrong
         let default_details = prost_types::Any::from_msg(&InvertedIndexDetails::default()).unwrap();
         let parse_params = async || {
-            let index_store = LanceIndexStore::from_dataset_for_existing(dataset, index)
+            let index_store = open_index_store_with_context(read_ctx, index, None)
                 .await
                 .ok()?;
             let reader = index_store.open_index_file(METADATA_FILE).await.ok()?;
@@ -1689,7 +1845,7 @@ pub(crate) async fn infer_scalar_index_details(
     let index_details = Arc::new(index_details);
     let prost_any = Arc::new(ProstAny(index_details.clone()));
 
-    dataset
+    caches
         .index_cache
         .insert_with_key(&type_key, prost_any)
         .await;

@@ -220,7 +220,7 @@ impl Scanner {
             path.pop();
         }
         let mut modes = BTreeMap::new();
-        for field in &self.dataset.schema().fields {
+        for field in &self.read_ctx.schema().fields {
             collect(field, &mut Vec::new(), &demands, &mut modes);
         }
         Ok(modes)

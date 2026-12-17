@@ -364,10 +364,20 @@ pub async fn take_rows(
 ) -> Result<RecordBatch> {
     let read_ctx = dataset.table_view().read_context();
     let caches = dataset.index_caches();
-    let output = build_take_output(dataset.manifest.clone(), projection)?;
+    take_rows_with_context(&read_ctx, &caches, row_ids, projection).await
+}
+
+pub(crate) async fn take_rows_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    row_ids: &[u64],
+    projection: ProjectionRequest,
+) -> Result<RecordBatch> {
+    let manifest = read_ctx.require_manifest()?.clone();
+    let output = build_take_output(manifest, projection)?;
     execute_rows_take_with_context(
-        &read_ctx,
-        &caches,
+        read_ctx,
+        caches,
         TakeRowsRef::Ids(row_ids),
         output,
         TakeOptions::default(),

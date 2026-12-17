@@ -17,9 +17,11 @@ use lance_table::system_index::frag_reuse::row_map::{ROW_MAP_CACHE_CHUNK_BYTES, 
 use lance_table::system_index::frag_reuse::stable_partition::{
     MAPPING_FILE, StablePartitionMapping,
 };
+use lance_table_runtime::fragment::FragmentReadContext;
 use uuid::Uuid;
 
 use crate::Dataset;
+use crate::index::loading::IndexCaches;
 
 struct LedgerKey {
     uuid: Uuid,
@@ -55,16 +57,26 @@ pub(super) async fn open_ledger(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<Arc<FragReuseLedger>> {
-    let store = dataset.object_store_for_index(index).await?;
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    open_ledger_with_context(&read_ctx, &caches, index).await
+}
+
+pub(super) async fn open_ledger_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    index: &IndexMetadata,
+) -> Result<Arc<FragReuseLedger>> {
+    let store = read_ctx.object_store_for_index(index).await?;
     let key = LedgerKey {
         uuid: index.uuid,
         version: index.index_version,
         store: store.store_prefix.clone(),
-        directory: dataset.indice_files_dir(index)?.to_string(),
+        directory: read_ctx.indice_files_dir(index)?.to_string(),
     };
-    dataset
+    caches
         .index_cache
-        .get_or_insert_with_key(key, || super::load_ledger(dataset, index))
+        .get_or_insert_with_key(key, || super::load_ledger_with_context(read_ctx, index))
         .await
 }
 
@@ -148,6 +160,16 @@ pub async fn open_mapping(
     dataset: &Dataset,
     transition: &Transition,
 ) -> Result<Arc<CachedMapping>> {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    open_mapping_with_context(&read_ctx, &caches, transition).await
+}
+
+pub(crate) async fn open_mapping_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    transition: &Transition,
+) -> Result<Arc<CachedMapping>> {
     let (key, store) = match transition.mapping() {
         Mapping::OrderedCompaction(_) => (
             MappingKey {
@@ -159,10 +181,9 @@ pub async fn open_mapping(
         ),
         Mapping::StablePartition(reference) => {
             let base = match reference.base_id {
-                None => dataset.table_state.base.clone(),
-                Some(id) => dataset
-                    .manifest
-                    .base_paths
+                None => read_ctx.storage().base.clone(),
+                Some(id) => read_ctx
+                    .base_paths()
                     .get(&id)
                     .ok_or_else(|| {
                         super::corrupt(format!(
@@ -170,10 +191,13 @@ pub async fn open_mapping(
                             reference.map_id
                         ))
                     })?
-                    .extract_path(dataset.session.store_registry())?,
+                    .extract_path(caches.session.store_registry())?,
             };
             let directory = base.join("_fri").join(reference.map_id.as_str());
-            let store = dataset.object_store(reference.base_id).await?;
+            let store = read_ctx
+                .storage()
+                .object_store(reference.base_id, read_ctx.base_paths())
+                .await?;
             (
                 MappingKey {
                     fingerprint: *transition.fingerprint(),
@@ -184,8 +208,8 @@ pub async fn open_mapping(
             )
         }
     };
-    let cache = WeakLanceCache::from(&dataset.index_cache);
-    dataset
+    let cache = WeakLanceCache::from(&caches.index_cache);
+    caches
         .index_cache
         .get_or_insert_with_key(key.clone(), || async move {
             let reader: Arc<dyn MappingReader> = match transition.mapping() {
@@ -196,8 +220,8 @@ pub async fn open_mapping(
                     let (store, directory) = store.ok_or_else(|| {
                         lance_core::Error::internal("missing stable-partition store binding")
                     })?;
-                    let metadata_cache = dataset
-                        .table_state
+                    let metadata_cache = read_ctx
+                        .storage()
                         .metadata_cache
                         .file_metadata_cache(&directory);
                     // Row-map label chunks live in the index cache (following the
@@ -214,11 +238,11 @@ pub async fn open_mapping(
                     // request still pays at most one read per chunk because
                     // the reader holds the chunk it loaded across the blocks
                     // of one request.
-                    let capacity = dataset.index_cache.capacity_bytes();
+                    let capacity = caches.index_cache.capacity_bytes();
                     let block_cache = match capacity {
                         Some(capacity) if capacity < ROW_MAP_CACHE_CHUNK_BYTES => None,
                         _ => Some(RowMapBlockCache::new(
-                            WeakLanceCache::from(&dataset.index_cache),
+                            WeakLanceCache::from(&caches.index_cache),
                             *transition.fingerprint(),
                         )),
                     };

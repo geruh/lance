@@ -27,9 +27,15 @@ use roaring::RoaringBitmap;
 use serde_json::json;
 
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::scalar::{fetch_index_details, index_details_type_matches};
+use crate::index::frag_reuse::OpenPurpose;
+use crate::index::loading::{
+    IndexCaches, IndexCatalog, load_indices_with_verified_legacy_json_coverage_with_context,
+    open_scalar_index_with_context,
+};
+use crate::index::scalar::{fetch_index_details_with_context, index_details_type_matches};
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 /// Query-time view that exposes several physical scalar index segments as a single [`ScalarIndex`].
 ///
@@ -73,7 +79,7 @@ struct SegmentFanout {
 
 impl SegmentFanout {
     async fn resolve<'a>(
-        dataset: &Dataset,
+        read_ctx: &FragmentReadContext,
         indices: impl Iterator<Item = &'a IndexMetadata>,
     ) -> Result<Self> {
         let mut plan = Self {
@@ -85,7 +91,7 @@ impl SegmentFanout {
             let limit = match by_base.entry(index.base_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let store = dataset.object_store_for_index(index).await?;
+                    let store = read_ctx.object_store_for_index(index).await?;
                     *entry.insert(store.is_local().then(|| store.io_parallelism()))
                 }
             };
@@ -151,12 +157,41 @@ impl LogicalScalarIndex {
         column: String,
         segments: Vec<(IndexMetadata, Arc<dyn ScalarIndex>)>,
     ) -> Result<Self> {
-        let fanout = SegmentFanout::resolve(dataset, segments.iter().map(|(meta, _)| meta)).await?;
-        Self::with_fanout(dataset, name, column, segments, fanout).await
+        Self::try_new_with_context(
+            dataset.read_context(),
+            &dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(&dataset.commit_history()),
+            name,
+            column,
+            segments,
+        )
+        .await
     }
 
-    async fn with_fanout(
-        dataset: &Dataset,
+    pub(crate) async fn try_new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: &IndexCatalog,
+        caches: IndexCaches,
+        history: Option<&CommitHistory>,
+        name: String,
+        column: String,
+        segments: Vec<(IndexMetadata, Arc<dyn ScalarIndex>)>,
+    ) -> Result<Self> {
+        let fanout =
+            SegmentFanout::resolve(&read_ctx, segments.iter().map(|(meta, _)| meta)).await?;
+        Self::with_fanout_context(
+            read_ctx, catalog, caches, history, name, column, segments, fanout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn with_fanout_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: &IndexCatalog,
+        caches: IndexCaches,
+        history: Option<&CommitHistory>,
         name: String,
         column: String,
         segments: Vec<(IndexMetadata, Arc<dyn ScalarIndex>)>,
@@ -190,7 +225,7 @@ impl LogicalScalarIndex {
 
         // Without stable row ids a row id is the row's address.
         let row_domain =
-            if first.results_are_row_addresses() || !dataset.manifest.uses_stable_row_ids() {
+            if first.results_are_row_addresses() || !read_ctx.uses_stable_row_ids() {
                 SegmentRowDomain::RowAddress
             } else {
                 SegmentRowDomain::RowId
@@ -199,7 +234,10 @@ impl LogicalScalarIndex {
             .iter()
             .map(|(metadata, _)| metadata)
             .collect::<Vec<_>>();
-        let coverage = SegmentCoverage::resolve(dataset, &metadata, row_domain).await?;
+        let coverage = SegmentCoverage::resolve_with_context(
+            read_ctx, catalog, caches, history, &metadata, row_domain,
+        )
+        .await?;
 
         Ok(Self {
             name,
@@ -407,9 +445,9 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
     })
 }
 
-fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
+fn index_intersects_context(index: &IndexMetadata, read_ctx: &FragmentReadContext) -> bool {
     index.fragment_bitmap.as_ref().is_some_and(|index_bitmap| {
-        index_bitmap.intersection_len(&dataset.table_state.fragment_bitmap) > 0
+        index_bitmap.intersection_len(read_ctx.fragment_bitmap()) > 0
     })
 }
 
@@ -425,12 +463,36 @@ pub async fn load_named_scalar_segments(
     column: &str,
     index_name: &str,
 ) -> Result<Vec<IndexMetadata>> {
-    let usable_indices = dataset
-        .load_indices_with_verified_legacy_json_coverage(index_name)
-        .await?
-        .into_iter()
-        .filter(|index| index_intersects_dataset(index, dataset))
-        .collect::<Vec<_>>();
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    load_named_scalar_segments_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        index_name,
+    )
+    .await
+}
+
+pub(crate) async fn load_named_scalar_segments_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    index_name: &str,
+) -> Result<Vec<IndexMetadata>> {
+    let usable_indices = load_indices_with_verified_legacy_json_coverage_with_context(
+        read_ctx, catalog, caches, history, index_name,
+    )
+    .await?
+    .into_iter()
+    .filter(|index| index_intersects_context(index, read_ctx))
+    .collect::<Vec<_>>();
 
     let mut index_type_url = None::<String>;
     for index in &usable_indices {
@@ -438,7 +500,7 @@ pub async fn load_named_scalar_segments(
             Some(index_details) => index_details.type_url.clone(),
             None => {
                 // Legacy manifests may omit embedded details, so fetch only the missing ones.
-                fetch_index_details(dataset, column, index)
+                fetch_index_details_with_context(read_ctx, caches, column, index)
                     .await?
                     .type_url
                     .clone()
@@ -483,7 +545,33 @@ pub async fn scalar_index_fragment_bitmap(
     column: &str,
     index_name: &str,
 ) -> Result<Option<RoaringBitmap>> {
-    let indices = load_named_scalar_segments(dataset, column, index_name).await?;
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    scalar_index_fragment_bitmap_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        index_name,
+    )
+    .await
+}
+
+pub(crate) async fn scalar_index_fragment_bitmap_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    index_name: &str,
+) -> Result<Option<RoaringBitmap>> {
+    let indices = load_named_scalar_segments_with_context(
+        read_ctx, catalog, caches, history, column, index_name,
+    )
+    .await?;
     match indices.len() {
         0 => Ok(None),
         1 => Ok(indices
@@ -510,6 +598,21 @@ pub async fn open_named_scalar_index(
     open_scalar_index_segments(dataset, column, index_name, None, None, metrics).await
 }
 
+pub(crate) async fn open_named_scalar_index_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: &IndexCatalog,
+    caches: IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    index_name: &str,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    open_scalar_index_segments_with_context(
+        read_ctx, catalog, caches, history, column, index_name, None, None, metrics,
+    )
+    .await
+}
+
 /// Open selected scalar index segments whose coverage intersects `fragments`.
 ///
 /// A `None` scope preserves the unscoped behavior for that dimension. UUID selection happens
@@ -522,7 +625,36 @@ pub async fn open_scalar_index_segments(
     segment_uuids: Option<&HashSet<uuid::Uuid>>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let mut indices = load_named_scalar_segments(dataset, column, index_name).await?;
+    open_scalar_index_segments_with_context(
+        dataset.read_context(),
+        &dataset.index_catalog(),
+        dataset.index_caches(),
+        Some(&dataset.commit_history()),
+        column,
+        index_name,
+        fragments,
+        segment_uuids,
+        metrics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_scalar_index_segments_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: &IndexCatalog,
+    caches: IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    index_name: &str,
+    fragments: Option<&RoaringBitmap>,
+    segment_uuids: Option<&HashSet<uuid::Uuid>>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let mut indices = load_named_scalar_segments_with_context(
+        &read_ctx, catalog, &caches, history, column, index_name,
+    )
+    .await?;
     if let Some(segment_uuids) = segment_uuids {
         indices.retain(|index| segment_uuids.contains(&index.uuid));
     }
@@ -548,21 +680,39 @@ pub async fn open_scalar_index_segments(
             index_name, column
         ))),
         1 => {
-            dataset
-                .open_scalar_index(column, &indices[0].uuid, metrics)
-                .await
+            open_scalar_index_with_context(
+                &read_ctx,
+                catalog,
+                &caches,
+                history,
+                column,
+                &indices[0].uuid,
+                metrics,
+                OpenPurpose::Query,
+            )
+            .await
         }
         _ => {
-            let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
+            let fanout = SegmentFanout::resolve(&read_ctx, indices.iter()).await?;
             let mut opened: Vec<_> = fanout
                 .run(|i| {
                     let index = &indices[i];
+                    let read_ctx = &read_ctx;
+                    let caches = &caches;
                     async move {
                         Ok::<_, Error>((
                             i,
-                            dataset
-                                .open_scalar_index(column, &index.uuid, metrics)
-                                .await?,
+                            open_scalar_index_with_context(
+                                read_ctx,
+                                catalog,
+                                caches,
+                                history,
+                                column,
+                                &index.uuid,
+                                metrics,
+                                OpenPurpose::Query,
+                            )
+                            .await?,
                         ))
                     }
                 })
@@ -574,8 +724,11 @@ pub async fn open_scalar_index_segments(
                 .zip(opened.into_iter().map(|(_, s)| s))
                 .collect();
             Ok(Arc::new(
-                LogicalScalarIndex::with_fanout(
-                    dataset,
+                LogicalScalarIndex::with_fanout_context(
+                    read_ctx,
+                    catalog,
+                    caches,
+                    history,
                     index_name.to_string(),
                     column.to_string(),
                     segments,
@@ -592,6 +745,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::ops::Bound;
 
+    use crate::index::loading::DatasetIndexInternalExt;
     use arrow::array::AsArray;
     use arrow::datatypes::{Int32Type, UInt32Type, UInt64Type};
     use datafusion::scalar::ScalarValue;

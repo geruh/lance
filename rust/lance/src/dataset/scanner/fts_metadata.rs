@@ -25,10 +25,14 @@ use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
 use super::{MetadataExecutionError, Scanner, TotalHits, TrackTotalHits};
-use crate::index::frag_reuse::resolve_query_segment_coverages;
+use crate::index::frag_reuse::resolve_query_segment_coverages_with_context;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::scalar::inverted::{load_fts_tokenizer_params, load_segment_details};
-use crate::io::exec::fts::{default_text_tokenizer, segments::open_fts_segments_without_coverage};
+use crate::index::scalar::inverted::{
+    load_fts_tokenizer_params_with_context, load_segment_details_with_context,
+};
+use crate::io::exec::fts::{
+    default_text_tokenizer, segments::open_fts_segments_without_coverage_with_context,
+};
 use crate::{Error, Result};
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 
@@ -85,7 +89,7 @@ impl Scanner {
         if leaves.iter().any(|leaf| {
             leaf.column.as_deref() != Some(column)
                 || leaf.document_granularity != Some(DocumentGranularity::Row)
-        }) || !self.dataset.schema().fields.iter().any(|field| {
+        }) || !self.read_ctx.schema().fields.iter().any(|field| {
             field.name == column
                 && matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
         }) {
@@ -98,8 +102,11 @@ impl Scanner {
             .await?
             .unwrap_or_default();
         let mut tokenizer = if segments.is_empty() {
-            match load_fts_tokenizer_params(
-                &self.dataset,
+            match load_fts_tokenizer_params_with_context(
+                &self.read_ctx,
+                &self.catalog,
+                &self.caches,
+                self.history.as_ref(),
                 column,
                 DocumentGranularity::Row,
                 self.fts_index_name(),
@@ -110,7 +117,13 @@ impl Scanner {
                 None => default_text_tokenizer(),
             }
         } else {
-            let details = load_segment_details(&self.dataset, column, &segments).await?;
+            let details = load_segment_details_with_context(
+                &self.read_ctx,
+                &self.caches,
+                column,
+                &segments,
+            )
+            .await?;
             InvertedIndexParams::try_from(&details)?.build()?
         };
         if !matches!(tokenizer.doc_type(), DocType::Text) {
@@ -164,18 +177,25 @@ impl Scanner {
         let targets = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .unwrap_or_else(|| self.read_ctx.fragments());
         let mut residual: RoaringBitmap = targets.iter().map(|f| f.id as u32).collect();
         // Ambiguous, overlay-affected and legacy fragments are verified against
         // visible values, so there is no cross-segment set of visited row IDs.
-        if !self.dataset.manifest.uses_stable_row_ids()
+        if !self.read_ctx.uses_stable_row_ids()
             && !segments.is_empty()
             && segments
                 .iter()
                 .all(|segment| segment.fragment_bitmap.is_some())
         {
             let refs = segments.iter().collect::<Vec<_>>();
-            let coverages = resolve_query_segment_coverages(&self.dataset, &refs).await?;
+            let coverages = resolve_query_segment_coverages_with_context(
+                &self.read_ctx,
+                &self.catalog,
+                &self.caches,
+                self.history.as_ref(),
+                &refs,
+            )
+            .await?;
             let mut eligible: RoaringBitmap = targets
                 .iter()
                 .filter(|f| f.overlays.is_empty())
@@ -192,8 +212,11 @@ impl Scanner {
                 if owned.is_empty() {
                     continue;
                 }
-                let indices = open_fts_segments_without_coverage(
-                    &self.dataset,
+                let indices = open_fts_segments_without_coverage_with_context(
+                    &self.read_ctx,
+                    &self.catalog,
+                    &self.caches,
+                    self.history.as_ref(),
                     column,
                     std::slice::from_ref(segment),
                     &NoOpMetricsCollector,
@@ -213,7 +236,7 @@ impl Scanner {
                         if id != hi.fragment_id() || !owned.contains(id) {
                             return None;
                         }
-                        let fragment = self.dataset.find_fragment(u64::from(id))?;
+                        let fragment = self.read_ctx.find_fragment(u64::from(id))?;
                         if hi.row_offset() as usize >= fragment.physical_rows? {
                             return None;
                         }
@@ -226,8 +249,8 @@ impl Scanner {
                     return Ok(cap);
                 }
                 let mask = if self.filter.is_none() {
-                    match DatasetPreFilter::create_restricted_deletion_mask(
-                        self.dataset.clone(),
+                    match DatasetPreFilter::create_restricted_deletion_mask_with_context(
+                        self.read_ctx.clone(),
                         owned.clone(),
                     ) {
                         Some(mask) => mask.await?,
@@ -303,7 +326,7 @@ impl Scanner {
         let targets = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .unwrap_or_else(|| self.read_ctx.fragments());
         scope.with_fragments(
             targets
                 .iter()

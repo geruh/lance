@@ -44,17 +44,22 @@ use lance_index::vector::{ApproxMode, PreparedPartitionRows, Query, VectorIndex}
 use lance_linalg::distance::{DistanceType, dot_f32};
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use uuid::Uuid;
 
 use super::adaptive_probe::interpolate_budget;
-use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, prefilter_for_segment};
+use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, prefilter_for_segment_with_context};
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{
+    IndexCaches, IndexCatalog, open_vector_index_for_query_with_context,
+    open_vector_index_with_context,
+};
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::IVFIndex;
 use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_holder};
 use crate::index::vector::ivf::v2::GLOBAL_TOPK_CHUNK_BYTES;
-use crate::io::exec::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
+use crate::io::exec::utils::{PreFilterMasks, PreFilterSource, build_prefilter_with_context};
 use crate::{Error, Result};
 
 /// WARPselect output for one index segment.
@@ -176,6 +181,38 @@ pub async fn warp_select(
     params: WarpParams,
     metrics: &dyn MetricsCollector,
 ) -> Result<WarpSelection> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    warp_select_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        segments,
+        query_tokens,
+        dim,
+        params,
+        metrics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn warp_select_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    segments: &[IndexMetadata],
+    query_tokens: &dyn Array,
+    dim: usize,
+    params: WarpParams,
+    metrics: &dyn MetricsCollector,
+) -> Result<WarpSelection> {
     let WarpParams {
         nprobe,
         imputation_rank,
@@ -231,11 +268,17 @@ pub async fn warp_select(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let indices = try_join_all(
-        segments
-            .iter()
-            .map(|segment| dataset.open_vector_index_for_query(column, &segment.uuid, metrics)),
-    )
+    let indices = try_join_all(segments.iter().map(|segment| {
+        open_vector_index_for_query_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            column,
+            &segment.uuid,
+            metrics,
+        )
+    }))
     .await?;
     // Each segment's centroids, cast to f32 once, and their squared norms.
     let centroids = try_join_all(indices.iter().zip(segments).map(|(index, metadata)| {
@@ -396,8 +439,25 @@ pub async fn warp_score(
     pre_filter: Arc<DatasetPreFilter>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Vec<Stride>>> {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    warp_score_with_context(&read_ctx, &caches, selection, pre_filter, metrics).await
+}
+
+pub(crate) async fn warp_score_with_context(
+    read_ctx: &Arc<FragmentReadContext>,
+    caches: &IndexCaches,
+    selection: &WarpSelection,
+    pre_filter: Arc<DatasetPreFilter>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Vec<Vec<Stride>>> {
     let segment_filters = try_join_all(selection.segments.iter().map(|segment| {
-        prefilter_for_segment(dataset.clone(), &segment.metadata, pre_filter.clone())
+        prefilter_for_segment_with_context(
+            read_ctx.clone(),
+            caches,
+            &segment.metadata,
+            pre_filter.clone(),
+        )
     }))
     .await?;
     let conversions = selection
@@ -927,10 +987,34 @@ pub async fn warp_supports_segments(
     column: &str,
     segments: &[IndexMetadata],
 ) -> Result<bool> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    warp_supports_segments_with_context(&read_ctx, &catalog, &caches, Some(&history), column, segments)
+        .await
+}
+
+pub(crate) async fn warp_supports_segments_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    segments: &[IndexMetadata],
+) -> Result<bool> {
     for segment in segments {
-        let index = dataset
-            .open_vector_index(column, &segment.uuid, &NoOpMetricsCollector)
-            .await?;
+        let index = open_vector_index_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            column,
+            &segment.uuid,
+            &NoOpMetricsCollector,
+            crate::index::frag_reuse::OpenPurpose::Query,
+        )
+        .await?;
         match cosine_similarity_conversion(index.as_ref(), segment.uuid) {
             Ok(_) => {}
             Err(Error::NotSupported { .. }) => return Ok(false),
@@ -940,16 +1024,12 @@ pub async fn warp_supports_segments(
     Ok(true)
 }
 
-/// Executes WARP multivector search: WARPselect ([`warp_select`]), scoring of
-/// the probed partitions ([`warp_score`]) and the reduction to the top `k`
-/// ([`warp_top_k`]).
-///
-/// Emits one batch of [`KNN_INDEX_SCHEMA`], `k * refine_factor` rows sorted by
-/// ascending distance, where a document's distance is the number of query
-/// tokens minus its WARP score, as XTR reports it.
 #[derive(Debug)]
 pub struct WarpExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
     indices: Vec<IndexMetadata>,
     /// The multivector query; `key` holds the query tokens concatenated.
     query: Query,
@@ -976,6 +1056,35 @@ impl WarpExec {
         overlay_block: Option<RowAddrMask>,
         external_mask: Option<Arc<RowAddrMask>>,
     ) -> Self {
+        Self::new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            indices,
+            query,
+            dim,
+            params,
+            prefilter_source,
+            overlay_block,
+            external_mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        indices: Vec<IndexMetadata>,
+        query: Query,
+        dim: usize,
+        params: WarpParams,
+        prefilter_source: PreFilterSource,
+        overlay_block: Option<RowAddrMask>,
+        external_mask: Option<Arc<RowAddrMask>>,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(KNN_INDEX_SCHEMA.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -983,7 +1092,10 @@ impl WarpExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             indices,
             query,
             dim,
@@ -1077,8 +1189,11 @@ impl ExecutionPlan for WarpExec {
             }
             (source, _) => source.clone(),
         };
-        Ok(Arc::new(Self::new(
-            self.dataset.clone(),
+        Ok(Arc::new(Self::new_with_context(
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
             self.indices.clone(),
             self.query.clone(),
             self.dim,
@@ -1094,11 +1209,11 @@ impl ExecutionPlan for WarpExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let pre_filter = build_prefilter(
+        let pre_filter = build_prefilter_with_context(
             context.clone(),
             partition,
             &self.prefilter_source,
-            self.dataset.clone(),
+            self.read_ctx.clone(),
             &self.indices,
             PreFilterMasks {
                 overlay_block: self.overlay_block.clone(),
@@ -1106,19 +1221,25 @@ impl ExecutionPlan for WarpExec {
             },
             &self.metrics,
         )?;
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let indices = self.indices.clone();
         let query = self.query.clone();
         let dim = self.dim;
         let params = self.params;
         let metrics = AnnIndexMetrics::new(&self.metrics, partition)
-            .with_read_budget(&self.dataset.session, &context);
+            .with_read_budget(&self.caches.session, &context);
         let reduction_metrics = WarpReductionMetrics::new(&self.metrics, partition);
 
         let search = async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
-            let selection = warp_select(
-                &dataset,
+            let selection = warp_select_with_context(
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
                 &query.column,
                 &indices,
                 query.key.as_ref(),
@@ -1127,8 +1248,14 @@ impl ExecutionPlan for WarpExec {
                 &metrics.index_metrics,
             )
             .await?;
-            let strides =
-                warp_score(&dataset, &selection, pre_filter, &metrics.index_metrics).await?;
+            let strides = warp_score_with_context(
+                &read_ctx,
+                &caches,
+                &selection,
+                pre_filter,
+                &metrics.index_metrics,
+            )
+            .await?;
             metrics
                 .partitions_searched
                 .add(strides.iter().map(Vec::len).sum());
@@ -1818,8 +1945,12 @@ mod tests {
     ) -> Vec<Vec<Stride>> {
         let mut strides = vec![Vec::new(); selection.query_tokens.len()];
         for segment in &selection.segments {
-            let pre_filter =
-                prefilter_for_segment(dataset.clone(), &segment.metadata, pre_filter.clone())
+            let pre_filter = crate::io::exec::knn::prefilter_for_segment_with_context(
+                dataset.read_context(),
+                &dataset.index_caches(),
+                &segment.metadata,
+                pre_filter.clone(),
+            )
                     .await
                     .unwrap();
             let to_similarity =

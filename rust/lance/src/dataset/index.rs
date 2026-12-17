@@ -399,8 +399,32 @@ pub trait LanceIndexStoreExt {
 ///
 /// Index files should never use the legacy format. If the dataset uses legacy
 /// format, V2_0 is selected explicitly by the dataset composition table.
+pub(crate) fn context_format_version(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+) -> ConcreteFileVersion {
+    versions::index_file_version(read_ctx.data_storage_format())
+}
+
 pub(crate) fn dataset_format_version(dataset: &Dataset) -> ConcreteFileVersion {
     versions::index_file_version(dataset.manifest.data_storage_format.lance_file_format())
+}
+
+pub(crate) fn open_new_index_store_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    uuid: &Uuid,
+) -> Result<LanceIndexStore> {
+    let index_dir = read_ctx.indices_dir().join(uuid.to_string());
+    let cache = read_ctx
+        .storage()
+        .metadata_cache
+        .file_metadata_cache(&index_dir);
+    let format_version = context_format_version(read_ctx);
+    Ok(LanceIndexStore::with_format_version(
+        read_ctx.storage().object_store.clone(),
+        index_dir,
+        Arc::new(cache),
+        format_version,
+    ))
 }
 
 #[async_trait]
@@ -436,17 +460,26 @@ pub(crate) async fn open_index_store(
     index: &IndexMetadata,
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<LanceIndexStore> {
-    let index_dir = dataset
+    let read_ctx = dataset.read_context();
+    open_index_store_with_context(&read_ctx, index, shared).await
+}
+
+pub(crate) async fn open_index_store_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    index: &IndexMetadata,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    let index_dir = read_ctx
         .indice_files_dir(index)?
         .join(index.uuid.to_string());
     let cache = Arc::new(
-        dataset
-            .table_state
+        read_ctx
+            .storage()
             .metadata_cache
             .file_metadata_cache(&index_dir),
     );
-    let format_version = dataset_format_version(dataset);
-    let object_store = dataset.object_store_for_index(index).await?;
+    let format_version = context_format_version(read_ctx);
+    let object_store = read_ctx.object_store_for_index(index).await?;
     let store = if let Some(shared) = shared {
         // Base IDs can resolve to the same store. Compare the resolved bindings so
         // separately configured stores each keep their own I/O settings.

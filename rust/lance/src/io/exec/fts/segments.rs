@@ -34,13 +34,19 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::vector::graph::OrderedFloat;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use uuid::Uuid;
 
-use super::matches::{PreparedMatch, stable_row_id_lookup_for_fragments, stable_row_id_rank_order};
+use super::matches::{
+    PreparedMatch, stable_row_id_lookup_for_fragments_with_context,
+    stable_row_id_rank_order_with_context,
+};
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::index::prefilter::prefilter_may_match_segment;
-use crate::index::scalar::open_inverted_index_partitions;
+use crate::index::scalar::open_inverted_index_partitions_with_context;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
 /// Whether `segments`' own stored identifiers are physical row addresses, for
@@ -76,7 +82,14 @@ pub fn fts_segments_are_address_domain(
     dataset: &Dataset,
     segments: &[IndexMetadata],
 ) -> Result<bool> {
-    if !dataset.manifest.uses_stable_row_ids() {
+    fts_segments_are_address_domain_with_context(&dataset.read_context(), segments)
+}
+
+pub(crate) fn fts_segments_are_address_domain_with_context(
+    read_ctx: &FragmentReadContext,
+    segments: &[IndexMetadata],
+) -> Result<bool> {
+    if !read_ctx.uses_stable_row_ids() {
         return Ok(true);
     }
     let address_domain = shared_segment_domain(segments)?;
@@ -151,7 +164,7 @@ fn warn_legacy_row_id_segments(segment: &IndexMetadata) {
 /// Bind a stable-ID resolver to the pinned dataset. The index supplies the
 /// actual scoring fragment scope after opening its selected partitions.
 pub(super) fn indexed_stable_row_id_resolver(
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     address_domain: bool,
     memory: Option<Arc<FtsSearchMemory>>,
 ) -> FtsStableRowIdResolver {
@@ -159,41 +172,43 @@ pub(super) fn indexed_stable_row_id_resolver(
         return FtsStableRowIdResolver::StoredIds;
     }
     FtsStableRowIdResolver::RowAddresses(Arc::new(move |fragments| {
-        let dataset = dataset.clone();
+        let read_ctx = read_ctx.clone();
         let memory = memory.clone();
-        async move { stable_row_id_lookup_for_fragments(&dataset, fragments, memory.as_deref()).await }.boxed()
+        async move {
+            stable_row_id_lookup_for_fragments_with_context(&read_ctx, fragments, memory.as_deref())
+                .await
+        }
+        .boxed()
     }))
 }
 
-/// Convert a legacy segment's hits from the row ids it stores into the row
-/// addresses the rest of the plan ranks, pages and fetches on.
-///
-/// Only reachable when [`fts_segments_are_address_domain`] answered `false`:
-/// an index written before `INVERTED_ROW_ADDR_DOMAIN_VERSION`, on a dataset
-/// with stable row ids. Everything inside the index still reads and prefilters
-/// in that segment's own domain -- this converts only the result, once the
-/// search has already cut to its limit, so the cost is one lookup per
-/// *surviving* candidate rather than per match.
-///
-/// A row id with no live address was deleted after the segment was written;
-/// its hit is dropped, as the prefilter would have dropped it had the index
-/// known about the deletion.
 pub async fn translate_legacy_row_ids(
     dataset: &Dataset,
     documents: &mut Vec<ScoredDoc>,
 ) -> Result<()> {
-    translate_legacy_hits(dataset, documents, |doc| doc).await
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    translate_legacy_hits(&read_ctx, &caches, documents, |doc| doc).await
+}
+
+pub(super) async fn translate_legacy_row_ids_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    documents: &mut Vec<ScoredDoc>,
+) -> Result<()> {
+    translate_legacy_hits(read_ctx, caches, documents, |doc| doc).await
 }
 
 pub(super) async fn translate_legacy_hits<T>(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     documents: &mut Vec<T>,
     document_mut: impl Fn(&mut T) -> &mut ScoredDoc,
 ) -> Result<()> {
     if documents.is_empty() {
         return Ok(());
     }
-    let row_id_index = legacy_row_id_index(dataset).await?;
+    let row_id_index = legacy_row_id_index(read_ctx, caches).await?;
     // Compact in place so the segment result keeps its reserved allocation.
     let mut live = 0;
     for i in 0..documents.len() {
@@ -208,19 +223,16 @@ pub(super) async fn translate_legacy_hits<T>(
     Ok(())
 }
 
-/// [`translate_legacy_row_ids`] for the `(identity, score)` pair the compound
-/// and cross-field searches return instead of [`ScoredDoc`]s. The two vectors
-/// stay aligned, and a hit whose row id no longer resolves is dropped from
-/// both.
 pub(super) async fn translate_legacy_row_ids_and_scores(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     row_ids: Vec<u64>,
     scores: Vec<f32>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     if row_ids.is_empty() {
         return Ok((row_ids, scores));
     }
-    let row_id_index = legacy_row_id_index(dataset).await?;
+    let row_id_index = legacy_row_id_index(read_ctx, caches).await?;
     let mut translated_ids = Vec::with_capacity(row_ids.len());
     let mut translated_scores = Vec::with_capacity(scores.len());
     for (row_id, score) in row_ids.into_iter().zip(scores) {
@@ -232,12 +244,11 @@ pub(super) async fn translate_legacy_row_ids_and_scores(
     Ok((translated_ids, translated_scores))
 }
 
-/// The dataset's row id index, which a legacy FTS index needs to place its
-/// hits. A dataset with stable row ids always has one; the error is for a
-/// manifest that somehow lost it, where answering would mean inventing
-/// addresses.
-async fn legacy_row_id_index(dataset: &Dataset) -> Result<Arc<lance_table::rowids::RowIdIndex>> {
-    crate::dataset::rowids::get_row_id_index(dataset)
+async fn legacy_row_id_index(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+) -> Result<Arc<lance_table::rowids::RowIdIndex>> {
+    crate::dataset::rowids::get_row_id_index_with_context(read_ctx, true, &caches.index_cache)
         .await?
         .ok_or_else(|| {
             Error::invalid_input(
@@ -249,30 +260,45 @@ async fn legacy_row_id_index(dataset: &Dataset) -> Result<Arc<lance_table::rowid
         })
 }
 
-/// Open one FTS segment as an [`InvertedIndex`].
-///
-/// With `coverage` the segment may only report live rows currently stored in the fragments
-/// it covers (see [`open_fts_segments`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn open_fts_segment(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     column: &str,
     segment: &IndexMetadata,
     coverage: Option<(&SegmentCoverage, usize)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<InvertedIndex>> {
-    open_fts_segment_with_partitions(dataset, column, segment, None, coverage, metrics).await
+    open_fts_segment_with_partitions(
+        read_ctx, catalog, caches, history, column, segment, None, coverage, metrics,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_fts_segment_with_partitions(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     column: &str,
     segment: &IndexMetadata,
     partition_ids: Option<&[u64]>,
     coverage: Option<(&SegmentCoverage, usize)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<InvertedIndex>> {
-    let open =
-        open_inverted_index_partitions(dataset, column, &segment.uuid, partition_ids, metrics);
+    let open = open_inverted_index_partitions_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        column,
+        &segment.uuid,
+        partition_ids,
+        metrics,
+    );
     let allowed_rows = async {
         match coverage {
             Some((coverage, index)) => Ok(Some(coverage.allowed_row_mask(index).await?)),
@@ -287,28 +313,35 @@ async fn open_fts_segment_with_partitions(
     Ok(result)
 }
 
-/// Open all committed FTS segments for a column.
-///
-/// Exact multi-segment BM25 still needs every segment's local corpus statistics, so the
-/// current correctness-first path opens each committed segment before scoring.
-///
-/// Under stable row ids a rewritten row keeps its row id while it moves to a fragment
-/// another segment may cover, so the old segment still lists it under its old tokens. The
-/// shared prefilter only knows the union of all segments, so each segment is restricted to
-/// the live rows currently stored in the fragments it covers.
 pub async fn open_fts_segments(
     dataset: &Dataset,
     column: &str,
     segments: &[IndexMetadata],
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
-    open_fts_segments_with_partitions(dataset, column, segments, None, metrics).await
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    open_fts_segments_with_partitions(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        segments,
+        None,
+        metrics,
+    )
+    .await
 }
 
-/// Like [`open_fts_segments`], optionally scoping individual segments to an
-/// explicit non-empty subset of physical postings-partition IDs.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn open_fts_segments_with_partitions(
-    dataset: &Dataset,
+    read_ctx: &Arc<FragmentReadContext>,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     column: &str,
     segments: &[IndexMetadata],
     partition_scopes: Option<&BTreeMap<Uuid, Vec<u64>>>,
@@ -317,18 +350,28 @@ pub(super) async fn open_fts_segments_with_partitions(
     let segment_refs = segments.iter().collect::<Vec<_>>();
     // Without stable row ids, even segments written with a row-id label store
     // addresses. Restrict those hits to the fragments each segment still covers.
-    let row_domain = if fts_segments_are_address_domain(dataset, segments)? {
+    let row_domain = if fts_segments_are_address_domain_with_context(read_ctx, segments)? {
         SegmentRowDomain::RowAddress
     } else {
         SegmentRowDomain::RowId
     };
-    let coverage = SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await?;
+    let coverage = SegmentCoverage::resolve_with_context(
+        read_ctx.clone(),
+        catalog,
+        caches.clone(),
+        history,
+        &segment_refs,
+        row_domain,
+    )
+    .await?;
     try_join_all(segments.iter().enumerate().map(|(index, segment)| {
         let coverage = coverage.as_ref().map(|coverage| (coverage, index));
         let part_ids = partition_scopes
             .and_then(|scopes| scopes.get(&segment.uuid))
             .map(Vec::as_slice);
-        open_fts_segment_with_partitions(dataset, column, segment, part_ids, coverage, metrics)
+        open_fts_segment_with_partitions(
+            read_ctx, catalog, caches, history, column, segment, part_ids, coverage, metrics,
+        )
     }))
     .await
 }
@@ -411,9 +454,9 @@ pub fn cutoff_tie_unresolved(
 /// exceed instead. Read from the manifest, with no per-fragment I/O; a legacy
 /// fragment that does not record its row count falls back to no bound at all
 /// rather than to an undercount that would silently truncate the tie again.
-pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
+pub(super) fn exhaustive_limit(read_ctx: &FragmentReadContext) -> usize {
     let mut total: usize = 0;
-    for fragment in dataset.manifest.fragments.iter() {
+    for fragment in read_ctx.fragments().iter() {
         let Some(physical_rows) = fragment.physical_rows else {
             return usize::MAX;
         };
@@ -424,71 +467,34 @@ pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
     total.max(1)
 }
 
-/// Whether a query's results are re-ranked onto the plan's sort key before
-/// `limit` is applied, and its search widened so a tie group at the cutoff
-/// survives to be re-ranked.
-///
-/// Every FTS node emits the row address, and the plan above sorts on
-/// `(score DESC, _rowaddr ASC)`. On a dataset with stable row ids, selection
-/// never cuts on that key:
-///
-/// * an address-domain segment keeps the lowest *posting doc id* of a tie, and
-///   doc id order equals address order only while a partition's addresses
-///   ascend with its doc ids -- which a fragment-reuse remap, a parallel build
-///   or a consolidation all break (see `AddressDocIdLookup::build`, which
-///   tests exactly that and falls back to a sorted view);
-/// * a legacy segment keeps the lowest *row id*, and its hits are converted to
-///   addresses afterwards (see [`translate_legacy_row_ids`]), so the order it
-///   cut in is not the order it leaves in at all.
-///
-/// Either way a bounded search's result is not a prefix of the order the plan
-/// emits in, so a tie straddling the cutoff is cut on a key the sort
-/// disagrees with, and paging widens into rows that sort ahead of ones
-/// already returned. Both cases therefore complete the tie and re-rank, which
-/// is why the segments' own domain does not appear here.
-///
-/// Without stable row ids a row id *is* a row address, and such a dataset has
-/// never paid for completion. The mismatch above exists there too -- selection
-/// still cuts on the doc id -- but closing it would widen every bounded search
-/// by [`FTS_TIE_RERANK_BUDGET`] candidates for a case that predates this
-/// domain move, so it belongs in its own change rather than being smuggled in
-/// here.
 pub fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
     dataset.manifest.uses_stable_row_ids()
 }
 
-/// Apply the final limit after ordering score ties by the requested identity.
-///
-/// `rerank` is [`fts_completes_cutoff_ties`]' answer for the query. When it is
-/// false the search ran at the caller's own limit and nothing was held back,
-/// so there is no tie group to settle and the result is returned untouched.
-///
-/// When it is true the search ran [`FTS_TIE_RERANK_BUDGET`] candidates wide
-/// (see [`widen_limit_for_tie_rerank`]), which holds a tie group at the cutoff
-/// whole; sorting those survivors by the requested key and truncating picks the
-/// rows the plan's own sort would have picked, so paging through the tie
-/// neither skips nor repeats.
-///
-/// Re-ranking inside selection is not an option and never was: the heap's
-/// pruning is only sound because a candidate that ties the threshold arrives
-/// after -- and so loses to -- every incumbent, which is a statement about the
-/// order candidates are *discovered* in, not the order they are emitted in.
+pub(crate) fn fts_completes_cutoff_ties_with_context(read_ctx: &FragmentReadContext) -> bool {
+    read_ctx.uses_stable_row_ids()
+}
+
 pub(super) async fn finalize_row_addrs_and_scores(
     row_addrs: Vec<u64>,
     scores: Vec<f32>,
     rerank: bool,
     limit: Option<usize>,
-    stable_row_id_dataset: Option<&Dataset>,
+    stable_row_id_context: Option<&FragmentReadContext>,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     if !rerank {
         return Ok((row_addrs, scores));
     }
     let mut ranked = row_addrs.into_iter().zip(scores).collect::<Vec<_>>();
-    if let Some(dataset) = stable_row_id_dataset {
-        let order = stable_row_id_rank_order(dataset, &ranked, limit, memory, |&(addr, score)| {
-            (addr, score, &[])
-        })
+    if let Some(read_ctx) = stable_row_id_context {
+        let order = stable_row_id_rank_order_with_context(
+            read_ctx,
+            &ranked,
+            limit,
+            memory,
+            |&(addr, score)| (addr, score, &[]),
+        )
         .await?;
         return Ok(order.iter().map(|&(index, _)| ranked[index]).unzip());
     }
@@ -504,33 +510,45 @@ pub(super) async fn finalize_row_addrs_and_scores(
     Ok(ranked.into_iter().unzip())
 }
 
-/// Open all committed FTS segments without resolving live-row coverage.
-///
-/// Global statistics describe the committed corpus rather than the rows currently stored
-/// in each segment's fragments, so resolving coverage would add deletion and row-id I/O
-/// without changing the result.
 pub async fn open_fts_segments_without_coverage(
     dataset: &Dataset,
     column: &str,
     segments: &[IndexMetadata],
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
-    try_join_all(
-        segments
-            .iter()
-            .map(|segment| open_fts_segment(dataset, column, segment, None, metrics)),
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    open_fts_segments_without_coverage_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        column,
+        segments,
+        metrics,
     )
     .await
 }
 
-/// The segments whose candidate search the prefilter cannot rule out, in
-/// `indices` order; `segments` is their metadata in the same order and the
-/// prefilter must be ready.
-///
-/// Corpus statistics and vocabulary expansion use every segment. Pruning only
-/// skips candidate search. The prefilter uses the segment's allowed rows when
-/// available, or its resolved fragment coverage for address-domain postings.
-/// A nonempty prefilter keeps segments when both are unavailable.
+pub(crate) async fn open_fts_segments_without_coverage_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    column: &str,
+    segments: &[IndexMetadata],
+    metrics: &dyn MetricsCollector,
+) -> Result<Vec<Arc<InvertedIndex>>> {
+    try_join_all(segments.iter().map(|segment| {
+        open_fts_segment(
+            read_ctx, catalog, caches, history, column, segment, None, metrics,
+        )
+    }))
+    .await
+}
+
 pub async fn filter_segments_for_prefilter(
     dataset: &Dataset,
     indices: &[Arc<InvertedIndex>],
@@ -538,8 +556,39 @@ pub async fn filter_segments_for_prefilter(
     pre_filter: &dyn PreFilter,
     address_domain: bool,
 ) -> Vec<Arc<InvertedIndex>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    filter_segments_for_prefilter_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        indices,
+        segments,
+        pre_filter,
+        address_domain,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn filter_segments_for_prefilter_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    indices: &[Arc<InvertedIndex>],
+    segments: &[IndexMetadata],
+    pre_filter: &dyn PreFilter,
+    address_domain: bool,
+) -> Vec<Arc<InvertedIndex>> {
     matching_segments(
-        dataset,
+        read_ctx,
+        catalog,
+        caches,
+        history,
         indices,
         segments,
         pre_filter,
@@ -549,8 +598,12 @@ pub async fn filter_segments_for_prefilter(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn matching_segments<T>(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
     pre_filter: &dyn PreFilter,
@@ -566,8 +619,14 @@ pub(super) async fn matching_segments<T>(
     }
     let segment_refs: Vec<&IndexMetadata> = segments.iter().collect();
     let coverages = if address_domain {
-        match crate::index::frag_reuse::resolve_query_segment_coverages(dataset, &segment_refs)
-            .await
+        match crate::index::frag_reuse::resolve_query_segment_coverages_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            &segment_refs,
+        )
+        .await
         {
             Ok(coverages) => Some(coverages),
             Err(err) => {
@@ -595,25 +654,39 @@ pub(super) async fn matching_segments<T>(
 }
 
 /// Prune candidate segments and record skips in the execution metrics.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn segments_the_prefilter_may_match(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
     pre_filter: &dyn PreFilter,
     address_domain: bool,
     metrics: &FtsIndexMetrics,
 ) -> Vec<Arc<InvertedIndex>> {
-    let retained =
-        filter_segments_for_prefilter(dataset, indices, segments, pre_filter, address_domain).await;
+    let retained = filter_segments_for_prefilter_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        indices,
+        segments,
+        pre_filter,
+        address_domain,
+    )
+    .await;
     metrics.record_segments_skipped(indices.len() - retained.len());
     retained
 }
 
-/// [`segments_the_prefilter_may_match`] per target column of a combined
-/// fields scan, whose `segments` list every column's segments in column
-/// order. A column may end up with no segment to search.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn combined_columns_the_prefilter_may_match(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     columns: Vec<CombinedFieldColumn>,
     segments: &[IndexMetadata],
     pre_filter: &dyn PreFilter,
@@ -629,7 +702,10 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
     for column in columns {
         let count = column.indices.len();
         let indices = segments_the_prefilter_may_match(
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             &column.indices,
             &segments[offset..offset + count],
             pre_filter,

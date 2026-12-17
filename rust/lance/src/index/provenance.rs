@@ -42,12 +42,15 @@ use crate::index::segment::{
 };
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 mod fts;
 pub(crate) use fts::FtsCoverageCache;
 mod row_id_moves;
 mod staged_v0;
 
+pub(crate) use fts::{fts_withdrawals_with_context, verify_fts_coverage_with_context};
 pub(super) use fts::{
     is_plain_address_fts, plain_fts_coverage_requires_verification,
     plain_fts_merge_source_coverage, plain_fts_rewrite_candidates,
@@ -638,6 +641,20 @@ pub(super) async fn verified_field_fragments(
     current: &Dataset,
     fields: &[i32],
 ) -> Result<RoaringBitmap> {
+    let built_ctx = built.read_context();
+    let current_ctx = current.read_context();
+    let history = current.commit_history();
+    verified_field_fragments_with_context(&built_ctx, &current_ctx, &history, fields).await
+}
+
+pub(super) async fn verified_field_fragments_with_context(
+    built: &FragmentReadContext,
+    current: &FragmentReadContext,
+    history: &CommitHistory,
+    fields: &[i32],
+) -> Result<RoaringBitmap> {
+    let built_manifest = built.require_manifest()?;
+    let current_manifest = current.require_manifest()?;
     let old_ids = built.fragment_bitmap();
     let new_ids = current.fragment_bitmap();
     let mut verified = old_ids.as_ref() & new_ids.as_ref();
@@ -652,7 +669,7 @@ pub(super) async fn verified_field_fragments(
             .filter(|f| f.id == then.id)
             .or_else(|| current.find_fragment(then.id));
         if let Some(now) = now
-            && same_field_inputs(&built.manifest, then, &current.manifest, now, fields, None)?
+            && same_field_inputs(built_manifest, then, current_manifest, now, fields, None)?
         {
             continue;
         }
@@ -662,7 +679,7 @@ pub(super) async fn verified_field_fragments(
     // Append-only changes need no history walk. New fragments are outside
     // the physical file's build population until a rewrite traces them to it.
     if !old_ids.is_subset(new_ids) && !new_ids.is_subset(old_ids) {
-        verified |= verified_rewrite_chain(built, current).await?;
+        verified |= verified_rewrite_chain_with_history(built, current, history).await?;
     }
     Ok(verified)
 }
@@ -671,11 +688,15 @@ pub(super) async fn verified_field_fragments(
 /// IDs. Keep the intermediate IDs too: deferred remaps can still name them.
 /// If a restore, value-changing write or missing transaction interrupts the
 /// proof, the caller can still use directly matching physical fragments.
-async fn verified_rewrite_chain(built: &Dataset, current: &Dataset) -> Result<RoaringBitmap> {
+async fn verified_rewrite_chain_with_history(
+    built: &FragmentReadContext,
+    current: &FragmentReadContext,
+    history: &CommitHistory,
+) -> Result<RoaringBitmap> {
     let mut live = built.fragment_bitmap().as_ref().clone();
     let mut remapped = RoaringBitmap::new();
-    for version in built.manifest.version + 1..=current.manifest.version {
-        let tx = match current.read_transaction_by_version(version).await {
+    for version in built.version() + 1..=current.version() {
+        let tx = match history.read_transaction_by_version(version).await {
             Ok(Some(tx)) => tx,
             Ok(None) => return Ok(RoaringBitmap::new()),
             Err(e) if e.is_not_found() || matches!(e, Error::DatasetNotFound { .. }) => {
@@ -787,8 +808,55 @@ fn indexed_inputs_differ(
 const MAX_ORDERED_BUILD_SNAPSHOTS: usize = 8;
 const MAX_ORDERED_DELETION_READS: usize = 32;
 
+struct ReadContextSnapshot {
+    read_ctx: Arc<FragmentReadContext>,
+    fragments: HashMap<u32, usize>,
+}
+
+impl ReadContextSnapshot {
+    fn new(read_ctx: Arc<FragmentReadContext>) -> Self {
+        let fragments = read_ctx
+            .fragments()
+            .iter()
+            .enumerate()
+            .map(|(position, fragment)| (fragment.id as u32, position))
+            .collect();
+        Self {
+            read_ctx,
+            fragments,
+        }
+    }
+
+    fn manifest(&self) -> &Manifest {
+        self.read_ctx
+            .manifest()
+            .expect("ReadContextSnapshot requires a manifest-backed FragmentReadContext")
+    }
+
+    fn fragment(&self, id: u32) -> Option<&Fragment> {
+        self.fragments
+            .get(&id)
+            .map(|position| &self.read_ctx.fragments()[*position])
+    }
+}
+
+async fn revives_rows_with_context(
+    before: &FragmentReadContext,
+    after: &FragmentReadContext,
+    then: &Fragment,
+    now: &Fragment,
+) -> Result<bool> {
+    lance_table_runtime::io::deletion::revives_rows(
+        then,
+        now,
+        |deletion| before.read_deletion_file(then.id, deletion),
+        |deletion| after.read_deletion_file(now.id, deletion),
+    )
+    .await
+}
+
 struct OrderedBuild {
-    snapshot: Snapshot<Dataset>,
+    snapshot: ReadContextSnapshot,
     published: HashMap<Uuid, IndexMetadata>,
 }
 
@@ -796,15 +864,24 @@ struct OrderedBuild {
 /// Older writers could extend an address index's bitmap to rewritten fragments
 /// without updating their index entries (#10351).
 pub(crate) struct OrderedCoverageVerifier {
-    current: Snapshot<Dataset>,
+    current: ReadContextSnapshot,
+    history: Option<CommitHistory>,
     builds: HashMap<u64, Option<OrderedBuild>>,
     remaining_deletion_reads: usize,
 }
 
 impl OrderedCoverageVerifier {
     pub(crate) fn new(dataset: &Dataset) -> Self {
+        Self::with_context(dataset.read_context(), Some(dataset.commit_history()))
+    }
+
+    pub(crate) fn with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        history: Option<CommitHistory>,
+    ) -> Self {
         Self {
-            current: Snapshot::new(dataset.clone()),
+            current: ReadContextSnapshot::new(read_ctx),
+            history,
             builds: HashMap::new(),
             remaining_deletion_reads: MAX_ORDERED_DELETION_READS,
         }
@@ -815,8 +892,17 @@ impl OrderedCoverageVerifier {
         segments: &[IndexMetadata],
         scope: &RoaringBitmap,
     ) -> Result<bool> {
-        let current = &self.current.table;
-        if current.manifest.branch.is_some() || is_detached_version(current.version_id()) {
+        let Some(history) = self.history.as_ref() else {
+            return Ok(false);
+        };
+        let current = &self.current.read_ctx;
+        let Some(current_manifest) = current.manifest() else {
+            return Ok(false);
+        };
+        if !current.is_committed()
+            || current_manifest.branch.is_some()
+            || is_detached_version(current_manifest.version)
+        {
             return Ok(false);
         }
         let mut by_build = BTreeMap::<u64, Vec<_>>::new();
@@ -824,7 +910,7 @@ impl OrderedCoverageVerifier {
             // The next commit must have published the segment for this lineage.
             if segment.base_id.is_some()
                 || is_detached_version(segment.dataset_version)
-                || segment.dataset_version >= current.version_id()
+                || segment.dataset_version >= current_manifest.version
             {
                 return Ok(false);
             }
@@ -844,13 +930,13 @@ impl OrderedCoverageVerifier {
                     return Ok(false);
                 }
                 loads.push(async move {
-                    read_ordered_build(current, version)
+                    read_ordered_build_with_history(history, version)
                         .await
                         .map(|build| (version, build))
                 });
             }
         }
-        let io_parallelism = current.table_state.object_store.io_parallelism();
+        let io_parallelism = current.storage().object_store.io_parallelism();
         let loaded: Vec<_> = stream::iter(loads)
             .buffer_unordered(io_parallelism)
             .try_collect()
@@ -914,7 +1000,12 @@ impl OrderedCoverageVerifier {
                         return Ok(false);
                     };
                     remaining_reads = remaining;
-                    checks.push(revives_rows(&build.snapshot.table, current, then, now));
+                    checks.push(revives_rows_with_context(
+                        &build.snapshot.read_ctx,
+                        current,
+                        then,
+                        now,
+                    ));
                 }
             }
         }
@@ -932,11 +1023,11 @@ impl OrderedCoverageVerifier {
 }
 
 /// Segments published directly on their build snapshot by a CreateIndex commit.
-async fn read_index_publication(
-    current: &Dataset,
+async fn read_index_publication_with_history(
+    history: &CommitHistory,
     version: u64,
 ) -> Result<Option<Vec<IndexMetadata>>> {
-    let transaction = match current.read_transaction_by_version(version + 1).await {
+    let transaction = match history.read_transaction_by_version(version + 1).await {
         Ok(transaction) => transaction,
         Err(
             Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
@@ -954,11 +1045,14 @@ async fn read_index_publication(
     Ok((read_version == version).then_some(new_indices))
 }
 
-async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<OrderedBuild>> {
-    let Some(new_indices) = read_index_publication(current, version).await? else {
+async fn read_ordered_build_with_history(
+    history: &CommitHistory,
+    version: u64,
+) -> Result<Option<OrderedBuild>> {
+    let Some(new_indices) = read_index_publication_with_history(history, version).await? else {
         return Ok(None);
     };
-    let built = match current.checkout_version(version).await {
+    let (_, built) = match history.checkout_read_context(version).await {
         Ok(built) => built,
         Err(
             Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
@@ -966,7 +1060,7 @@ async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<Or
         Err(error) => return Err(error),
     };
     Ok(Some(OrderedBuild {
-        snapshot: Snapshot::new(built),
+        snapshot: ReadContextSnapshot::new(Arc::new(built)),
         published: new_indices
             .into_iter()
             .map(|index| (index.uuid, index))

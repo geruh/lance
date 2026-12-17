@@ -714,6 +714,24 @@ async fn prewarm_all_indexes(dataset: &Dataset) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn mem_wal_index_details_with_context(
+    catalog: &crate::index::loading::IndexCatalog,
+    caches: &crate::index::loading::IndexCaches,
+) -> Result<Option<MemWalIndexDetails>> {
+    // Stored list, not the derived listing: a history this writer cannot decode must
+    // not block add_columns.
+    let Some(index_meta) = crate::index::loading::load_all_indices_with_catalog(catalog, caches)
+        .await?
+        .iter()
+        .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+
+    load_mem_wal_index_details(index_meta).map(Some)
+}
+
 #[async_trait]
 impl DatasetMemWalExt for Dataset {
     fn initialize_mem_wal(&mut self) -> InitializeMemWalBuilder<'_> {
@@ -721,18 +739,9 @@ impl DatasetMemWalExt for Dataset {
     }
 
     async fn mem_wal_index_details(&self) -> Result<Option<MemWalIndexDetails>> {
-        // Stored list, not the derived listing: a history this writer cannot decode must
-        // not block add_columns.
-        let Some(index_meta) = crate::index::loading::load_all_indices(self)
-            .await?
-            .iter()
-            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
-            .cloned()
-        else {
-            return Ok(None);
-        };
-
-        load_mem_wal_index_details(index_meta).map(Some)
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        mem_wal_index_details_with_context(&catalog, &caches).await
     }
 
     async fn update_mem_wal_maintained_indexes_with(

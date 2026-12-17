@@ -73,10 +73,16 @@ use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::dataset::take::take_rows_with_context;
 use crate::dataset::{Dataset, ProjectionRequest};
+use crate::index::loading::{
+    IndexCaches, IndexCatalog, load_indices_with_context, open_vector_index_for_query_with_context,
+};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::ivf::VectorQueryContract;
@@ -96,7 +102,7 @@ use lance_arrow::*;
 
 use super::utils::{
     IndexMetrics, InstrumentedRecordBatchStreamAdapter, PreFilterMasks, PreFilterSource,
-    build_prefilter,
+    build_prefilter_with_context,
 };
 
 pub mod adaptive_probe;
@@ -113,7 +119,8 @@ mod topk;
 pub use topk::AnnTopK;
 pub mod warp;
 
-pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};
+pub use batch::ANNIvfBatchExec;
+pub(crate) use batch::new_knn_batch_exec_with_context;
 pub use batch_quantized::QuantizedBatchOptions;
 pub use refine::BatchRefineExec;
 
@@ -1356,22 +1363,60 @@ pub fn new_knn_exec_with_refinement_cache(
     quantized_refine_factor: Option<u32>,
     refinement_cache_options: Option<QuantizedRefinementOptions>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    new_knn_exec_with_context(
+        dataset.read_context(),
+        dataset.index_catalog(),
+        dataset.index_caches(),
+        Some(dataset.commit_history()),
+        Some(dataset),
+        indices,
+        query,
+        prefilter_source,
+        overlay_block,
+        external_mask,
+        quantized_refine_factor,
+        refinement_cache_options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_knn_exec_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    committed_dataset: Option<Arc<Dataset>>,
+    indices: &[IndexMetadata],
+    query: &Query,
+    prefilter_source: PreFilterSource,
+    overlay_block: Option<RowAddrMask>,
+    external_mask: Option<Arc<RowAddrMask>>,
+    quantized_refine_factor: Option<u32>,
+    refinement_cache_options: Option<QuantizedRefinementOptions>,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let opened_indices: OpenedIndicesMap =
         Arc::new(std::sync::Mutex::new(HashMap::with_capacity(indices.len())));
-    let mut ivf_node = ANNIvfPartitionExec::try_new(
-        dataset.clone(),
+    let mut ivf_node = ANNIvfPartitionExec::try_new_with_context(
+        read_ctx.clone(),
+        catalog.clone(),
+        caches.clone(),
+        history.clone(),
         indices.iter().map(|idx| idx.uuid).collect_vec(),
         query.clone(),
     )?;
     ivf_node.opened_indices = Some(opened_indices.clone());
 
-    let mut sub_index = ANNIvfSubIndexExec::try_new(
+    let mut sub_index = ANNIvfSubIndexExec::try_new_with_context(
         Arc::new(ivf_node),
-        dataset,
+        read_ctx,
+        catalog,
+        caches,
+        history,
         indices.to_vec(),
         query.clone(),
         prefilter_source,
-    )?;
+    )?
+    .with_committed_dataset(committed_dataset);
     sub_index.opened_indices = Some(opened_indices);
     if let Some(overlay_block) = overlay_block {
         sub_index = sub_index.with_overlay_block(overlay_block);
@@ -1412,7 +1457,10 @@ pub fn new_knn_exec_with_refinement_cache(
 /// ```
 #[derive(Debug)]
 pub struct ANNIvfPartitionExec {
-    pub dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
 
     /// The vector query to execute.
     pub query: Query,
@@ -1431,7 +1479,25 @@ pub struct ANNIvfPartitionExec {
 
 impl ANNIvfPartitionExec {
     pub fn try_new(dataset: Arc<Dataset>, index_uuids: Vec<Uuid>, query: Query) -> Result<Self> {
-        let dataset_schema = dataset.schema();
+        Self::try_new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            index_uuids,
+            query,
+        )
+    }
+
+    pub(crate) fn try_new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        index_uuids: Vec<Uuid>,
+        query: Query,
+    ) -> Result<Self> {
+        let dataset_schema = read_ctx.schema();
         get_vector_type(dataset_schema, &query.column)?;
         if index_uuids.is_empty() {
             return Err(Error::execution(
@@ -1448,13 +1514,20 @@ impl ANNIvfPartitionExec {
         ));
 
         Ok(Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             query,
             index_uuids,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             opened_indices: None,
         })
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 }
 
@@ -1542,7 +1615,10 @@ impl ExecutionPlan for ANNIvfPartitionExec {
 
         let target_partitions = context.session_config().target_partitions();
         let query = self.query.clone();
-        let ds = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let metrics = Arc::new(AnnPartitionMetrics::new(&self.metrics, partition));
         metrics.deltas_searched.add(self.index_uuids.len());
         let metrics_clone = metrics.clone();
@@ -1551,15 +1627,26 @@ impl ExecutionPlan for ANNIvfPartitionExec {
         let stream = stream::iter(self.index_uuids.clone())
             .map(move |uuid| {
                 let query = query.clone();
-                let ds = ds.clone();
+                let read_ctx = read_ctx.clone();
+                let catalog = catalog.clone();
+                let caches = caches.clone();
+                let history = history.clone();
                 let metrics = metrics.clone();
                 let opened_indices = opened_indices.clone();
                 async move {
                     let index = {
                         let _open_timer =
                             IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                        ds.open_vector_index_for_query(&query.column, &uuid, &metrics.index_metrics)
-                            .await?
+                        open_vector_index_for_query_with_context(
+                            &read_ctx,
+                            &catalog,
+                            &caches,
+                            history.as_ref(),
+                            &query.column,
+                            &uuid,
+                            &metrics.index_metrics,
+                        )
+                        .await?
                     };
                     if let Some(cache) = &opened_indices
                         && let Ok(mut guard) = cache.lock()
@@ -1676,7 +1763,11 @@ pub struct ANNIvfSubIndexExec {
     /// Inner input source node.
     input: Arc<dyn ExecutionPlan>,
 
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
 
     indices: Vec<IndexMetadata>,
 
@@ -1728,6 +1819,30 @@ impl ANNIvfSubIndexExec {
         query: Query,
         prefilter_source: PreFilterSource,
     ) -> Result<Self> {
+        Ok(Self::try_new_with_context(
+            input,
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            indices,
+            query,
+            prefilter_source,
+        )?
+        .with_committed_dataset(Some(dataset)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_context(
+        input: Arc<dyn ExecutionPlan>,
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        indices: Vec<IndexMetadata>,
+        query: Query,
+        prefilter_source: PreFilterSource,
+    ) -> Result<Self> {
         if input.schema().field_with_name(PART_ID_COLUMN).is_err() {
             return Err(Error::index(format!(
                 "ANNSubIndexExec node: input schema does not have \"{}\" column",
@@ -1742,7 +1857,11 @@ impl ANNIvfSubIndexExec {
         ));
         Ok(Self {
             input,
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            dataset: None,
             indices,
             query,
             prefilter_source,
@@ -1754,6 +1873,11 @@ impl ANNIvfSubIndexExec {
             refinement_cache_options: None,
             opened_indices: None,
         })
+    }
+
+    pub(crate) fn with_committed_dataset(mut self, dataset: Option<Arc<Dataset>>) -> Self {
+        self.dataset = dataset;
+        self
     }
 
     /// Block stale row addresses (see the `overlay_block` field) from index results.
@@ -1788,7 +1912,13 @@ impl ANNIvfSubIndexExec {
 
     /// Returns a reference to the dataset.
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("ANNIvfSubIndexExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     /// Returns a reference to the index metadata.
@@ -1965,15 +2095,16 @@ impl LateSearchBudget {
 /// probing has not reached without scoring them, so it must drop these first:
 /// no vector search matches a row that has no vector.
 async fn retain_rows_with_vectors(
-    dataset: &Dataset,
+    read_ctx: &Arc<FragmentReadContext>,
+    caches: &IndexCaches,
     column: &str,
     row_ids: Vec<u64>,
 ) -> Result<Vec<u64>> {
     if row_ids.is_empty() {
         return Ok(row_ids);
     }
-    let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
-    let batch = dataset.take_rows(&row_ids, projection).await?;
+    let projection = ProjectionRequest::try_from_columns([column, ROW_ID], read_ctx.schema())?;
+    let batch = take_rows_with_context(read_ctx, caches, &row_ids, projection).await?;
     let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
     // Join on the returned identity: a take may omit or reorder rows.
     let returned_ids = batch
@@ -2154,24 +2285,37 @@ pub async fn segment_ownership_mask(
     dataset: &Arc<Dataset>,
     index: &IndexMetadata,
 ) -> Result<Option<Arc<RowAddrMask>>> {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    segment_ownership_mask_with_context(&read_ctx, &caches, index).await
+}
+
+pub(crate) async fn segment_ownership_mask_with_context(
+    read_ctx: &Arc<FragmentReadContext>,
+    caches: &IndexCaches,
+    index: &IndexMetadata,
+) -> Result<Option<Arc<RowAddrMask>>> {
     let Some(owned_fragments) = index.fragment_bitmap.as_ref() else {
         return Ok(None);
     };
+    let manifest = read_ctx.require_manifest()?;
+    let (cache, e_tag) = read_ctx.row_visibility_cache(&caches.index_cache);
     let key = SegmentOwnershipMaskKey {
         uuid: &index.uuid,
-        version: dataset.manifest.version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
-        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
+        version: manifest.version,
+        store_identity: &read_ctx.storage().object_store.store_prefix,
+        e_tag,
     };
-    let loader_dataset = dataset.clone();
-    let mask = dataset
-        .index_cache
+    let loader_ctx = read_ctx.clone();
+    let mask = cache
         .get_or_insert_with_key(key, || async move {
             // Cloned only on a miss so a cache hit does not copy the bitmap.
-            futures::future::OptionFuture::from(DatasetPreFilter::create_restricted_deletion_mask(
-                loader_dataset,
-                owned_fragments.clone(),
-            ))
+            futures::future::OptionFuture::from(
+                DatasetPreFilter::create_restricted_deletion_mask_with_context(
+                    loader_ctx,
+                    owned_fragments.clone(),
+                ),
+            )
             .await
             .transpose()
         })
@@ -2190,17 +2334,16 @@ pub async fn segment_ownership_mask(
 /// uniform policy, or when the manifest cannot tell how many rows (or deleted
 /// rows) some segment covers: a segment without a fragment bitmap, or a fragment
 /// without a recorded row count.
-fn delta_segment_efs(
-    dataset: &Dataset,
+fn delta_segment_efs_with_context(
+    read_ctx: &FragmentReadContext,
     indices: &[IndexMetadata],
     query: &Query,
 ) -> DataFusionResult<HashMap<Uuid, usize>> {
     if indices.len() < 2 || query.segment_ef.policy == SegmentEfPolicy::Uniform {
         return Ok(HashMap::new());
     }
-    let fragments: HashMap<u64, _> = dataset
-        .manifest
-        .fragments
+    let fragments: HashMap<u64, _> = read_ctx
+        .fragments()
         .iter()
         .map(|fragment| (fragment.id, fragment))
         .collect();
@@ -2246,15 +2389,37 @@ fn delta_segment_efs(
         .collect())
 }
 
+#[cfg(test)]
+fn delta_segment_efs(
+    dataset: &Dataset,
+    indices: &[IndexMetadata],
+    query: &Query,
+) -> DataFusionResult<HashMap<Uuid, usize>> {
+    let read_ctx = dataset.read_context();
+    delta_segment_efs_with_context(&read_ctx, indices, query)
+}
+
+async fn prefilter_for_segment_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    caches: &IndexCaches,
+    index: &IndexMetadata,
+    base: Arc<DatasetPreFilter>,
+) -> Result<Arc<dyn PreFilter>> {
+    match segment_ownership_mask_with_context(&read_ctx, caches, index).await? {
+        Some(ownership_mask) => Ok(Arc::new(SegmentPreFilter::new(base, ownership_mask))),
+        None => Ok(base),
+    }
+}
+
+#[cfg(test)]
 async fn prefilter_for_segment(
     dataset: Arc<Dataset>,
     index: &IndexMetadata,
     base: Arc<DatasetPreFilter>,
 ) -> Result<Arc<dyn PreFilter>> {
-    match segment_ownership_mask(&dataset, index).await? {
-        Some(ownership_mask) => Ok(Arc::new(SegmentPreFilter::new(base, ownership_mask))),
-        None => Ok(base),
-    }
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    prefilter_for_segment_with_context(read_ctx, &caches, index, base).await
 }
 
 impl PartitionSearchControl for LatePartitionSearchControl {
@@ -3176,7 +3341,7 @@ impl ANNIvfSubIndexExec {
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
-        vector_column: Option<(Arc<Dataset>, String)>,
+        vector_column: Option<(Arc<FragmentReadContext>, IndexCaches, String)>,
         memory: Option<SegmentSearchMemory>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let stream = futures::stream::once(async move {
@@ -3263,10 +3428,14 @@ impl ANNIvfSubIndexExec {
                                     && seg_mask.as_ref().is_none_or(|m| m.selected(*addr))
                             })
                             .collect::<Vec<_>>();
-                        if let Some((dataset, column)) = &vector_column {
-                            not_found_addrs =
-                                match retain_rows_with_vectors(dataset, column, not_found_addrs)
-                                    .await
+                        if let Some((read_ctx, caches, column)) = &vector_column {
+                            not_found_addrs = match retain_rows_with_vectors(
+                                read_ctx,
+                                caches,
+                                column,
+                                not_found_addrs,
+                            )
+                            .await
                                 {
                                     Ok(addrs) => addrs,
                                     Err(err) => {
@@ -3792,6 +3961,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
 
             Self {
                 input: children.pop().expect("length checked"),
+                read_ctx: self.read_ctx.clone(),
+                catalog: self.catalog.clone(),
+                caches: self.caches.clone(),
+                history: self.history.clone(),
                 dataset: self.dataset.clone(),
                 indices: self.indices.clone(),
                 query: self.query.clone(),
@@ -3828,7 +4001,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             && matches!(self.prefilter_source, PreFilterSource::None)
             && self.overlay_block.is_none()
             && self.external_mask.is_none();
-        let ds = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let column = self.query.column.clone();
         let indices = self.indices.clone();
         // Per-segment fragment restriction, applied to every partition result before
@@ -3845,7 +4021,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let prefilter_source = self.prefilter_source.clone();
         let metrics = Arc::new(
             AnnIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let metrics_clone = metrics.clone();
         let timer = Instant::now();
@@ -3892,11 +4068,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             .try_flatten();
         let memory = PartitionSearchMemory::for_pool(context.memory_pool());
         let memory_pool = context.memory_pool().clone();
-        let pre_filter = build_prefilter(
+        let pre_filter = build_prefilter_with_context(
             context,
             partition,
             &prefilter_source,
-            ds.clone(),
+            read_ctx.clone(),
             &indices,
             PreFilterMasks {
                 overlay_block: self.overlay_block.clone(),
@@ -3905,7 +4081,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             &self.metrics,
         )?;
         let direct_take_vec_bytes = direct_take::plan_eligible_vector_byte_width(
-            ds.as_ref(),
+            read_ctx.as_ref(),
             &indices,
             &query,
             quantized_refine_factor,
@@ -3921,7 +4097,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         );
 
         let state = Arc::new(ANNIvfEarlySearchResults::new(indices.len(), query.k));
-        let delta_efs = Arc::new(delta_segment_efs(ds.as_ref(), &indices, &query)?);
+        let delta_efs = Arc::new(delta_segment_efs_with_context(
+            read_ctx.as_ref(),
+            &indices,
+            &query,
+        )?);
         let opened_indices = self.opened_indices.clone();
 
         if let Some(vector_byte_width) =
@@ -3959,8 +4139,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             ))
                         })?
                         .clone();
-                    let segment_pre_filter = prefilter_for_segment(
-                        ds.clone(),
+                    let segment_pre_filter = prefilter_for_segment_with_context(
+                        read_ctx.clone(),
+                        &caches,
                         &index_metadata,
                         pre_filter.clone(),
                     )
@@ -3974,8 +4155,16 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     } else {
                         let _open_timer =
                             IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                        ds.open_vector_index_for_query(&column, &index_uuid, &metrics.index_metrics)
-                            .await?
+                        open_vector_index_for_query_with_context(
+                            &read_ctx,
+                            &catalog,
+                            &caches,
+                            history.as_ref(),
+                            &column,
+                            &index_uuid,
+                            &metrics.index_metrics,
+                        )
+                        .await?
                     };
                     let mut seg_query = query.clone();
                     if let Some(ef) = delta_efs.get(&index_uuid) {
@@ -4043,7 +4232,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 .with_distance_range_of(&original_query);
                             if !budget.emits_unseen_rows(0)
                                 && let Some(take_io) = direct_take::estimate_take_io(
-                                    ds.as_ref(),
+                                    read_ctx.as_ref(),
                                     mask.as_ref(),
                                     m,
                                     vector_byte_width,
@@ -4053,7 +4242,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 // Defer the legacy v0 FRI `load_indices()` check until AFTER all
                                 // eligibility and geometry checks pass, and fall back conservatively
                                 // to standard IVF on any error so it never adds a failure point.
-                                && !crate::index::DatasetIndexExt::load_indices(ds.as_ref())
+                                && !load_indices_with_context(&read_ctx, &catalog, &caches)
                                     .await
                                     .map(|all| {
                                         all.iter().any(|idx| {
@@ -4159,7 +4348,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     .map(|s| (s.index_uuid, s.raw_index.clone()))
                                     .collect();
                                 let batch = direct_take::execute_direct_take(
-                                    ds,
+                                    read_ctx.clone(),
+                                    caches.clone(),
                                     &indices,
                                     &opened_pairs,
                                     &original_query,
@@ -4207,8 +4397,12 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     for seg in prepared {
                                         let seg_mask =
                                             if restricted_segments.contains(&seg.index_uuid) {
-                                                segment_ownership_mask(&ds, &seg.index_metadata)
-                                                    .await?
+                                                segment_ownership_mask_with_context(
+                                                    &read_ctx,
+                                                    &caches,
+                                                    &seg.index_metadata,
+                                                )
+                                                .await?
                                             } else {
                                                 None
                                             };
@@ -4385,7 +4579,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                     })
                                                     .collect();
                                             let batch = direct_take::execute_direct_take(
-                                                ds,
+                                                read_ctx,
+                                                caches,
                                                 &indices,
                                                 &opened_pairs,
                                                 &original_query,
@@ -4419,7 +4614,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 None,
                                                 None,
                                                 None,
-                                                Some((ds.clone(), column.clone())),
+                                                Some((
+                                                    read_ctx.clone(),
+                                                    caches.clone(),
+                                                    column.clone(),
+                                                )),
                                                 ws.seg_memory,
                                             )
                                             .boxed()
@@ -4449,7 +4648,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         .map(Ok::<PreparedSegment, DataFusionError>),
                 )
                     .and_then(move |seg| {
-                        let ds = ds.clone();
+                        let read_ctx = read_ctx.clone();
+                        let caches = caches.clone();
                         let column = column.clone();
                         let metrics = metrics.clone();
                         let pre_filter = pre_filter.clone();
@@ -4484,7 +4684,12 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 );
                             }
                             let seg_mask = if restricted_segments.contains(&index_uuid) {
-                                segment_ownership_mask(&ds, &index_metadata).await?
+                                segment_ownership_mask_with_context(
+                                    &read_ctx,
+                                    &caches,
+                                    &index_metadata,
+                                )
+                                .await?
                             } else {
                                 None
                             };
@@ -4553,7 +4758,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 None,
                                 None,
                                 None,
-                                Some((ds, column)),
+                                Some((read_ctx, caches, column)),
                                 memory,
                             );
                             DataFusionResult::Ok(early_search.chain(late_search).boxed())
@@ -4583,7 +4788,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             schema,
             per_index_stream
                 .and_then(move |(part_ids, q_c_dists, index_uuid)| {
-                    let ds = ds.clone();
+                    let read_ctx = read_ctx.clone();
+                    let catalog = catalog.clone();
+                    let caches = caches.clone();
+                    let history = history.clone();
                     let column = column.clone();
                     let metrics = metrics.clone();
                     let pre_filter = pre_filter.clone();
@@ -4603,8 +4811,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 "ANNSubIndexExec: input referenced unknown index segment {index_uuid}"
                             ))
                         })?;
-                        let segment_pre_filter = prefilter_for_segment(
-                            ds.clone(),
+                        let segment_pre_filter = prefilter_for_segment_with_context(
+                            read_ctx.clone(),
+                            &caches,
                             index_metadata,
                             pre_filter.clone(),
                         )
@@ -4617,10 +4826,26 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             index
                         } else {
                             let _open_timer = IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                            ds.open_vector_index_for_query(&column, &index_uuid, &metrics.index_metrics).await?
+                            open_vector_index_for_query_with_context(
+                                &read_ctx,
+                                &catalog,
+                                &caches,
+                                history.as_ref(),
+                                &column,
+                                &index_uuid,
+                                &metrics.index_metrics,
+                            )
+                            .await?
                         };
                         let result_cache = if let Some(options) = cache_options.filter(|_| cache_eligible && matches!(raw_index.index_type(), IndexType::IvfRq | IndexType::IvfSq | IndexType::IvfHnswSq)) {
-                            QuantizedRefinementCache::for_segment(&ds, index_metadata, &query, options).await?
+                            QuantizedRefinementCache::for_segment_with_context(
+                                &read_ctx,
+                                &caches,
+                                index_metadata,
+                                &query,
+                                options,
+                            )
+                            .await?
                         } else { None };
                         query = normalize_query_for_index(raw_index.as_ref(), query)?;
                         let policy = AutoProbePolicy::from_env(&query, raw_index.as_ref(), pre_filter.as_ref(), segment_pre_filter.as_ref()).await?;
@@ -4642,7 +4867,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         // datasets. The shared prefilter is built from the union of all
                         // segment bitmaps and cannot express this per-segment rule.
                         let seg_mask = if restricted_segments.contains(&index_uuid) {
-                            segment_ownership_mask(&ds, index_metadata).await?
+                            segment_ownership_mask_with_context(&read_ctx, &caches, index_metadata)
+                                .await?
                         } else {
                             None
                         };
@@ -4715,7 +4941,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             quantized_refine_factor,
                             result_cache,
                             rq_query_context,
-                            Some((ds, column)),
+                            Some((read_ctx, caches, column)),
                             memory,
                         );
                         DataFusionResult::Ok(early_search.chain(late_search).boxed())

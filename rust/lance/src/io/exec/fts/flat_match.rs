@@ -26,17 +26,20 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::iter_str_array;
 use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Dataset;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::index::scalar::inverted::{
-    ResolvedFtsField, load_fts_tokenizer_params, load_segment_details,
-    load_segments_with_index_name, resolve_fts_field,
+    ResolvedFtsField, load_fts_tokenizer_params_with_context, load_segment_details_with_context,
+    load_segments_with_index_name_with_context, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
 use crate::io::exec::utils::{
     FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter,
-    row_id_mask_to_row_addr_domain,
+    row_id_mask_to_row_addr_domain_with_context,
 };
 use lance_index::prefilter::FilterLoader;
 use lance_index::scalar::inverted::builder::document_input;
@@ -56,7 +59,7 @@ use super::corpus::{SharedFtsScorer, SharedFtsScorerProducer};
 use super::query_tokens::{
     TokenizedQuery, default_text_tokenizer, fmt_tokenized_query, record_tokenized_query,
 };
-use super::segments::{open_fts_segment, open_fts_segments};
+use super::segments::{open_fts_segment, open_fts_segments_with_partitions};
 use super::selection::{FtsIndexMetrics, validate_index_name};
 
 /// How a flat Match filter obtains each document from its input rows.
@@ -105,7 +108,11 @@ pub enum FtsFilterDocumentBinding {
 #[derive(Debug)]
 
 pub struct FlatMatchFilterExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     input: Arc<dyn ExecutionPlan>,
     query: MatchQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
@@ -123,7 +130,10 @@ pub struct FlatMatchFilterExec {
 }
 
 struct FlatMatchFilterStreamOptions {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
     query: MatchQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     document_column: String,
@@ -288,15 +298,27 @@ impl FlatMatchFilterExec {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn load_tokenizer(
-        dataset: &Dataset,
+        read_ctx: &FragmentReadContext,
+        catalog: &IndexCatalog,
+        caches: &IndexCaches,
+        history: Option<&CommitHistory>,
         column: &str,
         document_granularity: DocumentGranularity,
         index_name: Option<&str>,
         metrics: &IndexMetrics,
     ) -> DataFusionResult<Box<dyn LanceTokenizer>> {
-        if let Some(segments) =
-            load_segments_with_index_name(dataset, column, document_granularity, index_name).await?
+        if let Some(segments) = load_segments_with_index_name_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            column,
+            document_granularity,
+            index_name,
+        )
+        .await?
         {
             let index_meta = segments.first().ok_or_else(|| {
                 DataFusionError::Execution(format!(
@@ -304,18 +326,34 @@ impl FlatMatchFilterExec {
                     column
                 ))
             })?;
-            return Ok(open_fts_segment(dataset, column, index_meta, None, metrics)
-                .await?
-                .tokenizer());
+            return Ok(open_fts_segment(
+                read_ctx, catalog, caches, history, column, index_meta, None, metrics,
+            )
+            .await?
+            .tokenizer());
         }
-        match load_fts_tokenizer_params(dataset, column, document_granularity, index_name).await? {
+        match load_fts_tokenizer_params_with_context(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            column,
+            document_granularity,
+            index_name,
+        )
+        .await?
+        {
             Some(params) => Ok(params.build()?),
             None => Ok(default_text_tokenizer()),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn load_tokenizer_from_preset_segments(
-        dataset: &Dataset,
+        read_ctx: &FragmentReadContext,
+        catalog: &IndexCatalog,
+        caches: &IndexCaches,
+        history: Option<&CommitHistory>,
         column: &str,
         segments: &[IndexMetadata],
         metrics: &IndexMetrics,
@@ -323,9 +361,11 @@ impl FlatMatchFilterExec {
         let index_meta = segments.first().ok_or_else(|| {
             DataFusionError::Execution(format!("FTS index for column {} has no segments", column))
         })?;
-        Ok(open_fts_segment(dataset, column, index_meta, None, metrics)
-            .await?
-            .tokenizer())
+        Ok(open_fts_segment(
+            read_ctx, catalog, caches, history, column, index_meta, None, metrics,
+        )
+        .await?
+        .tokenizer())
     }
 
     pub fn new(
@@ -345,7 +385,36 @@ impl FlatMatchFilterExec {
         params: FtsSearchParams,
         document_column: String,
     ) -> Self {
+        Self::new_with_context_and_document_column(
+            input,
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            document_column,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_document_column(
+        input: Arc<dyn ExecutionPlan>,
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: MatchQuery,
+        params: FtsSearchParams,
+        document_column: String,
+    ) -> Self {
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             input,
             query,
@@ -366,7 +435,36 @@ impl FlatMatchFilterExec {
         params: FtsSearchParams,
         resolved_field: ResolvedFtsField,
     ) -> Self {
+        Self::new_with_context_and_resolved_field(
+            input,
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            resolved_field,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_resolved_field(
+        input: Arc<dyn ExecutionPlan>,
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: MatchQuery,
+        params: FtsSearchParams,
+        resolved_field: ResolvedFtsField,
+    ) -> Self {
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             input,
             query,
@@ -380,9 +478,6 @@ impl FlatMatchFilterExec {
         }
     }
 
-    /// See [`super::MatchQueryExec::new_with_segments`]. `FlatMatchFilterExec`
-    /// uses the first segment's tokenizer; the rest are kept for caller-side
-    /// bookkeeping.
     pub fn new_with_segments(
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,
@@ -392,7 +487,11 @@ impl FlatMatchFilterExec {
     ) -> Self {
         let document_column = query.column.clone().unwrap_or_default();
         Self {
-            dataset,
+            read_ctx: dataset.read_context(),
+            catalog: dataset.index_catalog(),
+            caches: dataset.index_caches(),
+            history: Some(dataset.commit_history()),
+            dataset: Some(dataset),
             input,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
@@ -414,7 +513,13 @@ impl FlatMatchFilterExec {
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("FlatMatchFilterExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     pub fn preset_segments(&self) -> Option<&[IndexMetadata]> {
@@ -445,7 +550,10 @@ impl FlatMatchFilterExec {
         options: FlatMatchFilterStreamOptions,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let FlatMatchFilterStreamOptions {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             query,
             tokenized_query,
             document_column,
@@ -480,7 +588,10 @@ impl FlatMatchFilterExec {
         let mut tokenizer = match preset_segments {
             Some(segments) => {
                 Self::load_tokenizer_from_preset_segments(
-                    &dataset,
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
                     &column,
                     &segments,
                     &metrics.index_metrics,
@@ -489,7 +600,10 @@ impl FlatMatchFilterExec {
             }
             None => {
                 Self::load_tokenizer(
-                    &dataset,
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
                     &column,
                     document_granularity,
                     index_name.as_deref(),
@@ -590,6 +704,10 @@ impl ExecutionPlan for FlatMatchFilterExec {
         })?;
 
         Ok(Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             input,
             query: self.query.clone(),
@@ -616,7 +734,10 @@ impl ExecutionPlan for FlatMatchFilterExec {
             partition,
             schema.clone(),
             FlatMatchFilterStreamOptions {
-                dataset: self.dataset.clone(),
+                read_ctx: self.read_ctx.clone(),
+                catalog: self.catalog.clone(),
+                caches: self.caches.clone(),
+                history: self.history.clone(),
                 query: self.query.clone(),
                 tokenized_query: self.tokenized_query.clone(),
                 document_column: self.document_column.clone(),
@@ -701,7 +822,11 @@ impl ExecutionPlan for FlatMatchFilterExec {
 /// ```
 #[derive(Debug)]
 pub struct FlatMatchQueryExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     query: MatchQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
@@ -801,6 +926,33 @@ impl FlatMatchQueryExec {
         document_granularity: DocumentGranularity,
         document_column: String,
     ) -> Self {
+        Self::new_with_context_and_document_granularity(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            unindexed_input,
+            document_granularity,
+            document_column,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_document_granularity(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: MatchQuery,
+        params: FtsSearchParams,
+        unindexed_input: Arc<dyn ExecutionPlan>,
+        document_granularity: DocumentGranularity,
+        document_column: String,
+    ) -> Self {
         let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
@@ -809,6 +961,10 @@ impl FlatMatchQueryExec {
             Boundedness::Bounded,
         ));
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
@@ -828,9 +984,6 @@ impl FlatMatchQueryExec {
         }
     }
 
-    /// See [`super::MatchQueryExec::new_with_segments`]. An empty selection adds
-    /// no indexed corpus statistics. It retains the snapshot's index tokenizer
-    /// configuration, or the default tokenizer when the column has no index.
     pub fn new_with_segments(
         dataset: Arc<Dataset>,
         query: MatchQuery,
@@ -862,6 +1015,35 @@ impl FlatMatchQueryExec {
         document_granularity: DocumentGranularity,
         document_column: String,
     ) -> Self {
+        Self::new_with_context_and_segments_and_document_granularity(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            unindexed_input,
+            segments,
+            document_granularity,
+            document_column,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_segments_and_document_granularity(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: MatchQuery,
+        params: FtsSearchParams,
+        unindexed_input: Arc<dyn ExecutionPlan>,
+        segments: Vec<IndexMetadata>,
+        document_granularity: DocumentGranularity,
+        document_column: String,
+    ) -> Self {
         let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
@@ -870,6 +1052,10 @@ impl FlatMatchQueryExec {
             Boundedness::Bounded,
         ));
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
@@ -921,6 +1107,10 @@ impl FlatMatchQueryExec {
         scorer: Arc<SharedFtsScorer>,
     ) -> Arc<dyn ExecutionPlan> {
         Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -988,7 +1178,13 @@ impl FlatMatchQueryExec {
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("FlatMatchQueryExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     pub fn base_scorer(&self) -> Option<&Arc<MemBM25Scorer>> {
@@ -1010,6 +1206,10 @@ impl FlatMatchQueryExec {
         let mut params = self.params.clone();
         params.limit = Some(limit);
         Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -1078,6 +1278,10 @@ impl ExecutionPlan for FlatMatchQueryExec {
             None => PreFilterSource::None,
         };
         Ok(Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -1105,7 +1309,10 @@ impl ExecutionPlan for FlatMatchQueryExec {
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
-        let ds = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let candidate_filter = self.candidate_filter.clone();
         let preset_base_scorer = self.base_scorer.clone();
         let preset_prepared_query = self.prepared_query.clone();
@@ -1114,7 +1321,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let index_name = self.index_name.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let metrics_clone = metrics.clone();
         let target_batch_size = context.session_config().batch_size();
@@ -1153,8 +1360,11 @@ impl ExecutionPlan for FlatMatchQueryExec {
                 let segments = match preset_segments {
                     Some(segments) => Some(segments),
                     None => {
-                        load_segments_with_index_name(
-                            &ds,
+                        load_segments_with_index_name_with_context(
+                            &read_ctx,
+                            &catalog,
+                            &caches,
+                            history.as_ref(),
                             &column,
                             document_granularity,
                             index_name.as_deref(),
@@ -1169,29 +1379,33 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         // open every committed segment. Read tokenizer metadata
                         // from the pinned snapshot without constructing an index
                         // or borrowing any of its document/term statistics.
-                        let (doc_tokenizer, mut query_tokenizer) = match load_fts_tokenizer_params(
-                            &ds,
-                            &column,
-                            document_granularity,
-                            index_name.as_deref(),
-                        )
-                        .await?
-                        {
-                            Some(params) => {
-                                let tokenizer = params.build()?;
-                                let query_tokenizer = params
-                                    .match_query_tokenizer_override(
-                                        tokenizer.as_ref(),
-                                        query.fuzziness,
-                                    )
-                                    .unwrap_or_else(|| tokenizer.clone());
-                                (tokenizer, query_tokenizer)
-                            }
-                            None => {
-                                let tokenizer = default_text_tokenizer();
-                                (tokenizer.clone(), tokenizer)
-                            }
-                        };
+                        let (doc_tokenizer, mut query_tokenizer) =
+                            match load_fts_tokenizer_params_with_context(
+                                &read_ctx,
+                                &catalog,
+                                &caches,
+                                history.as_ref(),
+                                &column,
+                                document_granularity,
+                                index_name.as_deref(),
+                            )
+                            .await?
+                            {
+                                Some(params) => {
+                                    let tokenizer = params.build()?;
+                                    let query_tokenizer = params
+                                        .match_query_tokenizer_override(
+                                            tokenizer.as_ref(),
+                                            query.fuzziness,
+                                        )
+                                        .unwrap_or_else(|| tokenizer.clone());
+                                    (tokenizer, query_tokenizer)
+                                }
+                                None => {
+                                    let tokenizer = default_text_tokenizer();
+                                    (tokenizer.clone(), tokenizer)
+                                }
+                            };
                         let query_tokens =
                             try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
@@ -1203,10 +1417,24 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         )
                     }
                     Some(segments) => {
-                        let _details = load_segment_details(&ds, &column, &segments).await?;
-                        let indices =
-                            open_fts_segments(&ds, &column, &segments, &metrics.index_metrics)
-                                .await?;
+                        let _details = load_segment_details_with_context(
+                            &read_ctx,
+                            &caches,
+                            &column,
+                            &segments,
+                        )
+                        .await?;
+                        let indices = open_fts_segments_with_partitions(
+                            &read_ctx,
+                            &catalog,
+                            &caches,
+                            history.as_ref(),
+                            &column,
+                            &segments,
+                            None,
+                            &metrics.index_metrics,
+                        )
+                        .await?;
                         metrics.record_parts_searched(
                             indices.iter().map(|index| index.partition_count()).sum(),
                         );
@@ -1283,11 +1511,11 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             .await?
                         }
                         PreFilterSource::ScalarIndexQuery(input) => {
-                            Box::new(SelectionVectorToPrefilter::try_new(
+                            Box::new(SelectionVectorToPrefilter::try_new_with_context(
                                 &input,
                                 partition,
                                 context,
-                                ds.clone(),
+                                read_ctx.clone(),
                             )?)
                             .load()
                             .await?
@@ -1299,7 +1527,9 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     // the row addresses the FTS path ranks on -- the same
                     // translation `build_prefilter_in_domain` does for the
                     // indexed sibling's masks.
-                    let mask = row_id_mask_to_row_addr_domain(&ds, mask).await?;
+                    let mask =
+                        row_id_mask_to_row_addr_domain_with_context(&read_ctx, &caches, mask)
+                            .await?;
                     let schema = stream.schema();
                     let stream = stream.map(move |batch| {
                         let _timer = metrics.baseline_metrics.elapsed_compute().timer();
@@ -1473,8 +1703,15 @@ mod tests {
             .unwrap();
 
         let metrics = IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = dataset.commit_history();
         let mut tokenizer = FlatMatchFilterExec::load_tokenizer(
-            &dataset,
+            &read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
             "text",
             DocumentGranularity::Row,
             None,
@@ -1485,7 +1722,10 @@ mod tests {
         let query_tokens = try_collect_query_tokens("hello", &mut tokenizer).unwrap();
 
         let mut tokenizer = FlatMatchFilterExec::load_tokenizer(
-            &dataset,
+            &read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
             "text",
             DocumentGranularity::Row,
             None,

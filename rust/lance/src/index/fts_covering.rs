@@ -36,19 +36,21 @@ use lance_datafusion::exec::RecordBatchExec;
 use lance_index::scalar::inverted::COVERING_SOURCE;
 use lance_index::scalar::{
     FullTextSearchQuery,
-    lance_format::{BufferedIndexColumn, CoveringFile, LanceIndexStore},
+    lance_format::{BufferedIndexColumn, CoveringFile},
 };
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
+use crate::dataset::index::open_index_store_with_context;
+use crate::index::loading::{IndexCaches, IndexCatalog, load_indices_with_context};
 use crate::io::exec::take::batch::array_size;
 use crate::{
     Dataset, Error, Result,
-    dataset::index::LanceIndexStoreExt,
-    index::DatasetIndexExt,
     io::exec::fts::{fts_doc_location, with_fts_doc_locations},
 };
 
@@ -525,7 +527,9 @@ impl std::error::Error for FillDeclined {}
 
 #[derive(Debug)]
 struct Payload {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
     field: Field,
     id: i32,
     files: PayloadFiles,
@@ -538,7 +542,7 @@ impl Payload {
         file: &lance_table::format::IndexFile,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<Option<CoveringFile>> {
-        let store = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
+        let store = open_index_store_with_context(&self.read_ctx, segment, None).await?;
         let result = if matches!(pool.memory_limit(), MemoryLimit::Infinite) {
             store
                 .open_covering_file(&file.path, file.size_bytes)
@@ -567,7 +571,7 @@ impl Payload {
         if batch.num_rows() < DEFAULT_CLOUD_IO_PARALLELISM {
             return Ok(false);
         }
-        let cache = &self.dataset.index_cache;
+        let cache = &self.caches.index_cache;
         let mut checked = HashSet::new();
         let scratch = MemoryConsumer::new("FTS covering route").register(pool);
         for row in 0..batch.num_rows() {
@@ -580,7 +584,7 @@ impl Payload {
             let Some((segment, file)) = self.files.get(uuid, part) else {
                 continue;
             };
-            let store = self.dataset.object_store_for_index(segment).await?;
+            let store = self.read_ctx.object_store_for_index(segment).await?;
             if !store.is_cloud() || batch.num_rows() < store.io_parallelism() {
                 return Ok(false);
             }
@@ -625,7 +629,7 @@ impl Payload {
         let Some((segment, file)) = self.files.get(uuid, partition) else {
             return Ok(None);
         };
-        let cache = &self.dataset.index_cache;
+        let cache = &self.caches.index_cache;
         let key = PayloadKey(format!("{uuid}/{partition}/{}", self.id));
         let mut demand = false;
         let mut remote_demand = false;
@@ -643,7 +647,7 @@ impl Payload {
                 return Ok(None);
             };
             let remote = self
-                .dataset
+                .read_ctx
                 .object_store_for_index(segment)
                 .await?
                 .is_cloud();
@@ -657,7 +661,7 @@ impl Payload {
                 let result = cache
                     .get_or_insert_with_key(key, || async {
                         CoveringFill::run(
-                            &self.dataset.session.fts_covering_fill_bytes,
+                            &self.caches.session.fts_covering_fill_bytes,
                             pool,
                             cache,
                             buffers.size(),
@@ -764,8 +768,14 @@ impl Payload {
         // A bounded query uses only an already-proven binding. Walking manifests
         // can load a whole transaction outside the query pool.
         let cache_only = !matches!(pool.memory_limit(), MemoryLimit::Infinite);
-        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only)
-            .await
+        field_identity::field_binding_with_context(
+            &self.read_ctx,
+            self.history.as_ref(),
+            source,
+            &[self.id],
+            cache_only,
+        )
+        .await
             .map(|binding| binding.covers(segment))
             .unwrap_or_else(|error| {
                 log::debug!("Cannot verify stored FTS field {}: {error}", self.id);
@@ -845,18 +855,19 @@ impl Payload {
                 {
                     return Ok(None);
                 }
-                let projection = self.dataset.schema().project_by_ids(&[self.id], true);
+                let projection = self.read_ctx.schema().project_by_ids(&[self.id], true);
                 let addresses = unique
                     .iter()
                     .map(|(address, _)| *address)
                     .collect::<Vec<_>>();
-                let table = self.dataset.table_view().to_table();
-                let projection = TakeProjection::try_new(Arc::new(table.clone()), &projection)?;
-                let taken = table
-                    .take_with_options(
+                let projection = TakeProjection::try_new(self.read_ctx.clone(), &projection)?;
+                let taken = projection
+                    .take_with_context(
+                        &self.read_ctx,
+                        &self.caches.index_cache,
                         TakeSelection::RowAddresses(&addresses),
-                        &projection,
                         TakeOptions::default(),
+                        None,
                     )
                     .await?;
                 if taken.num_rows() != addresses.len() {
@@ -969,7 +980,37 @@ impl FtsCoveringExec {
         index_name: Option<&str>,
         take: impl Fn(Arc<dyn ExecutionPlan>, Projection) -> Result<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if dataset.manifest().reader_feature_flags
+        Self::plan_with_context(
+            dataset.read_context(),
+            &dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            input,
+            projection,
+            query,
+            index_name,
+            take,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn plan_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: &IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        input: Arc<dyn ExecutionPlan>,
+        projection: &Projection,
+        query: &FullTextSearchQuery,
+        index_name: Option<&str>,
+        take: impl Fn(Arc<dyn ExecutionPlan>, Projection) -> Result<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let reader_feature_flags = read_ctx
+            .manifest()
+            .map(|manifest| manifest.reader_feature_flags)
+            .unwrap_or(0);
+        if reader_feature_flags
             & lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS
             == 0
             || input.schema().column_with_name(ROW_ADDR).is_none()
@@ -985,12 +1026,12 @@ impl FtsCoveringExec {
         let Some(key) = columns
             .iter()
             .next()
-            .and_then(|name| dataset.schema().field(name))
+            .and_then(|name| read_ctx.schema().field(name))
         else {
             return Ok(input);
         };
 
-        let indices = dataset.load_indices().await?;
+        let indices = load_indices_with_context(&read_ctx, catalog, &caches).await?;
         let mut payloads = Vec::new();
         for field in projection.to_bare_schema().fields {
             if input.schema().column_with_name(&field.name).is_some() {
@@ -999,7 +1040,7 @@ impl FtsCoveringExec {
             // A partial nested projection or a blob descriptor needs the scanner's
             // own materialization rules.
             if !supports_covering_field(&field)
-                || dataset.schema().field_by_id(field.id) != Some(&field)
+                || read_ctx.schema().field_by_id(field.id) != Some(&field)
             {
                 return Ok(input);
             }
@@ -1014,7 +1055,7 @@ impl FtsCoveringExec {
                             .fragment_bitmap
                             .as_ref()
                             .is_some_and(|b| !b.is_empty())
-                        && !dataset.manifest.fragments.iter().any(|f| {
+                        && !read_ctx.fragments().iter().any(|f| {
                             !f.overlays.is_empty()
                                 && segment
                                     .fragment_bitmap
@@ -1037,7 +1078,9 @@ impl FtsCoveringExec {
                 return Ok(input);
             }
             let payload = Payload {
-                dataset: dataset.clone(),
+                read_ctx: read_ctx.clone(),
+                caches: caches.clone(),
+                history: history.clone(),
                 id: field.id,
                 field: Field::from(&field),
                 files: PayloadFiles {
@@ -1059,7 +1102,7 @@ impl FtsCoveringExec {
             let placeholder = Arc::new(datafusion_physical_plan::empty::EmptyExec::new(
                 plan.schema(),
             ));
-            let mut field = Projection::empty(dataset.clone());
+            let mut field = Projection::empty(read_ctx.clone());
             field.field_ids.insert(payload.id);
             let fallback = take(placeholder, field)?;
             plan = Arc::new(Self::new(plan, fallback, Arc::new(payload)));

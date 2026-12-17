@@ -41,15 +41,18 @@ use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
-    translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
+    translate_row_id_plain_mask_to_row_addrs_with_context,
+    translate_row_id_treemap_to_row_addrs_with_context,
 };
-use crate::dataset::{row_offsets_to_row_addresses, versions};
+use crate::dataset::versions;
 use crate::datatypes::Schema;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::filtered_read::{
     FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode,
 };
 use crate::io::exec::scalar_index::{MaterializeIndexExec, ScalarIndexExec};
+use crate::io::exec::utils::row_id_mask_to_row_addr_domain_with_context;
+use lance_table_runtime::take::row_offsets_to_row_addresses_with_context;
 use crate::io::exec::{
     AddRowAddrExec, AddRowIdExec, FilterPlan as ExprFilterPlan, FragmentIdColumn, LanceFilterExec,
     LancePushdownScanExec, LanceScanConfig, LanceScanExec, Planner, RowAddrMaskFilterExec,
@@ -292,7 +295,7 @@ impl Scanner {
         scan_range: Option<Range<u64>>,
         is_prefilter: bool,
     ) -> Result<PlannedFilteredScan> {
-        let fragments = fragments.unwrap_or(self.dataset.fragments().clone());
+        let fragments = fragments.unwrap_or_else(|| self.read_ctx.fragments_arc());
         let mut filter_pushed_down = false;
 
         let plan: Arc<dyn ExecutionPlan> = if filter_plan.has_index_query() {
@@ -516,14 +519,14 @@ impl Scanner {
         // from the index result (their fragments stay indexed, so non-stale rows keep the index)
         // and re-evaluate them on a targeted take path below — O(stale_rows), not O(fragment).
         let mut overlay_stale_rows =
-            IndexVisibility::from_physical_rows(self.dataset.clone(), HashMap::new());
+            IndexVisibility::from_physical_rows_with_context(self.read_ctx.clone(), HashMap::new());
         // An external mask is already the row source and reads current values.
         // It has no stale index entries to exclude or replay outside that mask.
         if !use_external_mask && let Some(index_query) = filter_plan.index_query.as_ref() {
             let candidate_frags = read_options
                 .fragments
                 .clone()
-                .unwrap_or_else(|| self.dataset.fragments().clone());
+                .unwrap_or_else(|| self.read_ctx.fragments_arc());
             overlay_stale_rows = self
                 .overlay_stale_index_rows(index_query, &candidate_frags)
                 .await?;
@@ -545,15 +548,19 @@ impl Scanner {
         } else if let Some(index_query) = filter_plan.index_query.clone() {
             let fragments_in_scope = read_options
                 .fragments
-                .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments());
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| self.read_ctx.fragments());
             let target_fragments = fragments_in_scope
                 .iter()
                 .map(|fragment| fragment.id as u32)
                 .collect::<RoaringBitmap>();
-            let fragment_scope = ScalarIndexExec::fragments_covered_by_index_query(
+            let fragment_scope = ScalarIndexExec::fragments_covered_by_index_query_with_context(
                 &index_query,
-                self.dataset.as_ref(),
+                &self.read_ctx,
+                &self.catalog,
+                &self.caches,
+                self.history.as_ref(),
             )
             .await?
                 & target_fragments;
@@ -569,8 +576,16 @@ impl Scanner {
                     indexed_rows = rows.and_then(|rows| indexed_rows.map(|total| total + rows));
                 }
             }
-            let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
-                .with_fragment_scope(fragment_scope);
+            let mut exec = ScalarIndexExec::new_with_context(
+                self.read_ctx.clone(),
+                self.catalog.clone(),
+                self.caches.clone(),
+                self.history.clone(),
+                index_query,
+                result_format,
+            )
+            .with_committed_dataset(self.committed_dataset.clone())
+            .with_fragment_scope(fragment_scope);
             if let Some((indexed_rows, scan_rows)) = indexed_rows.zip(scan_rows) {
                 exec = exec.with_row_coverage(indexed_rows, scan_rows);
             }
@@ -587,8 +602,8 @@ impl Scanner {
         };
 
         let fragment_id_column = read_options.fragment_id_column.clone();
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(FilteredReadExec::try_new(
-            self.dataset.clone(),
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(FilteredReadExec::try_new_with_context(
+            self.read_ctx.clone(),
             read_options,
             index_input,
         )?);
@@ -628,15 +643,17 @@ impl Scanner {
         if let Some(fragments) = &self.fragments {
             stale_options = stale_options.with_fragments(Arc::new(fragments.clone()));
         }
-        let mut stale_node: Arc<dyn ExecutionPlan> = Arc::new(FilteredReadExec::try_new(
-            self.dataset.clone(),
-            stale_options,
-            None,
-        )?);
+        let mut stale_node: Arc<dyn ExecutionPlan> =
+            Arc::new(FilteredReadExec::try_new_with_context(
+                self.read_ctx.clone(),
+                stale_options,
+                None,
+            )?);
         if let Some(mask) = &self.external_row_mask {
             stale_node = if masks_by_row_addr {
-                let mask = crate::io::exec::utils::row_id_mask_to_row_addr_domain(
-                    &self.dataset,
+                let mask = row_id_mask_to_row_addr_domain_with_context(
+                    &self.read_ctx,
+                    &self.caches,
                     mask.clone(),
                 )
                 .await?;
@@ -683,12 +700,8 @@ impl Scanner {
         // searches apply the mask via their own prefilter paths (ANN prefilter /
         // FTS build_prefilter) plus the RowAddrMaskFilterExec flat wrap, so they
         // are unaffected -- use_external_mask() is false for them.
-        let is_legacy = self
-            .dataset
-            .manifest()
-            .data_storage_format
-            .lance_file_format()
-            == lance_file::version::ConcreteFileVersion::V1;
+        let is_legacy =
+            self.read_ctx.data_storage_format() == lance_file::version::ConcreteFileVersion::V1;
         if is_legacy && (self.use_external_mask() || self.physical_row_addr_prefilter.is_some()) {
             return std::future::ready(Err(Error::not_supported(
                 "row prefilters are not supported for plain scans on \
@@ -697,10 +710,7 @@ impl Scanner {
             .boxed();
         }
         versions::filtered_read(
-            self.dataset
-                .manifest()
-                .data_storage_format
-                .lance_file_format(),
+            self.read_ctx.data_storage_format(),
             self,
             filter_plan,
             projection,
@@ -720,7 +730,12 @@ impl Scanner {
         &self,
         row_ids: RowAddrTreeMap,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let addrs = translate_row_id_treemap_to_row_addrs(&self.dataset, &row_ids).await?;
+        let addrs = translate_row_id_treemap_to_row_addrs_with_context(
+            &self.read_ctx,
+            &self.caches,
+            &row_ids,
+        )
+        .await?;
         self.mask_as_take_input(RowAddrMask::from_allowed(addrs))
             .await
     }
@@ -737,7 +752,12 @@ impl Scanner {
             return Ok(None);
         };
         Ok(Some(
-            translate_row_id_plain_mask_to_row_addrs(&self.dataset, external.clone()).await?,
+            translate_row_id_plain_mask_to_row_addrs_with_context(
+                &self.read_ctx,
+                &self.caches,
+                external.clone(),
+            )
+            .await?,
         ))
     }
 
@@ -757,7 +777,7 @@ impl Scanner {
             None => mask,
         };
         let index_result = IndexExprResult::exact(mask);
-        let fragments_covered = self.dataset.table_state.fragment_bitmap.as_ref().clone();
+        let fragments_covered = self.read_ctx.fragment_bitmap().as_ref().clone();
         let format = self.index_expr_result_format();
         let batch = index_result.serialize(&fragments_covered, format)?;
         // An index result is one control frame. Preserve both rows even when
@@ -783,7 +803,7 @@ impl Scanner {
                 let (sorting, content) = self.ordering_projections(ordering)?;
                 // Keep row identity until descriptors have been replaced by bytes,
                 // including hidden content sort keys on an unfiltered scan.
-                let requires_payload_take = self.dataset.schema().fields_pre_order().any(|field| {
+                let requires_payload_take = self.read_ctx.schema().fields_pre_order().any(|field| {
                     field.is_blob_v2()
                         && (projection.field_ids.contains(&field.id)
                             || content.field_ids.contains(&field.id))
@@ -798,11 +818,10 @@ impl Scanner {
         let required_columns = agg.required_columns();
         if required_columns.is_empty() {
             // COUNT(*) or similar - no columns needed
-            Ok(self.dataset.empty_projection())
+            Ok(self.empty_projection())
         } else {
             // Aggregate needs specific columns
-            self.dataset
-                .empty_projection()
+            self.empty_projection()
                 .union_columns(&required_columns, OnMissing::Error)
         }
     }
@@ -815,7 +834,6 @@ impl Scanner {
         // Read projected blobs as descriptors when the residual predicate needs them.
         // The final take loads their bytes for rows that passed the predicate.
         let filter_projection = self
-            .dataset
             .empty_projection()
             .union_columns(filter_plan.refine_columns(), OnMissing::Ignore)?;
         let mut projection =
@@ -832,7 +850,7 @@ impl Scanner {
             TakeOperation::RowAddrs(addrs) => self.row_addrs_as_take_input(addrs).await,
             TakeOperation::RowOffsets(offsets) => {
                 let mut addrs =
-                    row_offsets_to_row_addresses(&self.dataset.get_fragments(), &offsets).await?;
+                    row_offsets_to_row_addresses_with_context(&self.read_ctx, &offsets).await?;
                 addrs.retain(|addr| *addr != RowAddress::TOMBSTONE_ROW);
                 self.row_addrs_as_take_input(addrs).await
             }
@@ -848,8 +866,8 @@ impl Scanner {
                 filtered_read_options.with_physical_row_addr_prefilter(rows.clone());
         }
 
-        Ok(Arc::new(FilteredReadExec::try_new(
-            self.dataset.clone(),
+        Ok(Arc::new(FilteredReadExec::try_new_with_context(
+            self.read_ctx.clone(),
             filtered_read_options,
             Some(input),
         )?))
@@ -885,7 +903,7 @@ impl Scanner {
             // suffices for any follow-up take and avoids eagerly loading stable `_rowid` sequences
             // for fragments that match no rows.
             let eager = self.calc_eager_projection(&effective_filter, &effective_projection)?;
-            if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
+            if eager.with_row_addr && self.supports_physical_row_selection() {
                 eager
             } else {
                 eager.with_row_id()
@@ -948,8 +966,8 @@ impl Scanner {
             .iter()
             .all(|fragment| fragment.overlays.is_empty())
         {
-            return Ok(IndexVisibility::from_physical_rows(
-                self.dataset.clone(),
+            return Ok(IndexVisibility::from_physical_rows_with_context(
+                self.read_ctx.clone(),
                 HashMap::new(),
             ));
         }
@@ -967,8 +985,11 @@ impl Scanner {
                 }
             }
         }
-        IndexVisibility::for_scalar_indices(
-            self.dataset.clone(),
+        IndexVisibility::for_scalar_indices_with_context(
+            self.read_ctx.clone(),
+            &self.catalog,
+            &self.caches,
+            self.history.as_ref(),
             &searches,
             fragments,
             self.scalar_index_selection
@@ -986,8 +1007,8 @@ impl Scanner {
         let fragments = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
-        IndexVisibility::from_segments(self.dataset.clone(), segments, fragments)
+            .unwrap_or_else(|| self.read_ctx.fragments());
+        IndexVisibility::from_segments_with_context(self.read_ctx.clone(), segments, fragments)
     }
 
     /// Read a result-domain row-address selection against current values and
@@ -1007,8 +1028,8 @@ impl Scanner {
         if let Some(rows) = &self.physical_row_addr_prefilter {
             read_options = read_options.with_physical_row_addr_prefilter(rows.clone());
         }
-        Ok(Arc::new(FilteredReadExec::try_new(
-            self.dataset.clone(),
+        Ok(Arc::new(FilteredReadExec::try_new_with_context(
+            self.read_ctx.clone(),
             read_options,
             Some(index_input),
         )?))
@@ -1041,8 +1062,11 @@ impl Scanner {
 
         // Build the MaterializeIndexExec, blocking stale row addresses so the index never
         // emits them. Stale rows are re-scored separately via a targeted take below.
-        let mut mat_exec = MaterializeIndexExec::new(
-            self.dataset.clone(),
+        let mut mat_exec = MaterializeIndexExec::new_with_context(
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
             index_expr.clone(),
             Arc::new(relevant_frags),
         );
@@ -1105,7 +1129,12 @@ impl Scanner {
         }
 
         if self.projection_plan.physical_projection.with_row_addr {
-            plan = Arc::new(AddRowAddrExec::try_new(plan, self.dataset.clone(), 0)?);
+            plan = Arc::new(AddRowAddrExec::try_new_with_context(
+                plan,
+                self.read_ctx.clone(),
+                self.caches.index_cache.clone(),
+                0,
+            )?);
         }
 
         // Both the missing-fragments path (full scan) and the stale-rows path (targeted take)
@@ -1224,7 +1253,7 @@ impl Scanner {
         let fragments = if let Some(fragment) = self.fragments.as_ref() {
             Arc::new(fragment.clone())
         } else {
-            self.dataset.fragments().clone()
+            self.read_ctx.fragments_arc()
         };
         let ordered = if self.ordering.is_some() || self.nearest.is_some() {
             // If we are sorting the results there is no need to scan in order
@@ -1273,8 +1302,8 @@ impl Scanner {
         } else {
             None
         };
-        Arc::new(LanceScanExec::new_with_fragment_id(
-            self.dataset.clone(),
+        Arc::new(LanceScanExec::new_with_context_and_fragment_id(
+            self.read_ctx.clone(),
             fragments,
             range,
             projection,
@@ -1305,11 +1334,11 @@ impl Scanner {
         let fragments = if let Some(fragment) = self.fragments.as_ref() {
             Arc::new(fragment.clone())
         } else {
-            self.dataset.fragments().clone()
+            self.read_ctx.fragments_arc()
         };
 
-        Ok(Arc::new(LancePushdownScanExec::try_new(
-            self.dataset.clone(),
+        Ok(Arc::new(LancePushdownScanExec::try_new_with_context(
+            self.read_ctx.clone(),
             fragments,
             Arc::new(self.projection_plan.physical_projection.to_bare_schema()),
             filter_plan.refine_expr.clone().unwrap(),
@@ -1375,19 +1404,16 @@ impl Scanner {
             input
         } else {
             versions::take(
-                self.dataset
-                    .manifest()
-                    .data_storage_format
-                    .lance_file_format(),
+                self.read_ctx.data_storage_format(),
                 self,
                 input,
                 take_projection,
             )?
         };
         if derive_row_id {
-            return Ok(Arc::new(AddRowIdExec::try_new(
+            return Ok(Arc::new(AddRowIdExec::try_new_with_context(
                 taken,
-                self.dataset.clone(),
+                self.read_ctx.clone(),
                 /*rowid_pos=*/ 0,
             )?));
         }
@@ -1419,8 +1445,8 @@ impl Scanner {
             if let Some(fragments) = &self.fragments {
                 read_options = read_options.with_fragments(Arc::new(fragments.clone()));
             }
-            return Ok(Arc::new(FilteredReadExec::try_new(
-                self.dataset.clone(),
+            return Ok(Arc::new(FilteredReadExec::try_new_with_context(
+                self.read_ctx.clone(),
                 read_options,
                 Some(input),
             )?));
@@ -1439,8 +1465,9 @@ impl Scanner {
             input.clone(),
             self.get_batch_size(),
         ));
-        if let Some(take_plan) = TakeExec::try_new_with_batch_size(
-            self.dataset.clone(),
+        if let Some(take_plan) = TakeExec::try_new_with_context(
+            self.read_ctx.clone(),
+            Some(self.caches.index_cache.clone()),
             coalesced,
             output_projection,
             self.resolved_file_reader_options()

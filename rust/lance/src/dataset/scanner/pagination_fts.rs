@@ -43,17 +43,17 @@ use lance_index::scalar::inverted::{
 use lance_index::vector::graph::OrderedFloat;
 
 use crate::dataset::SnapshotIdentity;
-use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::scalar::inverted::{load_segment_details, resolve_fts_field};
+use crate::index::scalar::inverted::{load_segment_details_with_context, resolve_fts_field};
 use crate::io::exec::fts::SharedFtsScorer;
 use crate::io::exec::fts::search_after::{
-    FtsCursorHeap, IndexedFtsLeaf, IndexedFtsSearch, execute_indexed_fts_search_after,
+    FtsCursorHeap, IndexedFtsLeaf, IndexedFtsSearch,
+    execute_indexed_fts_search_after_with_context,
 };
 use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
 
 use super::Scanner;
-use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details};
+use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details_with_context};
 use super::metadata::{CountSource, MetadataExecutionError, QueryResult};
 use super::pagination::{CursorState, PageRequest, PageTokenV1, encode_page_token};
 use super::pagination_exec::{encode_len_bytes, pagination_err};
@@ -348,7 +348,7 @@ impl Scanner {
             _ => return Ok(None),
         };
 
-        let resolved = resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
+        let resolved = resolve_fts_field(self.read_ctx.schema(), column, DocumentGranularity::Row)?;
 
         let Some(index) = self
             .fts_index_metadata(column, DocumentGranularity::Row)
@@ -357,12 +357,12 @@ impl Scanner {
             return Ok(None);
         };
 
-        let target_fragments = self.dataset.fragments();
+        let target_fragments = self.read_ctx.fragments();
         if target_fragments.is_empty() {
             return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
         }
 
-        let unindexed_fragments = self.dataset.unindexed_fragments(&index.name).await?;
+        let unindexed_fragments = self.unindexed_fragments(&index.name).await?;
         if unindexed_fragments.len() == target_fragments.len() {
             if self.fast_search {
                 return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
@@ -390,7 +390,13 @@ impl Scanner {
         }
 
         if is_phrase {
-            let details = load_segment_details(&self.dataset, column, &segments).await?;
+            let details = load_segment_details_with_context(
+                &self.read_ctx,
+                &self.caches,
+                column,
+                &segments,
+            )
+            .await?;
             if !details.with_position {
                 return Err(Error::invalid_input(
                     "position is not found but required for phrase queries, try recreating the index with position"
@@ -410,8 +416,11 @@ impl Scanner {
         // bounded indexed search-after directly (returns `Ok(None)` for legacy
         // inverted indices so Path 3B handles them via the shared fallback).
         if unindexed_fragments.is_empty() || self.fast_search {
-            return execute_indexed_fts_search_after(
-                self.dataset.clone(),
+            return execute_indexed_fts_search_after_with_context(
+                self.read_ctx.clone(),
+                self.catalog.clone(),
+                self.caches.clone(),
+                self.history.clone(),
                 column,
                 leaf,
                 &segments,
@@ -425,8 +434,16 @@ impl Scanner {
             .await;
         }
 
-        let Some(indexed_search) =
-            IndexedFtsSearch::open(&self.dataset, column, &segments, context.clone()).await?
+        let Some(indexed_search) = IndexedFtsSearch::open_with_context(
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
+            column,
+            &segments,
+            context.clone(),
+        )
+        .await?
         else {
             return Ok(None);
         };
@@ -454,7 +471,7 @@ impl Scanner {
 
         let is_plain_text_field = !resolved.has_lists()
             && self
-                .dataset
+                .read_ctx
                 .schema()
                 .field_by_id(resolved.final_field_id)
                 .is_some_and(|field| {
@@ -465,11 +482,14 @@ impl Scanner {
                 });
         let all_modern_segments =
             if base_scanner.filter.query_filter.is_none() && !is_fuzzy && is_plain_text_field {
-                let details = futures::future::try_join_all(
-                    segments
-                        .iter()
-                        .map(|segment| load_physical_fts_details(&self.dataset, column, segment)),
-                )
+                let details = futures::future::try_join_all(segments.iter().map(|segment| {
+                    load_physical_fts_details_with_context(
+                        &self.read_ctx,
+                        &self.caches,
+                        column,
+                        segment,
+                    )
+                }))
                 .await?;
                 details.iter().all(|d| {
                     matches!(
@@ -494,7 +514,10 @@ impl Scanner {
             base_scanner
                 .plan_flat_match_query(
                     unindexed_fragments,
-                    IndexVisibility::from_physical_rows(self.dataset.clone(), HashMap::new()),
+                    IndexVisibility::from_physical_rows_with_context(
+                        self.read_ctx.clone(),
+                        HashMap::new(),
+                    ),
                     &match_query,
                     &match_params,
                     FlatMatchFilter::AtEmission(candidate_filter),
@@ -505,7 +528,10 @@ impl Scanner {
             base_scanner
                 .plan_flat_match_query(
                     unindexed_fragments,
-                    IndexVisibility::from_physical_rows(self.dataset.clone(), HashMap::new()),
+                    IndexVisibility::from_physical_rows_with_context(
+                        self.read_ctx.clone(),
+                        HashMap::new(),
+                    ),
                     &match_query,
                     &match_params,
                     FlatMatchFilter::BeforeScoring(filter_plan),
@@ -662,6 +688,9 @@ impl Scanner {
 mod tests {
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::sync::Arc;
+
+    use crate::index::loading::DatasetIndexInternalExt;
+    use crate::io::exec::fts::search_after::execute_indexed_fts_search_after;
 
     use arrow_array::{
         Int32Array, LargeBinaryArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array,

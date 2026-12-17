@@ -31,12 +31,15 @@ use lance_core::{
 };
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use rustc_hash::FxHashSet;
 
 use crate::Dataset;
 use crate::dataset::mem_wal::index::{QueryLocalFtsIndex, QueryLocalFtsStats};
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain_with_context};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
@@ -58,7 +61,8 @@ use super::match_query::MatchQueryExec;
 use super::matches::{
     PreparedMatch, build_scored_documents_batch, compound_leaf_columns,
     compound_query_uses_fuzzy_expansion, count_fts_leaves, native_search_error,
-    scored_documents_batch, stable_row_id_lookup, stable_row_id_rank_order,
+    scored_documents_batch, stable_row_id_lookup_with_context,
+    stable_row_id_rank_order_with_context,
 };
 use super::query_tokens::{
     TokenizedCompoundQuery, fmt_tokenized_compound_query, tokenize_compound_query,
@@ -66,8 +70,8 @@ use super::query_tokens::{
 };
 use super::segments::{
     cutoff_tie_unresolved, exhaustive_limit, finalize_row_addrs_and_scores,
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
-    open_fts_segments, open_fts_segments_with_partitions, search_prepared_segments,
+    fts_completes_cutoff_ties_with_context, fts_segments_are_address_domain_with_context,
+    indexed_stable_row_id_resolver, open_fts_segments_with_partitions, search_prepared_segments,
     segments_the_prefilter_may_match, translate_legacy_row_ids_and_scores,
     widen_limit_for_tie_rerank,
 };
@@ -128,7 +132,11 @@ enum PreparedCompoundOverride {
 
 #[derive(Debug)]
 pub struct CompoundQueryExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     query: FtsQuery,
     tokenized_query: Arc<OnceLock<TokenizedCompoundQuery>>,
     params: FtsSearchParams,
@@ -153,7 +161,7 @@ impl CompoundQueryExec {
     /// Break score ties by stable row ID before applying the limit.
     /// See [`MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.read_ctx.uses_stable_row_ids();
         self
     }
 
@@ -203,6 +211,35 @@ impl CompoundQueryExec {
         segments: Vec<IndexMetadata>,
     ) -> Self {
         Self::new_inner(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            prefilter_source,
+            FtsSegmentSelection::exact_resolved(Arc::from(segments)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_segments(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: FtsQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+        segments: Vec<IndexMetadata>,
+    ) -> Self {
+        Self::new_inner(
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             params,
@@ -211,14 +248,6 @@ impl CompoundQueryExec {
         )
     }
 
-    /// Bind an exact ordered selection of committed FTS segment UUIDs.
-    ///
-    /// Resolution is deferred until the output stream is polled and searches
-    /// all logical indices. Duplicate UUIDs are removed while preserving their
-    /// first-occurrence order.
-    /// The selection must be nonempty and belong to one FTS index compatible
-    /// with the query column, document granularity, and index settings; it never
-    /// falls back to another index. See [`Self`] for an example.
     pub fn new_with_segment_uuids(
         dataset: Arc<Dataset>,
         query: FtsQuery,
@@ -227,7 +256,11 @@ impl CompoundQueryExec {
         segment_uuids: Vec<Uuid>,
     ) -> Self {
         Self::new_inner(
-            dataset,
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
             query,
             params,
             prefilter_source,
@@ -235,14 +268,23 @@ impl CompoundQueryExec {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
         query: FtsQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
         segment_selection: FtsSegmentSelection,
     ) -> Self {
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
@@ -300,7 +342,13 @@ impl CompoundQueryExec {
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("CompoundQueryExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     pub fn query(&self) -> &FtsQuery {
@@ -369,6 +417,10 @@ impl CompoundQueryExec {
         let mut params = self.params.clone();
         params.limit = Some(limit);
         Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -560,7 +612,11 @@ fn residual_bm25_scorer(
 /// exact corpus statistics.
 #[derive(Debug)]
 pub struct HybridCompoundQueryExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     query: FtsQuery,
     params: FtsSearchParams,
     stable_row_id_tiebreak: bool,
@@ -579,7 +635,7 @@ impl HybridCompoundQueryExec {
     /// those candidates using the same tie order. See [`Self::with_indexed_input`]
     /// and [`MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.read_ctx.uses_stable_row_ids();
         self
     }
 
@@ -621,7 +677,38 @@ impl HybridCompoundQueryExec {
         segments: Vec<IndexMetadata>,
         residual_input: Arc<dyn ExecutionPlan>,
     ) -> Self {
+        Self::new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            column,
+            segments,
+            residual_input,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: FtsQuery,
+        params: FtsSearchParams,
+        column: String,
+        segments: Vec<IndexMetadata>,
+        residual_input: Arc<dyn ExecutionPlan>,
+    ) -> Self {
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             params,
@@ -642,7 +729,13 @@ impl HybridCompoundQueryExec {
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset.as_ref().expect(
+            "HybridCompoundQueryExec::dataset() is only available on committed Dataset plans",
+        )
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     pub fn query(&self) -> &FtsQuery {
@@ -704,7 +797,11 @@ impl HybridCompoundQueryExec {
                     .to_string(),
             ));
         }
-        let mut result = Self::new(
+        let mut result = Self::new_with_context(
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
             self.dataset.clone(),
             self.query.clone(),
             self.params.clone(),
@@ -813,7 +910,11 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         let residual_input = children.pop().ok_or_else(|| {
             DataFusionError::Internal("hybrid compound FTS lost its residual child".to_string())
         })?;
-        let mut result = Self::new(
+        let mut result = Self::new_with_context(
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
             self.dataset.clone(),
             self.query.clone(),
             self.params.clone(),
@@ -837,7 +938,10 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let query = self.query.clone();
         let params = self.params.clone();
         let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
@@ -853,7 +957,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let schema = self.schema();
 
@@ -870,11 +974,20 @@ impl ExecutionPlan for HybridCompoundQueryExec {
             } else {
                 &segments
             };
-            let indices =
-                open_fts_segments(&dataset, &column, segments_to_open, &metrics.index_metrics)
-                    .await?;
-            let address_domain = fts_segments_are_address_domain(&dataset, segments_to_open)?;
-            let completing_ties = fts_completes_cutoff_ties(&dataset);
+            let indices = open_fts_segments_with_partitions(
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
+                &column,
+                segments_to_open,
+                None,
+                &metrics.index_metrics,
+            )
+            .await?;
+            let address_domain =
+                fts_segments_are_address_domain_with_context(&read_ctx, segments_to_open)?;
+            let completing_ties = fts_completes_cutoff_ties_with_context(&read_ctx);
             // Hold a tie group at the cutoff whole so the survivors can be
             // ordered on the `_rowaddr` the plan sorts by; see
             // `fts_completes_cutoff_ties`.
@@ -896,7 +1009,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     "FTS index for column {column} has no committed segments"
                 ))
             })?;
-            let field_id = dataset.schema().field_id(&column)?;
+            let field_id = read_ctx.schema().field_id(&column)?;
             let tokenizer = first_index.tokenizer();
             let doc_type = tokenizer.doc_type();
             let residual_seed = QueryLocalFtsIndex::try_with_loaded_tokenizer(
@@ -948,17 +1061,18 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 )
             })?;
 
-            let stable_row_id_dataset = stable_row_id_tiebreak.then_some(dataset.as_ref());
+            let stable_row_id_context = stable_row_id_tiebreak.then_some(read_ctx.as_ref());
             let indexed_search = async {
                 if let Some((input, _)) = &indexed_input {
                     let stream = input.execute(0, context.clone())?;
                     return collect_bounded_fts_input(stream, limit).await;
                 }
-                let prefilter = build_prefilter_in_domain(
+                let prefilter = build_prefilter_in_domain_with_context(
                     context,
                     partition,
                     &PreFilterSource::None,
-                    dataset.clone(),
+                    read_ctx.clone(),
+                    caches.clone(),
                     &segments,
                     PreFilterMasks {
                         overlay_block: None,
@@ -972,7 +1086,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 .await?;
                 let (row_ids, scores) = if stable_bounded {
                     let rank_key = indexed_stable_row_id_resolver(
-                        dataset.clone(),
+                        read_ctx.clone(),
                         address_domain,
                         memory.clone(),
                     );
@@ -1024,7 +1138,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 let (row_ids, scores) = if address_domain {
                     (row_ids, scores)
                 } else {
-                    translate_legacy_row_ids_and_scores(&dataset, row_ids, scores)
+                    translate_legacy_row_ids_and_scores(&read_ctx, &caches, row_ids, scores)
                         .await
                         .map_err(DataFusionError::from)?
                 };
@@ -1033,7 +1147,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     scores,
                     completing_ties && !stable_bounded,
                     requested_limit,
-                    stable_row_id_dataset.filter(|_| !stable_bounded),
+                    stable_row_id_context.filter(|_| !stable_bounded),
                     memory.as_deref(),
                 )
                 .await
@@ -1047,12 +1161,16 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     residual_scorer,
                 )
                 .await?;
-                let stable_row_ids = if let Some(dataset) = stable_row_id_dataset {
+                let stable_row_ids = if let Some(read_ctx) = stable_row_id_context {
                     let row_addrs = residual_leaves.iter().flatten().map(|&(addr, _)| addr);
                     Some(
-                        stable_row_id_lookup(dataset, row_addrs, residual_memory.as_deref())
-                            .await
-                            .map_err(native_search_error)?,
+                        stable_row_id_lookup_with_context(
+                            read_ctx,
+                            row_addrs,
+                            residual_memory.as_deref(),
+                        )
+                        .await
+                        .map_err(native_search_error)?,
                     )
                 } else {
                     None
@@ -1087,9 +1205,9 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 .chain(residual_row_ids.into_iter().zip(residual_scores))
                 .map(|(row_id, score)| ScoredDoc::new(row_id, score))
                 .collect::<Vec<_>>();
-            if let Some(dataset) = stable_row_id_dataset {
-                let order = stable_row_id_rank_order(
-                    dataset,
+            if let Some(read_ctx) = stable_row_id_context {
+                let order = stable_row_id_rank_order_with_context(
+                    read_ctx,
                     &documents,
                     requested_limit,
                     memory.as_deref(),
@@ -1318,6 +1436,10 @@ impl ExecutionPlan for CompoundQueryExec {
             }
         };
         Ok(Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -1339,7 +1461,10 @@ impl ExecutionPlan for CompoundQueryExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
@@ -1355,7 +1480,7 @@ impl ExecutionPlan for CompoundQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
 
         let stream = stream::once(async move {
@@ -1373,7 +1498,10 @@ impl ExecutionPlan for CompoundQueryExec {
             }
             let segments = segment_selection
                 .resolve(
-                    &dataset,
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
                     column,
                     DocumentGranularity::Row,
                     &metrics.segment_bind_duration,
@@ -1406,22 +1534,25 @@ impl ExecutionPlan for CompoundQueryExec {
                 && preset_base_scorer.is_some();
             let scorer_override_covers_all = if scorer_only_fuzzy {
                 segment_selection
-                    .covers_all_committed(&dataset, &segments)
+                    .covers_all_committed(&read_ctx, &catalog, &caches, history.as_ref(), &segments)
                     .await?
             } else {
                 true
             };
-            let dataset_for_scope = dataset.clone();
             let indices = open_fts_segments_with_partitions(
-                &dataset,
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
                 column,
                 &segments,
                 segment_selection.partition_scopes(),
                 &metrics.index_metrics,
             )
             .await?;
-            let address_domain = fts_segments_are_address_domain(&dataset_for_scope, &segments)?;
-            let completing_ties = fts_completes_cutoff_ties(&dataset_for_scope);
+            let address_domain =
+                fts_segments_are_address_domain_with_context(&read_ctx, &segments)?;
+            let completing_ties = fts_completes_cutoff_ties_with_context(&read_ctx);
             // Hold cutoff ties for the final order. Replay exhaustively only
             // when a tie at the requested limit reaches the widened cutoff.
             let requested_limit = params.limit;
@@ -1441,11 +1572,12 @@ impl ExecutionPlan for CompoundQueryExec {
                 let snapshot = tokenize_compound_query(&query, first_index.as_ref())?;
                 tokenized_query.get_or_init(|| snapshot);
             }
-            let mut prefilter = build_prefilter_in_domain(
+            let mut prefilter = build_prefilter_in_domain_with_context(
                 context.clone(),
                 partition,
                 &prefilter_source,
-                dataset,
+                read_ctx.clone(),
+                caches.clone(),
                 &segments,
                 PreFilterMasks {
                     overlay_block: None,
@@ -1514,7 +1646,7 @@ impl ExecutionPlan for CompoundQueryExec {
             };
             let (row_ids, scores) = if stable_bounded {
                 let rank_key = indexed_stable_row_id_resolver(
-                    dataset_for_scope.clone(),
+                    read_ctx.clone(),
                     address_domain,
                     memory.clone(),
                 );
@@ -1522,7 +1654,10 @@ impl ExecutionPlan for CompoundQueryExec {
                 let search_indices = if preset_prepared_leaves.is_some() {
                     prefilter.wait_for_ready().await?;
                     candidates = segments_the_prefilter_may_match(
-                        &dataset_for_scope,
+                        &read_ctx,
+                        &catalog,
+                        &caches,
+                        history.as_ref(),
                         &indices,
                         &segments,
                         prefilter.as_ref(),
@@ -1595,7 +1730,10 @@ impl ExecutionPlan for CompoundQueryExec {
                 }) {
                     prefilter.wait_for_ready().await?;
                     let indices = segments_the_prefilter_may_match(
-                        &dataset_for_scope,
+                        &read_ctx,
+                        &catalog,
+                        &caches,
+                        history.as_ref(),
                         &indices,
                         &segments,
                         prefilter.as_ref(),
@@ -1620,7 +1758,10 @@ impl ExecutionPlan for CompoundQueryExec {
                 } else {
                     prefilter.wait_for_ready().await?;
                     let indices = segments_the_prefilter_may_match(
-                        &dataset_for_scope,
+                        &read_ctx,
+                        &catalog,
+                        &caches,
+                        history.as_ref(),
                         &indices,
                         &segments,
                         prefilter.as_ref(),
@@ -1749,7 +1890,10 @@ impl ExecutionPlan for CompoundQueryExec {
                     prefilter.wait_for_ready().await?;
                     Ok::<_, DataFusionError>(
                         segments_the_prefilter_may_match(
-                            &dataset_for_scope,
+                            &read_ctx,
+                            &catalog,
+                            &caches,
+                            history.as_ref(),
                             &indices,
                             &segments,
                             prefilter.as_ref(),
@@ -1857,14 +2001,14 @@ impl ExecutionPlan for CompoundQueryExec {
             let (row_ids, scores) = if address_domain {
                 (row_ids, scores)
             } else {
-                translate_legacy_row_ids_and_scores(&dataset_for_scope, row_ids, scores).await?
+                translate_legacy_row_ids_and_scores(&read_ctx, &caches, row_ids, scores).await?
             };
             let (row_ids, scores) = finalize_row_addrs_and_scores(
                 row_ids,
                 scores,
                 completing_ties && !stable_bounded,
                 requested_limit,
-                (stable_row_id_tiebreak && !stable_bounded).then_some(dataset_for_scope.as_ref()),
+                (stable_row_id_tiebreak && !stable_bounded).then_some(read_ctx.as_ref()),
                 memory.as_deref(),
             )
             .await
@@ -1910,7 +2054,11 @@ struct CompoundColumnSelection {
 /// ordinals are deliberately never paired across columns.
 #[derive(Debug)]
 pub struct CrossColumnCompoundQueryExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     query: FtsQuery,
     tokenized_query: Arc<OnceLock<TokenizedCompoundQuery>>,
     params: FtsSearchParams,
@@ -1928,12 +2076,37 @@ impl CrossColumnCompoundQueryExec {
     /// Break score ties by stable row ID before applying the limit.
     /// See [`MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.read_ctx.uses_stable_row_ids();
         self
     }
 
     pub fn new_with_segments(
         dataset: Arc<Dataset>,
+        query: FtsQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+        columns: Vec<(String, Vec<IndexMetadata>)>,
+    ) -> Result<Self> {
+        Self::new_with_context_and_segments(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            prefilter_source,
+            columns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_segments(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
         query: FtsQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -1997,6 +2170,10 @@ impl CrossColumnCompoundQueryExec {
             })
             .collect::<Vec<_>>();
         Ok(Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
@@ -2022,7 +2199,13 @@ impl CrossColumnCompoundQueryExec {
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset.as_ref().expect(
+            "CrossColumnCompoundQueryExec::dataset() is only available on committed Dataset plans",
+        )
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     pub fn query(&self) -> &FtsQuery {
@@ -2082,6 +2265,10 @@ impl CrossColumnCompoundQueryExec {
         let mut params = self.params.clone();
         params.limit = Some(limit);
         Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -2156,6 +2343,10 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
         };
 
         Ok(Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -2179,7 +2370,10 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
@@ -2193,7 +2387,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
 
         let stream = stream::once(async move {
@@ -2204,15 +2398,17 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 .collect::<Vec<_>>();
             // `selected_segments` spans every target column of a cross-column
             // query, so this also rejects columns whose indexes disagree.
-            let address_domain = fts_segments_are_address_domain(&dataset, &selected_segments)?;
+            let address_domain =
+                fts_segments_are_address_domain_with_context(&read_ctx, &selected_segments)?;
             // DatasetPreFilter starts its deletion and filter prerequisites in
             // the background. Construct it before opening index segments so
             // both I/O paths can make progress concurrently.
-            let mut prefilter = build_prefilter_in_domain(
+            let mut prefilter = build_prefilter_in_domain_with_context(
                 context,
                 partition,
                 &prefilter_source,
-                dataset.clone(),
+                read_ctx.clone(),
+                caches.clone(),
                 &selected_segments,
                 PreFilterMasks {
                     overlay_block: None,
@@ -2226,21 +2422,31 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             )
             .await?;
             let opened_columns = try_join_all(columns.iter().cloned().map(|selection| {
-                let dataset = dataset.clone();
+                let read_ctx = read_ctx.clone();
+                let catalog = catalog.clone();
+                let caches = caches.clone();
+                let history = history.clone();
                 let metrics = metrics.clone();
                 async move {
                     let segments = FtsSegmentSelection::exact_resolved(selection.segments)
                         .resolve(
-                            &dataset,
+                            &read_ctx,
+                            &catalog,
+                            &caches,
+                            history.as_ref(),
                             &selection.column,
                             DocumentGranularity::Row,
                             &metrics.segment_bind_duration,
                         )
                         .await?;
-                    let indices = open_fts_segments(
-                        &dataset,
+                    let indices = open_fts_segments_with_partitions(
+                        &read_ctx,
+                        &catalog,
+                        &caches,
+                        history.as_ref(),
                         &selection.column,
                         &segments,
+                        None,
                         &metrics.index_metrics,
                     )
                     .await?;
@@ -2248,7 +2454,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 }
             }))
             .await?;
-            let completing_ties = fts_completes_cutoff_ties(&dataset);
+            let completing_ties = fts_completes_cutoff_ties_with_context(&read_ctx);
             // Hold a tie group at the cutoff whole so the survivors can be
             // ordered on the `_rowaddr` the plan sorts by; see
             // `fts_completes_cutoff_ties`.
@@ -2320,8 +2526,11 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
 
             let search_columns = opened_columns;
             let (row_ids, scores) = if stable_bounded {
-                let rank_key =
-                    indexed_stable_row_id_resolver(dataset.clone(), address_domain, memory.clone());
+                let rank_key = indexed_stable_row_id_resolver(
+                    read_ctx.clone(),
+                    address_domain,
+                    memory.clone(),
+                );
                 cross_column_compound_search_with_stable_row_ids(
                     &search_columns,
                     &query,
@@ -2348,7 +2557,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 let mut exact_params = params.clone();
                 // This collector rejects an unbounded limit, so bound the
                 // replay by every row the dataset holds instead.
-                exact_params.limit = Some(exhaustive_limit(&dataset));
+                exact_params.limit = Some(exhaustive_limit(&read_ctx));
                 cross_column_compound_search(
                     &search_columns,
                     &query,
@@ -2363,14 +2572,14 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             let (row_ids, scores) = if address_domain {
                 (row_ids, scores)
             } else {
-                translate_legacy_row_ids_and_scores(&dataset, row_ids, scores).await?
+                translate_legacy_row_ids_and_scores(&read_ctx, &caches, row_ids, scores).await?
             };
             let (row_ids, scores) = finalize_row_addrs_and_scores(
                 row_ids,
                 scores,
                 completing_ties && !stable_bounded,
                 requested_limit,
-                (stable_row_id_tiebreak && !stable_bounded).then_some(dataset.as_ref()),
+                (stable_row_id_tiebreak && !stable_bounded).then_some(read_ctx.as_ref()),
                 memory.as_deref(),
             )
             .await
@@ -2599,7 +2808,7 @@ mod tests {
         let baseline_batches = collect(baseline_exec, task_ctx.clone()).await.unwrap();
 
         // Prepare each leaf over the full corpus (DFS order: should, must).
-        let indices = open_fts_segments(
+        let indices = crate::io::exec::fts::segments::open_fts_segments(
             &ds,
             "text",
             &segments,

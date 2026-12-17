@@ -57,7 +57,8 @@ async fn table_with_staged_append(uri: &str) -> (Dataset, StagedTransaction) {
 }
 
 async fn snapshot_from_scan_plan(tx: &mut StagedTransaction) -> Arc<Dataset> {
-    tx.scan().unwrap().dataset.clone()
+    let _ = tx.scan().unwrap();
+    tx.staged_dataset().unwrap()
 }
 
 fn merge_small_fragments() -> CompactionOptions {

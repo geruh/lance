@@ -2495,11 +2495,40 @@ pub(crate) async fn open_vector_index(
     metadata_offset: usize,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
 ) -> Result<Arc<dyn VectorIndex>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    open_vector_index_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        uuid,
+        vec_idx,
+        reader,
+        metadata_offset,
+        frag_reuse_index,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[instrument(level = "debug", skip(read_ctx, catalog, caches, vec_idx, reader))]
+pub(crate) async fn open_vector_index_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    catalog: &crate::index::loading::IndexCatalog,
+    caches: &crate::index::loading::IndexCaches,
+    uuid: &Uuid,
+    vec_idx: &lance_index::pb::VectorIndex,
+    reader: Arc<dyn Reader>,
+    metadata_offset: usize,
+    frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
+) -> Result<Arc<dyn VectorIndex>> {
     let metric_type = pb::VectorMetricType::try_from(vec_idx.metric_type)?.into();
 
     let mut last_stage: Option<Arc<dyn VectorIndex>> = None;
 
-    let frag_reuse_uuid = crate::index::loading::frag_reuse_cache_scope(&dataset).await;
+    let frag_reuse_uuid =
+        crate::index::loading::frag_reuse_cache_scope_with_context(read_ctx, catalog, caches).await;
 
     for stg in vec_idx.stages.iter().rev() {
         match stg.stage.as_ref() {
@@ -2526,7 +2555,7 @@ pub(crate) async fn open_vector_index(
                     reader.clone(),
                     last_stage.unwrap(),
                     metric_type,
-                    dataset
+                    caches
                         .index_cache
                         .for_index(uuid, frag_reuse_uuid.as_ref()),
                 )?));
@@ -2637,6 +2666,38 @@ pub(crate) async fn open_vector_index_v2(
     reader: V1FileReader,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
 ) -> Result<Arc<dyn VectorIndex>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    open_vector_index_v2_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(dataset),
+        column,
+        index_meta,
+        reader,
+        frag_reuse_index,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[instrument(
+    level = "debug",
+    skip(read_ctx, catalog, caches, dataset_for_legacy_extension, index_meta, reader),
+    fields(uuid = %index_meta.uuid)
+)]
+pub(crate) async fn open_vector_index_v2_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    catalog: &crate::index::loading::IndexCatalog,
+    caches: &crate::index::loading::IndexCaches,
+    dataset_for_legacy_extension: Option<Arc<Dataset>>,
+    column: &str,
+    index_meta: &IndexMetadata,
+    reader: V1FileReader,
+    frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
+) -> Result<Arc<dyn VectorIndex>> {
     let uuid = &index_meta.uuid;
     let index_metadata = reader
         .schema()
@@ -2646,11 +2707,12 @@ pub(crate) async fn open_vector_index_v2(
     let index_metadata: lance_index::IndexMetadata = serde_json::from_str(index_metadata)?;
     let distance_type = DistanceType::try_from(index_metadata.distance_type.as_str())?;
 
-    let frag_reuse_uuid = crate::index::loading::frag_reuse_cache_scope(&dataset).await;
+    let frag_reuse_uuid =
+        crate::index::loading::frag_reuse_cache_scope_with_context(read_ctx, catalog, caches).await;
     // From the caller's metadata, not the listing: a segment a commit is
     // about to publish is not listed yet.
-    let index_dir = dataset.indice_files_dir(index_meta)?;
-    let object_store = dataset.object_store_for_index(index_meta).await?;
+    let index_dir = read_ctx.indice_files_dir(index_meta)?;
+    let object_store = read_ctx.object_store_for_index(index_meta).await?;
     let file_sizes = index_meta.file_size_map();
 
     let index: Arc<dyn VectorIndex> = match index_metadata.index_type.as_str() {
@@ -2686,7 +2748,7 @@ pub(crate) async fn open_vector_index_v2(
                 reader.object_reader.clone(),
                 Arc::new(hnsw),
                 distance_type,
-                dataset
+                caches
                     .index_cache
                     .for_index(uuid, frag_reuse_uuid.as_ref()),
             )?)
@@ -2725,24 +2787,29 @@ pub(crate) async fn open_vector_index_v2(
                 reader.object_reader.clone(),
                 Arc::new(hnsw),
                 distance_type,
-                dataset
+                caches
                     .index_cache
                     .for_index(uuid, frag_reuse_uuid.as_ref()),
             )?)
         }
 
         index_type => {
-            if let Some(ext) = dataset
+            if let Some(ext) = caches
                 .session
                 .index_extensions
                 .get(&(IndexType::Vector, index_type.to_string()))
             {
+                let dataset = dataset_for_legacy_extension.ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "Legacy v0.2 vector index extension '{index_type}' requires a committed Dataset"
+                    ))
+                })?;
                 ext.clone()
                     .to_vector()
                     .ok_or(Error::internal(
                         "unable to cast index extension to vector".to_string(),
                     ))?
-                    .load_index(dataset.clone(), column, uuid, reader)
+                    .load_index(dataset, column, uuid, reader)
                     .await?
             } else {
                 return Err(Error::index(format!(

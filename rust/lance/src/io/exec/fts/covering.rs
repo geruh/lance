@@ -26,16 +26,15 @@ use lance_index::scalar::inverted::{
     builder::ScoredDoc, fts_schema, normalize_fts_score,
 };
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::fragment::FragmentReadContext;
 use uuid::Uuid;
-
-use crate::Dataset;
 
 use super::{
     FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec,
     matches::{
         PreparedMatch, build_reserved_documents_batch, build_scored_documents_batch,
         finalize_scored_documents, reserved_rank_order, reserved_scalar_buffer,
-        stable_row_id_rank_order,
+        stable_row_id_rank_order_with_context,
     },
     segments::{SegmentSearch, merge_segment_results},
     selection::FtsIndexMetrics,
@@ -244,17 +243,18 @@ pub(super) async fn located_documents_batch(
     completing_ties: bool,
     limit: Option<usize>,
     memory: Option<&FtsSearchMemory>,
-    stable_row_id_dataset: Option<&Dataset>,
+    stable_row_id_context: Option<&FragmentReadContext>,
 ) -> Result<RecordBatch> {
     for hit in &mut hits.rows {
         hit.document.score.0 *= boost;
     }
-    if let Some(dataset) = stable_row_id_dataset {
-        let order = stable_row_id_rank_order(dataset, &hits.rows, limit, memory, |hit| {
-            let doc = &hit.document;
-            (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
-        })
-        .await?;
+    if let Some(read_ctx) = stable_row_id_context {
+        let order =
+            stable_row_id_rank_order_with_context(read_ctx, &hits.rows, limit, memory, |hit| {
+                let doc = &hit.document;
+                (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
+            })
+            .await?;
         return build_located_batch(order.iter().map(|&(index, _)| &hits[index]), memory);
     }
     if let Some(memory) = memory

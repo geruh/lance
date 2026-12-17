@@ -639,9 +639,16 @@ mod tests {
                 assert_eq!(selection.index_name(), Some(index_name));
                 let metrics =
                     super::selection::FtsIndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+                let read_ctx = dataset.read_context();
+                let catalog = dataset.index_catalog();
+                let caches = dataset.index_caches();
+                let history = dataset.commit_history();
                 selection
                     .resolve(
-                        &dataset,
+                        &read_ctx,
+                        &catalog,
+                        &caches,
+                        Some(&history),
                         "text",
                         DocumentGranularity::Row,
                         &metrics.segment_bind_duration,

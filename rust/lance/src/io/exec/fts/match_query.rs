@@ -20,10 +20,13 @@ use futures::stream::{self};
 use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Dataset;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain_with_context};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
@@ -44,10 +47,10 @@ use super::matches::{
 };
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
-    matching_segments, open_fts_segments_with_partitions, search_prepared_segments,
-    search_prepared_segments_with_stable_row_ids, segments_the_prefilter_may_match,
-    translate_legacy_hits, translate_legacy_row_ids,
+    fts_completes_cutoff_ties_with_context, fts_segments_are_address_domain_with_context,
+    indexed_stable_row_id_resolver, matching_segments, open_fts_segments_with_partitions,
+    search_prepared_segments, search_prepared_segments_with_stable_row_ids,
+    segments_the_prefilter_may_match, translate_legacy_hits, translate_legacy_row_ids_with_context,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -105,7 +108,11 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// ```
 #[derive(Debug, Clone)]
 pub struct MatchQueryExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     query: MatchQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
@@ -255,6 +262,86 @@ impl MatchQueryExec {
         prefilter_source: PreFilterSource,
         document_granularity: DocumentGranularity,
     ) -> Self {
+        Self::new_with_context_and_selection(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            prefilter_source,
+            FtsSegmentSelection::all_committed(),
+            document_granularity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_document_granularity(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        committed_dataset: Option<Arc<Dataset>>,
+        query: MatchQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+        document_granularity: DocumentGranularity,
+    ) -> Self {
+        Self::new_with_context_and_selection(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            committed_dataset,
+            query,
+            params,
+            prefilter_source,
+            FtsSegmentSelection::all_committed(),
+            document_granularity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_segments_and_document_granularity(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        committed_dataset: Option<Arc<Dataset>>,
+        query: MatchQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+        segments: Vec<IndexMetadata>,
+        document_granularity: DocumentGranularity,
+    ) -> Self {
+        Self::new_with_context_and_selection(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            committed_dataset,
+            query,
+            params,
+            prefilter_source,
+            FtsSegmentSelection::exact_resolved(Arc::from(segments)),
+            document_granularity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_context_and_selection(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: MatchQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+        segment_selection: FtsSegmentSelection,
+        document_granularity: DocumentGranularity,
+    ) -> Self {
         let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
@@ -264,6 +351,10 @@ impl MatchQueryExec {
         ));
         let params = Self::effective_params(&query, params);
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
@@ -274,7 +365,7 @@ impl MatchQueryExec {
             prepared_query: None,
             stable_row_id_tiebreak: false,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::all_committed(),
+            segment_selection,
             overlay_block: None,
             document_granularity,
             schema,
@@ -284,16 +375,6 @@ impl MatchQueryExec {
         }
     }
 
-    /// Construct a `MatchQueryExec` bound to an explicit, pre-resolved set of
-    /// FTS segments. Unlike [`Self::new`], `execute()` will not call
-    /// [`crate::index::scalar::inverted::load_segments`] — it will search
-    /// exactly the segments supplied here.
-    ///
-    /// Useful when a caller has already enumerated segments and wants to scope
-    /// this exec to a strict subset — for example, a distributed query that
-    /// routes per-segment work across hosts, where each per-host leaf should
-    /// only search its own assigned subset of the dataset's committed
-    /// segments.
     pub fn new_with_segments(
         dataset: Arc<Dataset>,
         query: MatchQuery,
@@ -322,44 +403,20 @@ impl MatchQueryExec {
         segments: Vec<IndexMetadata>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
-            Partitioning::RoundRobinBatch(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-        let params = Self::effective_params(&query, params);
-        Self {
-            dataset,
+        Self::new_with_context_and_selection(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
             query,
-            tokenized_query: Arc::new(OnceLock::new()),
-            unordered_results: false,
             params,
             prefilter_source,
-            base_scorer: None,
-            prepared_query: None,
-            stable_row_id_tiebreak: false,
-            shared_scorer: None,
-            segment_selection: FtsSegmentSelection::exact_resolved(Arc::from(segments)),
-            overlay_block: None,
+            FtsSegmentSelection::exact_resolved(Arc::from(segments)),
             document_granularity,
-            schema,
-            external_mask: None,
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
+        )
     }
 
-    /// Construct a `MatchQueryExec` bound to an exact ordered set of committed
-    /// FTS segment UUIDs.
-    ///
-    /// The UUIDs are resolved from this exec's dataset snapshot when the output
-    /// stream is polled. Duplicate UUIDs are removed while preserving their
-    /// first-occurrence order. Resolution searches all logical indices, not only
-    /// the unnamed query's default index. The selection must be nonempty and
-    /// belong to one committed FTS index with compatible query column, document
-    /// granularity, and index settings. It never falls back to another index.
     pub fn new_with_segment_uuids(
         dataset: Arc<Dataset>,
         query: MatchQuery,
@@ -380,12 +437,6 @@ impl MatchQueryExec {
         ))
     }
 
-    /// Bind an exact ordered UUID selection with an already resolved document
-    /// granularity, retaining the logical query unchanged.
-    ///
-    /// This supports reconstruction when the logical query leaves granularity
-    /// unset. UUID resolution remains deferred until execution, with the same
-    /// validation as [`Self::new_with_segment_uuids`]. See [`Self`] for an example.
     pub fn new_with_segment_uuids_and_document_granularity(
         dataset: Arc<Dataset>,
         query: MatchQuery,
@@ -394,33 +445,18 @@ impl MatchQueryExec {
         segment_uuids: Vec<Uuid>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
-            Partitioning::RoundRobinBatch(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-        let params = Self::effective_params(&query, params);
-        Self {
-            dataset,
+        Self::new_with_context_and_selection(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
             query,
-            tokenized_query: Arc::new(OnceLock::new()),
-            unordered_results: false,
             params,
             prefilter_source,
-            base_scorer: None,
-            prepared_query: None,
-            stable_row_id_tiebreak: false,
-            shared_scorer: None,
-            segment_selection: FtsSegmentSelection::exact_uuids(segment_uuids),
-            overlay_block: None,
-            external_mask: None,
+            FtsSegmentSelection::exact_uuids(segment_uuids),
             document_granularity,
-            schema,
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
+        )
     }
 
     /// Override the BM25 scorer used by `execute()`. When set, the local
@@ -484,6 +520,10 @@ impl MatchQueryExec {
         scorer: Arc<SharedFtsScorer>,
     ) -> Arc<dyn ExecutionPlan> {
         Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -530,7 +570,13 @@ impl MatchQueryExec {
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("MatchQueryExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     pub fn prefilter_source(&self) -> &PreFilterSource {
@@ -587,7 +633,7 @@ impl MatchQueryExec {
     /// # }
     /// ```
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.read_ctx.uses_stable_row_ids();
         self
     }
 
@@ -608,6 +654,10 @@ impl MatchQueryExec {
         let mut params = self.params.clone();
         params.limit = limit;
         Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -666,6 +716,10 @@ impl ExecutionPlan for MatchQueryExec {
                 }
 
                 Self {
+                    read_ctx: self.read_ctx.clone(),
+                    catalog: self.catalog.clone(),
+                    caches: self.caches.clone(),
+                    history: self.history.clone(),
                     dataset: self.dataset.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
@@ -690,6 +744,10 @@ impl ExecutionPlan for MatchQueryExec {
                 let prefilter_source = self.prefilter_source.with_execution_plan(src)?;
 
                 Self {
+                    read_ctx: self.read_ctx.clone(),
+                    catalog: self.catalog.clone(),
+                    caches: self.caches.clone(),
+                    history: self.history.clone(),
                     dataset: self.dataset.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
@@ -729,7 +787,10 @@ impl ExecutionPlan for MatchQueryExec {
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
-        let ds = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let prefilter_source = self.prefilter_source.clone();
         let external_mask = self.external_mask.clone();
         let preset_base_scorer = self.base_scorer.clone();
@@ -742,7 +803,7 @@ impl ExecutionPlan for MatchQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let column = query.column.ok_or(DataFusionError::Execution(format!(
             "column not set for MatchQuery {}",
@@ -752,7 +813,10 @@ impl ExecutionPlan for MatchQueryExec {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
             let segments = segment_selection
                 .resolve(
-                    &ds,
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
                     &column,
                     document_granularity,
                     &metrics.segment_bind_duration,
@@ -763,15 +827,18 @@ impl ExecutionPlan for MatchQueryExec {
                 && (preset_base_scorer.is_some() || shared_scorer.is_some());
             let scorer_override_covers_all = if scorer_only_fuzzy {
                 segment_selection
-                    .covers_all_committed(&ds, &segments)
+                    .covers_all_committed(&read_ctx, &catalog, &caches, history.as_ref(), &segments)
                     .await?
             } else {
                 true
             };
-            let address_domain = fts_segments_are_address_domain(&ds, &segments)?;
-            let ds_for_scope = ds.clone();
+            let address_domain =
+                fts_segments_are_address_domain_with_context(&read_ctx, &segments)?;
             let indices = open_fts_segments_with_partitions(
-                &ds,
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
                 &column,
                 &segments,
                 segment_selection.partition_scopes(),
@@ -779,11 +846,12 @@ impl ExecutionPlan for MatchQueryExec {
             )
             .await?;
 
-            let mut pre_filter = build_prefilter_in_domain(
+            let mut pre_filter = build_prefilter_in_domain_with_context(
                 context.clone(),
                 partition,
                 &prefilter_source,
-                ds,
+                read_ctx.clone(),
+                caches.clone(),
                 &segments,
                 PreFilterMasks {
                     overlay_block,
@@ -868,9 +936,9 @@ impl ExecutionPlan for MatchQueryExec {
 
             pre_filter.wait_for_ready().await?;
             let requested_limit = prepared.params.limit;
-            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
+            let completing_ties = fts_completes_cutoff_ties_with_context(&read_ctx);
             let stable_bounded = stable_row_id_tiebreak && requested_limit.is_some();
-            let stable_row_id_dataset = stable_row_id_tiebreak.then_some(ds_for_scope.as_ref());
+            let stable_row_id_context = stable_row_id_tiebreak.then_some(read_ctx.as_ref());
             let batch = if schema.column_with_name(FTS_DOC_LOCATION).is_some() {
                 if stable_bounded {
                     return Err(Error::not_supported(
@@ -879,7 +947,10 @@ impl ExecutionPlan for MatchQueryExec {
                     .into());
                 }
                 let positions = matching_segments(
-                    &ds_for_scope,
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
                     &indices,
                     &segments,
                     pre_filter.as_ref(),
@@ -915,8 +986,10 @@ impl ExecutionPlan for MatchQueryExec {
                 .await
                 .map_err(native_search_error)?;
                 if !address_domain {
-                    translate_legacy_hits(&ds_for_scope, &mut hits.rows, |hit| &mut hit.document)
-                        .await?;
+                    translate_legacy_hits(&read_ctx, &caches, &mut hits.rows, |hit| {
+                        &mut hit.document
+                    })
+                    .await?;
                 }
                 located_documents_batch(
                     hits,
@@ -924,13 +997,16 @@ impl ExecutionPlan for MatchQueryExec {
                     completing_ties,
                     requested_limit,
                     memory.as_deref(),
-                    stable_row_id_dataset,
+                    stable_row_id_context,
                 )
                 .await
                 .map_err(native_search_error)?
             } else {
                 let indices = segments_the_prefilter_may_match(
-                    &ds_for_scope,
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
                     &indices,
                     &segments,
                     pre_filter.as_ref(),
@@ -943,7 +1019,7 @@ impl ExecutionPlan for MatchQueryExec {
                     .flatten();
                 let mut documents = if stable_bounded {
                     let rank_key = indexed_stable_row_id_resolver(
-                        ds_for_scope.clone(),
+                        read_ctx.clone(),
                         address_domain,
                         memory.clone(),
                     );
@@ -986,7 +1062,8 @@ impl ExecutionPlan for MatchQueryExec {
                     documents
                 };
                 if !address_domain {
-                    translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
+                    translate_legacy_row_ids_with_context(&read_ctx, &caches, &mut documents.rows)
+                        .await?;
                 }
                 native_scored_documents_batch(
                     schema,
@@ -994,7 +1071,7 @@ impl ExecutionPlan for MatchQueryExec {
                     completing_ties && !stable_bounded,
                     requested_limit,
                     memory.as_deref(),
-                    stable_row_id_dataset.filter(|_| !stable_bounded),
+                    stable_row_id_context.filter(|_| !stable_bounded),
                 )
                 .await
                 .map_err(native_search_error)?
@@ -1251,10 +1328,17 @@ mod tests {
         );
         let resolver_metrics_set = ExecutionPlanMetricsSet::new();
         let resolver_metrics = super::FtsIndexMetrics::new(&resolver_metrics_set, 0);
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = dataset.commit_history();
         let resolved = rewritten
             .segment_selection
             .resolve(
-                &dataset,
+                &read_ctx,
+                &catalog,
+                &caches,
+                Some(&history),
                 "text",
                 DocumentGranularity::Row,
                 &resolver_metrics.segment_bind_duration,

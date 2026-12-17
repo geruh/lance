@@ -16,14 +16,22 @@ use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
 use crate::dataset::transaction::{Operation, UpdateMode};
-use crate::index::DatasetIndexInternalExt;
 use crate::index::frag_reuse_reader::FragmentReuseIndex;
-use crate::index::loading::load_all_indices;
-use crate::index::scalar::inverted::{FtsDocumentProofBudget, prove_fts_document_coverage};
+use crate::index::loading::{
+    IndexCaches, IndexCatalog, load_all_indices, load_all_indices_with_catalog,
+    open_frag_reuse_index_with_context,
+};
+use crate::index::scalar::inverted::{
+    FtsDocumentProofBudget, prove_fts_document_coverage_with_context,
+};
 use crate::index::segment::{index_is_usable, segment_has_inverted_details};
 use crate::{Dataset, Result};
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
-use super::{read_index_publication, same_optimize_source_metadata, same_physical_segment};
+use super::{
+    read_index_publication_with_history, same_optimize_source_metadata, same_physical_segment,
+};
 
 pub(in crate::index) fn is_plain_address_fts(index: &IndexMetadata) -> bool {
     index.covering_fields.is_empty()
@@ -130,17 +138,26 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
 }
 
 fn local_build_version(dataset: &Dataset, index: &IndexMetadata) -> Option<u64> {
-    (index.base_id.is_none() && index.dataset_version <= dataset.manifest.version)
+    local_build_version_with_context(dataset.manifest(), index)
+}
+
+fn local_build_version_with_context(
+    manifest: &lance_table::format::Manifest,
+    index: &IndexMetadata,
+) -> Option<u64> {
+    (index.base_id.is_none() && index.dataset_version <= manifest.version)
         .then_some(index.dataset_version)
 }
 
 fn rewrite_candidates(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     index: &IndexMetadata,
     claimed: &RoaringBitmap,
 ) -> RoaringBitmap {
-    let fragments = dataset.fragments();
-    let build_version = local_build_version(dataset, index);
+    let fragments = read_ctx.fragments();
+    let build_version = read_ctx
+        .manifest()
+        .and_then(|manifest| local_build_version_with_context(manifest, index));
     claimed
         .iter()
         .filter(|&id| {
@@ -161,7 +178,8 @@ pub(in crate::index) fn plain_fts_rewrite_candidates(
     if plain_fts_coverage_requires_verification(index)
         && let Some(claimed) = &index.fragment_bitmap
     {
-        rewrite_candidates(dataset, index, claimed)
+        let read_ctx = dataset.read_context();
+        rewrite_candidates(&read_ctx, index, claimed)
     } else {
         RoaringBitmap::new()
     }
@@ -169,10 +187,14 @@ pub(in crate::index) fn plain_fts_rewrite_candidates(
 
 /// Identify local fragments whose physical addresses were allocated by this
 /// update and whose files and rows still match that immediate output.
-async fn unchanged_row_rewrite_outputs(dataset: &Dataset, version: u64) -> Result<RoaringBitmap> {
+async fn unchanged_row_rewrite_outputs(
+    read_ctx: &FragmentReadContext,
+    history: &CommitHistory,
+    version: u64,
+) -> Result<RoaringBitmap> {
     let outputs: Result<RoaringBitmap> = async {
-        let after = dataset.checkout_version(version).await?;
-        let transaction = after.read_transaction_by_version(version).await?;
+        let (_, after) = history.checkout_read_context(version).await?;
+        let transaction = history.read_transaction_by_version(version).await?;
         if !transaction.is_some_and(|transaction| {
             matches!(
                 transaction.operation,
@@ -184,13 +206,13 @@ async fn unchanged_row_rewrite_outputs(dataset: &Dataset, version: u64) -> Resul
         }) {
             return Ok(RoaringBitmap::new());
         }
-        let before = dataset.checkout_version(version - 1).await?;
+        let (_, before) = history.checkout_read_context(version - 1).await?;
         let new_fragments = after.fragment_bitmap().as_ref() - before.fragment_bitmap().as_ref();
         Ok(new_fragments
             .into_iter()
             .filter(|&id| {
                 let id = u64::from(id);
-                after.find_fragment(id) == dataset.find_fragment(id)
+                after.find_fragment(id) == read_ctx.find_fragment(id)
             })
             .collect())
     }
@@ -215,7 +237,8 @@ async fn unchanged_row_rewrite_outputs(dataset: &Dataset, version: u64) -> Resul
 /// unmodified rewrite outputs. A document count, an old receipt, or the
 /// later merge transaction's own bitmap cannot prove that set.
 async fn prove_older_fts_merge(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    history: &CommitHistory,
     index: &IndexMetadata,
     build_version: u64,
     candidates: &RoaringBitmap,
@@ -226,7 +249,7 @@ async fn prove_older_fts_merge(
         return Ok(RoaringBitmap::new());
     };
     if !index.local_fragment_aliases.is_empty()
-        || !dataset.schema().field_by_id(*field).is_some_and(|field| {
+        || !read_ctx.schema().field_by_id(*field).is_some_and(|field| {
             matches!(
                 field.data_type(),
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -242,7 +265,7 @@ async fn prove_older_fts_merge(
     let mut fragments = HashMap::new();
     let mut remaining_rows = budget.rows;
     for id in candidates {
-        let Some(fragment) = dataset.find_fragment(u64::from(id)) else {
+        let Some(fragment) = read_ctx.find_fragment(u64::from(id)) else {
             continue;
         };
         if fragment.deletion_file.is_some()
@@ -270,7 +293,7 @@ async fn prove_older_fts_merge(
         };
         let version = run.version();
         if version <= build_version
-            || version > dataset.version_id()
+            || version > read_ctx.version()
             || versions.len() != rows as u64
         {
             continue;
@@ -279,7 +302,7 @@ async fn prove_older_fts_merge(
         let outputs = match rewrite_outputs.entry(version) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) if allow_lookup => {
-                entry.insert(unchanged_row_rewrite_outputs(dataset, version).await?)
+                entry.insert(unchanged_row_rewrite_outputs(read_ctx, history, version).await?)
             }
             Entry::Vacant(_) => continue,
         };
@@ -288,7 +311,7 @@ async fn prove_older_fts_merge(
             fragments.insert(id, rows as u32);
         }
     }
-    prove_fts_document_coverage(dataset, index, fragments, budget).await
+    prove_fts_document_coverage_with_context(read_ctx, index, fragments, budget).await
 }
 
 type Withdrawals = HashMap<Uuid, RoaringBitmap>;
@@ -301,29 +324,68 @@ pub(crate) struct FtsCoverageCache {
     groups: Mutex<HashMap<String, GroupProof>>,
 }
 
+pub(crate) async fn fts_withdrawals_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    name: &str,
+) -> Result<Arc<Withdrawals>> {
+    let proof = {
+        let mut groups = caches.fts_coverage_withdrawals.groups.lock().await;
+        if let Some(proof) = groups.get(name) {
+            proof.clone()
+        } else {
+            groups.entry(name.to_owned()).or_default().clone()
+        }
+    };
+    proof
+        .get_or_try_init(|| async {
+            let stored = load_all_indices_with_catalog(catalog, caches).await?;
+            Box::pin(unverified_plain_fts_coverage_with_context(
+                read_ctx, catalog, caches, history, &stored, name,
+            ))
+            .await
+            .map(Arc::new)
+        })
+        .await
+        .cloned()
+}
+
+pub(crate) async fn verify_fts_coverage_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    segments: &mut [IndexMetadata],
+) -> Result<()> {
+    if read_ctx.uses_stable_row_ids() {
+        for segment in segments {
+            if plain_fts_coverage_requires_verification(segment)
+                && let Some(removed) =
+                    fts_withdrawals_with_context(read_ctx, catalog, caches, history, &segment.name)
+                        .await?
+                        .get(&segment.uuid)
+                && let Some(coverage) = &mut segment.fragment_bitmap
+            {
+                *coverage -= removed;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Dataset {
     pub(in crate::index) async fn fts_withdrawals(&self, name: &str) -> Result<Arc<Withdrawals>> {
         let base = self
             .staged_indices
             .as_ref()
             .map_or(self, |staged| staged.base.as_ref());
-        let proof = {
-            let mut groups = base.fts_coverage_withdrawals.groups.lock().await;
-            if let Some(proof) = groups.get(name) {
-                proof.clone()
-            } else {
-                groups.entry(name.to_owned()).or_default().clone()
-            }
-        };
-        proof
-            .get_or_try_init(|| async {
-                let stored = load_all_indices(base).await?;
-                Box::pin(unverified_plain_fts_coverage(base, &stored, name))
-                    .await
-                    .map(Arc::new)
-            })
-            .await
-            .cloned()
+        let read_ctx = base.read_context();
+        let catalog = base.index_catalog();
+        let caches = base.index_caches();
+        let history = base.commit_history();
+        fts_withdrawals_with_context(&read_ctx, &catalog, &caches, Some(&history), name).await
     }
 
     /// Apply the proof to query metadata only. Keep the definition and its
@@ -357,8 +419,11 @@ impl Dataset {
 /// the same physical segment. A bounded document-address check can also prove
 /// coverage for an older merged segment with a different UUID. Otherwise the
 /// fragment stays on the residual scan path.
-async fn unverified_plain_fts_coverage(
-    dataset: &Dataset,
+async fn unverified_plain_fts_coverage_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     indices: &[IndexMetadata],
     name: &str,
 ) -> Result<Withdrawals> {
@@ -366,7 +431,7 @@ async fn unverified_plain_fts_coverage(
         .iter()
         .find(|index| index.name == FRAG_REUSE_INDEX_NAME);
     let tagged = match fri.filter(|index| index.index_version == 1) {
-        Some(fri) => Some(FragmentReuseIndex::open(dataset, fri).await?),
+        Some(fri) => Some(FragmentReuseIndex::open_with_context(read_ctx, caches, fri).await?),
         None => None,
     };
     let mut group = Vec::new();
@@ -383,12 +448,12 @@ async fn unverified_plain_fts_coverage(
             Some(tagged) => {
                 let ownership = tagged.segment_ownership(claimed);
                 rewrite_candidates(
-                    dataset,
+                    read_ctx,
                     index,
                     &(&ownership.stored | &ownership.descendants),
                 )
             }
-            None => rewrite_candidates(dataset, index, claimed),
+            None => rewrite_candidates(read_ctx, index, claimed),
         };
         if tagged.is_some() || !candidates.is_empty() {
             group.push((index, candidates));
@@ -398,7 +463,7 @@ async fn unverified_plain_fts_coverage(
         return Ok(HashMap::new());
     }
     let legacy = if fri.is_some_and(|index| index.index_version == 0) {
-        dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+        open_frag_reuse_index_with_context(read_ctx, catalog, caches, &NoOpMetricsCollector).await?
     } else {
         None
     };
@@ -410,13 +475,15 @@ async fn unverified_plain_fts_coverage(
     let mut proven_coverage = Vec::with_capacity(group.len());
     for (index, candidates) in &group {
         let mut proven = RoaringBitmap::new();
-        if let Some(version) = local_build_version(dataset, index)
-            .filter(|&version| version < dataset.manifest.version)
+        if let Some(history) = history
+            && let Some(manifest) = read_ctx.manifest()
+            && let Some(version) = local_build_version_with_context(manifest, index)
+                .filter(|&version| version < manifest.version)
         {
             let published = match publications.entry(version) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    entry.insert(read_index_publication(dataset, version).await?)
+                    entry.insert(read_index_publication_with_history(history, version).await?)
                 }
             };
             if let Some(published) = published.as_ref() {
@@ -444,7 +511,8 @@ async fn unverified_plain_fts_coverage(
                     })
                 {
                     proven = prove_older_fts_merge(
-                        dataset,
+                        read_ctx,
+                        history,
                         index,
                         version,
                         candidates,

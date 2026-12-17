@@ -25,9 +25,10 @@ use lance_core::{
 };
 use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_table::format::{BasePath, DeletionFile, Fragment, Manifest, pb};
+use lance_table::format::{BasePath, DeletionFile, Fragment, IndexMetadata, Manifest, pb};
 use lance_table::rowids::{FragmentRowOffset, compute_row_offset_array};
 use object_store::path::Path;
 use prost::Message;
@@ -257,6 +258,12 @@ impl FragmentReadContext {
         }
     }
 
+    pub fn require_manifest(&self) -> Result<&Arc<Manifest>> {
+        self.manifest().ok_or_else(|| {
+            Error::internal("FragmentReadContext requires a Manifest for this operation")
+        })
+    }
+
     pub fn fragments(&self) -> &[Fragment] {
         self.manifest()
             .map(|m| m.fragments.as_slice())
@@ -428,11 +435,25 @@ impl FragmentReadContext {
         self.data_storage_format
     }
 
-    pub(crate) fn manifest_path(&self) -> &Path {
+    pub fn manifest_path(&self) -> &Path {
         &self.manifest_path
     }
 
-    pub(crate) fn file_reader_options(&self) -> Option<&Arc<FileReaderOptions>> {
+    pub fn indices_dir(&self) -> Path {
+        self.storage.indices_dir()
+    }
+
+    pub fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
+        self.storage.indice_files_dir(index, self.base_paths())
+    }
+
+    pub async fn object_store_for_index(&self, index: &IndexMetadata) -> Result<Arc<ObjectStore>> {
+        self.storage
+            .object_store(index.base_id, self.base_paths())
+            .await
+    }
+
+    pub fn file_reader_options(&self) -> Option<&Arc<FileReaderOptions>> {
         self.file_reader_options.as_ref()
     }
 
@@ -451,6 +472,16 @@ impl FragmentReadContext {
             .flatten()
     }
 
+    /// Read and cache a specific deletion file for `fragment_id`.
+    pub async fn read_deletion_file(
+        &self,
+        fragment_id: u64,
+        deletion_file: &DeletionFile,
+    ) -> Result<Arc<DeletionVector>> {
+        read_deletion_file_from_storage(&self.storage, fragment_id, deletion_file, self.base_paths())
+            .await
+    }
+
     /// Read and cache the deletion vector for `fragment`, if any.
     pub async fn get_deletion_vector(
         &self,
@@ -459,13 +490,7 @@ impl FragmentReadContext {
         let Some(deletion_file) = fragment.deletion_file.as_ref() else {
             return Ok(None);
         };
-        let dv = read_deletion_file_from_storage(
-            &self.storage,
-            fragment.id,
-            deletion_file,
-            self.base_paths(),
-        )
-        .await?;
+        let dv = self.read_deletion_file(fragment.id, deletion_file).await?;
         Ok(Some(dv))
     }
 
@@ -908,6 +933,8 @@ impl TableView<'_> {
             storage: Arc::new(self.storage()),
             commit_handler: self.state.commit_handler.clone(),
             base_version: self.manifest.version,
+            base_manifest: self.manifest.clone(),
+            branch: self.manifest.branch.clone(),
             branch_identifier: self.state.branch_identifier.clone(),
             manifest_location: self.state.manifest_location.clone(),
         }

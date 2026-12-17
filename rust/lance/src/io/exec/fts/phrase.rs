@@ -20,10 +20,13 @@ use futures::{FutureExt, StreamExt};
 use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Dataset;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain_with_context};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, Operator, PhraseQuery, try_collect_query_tokens, uses_fuzzy_expansion,
@@ -39,10 +42,10 @@ use super::corpus::SharedFtsScorer;
 use super::matches::{PreparedMatch, native_scored_documents_batch, native_search_error};
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
-    cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
-    fts_segments_are_address_domain, indexed_stable_row_id_resolver,
+    cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties_with_context,
+    fts_segments_are_address_domain_with_context, indexed_stable_row_id_resolver,
     open_fts_segments_with_partitions, search_prepared_segments_with_stable_row_ids,
-    search_segments, segments_the_prefilter_may_match, translate_legacy_row_ids,
+    search_segments, segments_the_prefilter_may_match, translate_legacy_row_ids_with_context,
     widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
@@ -93,7 +96,11 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// ```
 #[derive(Debug)]
 pub struct PhraseQueryExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     query: PhraseQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
@@ -198,6 +205,86 @@ impl PhraseQueryExec {
         prefilter_source: PreFilterSource,
         document_granularity: DocumentGranularity,
     ) -> Self {
+        Self::new_with_context_and_selection(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            prefilter_source,
+            FtsSegmentSelection::all_committed(),
+            document_granularity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_document_granularity(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        committed_dataset: Option<Arc<Dataset>>,
+        query: PhraseQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+        document_granularity: DocumentGranularity,
+    ) -> Self {
+        Self::new_with_context_and_selection(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            committed_dataset,
+            query,
+            params,
+            prefilter_source,
+            FtsSegmentSelection::all_committed(),
+            document_granularity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context_and_segments_and_document_granularity(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        committed_dataset: Option<Arc<Dataset>>,
+        query: PhraseQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+        segments: Vec<IndexMetadata>,
+        document_granularity: DocumentGranularity,
+    ) -> Self {
+        Self::new_with_context_and_selection(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            committed_dataset,
+            query,
+            params,
+            prefilter_source,
+            FtsSegmentSelection::exact_resolved(Arc::from(segments)),
+            document_granularity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_context_and_selection(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: PhraseQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+        segment_selection: FtsSegmentSelection,
+        document_granularity: DocumentGranularity,
+    ) -> Self {
         let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
@@ -208,6 +295,10 @@ impl PhraseQueryExec {
         let params = params.with_phrase_slop(Some(query.slop));
 
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
@@ -216,7 +307,7 @@ impl PhraseQueryExec {
             base_scorer: None,
             stable_row_id_tiebreak: false,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::all_committed(),
+            segment_selection,
             overlay_block: None,
             document_granularity,
             schema,
@@ -255,43 +346,20 @@ impl PhraseQueryExec {
         segments: Vec<IndexMetadata>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
-            Partitioning::RoundRobinBatch(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-        let params = params.with_phrase_slop(Some(query.slop));
-
-        Self {
-            dataset,
+        Self::new_with_context_and_selection(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
             query,
-            tokenized_query: Arc::new(OnceLock::new()),
             params,
             prefilter_source,
-            base_scorer: None,
-            stable_row_id_tiebreak: false,
-            shared_scorer: None,
-            segment_selection: FtsSegmentSelection::exact_resolved(Arc::from(segments)),
-            overlay_block: None,
-            external_mask: None,
+            FtsSegmentSelection::exact_resolved(Arc::from(segments)),
             document_granularity,
-            schema,
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
+        )
     }
 
-    /// Construct a `PhraseQueryExec` bound to an exact ordered set of committed
-    /// FTS segment UUIDs.
-    ///
-    /// The UUIDs are resolved from this exec's dataset snapshot when the output
-    /// stream is polled. Duplicate UUIDs are removed while preserving their
-    /// first-occurrence order. Resolution searches all logical indices, not only
-    /// the unnamed query's default index. The selection must be nonempty and
-    /// belong to one committed FTS index with compatible query column, document
-    /// granularity, and index settings. It never falls back to another index.
     pub fn new_with_segment_uuids(
         dataset: Arc<Dataset>,
         query: PhraseQuery,
@@ -312,12 +380,6 @@ impl PhraseQueryExec {
         ))
     }
 
-    /// Bind an exact ordered UUID selection with an already resolved document
-    /// granularity, retaining the logical query unchanged.
-    ///
-    /// This supports reconstruction when the logical query leaves granularity
-    /// unset. UUID resolution remains deferred until execution, with the same
-    /// validation as [`Self::new_with_segment_uuids`]. See [`Self`] for an example.
     pub fn new_with_segment_uuids_and_document_granularity(
         dataset: Arc<Dataset>,
         query: PhraseQuery,
@@ -326,32 +388,18 @@ impl PhraseQueryExec {
         segment_uuids: Vec<Uuid>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
-            Partitioning::RoundRobinBatch(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-        let params = params.with_phrase_slop(Some(query.slop));
-
-        Self {
-            dataset,
+        Self::new_with_context_and_selection(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
             query,
-            tokenized_query: Arc::new(OnceLock::new()),
             params,
             prefilter_source,
-            base_scorer: None,
-            stable_row_id_tiebreak: false,
-            shared_scorer: None,
-            segment_selection: FtsSegmentSelection::exact_uuids(segment_uuids),
-            overlay_block: None,
+            FtsSegmentSelection::exact_uuids(segment_uuids),
             document_granularity,
-            schema,
-            external_mask: None,
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
+        )
     }
 
     /// Override the local BM25 scorer; see
@@ -377,6 +425,10 @@ impl PhraseQueryExec {
         scorer: Arc<SharedFtsScorer>,
     ) -> Arc<dyn ExecutionPlan> {
         Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -430,7 +482,13 @@ impl PhraseQueryExec {
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("PhraseQueryExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     pub fn prefilter_source(&self) -> &PreFilterSource {
@@ -468,7 +526,7 @@ impl PhraseQueryExec {
     /// Use stable row IDs and document coordinates to break score ties.
     /// See [`MatchQueryExec::with_stable_row_id_tiebreak`](super::MatchQueryExec::with_stable_row_id_tiebreak).
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.read_ctx.uses_stable_row_ids();
         self
     }
 
@@ -481,6 +539,10 @@ impl PhraseQueryExec {
         let mut params = self.params.clone();
         params.limit = Some(limit);
         Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -536,6 +598,10 @@ impl ExecutionPlan for PhraseQueryExec {
                     ));
                 }
                 Self {
+                    read_ctx: self.read_ctx.clone(),
+                    catalog: self.catalog.clone(),
+                    caches: self.caches.clone(),
+                    history: self.history.clone(),
                     dataset: self.dataset.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
@@ -557,6 +623,10 @@ impl ExecutionPlan for PhraseQueryExec {
                 let src = children.pop().unwrap();
                 let prefilter_source = self.prefilter_source.with_execution_plan(src)?;
                 Self {
+                    read_ctx: self.read_ctx.clone(),
+                    catalog: self.catalog.clone(),
+                    caches: self.caches.clone(),
+                    history: self.history.clone(),
                     dataset: self.dataset.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
@@ -593,7 +663,10 @@ impl ExecutionPlan for PhraseQueryExec {
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
         let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
-        let ds = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let prefilter_source = self.prefilter_source.clone();
         let external_mask = self.external_mask.clone();
         let preset_base_scorer = self.base_scorer.clone();
@@ -605,7 +678,7 @@ impl ExecutionPlan for PhraseQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
@@ -615,16 +688,22 @@ impl ExecutionPlan for PhraseQueryExec {
             )))?;
             let segments = segment_selection
                 .resolve(
-                    &ds,
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
                     &column,
                     document_granularity,
                     &metrics.segment_bind_duration,
                 )
                 .await?;
-            let address_domain = fts_segments_are_address_domain(&ds, &segments)?;
-            let ds_for_scope = ds.clone();
+            let address_domain =
+                fts_segments_are_address_domain_with_context(&read_ctx, &segments)?;
             let indices = open_fts_segments_with_partitions(
-                &ds,
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
                 &column,
                 &segments,
                 segment_selection.partition_scopes(),
@@ -632,11 +711,12 @@ impl ExecutionPlan for PhraseQueryExec {
             )
             .await?;
 
-            let mut pre_filter = build_prefilter_in_domain(
+            let mut pre_filter = build_prefilter_in_domain_with_context(
                 context.clone(),
                 partition,
                 &prefilter_source,
-                ds,
+                read_ctx.clone(),
+                caches.clone(),
                 &segments,
                 PreFilterMasks {
                     overlay_block,
@@ -693,7 +773,10 @@ impl ExecutionPlan for PhraseQueryExec {
 
             pre_filter.wait_for_ready().await?;
             let indices = segments_the_prefilter_may_match(
-                &ds_for_scope,
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
                 &indices,
                 &segments,
                 pre_filter.as_ref(),
@@ -703,7 +786,7 @@ impl ExecutionPlan for PhraseQueryExec {
             .await;
             let tokens = Arc::new(tokens);
             let params = Arc::new(params);
-            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
+            let completing_ties = fts_completes_cutoff_ties_with_context(&read_ctx);
             // Selection cuts a tie on the posting doc id, which is not the
             // `_rowaddr` the plan sorts on, so a tie at the cutoff has to
             // survive the search intact to be re-ranked; see
@@ -729,7 +812,7 @@ impl ExecutionPlan for PhraseQueryExec {
                     return Err(Error::invalid_input("fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents").into());
                 }
                 let rank_key = indexed_stable_row_id_resolver(
-                    ds_for_scope.clone(),
+                    read_ctx.clone(),
                     address_domain,
                     memory.clone(),
                 );
@@ -799,7 +882,8 @@ impl ExecutionPlan for PhraseQueryExec {
                 }
             }
             if !address_domain {
-                translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
+                translate_legacy_row_ids_with_context(&read_ctx, &caches, &mut documents.rows)
+                    .await?;
             }
             metrics.baseline_metrics.record_output(documents.len());
             let batch = native_scored_documents_batch(
@@ -808,7 +892,7 @@ impl ExecutionPlan for PhraseQueryExec {
                 completing_ties && !stable_bounded,
                 requested_limit,
                 memory.as_deref(),
-                (stable_row_id_tiebreak && !stable_bounded).then_some(ds_for_scope.as_ref()),
+                (stable_row_id_tiebreak && !stable_bounded).then_some(read_ctx.as_ref()),
             )
             .await
             .map_err(native_search_error)?;
@@ -980,10 +1064,17 @@ mod tests {
         );
         let resolver_metrics_set = ExecutionPlanMetricsSet::new();
         let resolver_metrics = super::FtsIndexMetrics::new(&resolver_metrics_set, 0);
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = dataset.commit_history();
         let resolved = rewritten
             .segment_selection
             .resolve(
-                &dataset,
+                &read_ctx,
+                &catalog,
+                &caches,
+                Some(&history),
                 "text",
                 DocumentGranularity::Row,
                 &resolver_metrics.segment_bind_duration,

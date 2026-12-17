@@ -19,14 +19,19 @@ use futures::{StreamExt, TryStreamExt};
 use lance_arrow::json::JsonEncoding;
 use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Dataset;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::scalar::inverted::{
     ResolvedFtsField, flatten_fts_document_column, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_restricted_to_fragments_in_domain};
+use crate::io::exec::utils::{
+    PreFilterMasks, build_prefilter_restricted_to_fragments_in_domain_with_context,
+};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsSearchParams};
@@ -107,7 +112,11 @@ pub enum FlatStatsScope {
 /// ```
 #[derive(Debug, Clone)]
 pub struct FlatCombinedFieldsExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     query: CombinedFieldsQuery,
     index_name: Option<String>,
     /// Tokens `execute()` actually produced, for `analyze_plan`. Single snapshot
@@ -192,6 +201,35 @@ impl FlatCombinedFieldsExec {
         stats_scope: FlatStatsScope,
         emit_prefilter: PreFilterSource,
     ) -> Result<Self> {
+        Self::try_new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            unindexed_input,
+            scanned_fragments,
+            stats_scope,
+            emit_prefilter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: CombinedFieldsQuery,
+        params: FtsSearchParams,
+        unindexed_input: Arc<dyn ExecutionPlan>,
+        scanned_fragments: roaring::RoaringBitmap,
+        stats_scope: FlatStatsScope,
+        emit_prefilter: PreFilterSource,
+    ) -> Result<Self> {
         let num_columns = query.column_names().len();
         let num_coverage = match &stats_scope {
             FlatStatsScope::PerColumn(coverage) => coverage.len(),
@@ -205,7 +243,7 @@ impl FlatCombinedFieldsExec {
         }
         let resolved_fields = query
             .column_names()
-            .map(|column| resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row))
+            .map(|column| resolve_fts_field(read_ctx.schema(), column, DocumentGranularity::Row))
             .collect::<Result<Vec<_>>>()?;
         let input_schema = unindexed_input.schema();
         let row_addr = input_schema
@@ -230,7 +268,7 @@ impl FlatCombinedFieldsExec {
             })?;
             let is_valid = if resolved.has_lists() {
                 // This root is already resolved; do not parse literal quotes again.
-                dataset
+                read_ctx
                     .schema()
                     .fields
                     .iter()
@@ -256,6 +294,10 @@ impl FlatCombinedFieldsExec {
             Boundedness::Bounded,
         ));
         Ok(Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             index_name: None,
@@ -314,7 +356,13 @@ impl FlatCombinedFieldsExec {
     /// Snapshot whose schema resolves query paths and whose indices supply
     /// tokenizer and corpus statistics. See [`Self`] for reconstruction.
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("FlatCombinedFieldsExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     /// Query paths and field weights in the order used by the statistics scope.
@@ -401,6 +449,10 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
             ));
         };
         Ok(Arc::new(Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             index_name: self.index_name.clone(),
@@ -427,7 +479,10 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         let query = self.query.clone();
         let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
-        let ds = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let stats_scope = self.stats_scope.clone();
         let stale_rows_per_column: Vec<Arc<RowAddrTreeMap>> = match &stats_scope {
             FlatStatsScope::PerColumn(coverage) => coverage
@@ -440,11 +495,11 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         let preset_base_scorer = self.base_scorer.clone();
         let scanned_fragments = self.scanned_fragments.clone();
         let prefilter_context = context.clone();
-        let stats_mask_ds = self.dataset.clone();
+        let stats_mask_ctx = self.read_ctx.clone();
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let metrics_clone = metrics.clone();
         let target_batch_size = context.session_config().batch_size();
@@ -473,7 +528,10 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                     tokenizer,
                     ..
                 } = open_combined_fields_scan(
-                    &ds,
+                    &read_ctx,
+                    &catalog,
+                    &caches,
+                    history.as_ref(),
                     &query,
                     preset_base_scorer.as_ref().map(|_| &empty_selection),
                     CombinedFieldsIndexSelection {
@@ -493,11 +551,12 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
 
                 let emit_mask = {
-                    let pre_filter = build_prefilter_restricted_to_fragments_in_domain(
+                    let pre_filter = build_prefilter_restricted_to_fragments_in_domain_with_context(
                         prefilter_context,
                         partition,
                         &emit_prefilter,
-                        stats_mask_ds.clone(),
+                        stats_mask_ctx.clone(),
+                        caches.clone(),
                         scanned_fragments.clone(),
                         // The external row-address mask is applied by the
                         // planner's `RowAddrMaskFilterExec` wrap around this
@@ -537,10 +596,10 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                 // domain `coverage.stale_rows` below is already expressed in,
                 // so the two compose.
                 let fragment_mask = |fragments: roaring::RoaringBitmap| {
-                    let ds = stats_mask_ds.clone();
+                    let read_ctx = stats_mask_ctx.clone();
                     async move {
-                        match DatasetPreFilter::create_restricted_deletion_mask_in_row_addr_domain(
-                            ds, fragments,
+                        match DatasetPreFilter::create_restricted_deletion_mask_in_row_addr_domain_with_context(
+                            read_ctx, fragments,
                         ) {
                             Some(mask) => mask.await,
                             None => Ok(Arc::new(RowAddrMask::all_rows())),

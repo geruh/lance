@@ -19,16 +19,21 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_core::utils::tracing::StreamTracingExt;
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 
 use crate::Dataset;
-use crate::index::frag_reuse::resolve_query_segment_coverages;
+use crate::index::frag_reuse::resolve_query_segment_coverages_with_context;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::index::scalar::inverted::{
-    load_segment_details, load_segment_params, load_segments_with_index_name,
+    load_segment_details_with_context, load_segment_params_with_context,
+    load_segments_with_index_name_with_context,
 };
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{
-    PreFilterMasks, build_prefilter_in_domain, build_prefilter_restricted_to_fragments_in_domain,
+    PreFilterMasks, build_prefilter_in_domain_with_context,
+    build_prefilter_restricted_to_fragments_in_domain_with_context,
 };
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::ScalarIndex;
@@ -49,8 +54,9 @@ use super::matches::native_search_error;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
-    open_fts_segments, translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
+    fts_completes_cutoff_ties_with_context, fts_segments_are_address_domain_with_context,
+    indexed_stable_row_id_resolver, open_fts_segments_with_partitions,
+    translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -94,7 +100,11 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name
 #[derive(Debug, Clone)]
 
 pub struct CombinedFieldsQueryExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     query: CombinedFieldsQuery,
     index_name: Option<String>,
     /// Tokens `execute()` actually produced, for `analyze_plan`. One snapshot
@@ -153,6 +163,29 @@ impl CombinedFieldsQueryExec {
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
     ) -> Self {
+        Self::new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            query,
+            params,
+            prefilter_source,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        dataset: Option<Arc<Dataset>>,
+        query: CombinedFieldsQuery,
+        params: FtsSearchParams,
+        prefilter_source: PreFilterSource,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(FTS_SCHEMA.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -160,6 +193,10 @@ impl CombinedFieldsQueryExec {
             Boundedness::Bounded,
         ));
         Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
             dataset,
             query,
             index_name: None,
@@ -180,7 +217,7 @@ impl CombinedFieldsQueryExec {
     /// Break score ties by stable row ID before applying the limit.
     /// See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.read_ctx.uses_stable_row_ids();
         self
     }
 
@@ -266,7 +303,13 @@ impl CombinedFieldsQueryExec {
     /// The opened snapshot that supplies the schema and committed indices.
     /// See [`Self`] for a reconstruction example.
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset.as_ref().expect(
+            "CombinedFieldsQueryExec::dataset() is only available on committed Dataset plans",
+        )
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     /// Candidate fragments covered by every target column, or `None` for the
@@ -301,6 +344,10 @@ impl CombinedFieldsQueryExec {
 
     fn clone_with_prefilter_source(&self, prefilter_source: PreFilterSource) -> Self {
         Self {
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             index_name: self.index_name.clone(),
@@ -397,8 +444,12 @@ pub(super) struct CombinedFieldsScan {
 ///
 /// `stale_rows` is empty, or one entry per target column in query column order,
 /// by row address. See [`CombinedFieldColumn::stale_rows`].
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn open_combined_fields_scan(
-    dataset: &Dataset,
+    read_ctx: &Arc<FragmentReadContext>,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     query: &CombinedFieldsQuery,
     selected_fragments: Option<&RoaringBitmap>,
     index_selection: CombinedFieldsIndexSelection<'_>,
@@ -419,21 +470,29 @@ pub(super) async fn open_combined_fields_scan(
             CombinedFieldsIndexRequirement::EveryColumn => Some(
                 selection
                     .resolve(
-                        dataset,
+                        read_ctx,
+                        catalog,
+                        caches,
+                        history,
                         column,
                         DocumentGranularity::Row,
                         &metrics.segment_bind_duration,
                     )
                     .await?,
             ),
-            CombinedFieldsIndexRequirement::AtLeastOneColumn => load_segments_with_index_name(
-                dataset,
-                column,
-                DocumentGranularity::Row,
-                index_selection.index_name,
-            )
-            .await?
-            .map(Arc::from),
+            CombinedFieldsIndexRequirement::AtLeastOneColumn => {
+                load_segments_with_index_name_with_context(
+                    read_ctx,
+                    catalog,
+                    caches,
+                    history,
+                    column,
+                    DocumentGranularity::Row,
+                    index_selection.index_name,
+                )
+                .await?
+                .map(Arc::from)
+            }
         };
         let (indices, omitted_segments) = match segments {
             Some(segments) => {
@@ -445,7 +504,11 @@ pub(super) async fn open_combined_fields_scan(
                         }
                         Some(fragments) => {
                             let refs: Vec<&IndexMetadata> = segments.iter().collect();
-                            match resolve_query_segment_coverages(dataset, &refs).await {
+                            match resolve_query_segment_coverages_with_context(
+                                read_ctx, catalog, caches, history, &refs,
+                            )
+                            .await
+                            {
                                 Ok(coverages) => {
                                     let mut selected = Vec::new();
                                     let mut omitted = Vec::new();
@@ -465,10 +528,20 @@ pub(super) async fn open_combined_fields_scan(
                 let indices = if selected.is_empty() {
                     Vec::new()
                 } else {
-                    let _details = load_segment_details(dataset, column, &selected).await?;
-                    let indices =
-                        open_fts_segments(dataset, column, &selected, &metrics.index_metrics)
+                    let _details =
+                        load_segment_details_with_context(read_ctx, caches, column, &selected)
                             .await?;
+                    let indices = open_fts_segments_with_partitions(
+                        read_ctx,
+                        catalog,
+                        caches,
+                        history,
+                        column,
+                        &selected,
+                        None,
+                        &metrics.index_metrics,
+                    )
+                    .await?;
                     all_segments.extend(selected);
                     indices
                 };
@@ -483,8 +556,10 @@ pub(super) async fn open_combined_fields_scan(
         }
         if !omitted_segments.is_empty() {
             let omitted_loaded: Vec<InvertedIndexParams> = stream::iter(omitted_segments)
-                .map(|segment| async move { load_segment_params(dataset, &segment).await })
-                .buffered(dataset.table_state.object_store.io_parallelism())
+                .map(|segment| async move {
+                    load_segment_params_with_context(read_ctx, &segment).await
+                })
+                .buffered(read_ctx.storage().object_store.io_parallelism())
                 .try_collect()
                 .await?;
             field_params.extend(omitted_loaded);
@@ -501,31 +576,18 @@ pub(super) async fn open_combined_fields_scan(
             }
         }
 
-        // The scanner builds `stale_rows` by row address, which is the domain
-        // the flat sibling's own stats mask is read in, so that side takes the
-        // set unchanged. This side does not: `bm25_row_stats_for_terms` looks
-        // each row up in *this column's* `docs` to subtract its pre-overlay
-        // statistics, and `docs` is keyed by whatever that index stores (see
-        // `CombinedFieldColumn::stale_rows`).
-        //
-        // That is the address for anything built since
-        // `INVERTED_ROW_ADDR_DOMAIN_VERSION`, and the row id for an index
-        // written before it. Handing a legacy index addresses would subtract
-        // nothing -- every lookup misses -- while the flat arm folds the
-        // overlaid row in again, so an overlay that changed no searchable value
-        // would still move every BM25F score. The domain is this column's own;
-        // a query whose columns disagree is rejected where their segments are
-        // resolved together.
         let column_stale_rows = match stale_rows.get(slot).filter(|rows| !rows.is_empty()) {
             Some(rows)
-                if dataset.manifest.uses_stable_row_ids()
+                if read_ctx.uses_stable_row_ids()
                     && indices
                         .first()
                         .is_some_and(|index| !index.results_are_row_addresses()) =>
             {
                 Some(Arc::new(
-                    crate::dataset::rowids::translate_addr_treemap_to_row_ids(dataset, rows)
-                        .await?,
+                    crate::dataset::rowids::translate_addr_treemap_to_row_ids_with_context(
+                        read_ctx, rows,
+                    )
+                    .await?,
                 ))
             }
             other => other.cloned(),
@@ -638,7 +700,10 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
         let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
-        let ds = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let prefilter_source = self.prefilter_source.clone();
         let preset_base_scorer = self.base_scorer.clone();
         let shared_scorer = self.shared_scorer.clone();
@@ -650,11 +715,10 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         let exec_metrics = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
-            let ds_for_scope = ds.clone();
 
             let selected_fragments = if preset_base_scorer.is_some() {
                 covered_fragments.as_ref()
@@ -667,7 +731,10 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 tokens,
                 ..
             } = open_combined_fields_scan(
-                &ds,
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
                 &query,
                 selected_fragments,
                 CombinedFieldsIndexSelection {
@@ -685,8 +752,9 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // `all_segments` spans every target column, so this is also what
             // rejects two columns' indexes that disagree on the domain: their
             // postings are merged on the stored identifier alone.
-            let address_domain = fts_segments_are_address_domain(&ds_for_scope, &all_segments)?;
-            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
+            let address_domain =
+                fts_segments_are_address_domain_with_context(&read_ctx, &all_segments)?;
+            let completing_ties = fts_completes_cutoff_ties_with_context(&read_ctx);
 
             if preset_base_scorer.is_some()
                 && covered_fragments
@@ -702,11 +770,12 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // of the target columns' segments.
             let mut pre_filter = match covered_fragments {
                 Some(covered) => {
-                    build_prefilter_restricted_to_fragments_in_domain(
+                    build_prefilter_restricted_to_fragments_in_domain_with_context(
                         context.clone(),
                         partition,
                         &prefilter_source,
-                        ds,
+                        read_ctx.clone(),
+                        caches.clone(),
                         covered,
                         masks,
                         &exec_metrics,
@@ -718,11 +787,12 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                     .await?
                 }
                 None => {
-                    build_prefilter_in_domain(
+                    build_prefilter_in_domain_with_context(
                         context.clone(),
                         partition,
                         &prefilter_source,
-                        ds,
+                        read_ctx.clone(),
+                        caches.clone(),
                         &all_segments,
                         masks,
                         &exec_metrics,
@@ -769,7 +839,10 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
 
             pre_filter.wait_for_ready().await?;
             let columns = combined_columns_the_prefilter_may_match(
-                &ds_for_scope,
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
                 columns,
                 &all_segments,
                 pre_filter.as_ref(),
@@ -797,7 +870,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 .flatten();
             let (doc_ids, scores) = if stable_bounded {
                 let rank_key = indexed_stable_row_id_resolver(
-                    ds_for_scope.clone(),
+                    read_ctx.clone(),
                     address_domain,
                     memory.clone(),
                 );
@@ -853,14 +926,14 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             let (doc_ids, scores) = if address_domain {
                 (doc_ids, scores)
             } else {
-                translate_legacy_row_ids_and_scores(&ds_for_scope, doc_ids, scores).await?
+                translate_legacy_row_ids_and_scores(&read_ctx, &caches, doc_ids, scores).await?
             };
             let (doc_ids, scores) = finalize_row_addrs_and_scores(
                 doc_ids,
                 scores,
                 completing_ties && !stable_bounded,
                 params.limit,
-                (stable_row_id_tiebreak && !stable_bounded).then_some(ds_for_scope.as_ref()),
+                (stable_row_id_tiebreak && !stable_bounded).then_some(read_ctx.as_ref()),
                 memory.as_deref(),
             )
             .await
@@ -932,8 +1005,15 @@ mod tests {
         .unwrap();
         let metrics_set = ExecutionPlanMetricsSet::new();
         let metrics = FtsIndexMetrics::new(&metrics_set, 0);
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = dataset.commit_history();
         let scan = open_combined_fields_scan(
-            &dataset,
+            &read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
             &query,
             None,
             CombinedFieldsIndexSelection {

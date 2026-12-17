@@ -21,8 +21,11 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use crate::Dataset;
-use crate::index::frag_reuse::resolve_query_segment_coverages;
+use crate::index::frag_reuse::resolve_query_segment_coverages_with_context;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::index::prefilter::DatasetPreFilter;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 /// The row domain produced by an index segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,7 +58,7 @@ pub struct SegmentCoverage {
 #[derive(Debug)]
 enum Restriction {
     /// Stable row ids: the live rows currently stored in the segment's fragments.
-    LiveRowIds(Arc<Dataset>),
+    LiveRowIds(Arc<FragmentReadContext>),
     /// Row addresses: the segment's fragments.
     Fragments,
 }
@@ -104,18 +107,40 @@ impl SegmentCoverage {
         segments: &[&IndexMetadata],
         row_domain: SegmentRowDomain,
     ) -> Result<Option<Self>> {
+        Self::resolve_with_context(
+            dataset.read_context(),
+            &dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(&dataset.commit_history()),
+            segments,
+            row_domain,
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: &IndexCatalog,
+        caches: IndexCaches,
+        history: Option<&CommitHistory>,
+        segments: &[&IndexMetadata],
+        row_domain: SegmentRowDomain,
+    ) -> Result<Option<Self>> {
         if segments.len() <= 1 {
             return Ok(None);
         }
         let restriction = match row_domain {
             SegmentRowDomain::RowAddress => Restriction::Fragments,
-            SegmentRowDomain::RowId if dataset.manifest.uses_stable_row_ids() => {
-                Restriction::LiveRowIds(Arc::new(dataset.clone()))
+            SegmentRowDomain::RowId if read_ctx.uses_stable_row_ids() => {
+                Restriction::LiveRowIds(read_ctx.clone())
             }
             SegmentRowDomain::RowId => return Ok(None),
         };
 
-        let fragments = resolve_query_segment_coverages(dataset, segments).await?;
+        let fragments = resolve_query_segment_coverages_with_context(
+            &read_ctx, catalog, &caches, history, segments,
+        )
+        .await?;
         Ok(Some(Self {
             fragments,
             restriction,
@@ -137,13 +162,13 @@ impl SegmentCoverage {
     /// loading it lazily so a segment with no hits does not read row-id sequences or deletion
     /// vectors.
     pub(crate) async fn live_rows(&self, index: usize) -> Result<Arc<RowAddrMask>> {
-        let Restriction::LiveRowIds(dataset) = &self.restriction else {
+        let Restriction::LiveRowIds(read_ctx) = &self.restriction else {
             return Err(Error::internal(
                 "segment coverage of row-address hits has no live row ids",
             ));
         };
-        DatasetPreFilter::do_create_deletion_mask_row_id(
-            dataset.clone(),
+        DatasetPreFilter::do_create_deletion_mask_row_id_with_context(
+            read_ctx.clone(),
             Some(self.coverage(index)?.clone()),
         )
         .await

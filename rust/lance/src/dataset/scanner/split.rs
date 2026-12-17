@@ -16,7 +16,7 @@ use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use roaring::RoaringBitmap;
 
 use super::{ExprFilter, FragmentSlice, Scanner};
-use crate::dataset::fragment::FileFragment;
+use crate::dataset::fragment_pruning::candidate_fragment_ids_with_context;
 
 /// Most splits [`Scanner::plan_splits`] returns.
 const MAX_SPLITS: u64 = 100_000;
@@ -113,11 +113,10 @@ impl Scanner {
                  separately would not return the rows of the unsplit scan"
             )));
         }
-        let dataset = &self.dataset;
-        if !dataset.supports_physical_row_selection() {
+        if !self.supports_physical_row_selection() {
             return Err(Error::not_supported(format!(
                 "cannot plan splits of dataset {}: legacy storage cannot read fragment slices",
-                dataset.uri()
+                self.read_ctx.storage().uri
             )));
         }
 
@@ -138,18 +137,19 @@ impl Scanner {
             }
         }
 
+        let manifest = self.read_ctx.require_manifest()?;
         let mut candidates = match &self.fragments {
-            None => dataset.fragment_bitmap().as_ref().clone(),
+            None => self.read_ctx.fragment_bitmap().as_ref().clone(),
             Some(fragments) => {
                 let mut scope = RoaringBitmap::new();
                 for fragment in fragments {
-                    let current = dataset.find_fragment(fragment.id).ok_or_else(|| {
+                    let current = self.read_ctx.find_fragment(fragment.id).ok_or_else(|| {
                         Error::invalid_input(format!(
                             "cannot plan splits: with_fragments names fragment_id={}, which is \
                              not in version {} of dataset {}",
                             fragment.id,
-                            dataset.version().version,
-                            dataset.uri()
+                            self.read_ctx.version(),
+                            self.read_ctx.storage().uri
                         ))
                     })?;
                     let fragment_id = current.id as u32;
@@ -167,14 +167,19 @@ impl Scanner {
         if !candidates.is_empty()
             && let Some(filter) = &filter
         {
-            let mut kept = dataset
-                .candidate_fragment_ids(ExprFilter::Datafusion(filter.clone()))
-                .await?;
+            let mut kept = candidate_fragment_ids_with_context(
+                &self.read_ctx,
+                &self.catalog,
+                &self.caches,
+                self.history.as_ref(),
+                self.filterable_schema()?,
+                ExprFilter::Datafusion(filter.clone()),
+            )
+            .await?;
             if self.include_deleted_rows {
                 // Index statistics leave out deleted rows, which this scan returns.
                 kept.extend(
-                    dataset
-                        .manifest
+                    manifest
                         .fragments
                         .iter()
                         .filter(|fragment| fragment.deletion_file.is_some())
@@ -186,8 +191,7 @@ impl Scanner {
         let read_fields = match options.max_bytes {
             None => HashSet::new(),
             Some(_) => {
-                dataset
-                    .empty_projection()
+                self.empty_projection()
                     .union_columns(
                         filter.iter().flat_map(Planner::column_names_in_expr),
                         OnMissing::Ignore,
@@ -199,7 +203,7 @@ impl Scanner {
 
         let mut fragments = Vec::with_capacity(candidates.len() as usize);
         let mut planned = RoaringBitmap::new();
-        for fragment in dataset.manifest.fragments.iter() {
+        for fragment in manifest.fragments.iter() {
             let Some(fragment_id) = u32::try_from(fragment.id)
                 .ok()
                 .filter(|id| candidates.contains(*id))
@@ -212,8 +216,8 @@ impl Scanner {
                 return Err(Error::invalid_input(format!(
                     "cannot plan splits: version {} of dataset {} has more than one fragment \
                      with fragment_id={fragment_id}",
-                    dataset.version().version,
-                    dataset.uri()
+                    self.read_ctx.version(),
+                    self.read_ctx.storage().uri
                 )));
             }
             let mut bytes = 0_u64;
@@ -232,13 +236,9 @@ impl Scanner {
             }
             // A count the manifest cannot vouch for is read from a data file,
             // so a missing file size is reported first.
-            let rows = match trusted_manifest_physical_rows(dataset.manifest(), fragment) {
+            let rows = match trusted_manifest_physical_rows(manifest, fragment) {
                 Some(rows) => rows,
-                None => {
-                    FileFragment::new(dataset.clone(), fragment.clone())
-                        .physical_rows()
-                        .await?
-                }
+                None => self.read_ctx.physical_rows(fragment).await?,
             };
             fragments.push(FragmentSize {
                 fragment_id,

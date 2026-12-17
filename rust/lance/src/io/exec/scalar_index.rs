@@ -7,19 +7,17 @@ use std::sync::{Arc, LazyLock};
 use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter};
 use crate::{
     Dataset,
-    dataset::{
-        fragment::FileFragment,
-        rowids::{
-            load_row_id_sequences, translate_addr_treemap_to_row_ids_with_context,
-            translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
-            translate_row_id_plain_mask_to_row_addrs_with_context,
-        },
+    dataset::rowids::{
+        load_row_id_sequences_with_context, translate_addr_treemap_to_row_ids_with_context,
+        translate_row_id_mask_to_row_addrs_with_context,
+        translate_row_id_plain_mask_to_row_addrs_with_context,
     },
     index::{
-        loading::IndexCaches,
+        loading::{IndexCaches, IndexCatalog},
         prefilter::DatasetPreFilter,
         scalar_logical::{
-            open_named_scalar_index, open_scalar_index_segments, scalar_index_fragment_bitmap,
+            open_named_scalar_index_with_context, open_scalar_index_segments_with_context,
+            scalar_index_fragment_bitmap_with_context,
         },
     },
 };
@@ -71,9 +69,70 @@ use lance_select::{
     RowAddrSelection, RowAddrTreeMap, RowSetOps, result::IndexExprResultWireFormat,
 };
 use lance_table::format::Fragment;
+use lance_table_runtime::commit::CommitHistory;
 use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 use tracing::{debug_span, instrument};
+
+pub(crate) struct ContextScalarIndexLoader<'a> {
+    read_ctx: &'a Arc<FragmentReadContext>,
+    catalog: &'a IndexCatalog,
+    caches: &'a IndexCaches,
+    history: Option<&'a CommitHistory>,
+}
+
+impl<'a> ContextScalarIndexLoader<'a> {
+    pub(crate) fn new(
+        read_ctx: &'a Arc<FragmentReadContext>,
+        catalog: &'a IndexCatalog,
+        caches: &'a IndexCaches,
+        history: Option<&'a CommitHistory>,
+    ) -> Self {
+        Self {
+            read_ctx,
+            catalog,
+            caches,
+            history,
+        }
+    }
+}
+
+#[async_trait]
+impl ScalarIndexLoader for ContextScalarIndexLoader<'_> {
+    async fn load_index(
+        &self,
+        column: &str,
+        index_name: &str,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        open_named_scalar_index_with_context(
+            self.read_ctx.clone(),
+            self.catalog,
+            self.caches.clone(),
+            self.history,
+            column,
+            index_name,
+            metrics,
+        )
+        .await
+    }
+
+    async fn row_id_result_to_row_addrs(
+        &self,
+        result: NullableIndexExprResult,
+    ) -> Result<NullableIndexExprResult> {
+        if !self.read_ctx.uses_stable_row_ids() {
+            return Ok(result.with_domain(MaskDomain::RowAddress));
+        }
+
+        result
+            .try_map(|mask| {
+                translate_row_id_mask_to_row_addrs_with_context(self.read_ctx, self.caches, mask)
+            })
+            .await
+            .map(|r| r.with_domain(MaskDomain::RowAddress))
+    }
+}
 
 #[async_trait]
 impl ScalarIndexLoader for Dataset {
@@ -83,23 +142,26 @@ impl ScalarIndexLoader for Dataset {
         index_name: &str,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        open_named_scalar_index(self, column, index_name, metrics).await
+        let read_ctx = self.read_context();
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        let history = self.commit_history();
+        ContextScalarIndexLoader::new(&read_ctx, &catalog, &caches, Some(&history))
+            .load_index(column, index_name, metrics)
+            .await
     }
 
     async fn row_id_result_to_row_addrs(
         &self,
         result: NullableIndexExprResult,
     ) -> Result<NullableIndexExprResult> {
-        // Addresses and row ids only diverge under stable row ids; otherwise the
-        // id is the address and there is nothing to translate.
-        if !self.manifest.uses_stable_row_ids() {
-            return Ok(result.with_domain(MaskDomain::RowAddress));
-        }
-
-        result
-            .try_map(|mask| translate_row_id_mask_to_row_addrs(self, mask))
+        let read_ctx = self.read_context();
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        let history = self.commit_history();
+        ContextScalarIndexLoader::new(&read_ctx, &catalog, &caches, Some(&history))
+            .row_id_result_to_row_addrs(result)
             .await
-            .map(|r| r.with_domain(MaskDomain::RowAddress))
     }
 }
 
@@ -232,24 +294,33 @@ impl ScalarIndex for FragmentScopedScalarIndex {
 }
 
 pub(crate) struct ScopedScalarIndexLoader<'a> {
-    dataset: &'a Dataset,
+    read_ctx: &'a Arc<FragmentReadContext>,
+    catalog: &'a IndexCatalog,
+    caches: &'a IndexCaches,
+    history: Option<&'a CommitHistory>,
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     leaf_fragments: Option<&'a RoaringBitmap>,
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
-    pub(crate) fn for_expr(
+    pub(crate) fn for_expr_with_context(
         expr: &ScalarIndexExpr,
-        dataset: &'a Dataset,
+        read_ctx: &'a Arc<FragmentReadContext>,
+        catalog: &'a IndexCatalog,
+        caches: &'a IndexCaches,
+        history: Option<&'a CommitHistory>,
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     ) -> Self {
         let leaf_fragments = fragments.filter(|scope| {
-            *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
+            *scope != read_ctx.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
         });
         Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             fragments,
             segment_uuids,
             leaf_fragments,
@@ -282,8 +353,11 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         index_name: &str,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index = open_scalar_index_segments(
-            self.dataset,
+        let index = open_scalar_index_segments_with_context(
+            self.read_ctx.clone(),
+            self.catalog,
+            self.caches.clone(),
+            self.history,
             column,
             index_name,
             self.fragments,
@@ -293,7 +367,7 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         .await?;
         // Without stable row IDs, native row IDs can be scoped as addresses.
         if let Some(fragments) = self.leaf_fragments
-            && (index.results_are_row_addresses() || !self.dataset.manifest.uses_stable_row_ids())
+            && (index.results_are_row_addresses() || !self.read_ctx.uses_stable_row_ids())
         {
             return Ok(Arc::new(FragmentScopedScalarIndex {
                 inner: index,
@@ -307,7 +381,9 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         &self,
         result: NullableIndexExprResult,
     ) -> Result<NullableIndexExprResult> {
-        self.dataset.row_id_result_to_row_addrs(result).await
+        ContextScalarIndexLoader::new(self.read_ctx, self.catalog, self.caches, self.history)
+            .row_id_result_to_row_addrs(result)
+            .await
     }
 }
 
@@ -424,7 +500,11 @@ pub(crate) async fn prefilter_upper_to_row_ids_with_context(
 /// If the actual IDs are needed then use MaterializeIndexExec instead
 #[derive(Debug)]
 pub struct ScalarIndexExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    dataset: Option<Arc<Dataset>>,
     expr: ScalarIndexExpr,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -464,6 +544,26 @@ impl ScalarIndexExec {
         expr: ScalarIndexExpr,
         result_format: IndexExprResultWireFormat,
     ) -> Self {
+        let mut exec = Self::new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            expr,
+            result_format,
+        );
+        exec.dataset = Some(dataset);
+        exec
+    }
+
+    pub(crate) fn new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        expr: ScalarIndexExpr,
+        result_format: IndexExprResultWireFormat,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(result_format.schema().clone()),
             Partitioning::RoundRobinBatch(1),
@@ -471,7 +571,11 @@ impl ScalarIndexExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            dataset: None,
             expr: expr.optimize(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -480,6 +584,11 @@ impl ScalarIndexExec {
             segment_uuids: None,
             row_coverage: None,
         }
+    }
+
+    pub(crate) fn with_committed_dataset(mut self, dataset: Option<Arc<Dataset>>) -> Self {
+        self.dataset = dataset;
+        self
     }
 
     /// Restrict which physical scalar index segments are loaded.
@@ -540,7 +649,13 @@ impl ScalarIndexExec {
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+        self.dataset
+            .as_ref()
+            .expect("ScalarIndexExec::dataset() is only available on committed Dataset plans")
+    }
+
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     /// The parsed scalar-index expression this node will evaluate.
@@ -617,12 +732,15 @@ impl ScalarIndexExec {
         context: &Arc<datafusion::execution::TaskContext>,
     ) -> BoxFuture<'static, Result<(RowAddrMask, bool)>> {
         let expr = self.expr.clone();
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let plan_metrics = self.metrics.clone();
         let fragment_scope = self.fragment_scope.clone();
         let segment_uuids = self.segment_uuids.clone();
         let metrics =
-            IndexMetrics::new(&plan_metrics, 0).with_read_budget(&dataset.session, context);
+            IndexMetrics::new(&plan_metrics, 0).with_read_budget(&caches.session, context);
         async move {
             let (mask, domain, is_exact) = {
                 let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
@@ -632,13 +750,22 @@ impl ScalarIndexExec {
                         (RowAddrMask::allow_nothing(), MaskDomain::RowAddress, true)
                     }
                     (None, None) => {
-                        expr.evaluate_prefilter_with_exactness(dataset.as_ref(), &metrics)
+                        let loader = ContextScalarIndexLoader::new(
+                            &read_ctx,
+                            &catalog,
+                            &caches,
+                            history.as_ref(),
+                        );
+                        expr.evaluate_prefilter_with_exactness(&loader, &metrics)
                             .await?
                     }
                     (fragments, segment_uuids) => {
-                        let loader = ScopedScalarIndexLoader::for_expr(
+                        let loader = ScopedScalarIndexLoader::for_expr_with_context(
                             &expr,
-                            dataset.as_ref(),
+                            &read_ctx,
+                            &catalog,
+                            &caches,
+                            history.as_ref(),
                             fragments,
                             segment_uuids,
                         );
@@ -650,7 +777,8 @@ impl ScalarIndexExec {
             // Match ScalarIndexExec's wire contract even if the leaf index uses
             // stable row IDs: the coverage bitmap is in physical fragments.
             let mask = if domain == MaskDomain::RowId {
-                translate_row_id_plain_mask_to_row_addrs(dataset.as_ref(), mask).await?
+                translate_row_id_plain_mask_to_row_addrs_with_context(&read_ctx, &caches, mask)
+                    .await?
             } else {
                 mask
             };
@@ -662,9 +790,16 @@ impl ScalarIndexExec {
                 SCALAR_INDEX_MAX_BLOCKED_METRIC,
                 &plan_metrics,
             );
-            let covered =
-                Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
-            let mask = prefilter_upper_to_row_ids(dataset.as_ref(), mask, &covered).await?;
+            let covered = Self::result_coverage_with_context(
+                &expr,
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
+                fragment_scope.as_deref(),
+            )
+            .await?;
+            let mask = prefilter_upper_to_row_ids_with_context(&read_ctx, mask, &covered).await?;
             Ok((mask, is_exact))
         }
         .boxed()
@@ -674,17 +809,40 @@ impl ScalarIndexExec {
         index_expr: &ScalarIndexExpr,
         dataset: &Dataset,
     ) -> Result<RoaringBitmap> {
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = dataset.commit_history();
+        Self::fragments_covered_by_index_query_with_context(
+            index_expr,
+            &read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
+        )
+        .await
+    }
+
+    pub(crate) async fn fragments_covered_by_index_query_with_context(
+        index_expr: &ScalarIndexExpr,
+        read_ctx: &FragmentReadContext,
+        catalog: &IndexCatalog,
+        caches: &IndexCaches,
+        history: Option<&CommitHistory>,
+    ) -> Result<RoaringBitmap> {
         let indices = Self::unique_index_keys(index_expr);
         let mut covered: Option<RoaringBitmap> = None;
         for (column, index_name) in indices {
-            let bitmap = scalar_index_fragment_bitmap(dataset, column, index_name)
-                .await?
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "Index not found even though it must have been found earlier: {}",
-                        index_name
-                    ))
-                })?;
+            let bitmap = scalar_index_fragment_bitmap_with_context(
+                read_ctx, catalog, caches, history, column, index_name,
+            )
+            .await?
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "Index not found even though it must have been found earlier: {}",
+                    index_name
+                ))
+            })?;
             covered = Some(match covered {
                 None => bitmap,
                 Some(acc) => acc & bitmap,
@@ -694,21 +852,31 @@ impl ScalarIndexExec {
             .ok_or_else(|| Error::internal("ScalarIndexExpr must contain at least one Query leaf"))
     }
 
-    async fn result_coverage(
+    async fn result_coverage_with_context(
         expr: &ScalarIndexExpr,
-        dataset: &Dataset,
+        read_ctx: &FragmentReadContext,
+        catalog: &IndexCatalog,
+        caches: &IndexCaches,
+        history: Option<&CommitHistory>,
         fragment_scope: Option<&RoaringBitmap>,
     ) -> Result<RoaringBitmap> {
-        let mut covered = Self::fragments_covered_by_index_query(expr, dataset).await?;
+        let mut covered = Self::fragments_covered_by_index_query_with_context(
+            expr, read_ctx, catalog, caches, history,
+        )
+        .await?;
         if let Some(fragment_scope) = fragment_scope {
             covered &= fragment_scope;
         }
         Ok(covered)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_execute(
         expr: ScalarIndexExpr,
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
         plan_metrics: ExecutionPlanMetricsSet,
         metrics: IndexMetrics,
         result_format: IndexExprResultWireFormat,
@@ -722,11 +890,22 @@ impl ScalarIndexExec {
                 (Some(fragments), _) if fragments.is_empty() => {
                     IndexExprResult::exact(RowAddrMask::allow_nothing())
                 }
-                (None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
+                (None, None) => {
+                    let loader = ContextScalarIndexLoader::new(
+                        &read_ctx,
+                        &catalog,
+                        &caches,
+                        history.as_ref(),
+                    );
+                    expr.evaluate(&loader, &metrics).await?
+                }
                 (fragments, segment_uuids) => {
-                    let loader = ScopedScalarIndexLoader::for_expr(
+                    let loader = ScopedScalarIndexLoader::for_expr_with_context(
                         &expr,
-                        dataset.as_ref(),
+                        &read_ctx,
+                        &catalog,
+                        &caches,
+                        history.as_ref(),
                         fragments,
                         segment_uuids,
                     );
@@ -736,10 +915,18 @@ impl ScalarIndexExec {
         };
         // Finalize once at the plan boundary so address-only subtrees
         // never need a row ID lookup.
-        let query_result = finalize_to_row_addrs(dataset.as_ref(), query_result).await?;
+        let query_result =
+            finalize_to_row_addrs_with_context(&read_ctx, &caches, query_result).await?;
         Self::record_match_bounds(&query_result, &plan_metrics);
-        let fragments_covered_by_result =
-            Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
+        let fragments_covered_by_result = Self::result_coverage_with_context(
+            &expr,
+            &read_ctx,
+            &catalog,
+            &caches,
+            history.as_ref(),
+            fragment_scope.as_deref(),
+        )
+        .await?;
         {
             let ser_time = plan_metrics.new_time(SCALAR_INDEX_SER_TIME_METRIC, 0);
             let _timer = ser_time.timer();
@@ -816,9 +1003,12 @@ impl ExecutionPlan for ScalarIndexExec {
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
         let batch_fut = Self::do_execute(
             self.expr.clone(),
-            self.dataset.clone(),
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
             self.metrics.clone(),
-            IndexMetrics::new(&self.metrics, 0).with_read_budget(&self.dataset.session, &context),
+            IndexMetrics::new(&self.metrics, 0).with_read_budget(&self.caches.session, &context),
             self.result_format,
             self.fragment_scope.clone(),
             self.segment_uuids.clone(),
@@ -983,7 +1173,7 @@ type FragmentFilterEntry = (u64, Option<Arc<DeletionVector>>);
 
 #[derive(Debug)]
 struct AddressFilterState {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     fragment_bitmap: RoaringBitmap,
     /// Live manifest fragments keyed by fragment_id (last descriptor wins).
     live_fragments: HashMap<u32, Fragment>,
@@ -995,17 +1185,17 @@ struct AddressFilterState {
 
 impl AddressFilterState {
     fn new(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         fragment_bitmap: RoaringBitmap,
         overlay_block: Option<RowAddrMask>,
     ) -> Self {
-        let live_fragments = dataset
+        let live_fragments = read_ctx
             .fragments()
             .iter()
             .map(|frag| (frag.id as u32, frag.clone()))
             .collect();
         Self {
-            dataset,
+            read_ctx,
             fragment_bitmap,
             live_fragments,
             fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
@@ -1032,23 +1222,14 @@ impl AddressFilterState {
         if missing.is_empty() {
             return Ok(resolved);
         }
-        let has_writer_version = self.dataset.manifest.writer_version.is_some();
-        let io_parallelism = self.dataset.table_state.object_store.io_parallelism();
+        let io_parallelism = self.read_ctx.storage().object_store.io_parallelism();
         let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(missing)
             .map(|frag_id| {
-                let dataset = self.dataset.clone();
+                let read_ctx = self.read_ctx.clone();
                 let frag = self.live_fragments[&frag_id].clone();
                 async move {
-                    let file_fragment = FileFragment::new(dataset, frag.clone());
-                    let physical_rows = match (has_writer_version, frag.physical_rows) {
-                        (true, Some(n)) => n as u64,
-                        _ => file_fragment.physical_rows().await? as u64,
-                    };
-                    let deletion_vector = if frag.deletion_file.is_some() {
-                        file_fragment.get_deletion_vector().await?
-                    } else {
-                        None
-                    };
+                    let physical_rows = read_ctx.physical_rows(&frag).await? as u64;
+                    let deletion_vector = read_ctx.get_deletion_vector(&frag).await?;
                     Ok::<_, Error>((frag_id, physical_rows, deletion_vector))
                 }
             })
@@ -1263,7 +1444,10 @@ enum MapIndexFilterState {
 /// address reached by more than one input batch is emitted only once.
 #[derive(Debug)]
 pub struct MapIndexExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
     lookups: Vec<IndexLookup>,
     input: Arc<dyn ExecutionPlan>,
     output_domain: MaskDomain,
@@ -1325,6 +1509,24 @@ impl MapIndexExec {
         lookups: Vec<IndexLookup>,
         input: Arc<dyn ExecutionPlan>,
     ) -> Self {
+        Self::new_multi_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            lookups,
+            input,
+        )
+    }
+
+    pub(crate) fn new_multi_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        lookups: Vec<IndexLookup>,
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Self {
         debug_assert!(
             !lookups.is_empty(),
             "MapIndexExec requires at least one index lookup"
@@ -1337,7 +1539,10 @@ impl MapIndexExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             lookups,
             input,
             output_domain,
@@ -1370,7 +1575,10 @@ impl MapIndexExec {
     async fn build_stream(
         input: datafusion::physical_plan::SendableRecordBatchStream,
         partition: usize,
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
         lookups: Vec<IndexLookup>,
         output_domain: MaskDomain,
         overlay_block: Option<RowAddrMask>,
@@ -1378,29 +1586,23 @@ impl MapIndexExec {
         metrics_set: ExecutionPlanMetricsSet,
         candidate_reservation: MemoryReservation,
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
-        // A row can be found by the composite probe only if it lives in a
-        // fragment covered by *every* index in `lookups`; restrict the
-        // deletion mask to that intersection so we only filter deletes we
-        // could actually see.
-        //
-        // This loop must keep covering every lookup even though `map_batch`
-        // may skip some probes. A skipped probe leaves candidates from
-        // fragments that its index does not cover, and the restricted mask is
-        // the only thing that then blocks them. Those fragments are read
-        // separately by the unindexed-fragment scan in
-        // `create_indexed_scan_joined_stream`, so letting candidates through
-        // would feed the same target row into the join twice, which the
-        // default `SourceDedupeBehavior::Fail` reports as an error.
         let mut fragment_bitmap: Option<RoaringBitmap> = None;
         for lookup in &lookups {
-            let bm = scalar_index_fragment_bitmap(&dataset, &lookup.column, &lookup.index_name)
-                .await?
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Internal(format!(
-                        "IndexedLookupExec: index '{}' on column '{}' disappeared after planning",
-                        lookup.index_name, lookup.column,
-                    ))
-                })?;
+            let bm = scalar_index_fragment_bitmap_with_context(
+                &read_ctx,
+                &catalog,
+                &caches,
+                history.as_ref(),
+                &lookup.column,
+                &lookup.index_name,
+            )
+            .await?
+            .ok_or_else(|| {
+                datafusion::error::DataFusionError::Internal(format!(
+                    "IndexedLookupExec: index '{}' on column '{}' disappeared after planning",
+                    lookup.index_name, lookup.column,
+                ))
+            })?;
             fragment_bitmap = Some(match fragment_bitmap {
                 None => bm,
                 Some(acc) => acc & bm,
@@ -1410,10 +1612,11 @@ impl MapIndexExec {
         let output_schema = Self::output_schema(output_domain);
         let filter_state = match output_domain {
             MaskDomain::RowId => {
-                let deletion_mask_fut = DatasetPreFilter::create_restricted_deletion_mask(
-                    dataset.clone(),
-                    fragment_bitmap,
-                );
+                let deletion_mask_fut =
+                    DatasetPreFilter::create_restricted_deletion_mask_with_context(
+                        read_ctx.clone(),
+                        fragment_bitmap,
+                    );
                 let deletion_mask = if let Some(fut) = deletion_mask_fut {
                     Some(fut.await?)
                 } else {
@@ -1425,7 +1628,7 @@ impl MapIndexExec {
                 }
             }
             MaskDomain::RowAddress => MapIndexFilterState::RowAddress(Arc::new(
-                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block),
+                AddressFilterState::new(read_ctx.clone(), fragment_bitmap, overlay_block),
             )),
         };
 
@@ -1434,7 +1637,10 @@ impl MapIndexExec {
         let map_output_schema = output_schema.clone();
         let stream = input.then(move |batch_result| {
             let lookups = lookups.clone();
-            let dataset = dataset.clone();
+            let read_ctx = read_ctx.clone();
+            let catalog = catalog.clone();
+            let caches = caches.clone();
+            let history = history.clone();
             let filter_state = filter_state.clone();
             let output_schema = map_output_schema.clone();
             let metrics = index_metrics.clone();
@@ -1447,7 +1653,10 @@ impl MapIndexExec {
                 let _t = elapsed_compute.timer();
                 Self::map_batch(
                     lookups,
-                    dataset,
+                    read_ctx,
+                    catalog,
+                    caches,
+                    history,
                     output_domain,
                     filter_state,
                     output_schema,
@@ -1556,9 +1765,13 @@ impl MapIndexExec {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn map_batch(
         lookups: Vec<IndexLookup>,
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
         output_domain: MaskDomain,
         filter_state: MapIndexFilterState,
         output_schema: SchemaRef,
@@ -1640,13 +1853,17 @@ impl MapIndexExec {
                 break;
             }
             let query = Self::build_key_query(lookup, values);
-            let query_result = query.evaluate(dataset.as_ref(), metrics.as_ref()).await?;
+            let loader =
+                ContextScalarIndexLoader::new(&read_ctx, &catalog, &caches, history.as_ref());
+            let query_result = query.evaluate(&loader, metrics.as_ref()).await?;
             // Finalize to this node's output domain: `_rowaddr` stays in the
             // index's native physical domain (zero-cost for BTree v1+), while
             // legacy `_rowid` mode converts for `TakeExec`.
             let query_result = match output_domain {
-                MaskDomain::RowId => finalize_to_row_ids(&dataset, query_result).await?,
-                MaskDomain::RowAddress => finalize_to_row_addrs(&dataset, query_result).await?,
+                MaskDomain::RowId => finalize_to_row_ids_with_context(&read_ctx, query_result).await?,
+                MaskDomain::RowAddress => {
+                    finalize_to_row_addrs_with_context(&read_ctx, &caches, query_result).await?
+                }
             };
             if !query_result.is_exact() {
                 todo!("Support for non-exact query results as input for merge_insert")
@@ -1733,8 +1950,11 @@ impl ExecutionPlan for MapIndexExec {
                 "MapIndexExec requires exactly one child".to_string(),
             ))
         } else {
-            let mut exec = Self::new_multi(
-                self.dataset.clone(),
+            let mut exec = Self::new_multi_with_context(
+                self.read_ctx.clone(),
+                self.catalog.clone(),
+                self.caches.clone(),
+                self.history.clone(),
                 self.lookups.clone(),
                 children.into_iter().next().unwrap(),
             );
@@ -1758,7 +1978,7 @@ impl ExecutionPlan for MapIndexExec {
         let candidate_reservation = MemoryConsumer::new(MAP_INDEX_CANDIDATES_MEMORY_CONSUMER)
             .register(context.memory_pool());
         let mut metrics = IndexMetrics::new(&self.metrics, partition)
-            .with_read_budget(&self.dataset.session, &context);
+            .with_read_budget(&self.caches.session, &context);
         if let Some(scope) = context
             .session_config()
             .get_extension::<crate::dataset::write::merge_insert::analysis::AnalysisScope>(
@@ -1770,7 +1990,10 @@ impl ExecutionPlan for MapIndexExec {
         let stream_fut = Self::build_stream(
             input,
             partition,
-            self.dataset.clone(),
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
             self.lookups.clone(),
             self.output_domain,
             self.overlay_block.clone(),
@@ -1808,7 +2031,10 @@ pub static MATERIALIZE_INDEX_SCHEMA: LazyLock<SchemaRef> =
 /// the mask.  The output of this node is a list of row ids suitable for use in a take operation.
 #[derive(Debug)]
 pub struct MaterializeIndexExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
     expr: ScalarIndexExpr,
     fragments: Arc<Vec<Fragment>>,
     /// Physical segments to open. `None` loads the whole logical index.
@@ -1879,6 +2105,24 @@ impl MaterializeIndexExec {
         expr: ScalarIndexExpr,
         fragments: Arc<Vec<Fragment>>,
     ) -> Self {
+        Self::new_with_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            expr,
+            fragments,
+        )
+    }
+
+    pub(crate) fn new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        expr: ScalarIndexExpr,
+        fragments: Arc<Vec<Fragment>>,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(MATERIALIZE_INDEX_SCHEMA.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -1886,7 +2130,10 @@ impl MaterializeIndexExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             expr,
             fragments,
             segment_uuids: None,
@@ -1908,10 +2155,14 @@ impl MaterializeIndexExec {
         self
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[instrument(name = "materialize_scalar_index", skip_all, level = "debug")]
     async fn do_execute(
         expr: ScalarIndexExpr,
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
         fragments: Arc<Vec<Fragment>>,
         segment_uuids: Option<Arc<HashSet<uuid::Uuid>>>,
         overlay_block: Option<RowAddrMask>,
@@ -1919,43 +2170,26 @@ impl MaterializeIndexExec {
     ) -> Result<RecordBatch> {
         // Legacy storage materializes index hits here. UUID selection has to be applied at load
         // time; evaluating against the dataset opens every segment of the logical index.
-        let loader = ScopedScalarIndexLoader::for_expr(
+        let loader = ScopedScalarIndexLoader::for_expr_with_context(
             &expr,
-            dataset.as_ref(),
+            &read_ctx,
+            &catalog,
+            &caches,
+            history.as_ref(),
             None,
             segment_uuids.as_deref(),
         );
         let needs_recheck = expr.needs_recheck();
-        // This node's contract is a list of row ids (`row_ids_for_mask` below
-        // treats the combined mask's values as such), matching `prefilter`'s
-        // domain (`DatasetPreFilter::create_deletion_mask` already produces a
-        // row-id-domain mask for a stable-row-id dataset). Finalize here,
-        // before combining, rather than inside `evaluate` — a subtree that's
-        // already row-id domain (e.g. built on legacy/FTS leaves only) never
-        // pays a conversion.
         let expr_result = async {
             let result = expr.evaluate(&loader, metrics.as_ref()).await?;
-            finalize_to_row_ids(&dataset, result).await
+            finalize_to_row_ids_with_context(&read_ctx, result).await
         };
         let span = debug_span!("create_prefilter");
         let prefilter = span.in_scope(|| {
             let fragment_bitmap =
                 RoaringBitmap::from_iter(fragments.iter().map(|frag| frag.id as u32));
-            // The user-requested `fragments` is guaranteed to be stricter than the index's fragment
-            // bitmap.  This node only runs on indexed fragments and any fragments that were deleted
-            // when the index was trained will still be deleted when the index is queried.
-            DatasetPreFilter::create_deletion_mask(dataset.clone(), fragment_bitmap)
+            DatasetPreFilter::create_deletion_mask_with_context(read_ctx.clone(), fragment_bitmap)
         });
-        // MaterializeIndexExec emits a deterministic set of row ids. The
-        // `upper` mask of the interval is the candidate set (the answer is
-        // a subset of `upper`). For `Exact` results this is the exact
-        // answer; for `AtMost` and Refined results it's a superset that
-        // gets pruned downstream by `LanceFilterExec` (the full filter
-        // runs on the materialized batches via the scan plan, so any
-        // non-matching candidates in `upper` are dropped before they
-        // reach the user). `AtLeast` carries an unbounded upper, so the
-        // candidate set is the whole row space, which is only usable when
-        // every row is rechecked.
         let take_upper = |result: IndexExprResult| -> Result<RowAddrMask> {
             if result.is_at_least() && !result.is_exact() && !needs_recheck {
                 todo!("Support AtLeast in MaterializeIndexExec")
@@ -1971,7 +2205,7 @@ impl MaterializeIndexExec {
         if let Some(block) = overlay_block {
             mask = mask & block;
         }
-        let ids = row_ids_for_mask(mask, &dataset, &fragments).await?;
+        let ids = row_ids_for_mask(mask, &read_ctx, &fragments).await?;
         let ids = UInt64Array::from(ids);
         Ok(RecordBatch::try_new(
             MATERIALIZE_INDEX_SCHEMA.clone(),
@@ -1980,17 +2214,17 @@ impl MaterializeIndexExec {
     }
 }
 
-#[instrument(name = "make_row_ids", skip(mask, dataset, fragments))]
+#[instrument(name = "make_row_ids", skip(mask, read_ctx, fragments))]
 async fn row_ids_for_mask(
     mask: RowAddrMask,
-    dataset: &Dataset,
+    read_ctx: &Arc<FragmentReadContext>,
     fragments: &[Fragment],
 ) -> Result<Vec<u64>> {
     match mask {
         RowAddrMask::BlockList(block_list) if block_list.is_empty() => {
             // Matches all row ids in the given fragments.
-            if dataset.manifest.uses_stable_row_ids() {
-                let sequences = load_row_id_sequences(dataset, fragments)
+            if read_ctx.uses_stable_row_ids() {
+                let sequences = load_row_id_sequences_with_context(read_ctx.clone(), fragments)
                     .map_ok(|(_frag_id, sequence)| sequence)
                     .try_collect::<Vec<_>>()
                     .await?;
@@ -2006,21 +2240,21 @@ async fn row_ids_for_mask(
             }
         }
         RowAddrMask::AllowList(mut allow_list) => {
-            retain_fragments(&mut allow_list, fragments, dataset).await?;
+            retain_fragments(&mut allow_list, fragments, read_ctx).await?;
 
             if let Some(allow_list_iter) = allow_list.row_addrs() {
                 Ok(allow_list_iter.map(u64::from).collect::<Vec<_>>())
             } else {
                 // We shouldn't hit this branch if the row ids are stable.
-                debug_assert!(!dataset.manifest.uses_stable_row_ids());
+                debug_assert!(!read_ctx.uses_stable_row_ids());
                 Ok(FragIdIter::new(fragments)
                     .filter(|row_id| allow_list.contains(*row_id))
                     .collect())
             }
         }
         RowAddrMask::BlockList(block_list) => {
-            if dataset.manifest.uses_stable_row_ids() {
-                let sequences = load_row_id_sequences(dataset, fragments)
+            if read_ctx.uses_stable_row_ids() {
+                let sequences = load_row_id_sequences_with_context(read_ctx.clone(), fragments)
                     .map_ok(|(_frag_id, sequence)| sequence)
                     .try_collect::<Vec<_>>()
                     .await?;
@@ -2051,10 +2285,10 @@ async fn row_ids_for_mask(
 async fn retain_fragments(
     allow_list: &mut RowAddrTreeMap,
     fragments: &[Fragment],
-    dataset: &Dataset,
+    read_ctx: &Arc<FragmentReadContext>,
 ) -> Result<()> {
-    if dataset.manifest.uses_stable_row_ids() {
-        let fragment_ids = load_row_id_sequences(dataset, fragments)
+    if read_ctx.uses_stable_row_ids() {
+        let fragment_ids = load_row_id_sequences_with_context(read_ctx.clone(), fragments)
             .map_ok(|(_frag_id, sequence)| RowAddrTreeMap::from(sequence.as_ref()))
             .try_fold(RowAddrTreeMap::new(), |mut acc, tree| async {
                 acc |= tree;
@@ -2109,11 +2343,14 @@ impl ExecutionPlan for MaterializeIndexExec {
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
         let metrics = Arc::new(
             IndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.caches.session, &context),
         );
         let batch_fut = Self::do_execute(
             self.expr.clone(),
-            self.dataset.clone(),
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
             self.fragments.clone(),
             self.segment_uuids.clone(),
             self.overlay_block.clone(),
@@ -2520,8 +2757,15 @@ mod tests {
         // fragment pre-scoping, since a row id has no reliable fragment
         // component and resolution must find its current fragment.
         let scope = [0].into_iter().collect();
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = dataset.commit_history();
         let loader = ScopedScalarIndexLoader {
-            dataset: &dataset,
+            read_ctx: &read_ctx,
+            catalog: &catalog,
+            caches: &caches,
+            history: Some(&history),
             fragments: Some(&scope),
             segment_uuids: None,
             leaf_fragments: Some(&scope),
@@ -2817,8 +3061,11 @@ mod tests {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].schema(), schema);
             let (decoded, fragments) = IndexExprResult::deserialize(&batches[0]).unwrap();
-            let streamed =
-                super::prefilter_upper_to_row_ids(&plan.dataset, decoded.upper, &fragments)
+            let streamed = super::prefilter_upper_to_row_ids_with_context(
+                &plan.read_ctx,
+                decoded.upper,
+                &fragments,
+            )
                     .await
                     .unwrap();
             assert_eq!(typed, streamed);
@@ -3293,9 +3540,16 @@ mod tests {
                 fragment_bitmap: None,
             })
         };
-        let full_scope_loader = ScopedScalarIndexLoader::for_expr(
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = dataset.commit_history();
+        let full_scope_loader = ScopedScalarIndexLoader::for_expr_with_context(
             &zm_eq(20),
-            &dataset,
+            &read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
             Some(dataset.fragment_bitmap().as_ref()),
             None,
         );
@@ -3311,7 +3565,15 @@ mod tests {
         );
 
         // Exercise a loader configured to clip leaf masks to the target fragment.
-        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None);
+        let loader = ScopedScalarIndexLoader::for_expr_with_context(
+            &zm_eq(20),
+            &read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
+            Some(&scope),
+            None,
+        );
         let scoped_loaded = loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -3736,7 +3998,7 @@ mod tests {
         let mut overlay = RowAddrTreeMap::new();
         overlay.insert(u64::from(RowAddress::new_from_parts(0, 2)));
         let state = super::AddressFilterState::new(
-            dataset.clone(),
+            dataset.read_context(),
             fragment_bitmap,
             Some(RowAddrMask::from_block(overlay)),
         );

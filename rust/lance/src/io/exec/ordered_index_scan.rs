@@ -57,15 +57,17 @@ use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::overlay_exclusion_offsets;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 
-use super::scalar_index::finalize_to_row_addrs;
+use super::scalar_index::{ContextScalarIndexLoader, finalize_to_row_addrs_with_context};
 use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter, query_read_budget};
 use super::{LanceFilterExec, Planner};
+use crate::Dataset;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::{ProjectionRequest, TakeBuilder};
-use crate::io::deletion::read_dataset_deletion_file;
-use crate::{Dataset, index::DatasetIndexInternalExt};
+use crate::index::loading::{IndexCaches, IndexCatalog, open_scalar_index_with_context};
 
 /// Streams the segments of a B-tree index in key order as two columns: the
 /// key, named after the indexed column, then `_rowaddr`.
@@ -102,7 +104,10 @@ use crate::{Dataset, index::DatasetIndexInternalExt};
 /// ```
 #[derive(Clone, Debug)]
 pub struct OrderedIndexScanExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
     segments: Vec<SegmentScan>,
     extra_sorted_inputs: Vec<Arc<dyn ExecutionPlan>>,
     column: String,
@@ -254,6 +259,32 @@ impl OrderedIndexScanExec {
         fragments: Option<&RoaringBitmap>,
         resume_after: Option<ScalarValue>,
     ) -> Result<Self> {
+        Self::try_new_with_segments_from_context(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            segments,
+            query,
+            options,
+            fragments,
+            resume_after,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_new_with_segments_from_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        segments: Vec<IndexMetadata>,
+        query: Option<Arc<dyn AnyQuery>>,
+        options: SortOptions,
+        fragments: Option<&RoaringBitmap>,
+        resume_after: Option<ScalarValue>,
+    ) -> Result<Self> {
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
                 "ordered index scan needs at least one index segment",
@@ -268,7 +299,7 @@ impl OrderedIndexScanExec {
                 first.keyed_fields()
             )));
         };
-        let schema = dataset.schema();
+        let schema = read_ctx.schema();
         let ancestry = schema.field_ancestry_by_id(field_id).unwrap_or_default();
         let [.., key] = ancestry.as_slice() else {
             return Err(Error::invalid_input(format!(
@@ -315,7 +346,7 @@ impl OrderedIndexScanExec {
                 )));
             };
             let ids_are_addresses =
-                !dataset.manifest.uses_stable_row_ids() || segment.results_are_row_addrs();
+                !read_ctx.uses_stable_row_ids() || segment.results_are_row_addrs();
             if !ids_are_addresses {
                 return Err(Error::not_supported(format!(
                     "ordered index scan needs row addresses, but segment {} of index '{}' stores \
@@ -340,7 +371,7 @@ impl OrderedIndexScanExec {
 
             // Dropping the stale rows is not enough: a row whose overlay moved its
             // key into the requested range would be missing from the output.
-            if let Some((version, fragment_id)) = newer_key_overlay(&dataset, segment, &scope)? {
+            if let Some((version, fragment_id)) = newer_key_overlay(&read_ctx, segment, &scope)? {
                 return Err(Error::not_supported(format!(
                     "ordered index scan cannot read segment {} of index '{}' in key order: a \
                      data overlay committed at version {version} changed column '{column}' in \
@@ -353,11 +384,20 @@ impl OrderedIndexScanExec {
         }
 
         let segments = try_join_all(segments.into_iter().zip(scopes).map(|(metadata, scope)| {
-            let (dataset, column) = (&dataset, &column);
+            let (read_ctx, catalog, caches, history, column) =
+                (&read_ctx, &catalog, &caches, history.as_ref(), &column);
             async move {
-                let index = dataset
-                    .open_scalar_index(column, &metadata.uuid, &NoOpMetricsCollector)
-                    .await?;
+                let index = open_scalar_index_with_context(
+                    read_ctx,
+                    catalog,
+                    caches,
+                    history,
+                    column,
+                    &metadata.uuid,
+                    &NoOpMetricsCollector,
+                    crate::index::frag_reuse::OpenPurpose::Query,
+                )
+                .await?;
                 Result::Ok(SegmentScan {
                     metadata,
                     index,
@@ -367,7 +407,10 @@ impl OrderedIndexScanExec {
         }))
         .await?;
         let plan = Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
             segments,
             extra_sorted_inputs: Vec::new(),
             column,
@@ -446,17 +489,22 @@ impl OrderedIndexScanExec {
         let Some(expr) = self.filter_expr.as_ref() else {
             return Ok(None);
         };
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let catalog = self.catalog.clone();
+        let caches = self.caches.clone();
+        let history = self.history.clone();
         let metrics = self.metrics.clone();
         let mask = self
             .cached_filter_mask
             .get_or_try_init(|| async move {
                 let index_metrics = IndexMetrics::new(&metrics, partition)
-                    .with_read_budget(&dataset.session, context);
+                    .with_read_budget(&caches.session, context);
                 let search_time = metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, partition);
                 let _timer = search_time.timer();
-                let raw = expr.evaluate(dataset.as_ref(), &index_metrics).await?;
-                let result = finalize_to_row_addrs(dataset.as_ref(), raw).await?;
+                let loader =
+                    ContextScalarIndexLoader::new(&read_ctx, &catalog, &caches, history.as_ref());
+                let raw = expr.evaluate(&loader, &index_metrics).await?;
+                let result = finalize_to_row_addrs_with_context(&read_ctx, &caches, raw).await?;
                 if !result.is_exact() {
                     return Err(Error::internal(
                         "OrderedIndexScanExec received a non-exact filter index result",
@@ -521,7 +569,7 @@ impl OrderedIndexScanExec {
         } else {
             0
         };
-        let visible_fragments = self.dataset.fragment_bitmap();
+        let visible_fragments = self.read_ctx.fragment_bitmap();
         let mut addrs = Vec::new();
         for (&fragment_id, selection) in selected.iter() {
             // Index coverage can still include fragments removed by a delete.
@@ -553,13 +601,17 @@ impl OrderedIndexScanExec {
         // Project the row address so that deletions filter it along with the key.
         let projection = ProjectionRequest::try_from_columns(
             [self.column.as_str(), ROW_ADDR],
-            self.dataset.schema(),
+            self.read_ctx.schema(),
         )?
-        .into_projection_plan(self.dataset.clone())?;
-        let batch =
-            TakeBuilder::try_new_from_addresses(self.dataset.clone(), addrs, Arc::new(projection))?
-                .execute()
-                .await?;
+        .into_projection_plan_for(self.read_ctx.clone())?;
+        let batch = TakeBuilder::try_new_from_addresses_with_context(
+            self.read_ctx.clone(),
+            self.caches.clone(),
+            addrs,
+            Arc::new(projection),
+        )?
+        .execute()
+        .await?;
         let schema = self.schema();
         let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?;
         let mut input: Arc<dyn ExecutionPlan> =
@@ -598,7 +650,7 @@ impl OrderedIndexScanExec {
                 let rows = LiveRows {
                     schema: schema.clone(),
                     batches,
-                    dataset: plan.dataset.clone(),
+                    read_ctx: plan.read_ctx.clone(),
                     scope: segment.scope.clone(),
                     filter_mask,
                     loaded_fragments: RoaringBitmap::new(),
@@ -624,7 +676,7 @@ impl OrderedIndexScanExec {
         let filter_mask = self.resolve_filter_mask(partition, &context).await?;
         let pages_loaded = PagesLoaded(
             self.metrics.new_count("pages_loaded", partition),
-            query_read_budget(&self.dataset.session, &context),
+            query_read_budget(&self.caches.session, &context),
         );
         let metrics = RowMetrics::new(&self.metrics, partition);
         let schema = self.schema();
@@ -684,14 +736,14 @@ impl OrderedIndexScanExec {
 /// The version and fragment of the newest data overlay that was committed
 /// after `segment` and changes indexed rows in a fragment in `scope`.
 fn newer_key_overlay(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     segment: &IndexMetadata,
     scope: &RoaringBitmap,
 ) -> Result<Option<(u64, u32)>> {
-    let mut overlaid = overlaid_fragments(dataset.fragments());
+    let mut overlaid = overlaid_fragments(read_ctx.fragments());
     overlaid.retain(|fragment_id, _| scope.contains(*fragment_id));
     let mut stale = HashMap::new();
-    collect_overlay_stale_rows_for_segment(segment, &overlaid, &mut stale, dataset.schema())?;
+    collect_overlay_stale_rows_for_segment(segment, &overlaid, &mut stale, read_ctx.schema())?;
     let mut newest = None;
     for (&fragment_id, fragment) in &overlaid {
         if !stale.contains_key(&fragment_id) {
@@ -706,7 +758,7 @@ fn newer_key_overlay(
                 std::slice::from_ref(overlay),
                 segment.keyed_fields(),
                 segment.dataset_version,
-                dataset.schema(),
+                read_ctx.schema(),
             )?;
             if !changed_rows.is_empty() {
                 newest = newest.max(Some((overlay.committed_version, fragment_id)));
@@ -753,7 +805,7 @@ impl RowMetrics {
 
 struct LiveRows {
     batches: SendableRecordBatchStream,
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     scope: RoaringBitmap,
     filter_mask: Option<Arc<RowAddrMask>>,
     loaded_fragments: RoaringBitmap,
@@ -789,7 +841,7 @@ impl LiveRows {
         let unloaded = (reached & &self.scope) - &self.loaded_fragments;
         let mut deletion_files = Vec::new();
         for fragment_id in &unloaded {
-            match self.dataset.find_fragment(fragment_id.into()) {
+            match self.read_ctx.find_fragment(fragment_id.into()) {
                 None => self.deleted.insert_fragment(fragment_id),
                 Some(fragment) => {
                     if let Some(deletion_file) = &fragment.deletion_file {
@@ -800,15 +852,15 @@ impl LiveRows {
         }
         let mut vectors = stream::iter(deletion_files)
             .map(|(fragment_id, deletion_file)| {
-                let dataset = self.dataset.clone();
+                let read_ctx = self.read_ctx.clone();
                 async move {
-                    let vector =
-                        read_dataset_deletion_file(&dataset, fragment_id.into(), &deletion_file)
-                            .await?;
+                    let vector = read_ctx
+                        .read_deletion_file(fragment_id.into(), &deletion_file)
+                        .await?;
                     Result::Ok((fragment_id, vector))
                 }
             })
-            .buffer_unordered(self.dataset.table_state.object_store.io_parallelism());
+            .buffer_unordered(self.read_ctx.storage().object_store.io_parallelism());
         while let Some((fragment_id, vector)) = vectors.try_next().await? {
             self.deleted
                 .insert_bitmap(fragment_id, RoaringBitmap::from(vector.as_ref()));
@@ -2174,7 +2226,7 @@ mod tests {
                 page_schema,
                 stream::iter([Ok(page)]),
             )),
-            dataset: fixture(false, false, None).await,
+            read_ctx: fixture(false, false, None).await.read_context(),
             scope: RoaringBitmap::from_iter([0]),
             filter_mask: None,
             loaded_fragments: RoaringBitmap::from_iter([0]),

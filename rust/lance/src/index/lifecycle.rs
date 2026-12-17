@@ -23,7 +23,6 @@ use lance_derive::async_trait;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
 use lance_index::scalar::inverted::is_inverted_details_type;
-use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
     FtsPrewarmResult, IndexCriteria, IndexDescription, IndexParams, IndexType, PrewarmOptions,
     frag_reuse::FRAG_REUSE_INDEX_NAME, is_system_index, mem_wal::MEM_WAL_INDEX_NAME,
@@ -36,7 +35,7 @@ use roaring::RoaringBitmap;
 use tracing::instrument;
 use uuid::Uuid;
 
-use crate::dataset::index::LanceIndexStoreExt;
+use crate::dataset::index::open_index_store_with_context;
 use crate::dataset::transaction::{Operation, ReadVersionState, Transaction};
 use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
 use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
@@ -48,7 +47,12 @@ use crate::index::frag_reuse_reader;
 use crate::index::frag_reuse_with_stable_row_ids::{
     has_frag_reuse_with_stable_row_ids, is_hidden_by_frag_reuse,
 };
-use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name};
+use crate::index::loading::{
+    DatasetIndexInternalExt, IndexCaches, IndexCatalog, load_all_indices, load_all_indices_by_name,
+    load_all_indices_with_catalog,
+};
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
@@ -644,63 +648,15 @@ impl Dataset {
         &self,
         indices: Arc<Vec<IndexMetadata>>,
     ) -> Result<DerivedIndexListing> {
-        // Readers apply the fragment reuse index to every index they open.
-        let indices = if has_frag_reuse_with_stable_row_ids(&self.manifest, &indices)
-            && indices.iter().any(is_hidden_by_frag_reuse)
-        {
-            Arc::new(
-                indices
-                    .iter()
-                    .filter(|idx| !is_hidden_by_frag_reuse(idx))
-                    .cloned()
-                    .collect(),
-            )
-        } else {
-            indices
-        };
-        match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
-            // Legacy FRI coverage was already remapped by load_all_indices.
-            None
-            | Some(IndexMetadata {
-                index_version: 0, ..
-            }) => Ok(DerivedIndexListing {
-                indices: filter_unusable(indices),
-                unverifiable: BTreeSet::new(),
-                empty_segments: HashSet::new(),
-            }),
-            Some(fri) if fri.index_version == 1 => {
-                frag_reuse_reader::load_indices(self, fri, &indices).await
-            }
-            Some(fri) => Err(Error::not_supported(format!(
-                "FRI index_version {} is unsupported. Please upgrade to a newer version",
-                fri.index_version,
-            ))),
-        }
+        let read_ctx = self.read_context();
+        let caches = self.index_caches();
+        derive_index_listing_with_context(&read_ctx, &caches, indices).await
     }
 
     /// A stable-ID wrapper that may have inherited stale coverage from an
     /// old writer and whose metadata permits building or recovering a parser.
     pub(super) fn legacy_json_requires_query_verification(&self, index: &IndexMetadata) -> bool {
-        self.legacy_json_verification_uses_projected_bloom(index)
-            .is_some()
-    }
-
-    fn legacy_json_verification_uses_projected_bloom(&self, index: &IndexMetadata) -> Option<bool> {
-        if !self.manifest.uses_stable_row_ids()
-            || !index.legacy_json_coverage_requires_verification()
-        {
-            return None;
-        }
-        let wrapper =
-            JsonIndexDetails::decode(index.index_details.as_ref()?.value.as_slice()).ok()?;
-        let (target, plugin) = wrapper
-            .resolve_target(&SCALAR_INDEX_PLUGIN_REGISTRY)
-            .ok()??;
-        wrapper
-            .target_allows_query(&index.name, target, plugin)
-            .then_some(
-                IndexDetailsType::from_url(&target.type_url) == Some(IndexDetailsType::BloomFilter),
-            )
+        legacy_json_verification_uses_projected_bloom_for_manifest(&self.manifest, index).is_some()
     }
 
     /// Resolve coverage for a named consumer without opening unrelated scalar indices.
@@ -708,78 +664,251 @@ impl Dataset {
         &self,
         name: &str,
     ) -> Result<Vec<IndexMetadata>> {
-        let mut indices = self.load_indices_by_name(name).await?;
-        for index in &mut indices {
-            if let Some(is_bloom_filter) = self.legacy_json_verification_uses_projected_bloom(index)
-            {
-                index.fragment_bitmap = Some(
-                    self.verify_legacy_json_coverage(index, is_bloom_filter)
-                        .await
-                        .unwrap_or_default(),
-                );
-            }
-        }
-        Ok(indices)
+        let read_ctx = self.read_context();
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        let history = self.commit_history();
+        load_indices_with_verified_legacy_json_coverage_with_context(
+            &read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
+            name,
+        )
+        .await
     }
 
     pub(super) async fn verified_legacy_json_query_fragments(
         &self,
         index: &IndexMetadata,
     ) -> Option<RoaringBitmap> {
-        let is_bloom_filter = self.legacy_json_verification_uses_projected_bloom(index)?;
-        self.verify_legacy_json_coverage(index, is_bloom_filter)
-            .await
+        let read_ctx = self.read_context();
+        let caches = self.index_caches();
+        verified_legacy_json_query_fragments_with_context(&read_ctx, &caches, index).await
     }
+}
 
-    /// Resolve the registered coverage of a legacy JSON segment on a stable-ID
-    /// snapshot without fragment reuse. The target's physical fragment IDs
-    /// are authoritative for the subset the segment can still serve.
-    async fn verify_legacy_json_coverage(
-        &self,
-        index: &IndexMetadata,
-        is_bloom_filter: bool,
-    ) -> Option<RoaringBitmap> {
-        let mut coverage = index.effective_fragment_bitmap(self.fragment_bitmap())?;
-        if coverage.is_empty() {
-            return Some(coverage);
+pub(crate) async fn derive_index_listing_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    indices: Arc<Vec<IndexMetadata>>,
+) -> Result<DerivedIndexListing> {
+    let manifest = read_ctx.require_manifest()?;
+    // Readers apply the fragment reuse index to every index they open.
+    let indices = if has_frag_reuse_with_stable_row_ids(manifest, &indices)
+        && indices.iter().any(is_hidden_by_frag_reuse)
+    {
+        Arc::new(
+            indices
+                .iter()
+                .filter(|idx| !is_hidden_by_frag_reuse(idx))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        indices
+    };
+    match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
+        // Legacy FRI coverage was already remapped by load_all_indices.
+        None
+        | Some(IndexMetadata {
+            index_version: 0, ..
+        }) => Ok(DerivedIndexListing {
+            indices: filter_unusable(indices),
+            unverifiable: BTreeSet::new(),
+            empty_segments: HashSet::new(),
+        }),
+        Some(fri) if fri.index_version == 1 => {
+            frag_reuse_reader::load_indices_with_context(read_ctx, caches, fri, &indices).await
         }
-        let open = async {
-            if is_bloom_filter {
-                let store = LanceIndexStore::from_dataset_for_existing(self, index).await?;
-                return read_bloomfilter_zone_fragments(&store).await.map(Some);
-            }
-            let field_id = index.keyed_field().ok_or_else(|| {
-                Error::index(format!("JSON segment {} must index one field", index.uuid))
-            })?;
-            let column = self.schema().field_path(field_id)?;
-            let target = scalar::open_scalar_index_with_remapping(
-                self,
-                &column,
-                index,
-                None,
-                &NoOpMetricsCollector,
-            )
-            .await?;
-            if target.results_are_row_addresses() {
-                target.calculate_included_frags().await.map(Some)
-            } else {
-                Ok(None)
-            }
-        };
-        match open.await {
-            Ok(Some(included)) => {
-                coverage &= included;
-                Some(coverage)
-            }
-            Ok(None) => None,
-            Err(error) => {
-                log::warn!(
-                    "Could not verify coverage of JSON index '{}' ({}): {error}",
-                    index.name,
-                    index.uuid,
-                );
-                None
-            }
+        Some(fri) => Err(Error::not_supported(format!(
+            "FRI index_version {} is unsupported. Please upgrade to a newer version",
+            fri.index_version,
+        ))),
+    }
+}
+
+pub(crate) async fn load_indices_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+) -> Result<Arc<Vec<IndexMetadata>>> {
+    if let IndexCatalog::Committed(table) = catalog {
+        // Cached listings belong to the branch incarnation that supplied them.
+        table.ensure_branch_exists_for_index_read().await?;
+    }
+    let derive = || async {
+        let indices = load_all_indices_with_catalog(catalog, caches).await?;
+        // Best-effort inference and unreadable format markers must be
+        // retried on later calls instead of freezing an incomplete listing.
+        let retry_inference = indices
+            .iter()
+            .any(|idx| needs_vector_details_inference(idx, read_ctx.schema()));
+        let listing = derive_index_listing_with_context(read_ctx, caches, indices).await?;
+        Ok(QueryIndexListing {
+            indices: listing.indices,
+            retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
+        })
+    };
+    // The key's e-tag is its generation token. Without one, a dataset
+    // dropped and recreated at this URI restarts its version history, so a
+    // version-only key could serve the previous incarnation's listing from
+    // this cache, which is shared by every dataset opened at the URI.
+    // `None` is not proof that two observations share an incarnation (see
+    // `ManifestLocation::e_tag`), so derive privately and never publish.
+    let e_tag = read_ctx.committed_e_tag();
+    let cache = match catalog {
+        IndexCatalog::Committed(table) if read_ctx.is_committed() => read_ctx
+            .manifest()
+            .and_then(|manifest| {
+                table.index_listing_cache_for_manifest(manifest, &caches.index_cache)
+            })
+            .filter(|_| e_tag.is_some()),
+        _ => None,
+    };
+    let Some(cache) = cache else {
+        return Ok(derive().await?.indices);
+    };
+    let derived_key = QueryIndexListingKey(DerivedIndexListingKey {
+        version: read_ctx.version(),
+        store_identity: &read_ctx.storage().object_store.store_prefix,
+        e_tag,
+    });
+    let (listing, was_cached) = cache
+        .get_or_insert_with_key_hit(derived_key, derive)
+        .await?;
+    if was_cached && listing.retry_derivation {
+        let refreshed = Arc::new(derive().await?);
+        cache.insert_with_key(&derived_key, refreshed.clone()).await;
+        return Ok(refreshed.indices.clone());
+    }
+    Ok(listing.indices.clone())
+}
+
+pub(crate) async fn load_indices_by_name_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    name: &str,
+) -> Result<Vec<IndexMetadata>> {
+    let mut segments: Vec<_> = load_indices_with_context(read_ctx, catalog, caches)
+        .await?
+        .iter()
+        .filter(|idx| idx.name == name)
+        .cloned()
+        .collect();
+    super::provenance::verify_fts_coverage_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        &mut segments,
+    )
+    .await?;
+    Ok(segments)
+}
+
+fn legacy_json_verification_uses_projected_bloom_for_manifest(
+    manifest: &lance_table::format::Manifest,
+    index: &IndexMetadata,
+) -> Option<bool> {
+    if !manifest.uses_stable_row_ids() || !index.legacy_json_coverage_requires_verification() {
+        return None;
+    }
+    let wrapper = JsonIndexDetails::decode(index.index_details.as_ref()?.value.as_slice()).ok()?;
+    let (target, plugin) = wrapper
+        .resolve_target(&SCALAR_INDEX_PLUGIN_REGISTRY)
+        .ok()??;
+    wrapper
+        .target_allows_query(&index.name, target, plugin)
+        .then_some(
+            IndexDetailsType::from_url(&target.type_url) == Some(IndexDetailsType::BloomFilter),
+        )
+}
+
+pub(crate) async fn load_indices_with_verified_legacy_json_coverage_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    name: &str,
+) -> Result<Vec<IndexMetadata>> {
+    let manifest = read_ctx.require_manifest()?;
+    let mut indices =
+        load_indices_by_name_with_context(read_ctx, catalog, caches, history, name).await?;
+    for index in &mut indices {
+        if let Some(is_bloom_filter) =
+            legacy_json_verification_uses_projected_bloom_for_manifest(manifest, index)
+        {
+            index.fragment_bitmap = Some(
+                verify_legacy_json_coverage_with_context(read_ctx, caches, index, is_bloom_filter)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    Ok(indices)
+}
+
+pub(crate) async fn verified_legacy_json_query_fragments_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    index: &IndexMetadata,
+) -> Option<RoaringBitmap> {
+    let manifest = read_ctx.manifest()?;
+    let is_bloom_filter =
+        legacy_json_verification_uses_projected_bloom_for_manifest(manifest, index)?;
+    verify_legacy_json_coverage_with_context(read_ctx, caches, index, is_bloom_filter).await
+}
+
+async fn verify_legacy_json_coverage_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    index: &IndexMetadata,
+    is_bloom_filter: bool,
+) -> Option<RoaringBitmap> {
+    let mut coverage = index.effective_fragment_bitmap(read_ctx.fragment_bitmap())?;
+    if coverage.is_empty() {
+        return Some(coverage);
+    }
+    let open = async {
+        if is_bloom_filter {
+            let store = open_index_store_with_context(read_ctx, index, None).await?;
+            return read_bloomfilter_zone_fragments(&store).await.map(Some);
+        }
+        let field_id = index.keyed_field().ok_or_else(|| {
+            Error::index(format!("JSON segment {} must index one field", index.uuid))
+        })?;
+        let column = read_ctx.schema().field_path(field_id)?;
+        let target = scalar::open_scalar_index_with_remapping_context(
+            read_ctx,
+            caches,
+            &column,
+            index,
+            None,
+            &NoOpMetricsCollector,
+        )
+        .await?;
+        if target.results_are_row_addresses() {
+            target.calculate_included_frags().await.map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    match open.await {
+        Ok(Some(included)) => {
+            coverage &= included;
+            Some(coverage)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            log::warn!(
+                "Could not verify coverage of JSON index '{}' ({}): {error}",
+                index.name,
+                index.uuid,
+            );
+            None
         }
     }
 }
@@ -1655,6 +1784,77 @@ pub(in crate::index) async fn decide_segment_commit(
     Ok((transaction, requires_unchanged_snapshot))
 }
 
+pub(crate) async fn load_scalar_index_meta_with_context<'b>(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    criteria: IndexCriteria<'b>,
+) -> Result<Option<IndexMetadata>> {
+    let indices = load_indices_with_context(read_ctx, catalog, caches).await?;
+
+    let mut indices = indices
+        .iter()
+        .filter(|idx| {
+            // System indices are fieldless by design. Report malformed user indices,
+            // but don't fail the operation (we might not be using that index).
+            if idx.fields.is_empty() {
+                if !is_system_index(idx) {
+                    log::error!("Index {} has no fields", idx.name);
+                }
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>();
+    // This sorting & chunking is only needed to calculate if there are multiple indexes on the same
+    // field.  This fact is only needed for backwards compatibility behavior for indexes that don't have
+    // index details.  At some point we should deprecate indexes without index details.
+    //
+    // TODO: At some point we should just fail if the index details are missing and ask the user to
+    // retrain the index.
+    indices.sort_by_key(|idx| idx.fields[0]);
+    for group in indices
+        .as_slice()
+        .chunk_by(|a, b| a.fields[0] == b.fields[0])
+    {
+        let has_multiple = group.len() > 1;
+        for &idx in group {
+            let field = read_ctx.schema().field_by_id(idx.fields[0]);
+            if let Some(field) = field
+                && index_matches_criteria(idx, &criteria, &[field], has_multiple, read_ctx.schema())?
+            {
+                let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
+                    bitmap.intersection_len(read_ctx.fragment_bitmap().as_ref()) > 0
+                });
+                let is_fts_index = if let Some(details) = &idx.index_details {
+                    IndexDetails(details.clone()).supports_fts()
+                } else {
+                    false
+                };
+                // FTS indices must always be returned even if empty, because FTS queries
+                // require an index to exist. The query execution will handle the empty
+                // bitmap appropriately and fall back to scanning unindexed data.
+                // Other index types can be skipped if empty since they're optional optimizations.
+                if non_empty || is_fts_index {
+                    let mut selected = idx.clone();
+                    crate::index::provenance::verify_fts_coverage_with_context(
+                        read_ctx,
+                        catalog,
+                        caches,
+                        history,
+                        std::slice::from_mut(&mut selected),
+                    )
+                    .await?;
+                    return Ok(Some(selected));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[async_trait]
 impl DatasetIndexExt for Dataset {
     type IndexBuilder<'a> = CreateIndexBuilder<'a>;
@@ -1910,63 +2110,18 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
-        let mut segments: Vec<_> = self
-            .load_indices()
-            .await?
-            .iter()
-            .filter(|idx| idx.name == name)
-            .cloned()
-            .collect();
-        self.verify_fts_coverage(&mut segments).await?;
-        Ok(segments)
+        let read_ctx = self.read_context();
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        let history = self.commit_history();
+        load_indices_by_name_with_context(&read_ctx, &catalog, &caches, Some(&history), name).await
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
-        // Cached listings belong to the branch incarnation that supplied them.
-        self.table_view()
-            .ensure_branch_exists_for_index_read()
-            .await?;
-        let derive = || async {
-            let indices = load_all_indices(self).await?;
-            // Best-effort inference and unreadable format markers must be
-            // retried on later calls instead of freezing an incomplete listing.
-            let retry_inference = indices
-                .iter()
-                .any(|idx| needs_vector_details_inference(idx, self.schema()));
-            let listing = self.derive_index_listing(indices).await?;
-            Ok(QueryIndexListing {
-                indices: listing.indices,
-                retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
-            })
-        };
-        // The key's e-tag is its generation token. Without one, a dataset
-        // dropped and recreated at this URI restarts its version history, so a
-        // version-only key could serve the previous incarnation's listing from
-        // this cache, which is shared by every dataset opened at the URI.
-        // `None` is not proof that two observations share an incarnation (see
-        // `ManifestLocation::e_tag`), so derive privately and never publish.
-        let e_tag = self.table_state.manifest_location.e_tag.as_deref();
-        let Some(cache) = self
-            .table_state
-            .index_listing_cache(&self.manifest, &self.index_cache)
-            .filter(|_| e_tag.is_some())
-        else {
-            return Ok(derive().await?.indices);
-        };
-        let derived_key = QueryIndexListingKey(DerivedIndexListingKey {
-            version: self.manifest.version,
-            store_identity: &self.table_state.object_store.store_prefix,
-            e_tag,
-        });
-        let (listing, was_cached) = cache
-            .get_or_insert_with_key_hit(derived_key, derive)
-            .await?;
-        if was_cached && listing.retry_derivation {
-            let refreshed = Arc::new(derive().await?);
-            cache.insert_with_key(&derived_key, refreshed.clone()).await;
-            return Ok(refreshed.indices.clone());
-        }
-        Ok(listing.indices.clone())
+        let read_ctx = self.read_context();
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        load_indices_with_context(&read_ctx, &catalog, &caches).await
     }
 
     async fn merge_existing_index_segments(
@@ -2054,68 +2209,12 @@ impl DatasetIndexExt for Dataset {
         &'a self,
         criteria: IndexCriteria<'b>,
     ) -> Result<Option<IndexMetadata>> {
-        let indices = self.load_indices().await?;
-
-        let mut indices = indices
-            .iter()
-            .filter(|idx| {
-                // System indices are fieldless by design. Report malformed user indices,
-                // but don't fail the operation (we might not be using that index).
-                if idx.fields.is_empty() {
-                    if !is_system_index(idx) {
-                        log::error!("Index {} has no fields", idx.name);
-                    }
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect::<Vec<_>>();
-        // This sorting & chunking is only needed to calculate if there are multiple indexes on the same
-        // field.  This fact is only needed for backwards compatibility behavior for indexes that don't have
-        // index details.  At some point we should deprecate indexes without index details.
-        //
-        // TODO: At some point we should just fail if the index details are missing and ask the user to
-        // retrain the index.
-        indices.sort_by_key(|idx| idx.fields[0]);
-        for group in indices
-            .as_slice()
-            .chunk_by(|a, b| a.fields[0] == b.fields[0])
-        {
-            let has_multiple = group.len() > 1;
-            for &idx in group {
-                let field = self.schema().field_by_id(idx.fields[0]);
-                if let Some(field) = field
-                    && index_matches_criteria(
-                        idx,
-                        &criteria,
-                        &[field],
-                        has_multiple,
-                        self.schema(),
-                    )?
-                {
-                    let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                        bitmap.intersection_len(self.table_state.fragment_bitmap.as_ref()) > 0
-                    });
-                    let is_fts_index = if let Some(details) = &idx.index_details {
-                        IndexDetails(details.clone()).supports_fts()
-                    } else {
-                        false
-                    };
-                    // FTS indices must always be returned even if empty, because FTS queries
-                    // require an index to exist. The query execution will handle the empty
-                    // bitmap appropriately and fall back to scanning unindexed data.
-                    // Other index types can be skipped if empty since they're optional optimizations.
-                    if non_empty || is_fts_index {
-                        let mut selected = idx.clone();
-                        self.verify_fts_coverage(std::slice::from_mut(&mut selected))
-                            .await?;
-                        return Ok(Some(selected));
-                    }
-                }
-            }
-        }
-        return Ok(None);
+        let read_ctx = self.read_context();
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        let history = self.commit_history();
+        load_scalar_index_meta_with_context(&read_ctx, &catalog, &caches, Some(&history), criteria)
+            .await
     }
 
     async fn index_statistics(&self, index_name: &str) -> Result<String> {

@@ -170,13 +170,13 @@ async fn native_stable_row_id_cutoff_orders_list_elements_by_coordinate() {
     // Leave room for the retained row-ID lookup and Arrow output buffers.
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
     let memory = FtsSearchMemory::for_pool(&pool).unwrap();
-    let batch = native_scored_documents_batch(
+        let batch = native_scored_documents_batch(
         schema,
         documents,
         true,
         Some(1),
         Some(&memory),
-        Some(&dataset),
+        Some(&dataset.read_context()),
     )
     .await
     .unwrap();

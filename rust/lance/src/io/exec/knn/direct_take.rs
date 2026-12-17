@@ -33,8 +33,10 @@ use num_traits::Float;
 use uuid::Uuid;
 
 use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, check_segment_contract};
-use crate::Dataset;
-use crate::dataset::ProjectionRequest;
+use lance_table_runtime::fragment::FragmentReadContext;
+
+use crate::dataset::{ProjectionRequest, TakeBuilder};
+use crate::index::loading::IndexCaches;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::ivf::VectorQueryContract;
@@ -184,7 +186,7 @@ pub(super) struct IvfGuaranteedWork {
 /// Returns `Some(vector_byte_width)` when the query is eligible for O6A evaluation,
 /// or `None` to take the unmodified IVF pipeline with zero overhead.
 pub(super) fn plan_eligible_vector_byte_width(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     indices: &[IndexMetadata],
     query: &Query,
     quantized_refine_factor: Option<u32>,
@@ -220,7 +222,10 @@ pub(super) fn plan_eligible_vector_byte_width(
     // into the same destination fragment (`with_index_segments([A])` without `with_fragments`
     // must exclude unselected contributors). Decline O6A whenever the table uses tagged FRI
     // (and `ANNIvfSubIndexExec` also declines on any active `FRAG_REUSE_INDEX_NAME` entry).
-    if dataset.manifest().reader_feature_flags
+    if read_ctx
+        .manifest()
+        .map(|m| m.reader_feature_flags)
+        .unwrap_or(0)
         & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX
         != 0
     {
@@ -243,7 +248,7 @@ pub(super) fn plan_eligible_vector_byte_width(
     if query.column.contains('.') {
         return None;
     }
-    let field = dataset
+    let field = read_ctx
         .schema()
         .fields
         .iter()
@@ -285,7 +290,7 @@ pub(super) fn mask_has_bounded_fragments(mask: &RowAddrMask) -> bool {
 /// Estimate physical take I/O geometry (`F_surv`, `R_coalesced`, `take_cold_gets`, `take_bytes`)
 /// from an exact `RowAddrMask` using the scheduler's actual coalescing rules.
 pub(super) fn estimate_take_io(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     mask: &RowAddrMask,
     surviving_rows: usize,
     vector_byte_width: usize,
@@ -294,7 +299,7 @@ pub(super) fn estimate_take_io(
         return None;
     }
     let take_bytes = surviving_rows.checked_mul(vector_byte_width)?;
-    if dataset.manifest().uses_stable_row_ids() {
+    if read_ctx.uses_stable_row_ids() {
         // Without reading `RowIdIndex` from storage, physical clustering is unknown;
         // conservatively assume completely scattered across fragments so SRID queries
         // never regress (and reject immediately when `surviving_rows > MAX_DIRECT_TAKE_FRAGMENTS`).
@@ -309,7 +314,7 @@ pub(super) fn estimate_take_io(
         });
     }
     let allow = mask.allow_list()?;
-    let block_size_bytes = (dataset.table_state.object_store.block_size().max(4096)) as u64;
+    let block_size_bytes = (read_ctx.storage().object_store.block_size().max(4096)) as u64;
     let row_bytes = (vector_byte_width.max(1)) as u64;
 
     let mut distinct_fragments = 0usize;
@@ -433,7 +438,8 @@ pub(super) fn try_reserve_direct_take_memory(
 /// one `KNN_INDEX_SCHEMA` batch with distances on the index's native scale.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_direct_take(
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    caches: IndexCaches,
     indices: &[IndexMetadata],
     opened_segments: &[(Uuid, Arc<dyn VectorIndex>)],
     query: &Query,
@@ -473,7 +479,7 @@ pub(super) async fn execute_direct_take(
     let _reservation = reservation;
 
     let projection =
-        ProjectionRequest::try_from_columns([query.column.as_str(), ROW_ID], dataset.schema())
+        ProjectionRequest::try_from_columns([query.column.as_str(), ROW_ID], read_ctx.schema())
             .map_err(DataFusionError::from)?;
 
     let io_stats = metrics
@@ -483,12 +489,12 @@ pub(super) async fn execute_direct_take(
 
     metrics.direct_take_rows.add(row_ids.len());
 
-    let taken = dataset
-        .take_builder(&row_ids, projection)
-        .map_err(DataFusionError::from)?
-        .execute_with_io_stats(io_stats)
-        .await
-        .map_err(DataFusionError::from)?;
+    let taken =
+        TakeBuilder::try_new_from_ids_with_context(read_ctx, caches, row_ids, projection)
+            .map_err(DataFusionError::from)?
+            .execute_with_io_stats(io_stats)
+            .await
+            .map_err(DataFusionError::from)?;
 
     if taken.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));

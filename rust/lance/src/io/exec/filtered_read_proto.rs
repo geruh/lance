@@ -1143,7 +1143,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let table = table_identifier_from_dataset(&dataset).await.unwrap();
+        let table = crate::io::exec::table_identifier::table_identifier_from_dataset(&dataset)
+            .await
+            .unwrap();
         let errors = [
             filtered_read_exec_to_proto(&exec, &state)
                 .await

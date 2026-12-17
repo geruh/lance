@@ -683,7 +683,8 @@ mod scanner_components {
             let inputs = search.children();
             assert_eq!(inputs.len(), 2);
             let partitions = inputs[0].downcast_ref::<ANNIvfPartitionExec>().unwrap();
-            assert!(Arc::ptr_eq(&partitions.dataset, &receiver));
+            assert_eq!(partitions.read_context().storage().uri, receiver.uri());
+            assert_eq!(partitions.read_context().version(), receiver.version_id());
             assert!(inputs[1].is::<PrefilterUnionExec>());
         }
         let union = find::<PrefilterUnionExec>(&decoded).unwrap();

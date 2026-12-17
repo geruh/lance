@@ -23,10 +23,9 @@ use roaring::RoaringBitmap;
 
 use super::{ColumnOrdering, FilterPlan, Scanner};
 use crate::Error;
-use crate::index::DatasetIndexExt;
 use crate::index::provenance::OrderedCoverageVerifier;
-use crate::index::scalar::{IndexDetails, fetch_index_details};
-use crate::index::scalar_logical::load_named_scalar_segments;
+use crate::index::scalar::{IndexDetails, fetch_index_details_with_context};
+use crate::index::scalar_logical::load_named_scalar_segments_with_context;
 use crate::io::exec::ordered_index_scan::OrderedIndexScanExec;
 use crate::io::exec::{FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, project};
 
@@ -370,7 +369,7 @@ impl Scanner {
         // of hundreds of thousands of random row-address takes.
         const MAX_NON_COVERING_ORDERED_SCAN_LIMIT: usize = 10_000;
 
-        let stable_row_ids = self.dataset.manifest().uses_stable_row_ids();
+        let stable_row_ids = self.read_ctx.uses_stable_row_ids();
         let ordering = match orderings {
             [ordering] => ordering,
             // Stable-row-ID verification is scoped to bounded single-key reads.
@@ -415,7 +414,7 @@ impl Scanner {
                 search,
             });
         }
-        let schema = self.dataset.schema();
+        let schema = self.read_ctx.schema();
         let Some(field) = schema.fields.iter().find(|field| &field.name == column) else {
             return Err(OrderedIndexDecline::NotPlainColumn {
                 column: column.clone(),
@@ -476,7 +475,7 @@ impl Scanner {
         if let Some(expr) = filter_plan.post_materialization_expr() {
             return Err(residual_filter(format!("filter `{expr}`")));
         }
-        let fragments = self.dataset.fragments();
+        let fragments = self.read_ctx.fragments();
         // Cursor pagination retains a single same-column search and complete index coverage.
         // An unindexed input would also need to honor the cursor's resume bound.
         let exact_index_query = match (&expr_filter.index_query, &expr_filter.full_expr) {
@@ -500,7 +499,7 @@ impl Scanner {
             && !is_cursor
         {
             let (relevant_frags, _, stale_rows) = self
-                .partition_frags_by_coverage(index_query, fragments.clone())
+                .partition_frags_by_coverage(index_query, self.read_ctx.fragments_arc())
                 .await
                 .map_err(|source| OrderedIndexDecline::unreadable(column, None, source))?;
             if !stale_rows.is_empty() {
@@ -523,7 +522,6 @@ impl Scanner {
             None
         };
         let indices = self
-            .dataset
             .load_indices()
             .await
             .map_err(|source| OrderedIndexDecline::unreadable(column, None, source))?;
@@ -600,9 +598,16 @@ impl Scanner {
                 };
                 continue;
             }
-            let segments = load_named_scalar_segments(&self.dataset, column, &index.name)
-                .await
-                .map_err(unreadable)?;
+            let segments = load_named_scalar_segments_with_context(
+                &self.read_ctx,
+                &self.catalog,
+                &self.caches,
+                self.history.as_ref(),
+                column,
+                &index.name,
+            )
+            .await
+            .map_err(unreadable)?;
             let Some(btree_bitmap) = segments
                 .iter()
                 .try_fold(RoaringBitmap::new(), |indexed, segment| {
@@ -657,7 +662,12 @@ impl Scanner {
                     continue;
                 }
                 if !coverage_verifier
-                    .get_or_insert_with(|| OrderedCoverageVerifier::new(&self.dataset))
+                    .get_or_insert_with(|| {
+                        OrderedCoverageVerifier::with_context(
+                            self.read_ctx.clone(),
+                            self.history.clone(),
+                        )
+                    })
                     .matches_builds(&active_segments, &usable_bitmap)
                     .await
                     .map_err(unreadable)?
@@ -681,8 +691,11 @@ impl Scanner {
             };
             let has_pruning_query = pruning_query.is_some();
             let scope_filter = (usable_fragments < fragments.len()).then_some(&usable_bitmap);
-            let mut exec = match OrderedIndexScanExec::try_new_with_segments_from(
-                self.dataset.clone(),
+            let mut exec = match OrderedIndexScanExec::try_new_with_segments_from_context(
+                self.read_ctx.clone(),
+                self.catalog.clone(),
+                self.caches.clone(),
+                self.history.clone(),
                 active_segments,
                 pruning_query,
                 options,
@@ -761,7 +774,6 @@ impl Scanner {
                     .map(ExprFilterPlan::new_refine_only)
                     .unwrap_or_default();
                 let mut unindexed_projection = self
-                    .dataset
                     .empty_projection()
                     .union_column(column, OnMissing::Error)
                     .map_err(unreadable)?;
@@ -886,7 +898,7 @@ impl Scanner {
             ));
         }
         let rows = self
-            .dataset
+            .read_ctx
             .fragments()
             .iter()
             .try_fold(0_usize, |rows, fragment| {
@@ -899,7 +911,7 @@ impl Scanner {
                 "the dataset is too small for the requested prefix sort fetch",
             ));
         }
-        let schema = self.dataset.schema();
+        let schema = self.read_ctx.schema();
         if !orderings.iter().all(|ordering| {
             schema.fields.iter().any(|field| {
                 field.name == ordering.column_name && field.data_type().primitive_width().is_some()
@@ -913,7 +925,9 @@ impl Scanner {
     }
 
     async fn is_ordered_index(&self, column: &str, index: &IndexMetadata) -> crate::Result<bool> {
-        let details = IndexDetails(fetch_index_details(&self.dataset, column, index).await?);
+        let details = IndexDetails(
+            fetch_index_details_with_context(&self.read_ctx, &self.caches, column, index).await?,
+        );
         Ok(!details.is_vector()
             && details.get_plugin()?.ordering_capability(&details.0)
                 == IndexOrderingCapability::Bidirectional)
@@ -946,20 +960,15 @@ impl Scanner {
     }
 
     fn check_ordered_scan_eligibility(&self, column: &str) -> Result<(), OrderedIndexDecline> {
-        let dataset_fragments = self.dataset.fragments();
-        let unsupported: Option<Cow<'static, str>> = if self
-            .dataset
-            .manifest()
-            .data_storage_format
-            .lance_file_format()
-            == ConcreteFileVersion::V1
-        {
-            Some("the dataset stores its rows in the legacy file format".into())
-        } else if let Some(fragments) = self
-            .fragments
-            .as_ref()
-            .filter(|fragments| *fragments != dataset_fragments.as_ref())
-        {
+        let dataset_fragments = self.read_ctx.fragments();
+        let unsupported: Option<Cow<'static, str>> =
+            if self.read_ctx.data_storage_format() == ConcreteFileVersion::V1 {
+                Some("the dataset stores its rows in the legacy file format".into())
+            } else if let Some(fragments) = self
+                .fragments
+                .as_ref()
+                .filter(|fragments| fragments.as_slice() != dataset_fragments)
+            {
             // The node applies the dataset's deletion files, not the list's, and has to
             // skip the index rows of every other fragment, which can be most of the index.
             Some(
@@ -1483,7 +1492,7 @@ mod tests {
         scanner.with_row_id().include_deleted_rows();
     }, "column 'ts' cannot be read in key order from an index because the scan includes deleted rows")]
     #[case::fragment_subset(|scanner: &mut Scanner| {
-        let fragments = scanner.dataset.fragments()[1..].to_vec();
+        let fragments = scanner.read_ctx.fragments()[1..].to_vec();
         scanner.with_fragments(fragments);
     }, "column 'ts' cannot be read in key order from an index because the scan reads a list of 2 fragments that differs from the dataset's 3 fragments")]
     #[case::row_id_take(|scanner: &mut Scanner| {

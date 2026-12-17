@@ -27,13 +27,14 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use futures::FutureExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
 use lance_core::datatypes::{
-    BlobHandling, Schema, escape_field_path_for_project, format_field_path_minimal,
+    BlobHandling, Projection, Schema, escape_field_path_for_project, format_field_path_minimal,
 };
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::ExecutionStatsCallback;
 use lance_datafusion::projection::ProjectionPlan;
 use lance_encoding::decoder::BatchSizeBytesMode;
 use lance_file::reader::FileReaderOptions;
+use lance_index::IndexCriteria;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::segment_ef::SegmentEfParams;
@@ -43,11 +44,19 @@ use lance_index::vector::{
 use lance_linalg::distance::MetricType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table_runtime::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::dataset::fragment_slice::FragmentSlice;
+use crate::dataset::fragment_slice::{
+    FragmentSlice, physical_rows_from_slices_with_context, supports_physical_row_selection,
+};
 use crate::dataset::{Dataset, versions};
+use crate::index::loading::{
+    IndexCaches, IndexCatalog, load_indices_by_name_with_context, load_indices_with_context,
+    load_scalar_index_meta_with_context, unindexed_fragments_with_context,
+};
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::column_width;
@@ -67,10 +76,118 @@ use super::{
 
 impl Scanner {
     pub fn new(dataset: Arc<Dataset>) -> Self {
-        let projection_plan = ProjectionPlan::full(dataset.clone()).unwrap();
-        let file_reader_options = dataset.table_state.file_reader_options.as_deref().cloned();
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = Some(dataset.commit_history());
+        let committed_dataset = read_ctx.is_committed().then_some(dataset);
+        Self::new_inner(read_ctx, catalog, caches, history, committed_dataset)
+    }
+
+    pub(crate) fn from_working_state(
+        read_ctx: Arc<FragmentReadContext>,
+        indices: Arc<Vec<IndexMetadata>>,
+        caches: IndexCaches,
+    ) -> Self {
+        Self::new_inner(
+            read_ctx,
+            IndexCatalog::InMemory(indices),
+            caches,
+            None,
+            None,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_commit_history(mut self, history: CommitHistory) -> Self {
+        self.history = Some(history);
+        self
+    }
+
+    pub(crate) fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
+    }
+
+    pub(super) fn clone_empty(&self) -> Self {
+        Self::new_inner(
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
+            self.committed_dataset.clone(),
+        )
+    }
+
+    pub(super) fn empty_projection(&self) -> Projection {
+        Projection::empty(self.read_ctx.clone())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn full_projection(&self) -> Projection {
+        Projection::full(self.read_ctx.clone())
+    }
+
+    pub(super) fn supports_physical_row_selection(&self) -> bool {
+        self.read_ctx
+            .manifest()
+            .is_some_and(|manifest| supports_physical_row_selection(manifest))
+    }
+
+    pub(super) async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+        load_indices_with_context(&self.read_ctx, &self.catalog, &self.caches).await
+    }
+
+    pub(super) async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
+        load_indices_by_name_with_context(
+            &self.read_ctx,
+            &self.catalog,
+            &self.caches,
+            self.history.as_ref(),
+            name,
+        )
+        .await
+    }
+
+    pub(super) async fn load_scalar_index<'a>(
+        &self,
+        criteria: IndexCriteria<'a>,
+    ) -> Result<Option<IndexMetadata>> {
+        load_scalar_index_meta_with_context(
+            &self.read_ctx,
+            &self.catalog,
+            &self.caches,
+            self.history.as_ref(),
+            criteria,
+        )
+        .await
+    }
+
+    pub(super) async fn unindexed_fragments(&self, name: &str) -> Result<Vec<Fragment>> {
+        unindexed_fragments_with_context(
+            &self.read_ctx,
+            &self.catalog,
+            &self.caches,
+            self.history.as_ref(),
+            name,
+        )
+        .await
+    }
+
+    fn new_inner(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        committed_dataset: Option<Arc<Dataset>>,
+    ) -> Self {
+        let projection_plan = ProjectionPlan::full(read_ctx.clone()).unwrap();
+        let file_reader_options = read_ctx.file_reader_options().map(|o| o.as_ref().clone());
         let mut scanner = Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            committed_dataset,
             projection_plan,
             blob_handling: BlobHandling::default(),
             prefilter: false,
@@ -287,7 +404,7 @@ impl Scanner {
         get_default_batch_size().unwrap_or_else(|| {
             self.batch_size.unwrap_or_else(|| {
                 std::cmp::max(
-                    self.dataset.table_state.object_store.as_ref().block_size() / 4,
+                    self.read_ctx.storage().object_store.as_ref().block_size() / 4,
                     BATCH_SIZE_FALLBACK,
                 )
             })
@@ -336,7 +453,7 @@ impl Scanner {
         &mut self,
         columns: &[(impl AsRef<str>, impl AsRef<str>)],
     ) -> Result<&mut Self> {
-        let plan = ProjectionPlan::from_expressions(self.dataset.clone(), columns)?;
+        let plan = ProjectionPlan::from_expressions(self.read_ctx.clone(), columns)?;
         Ok(self.set_projection_plan(plan))
     }
 
@@ -370,7 +487,7 @@ impl Scanner {
         &mut self,
         projection: &lance_core::datatypes::Schema,
     ) -> Result<&mut Self> {
-        let plan = ProjectionPlan::from_schema(self.dataset.clone(), projection)?;
+        let plan = ProjectionPlan::from_schema(self.read_ctx.clone(), projection)?;
         Ok(self.set_projection_plan(plan))
     }
 
@@ -477,8 +594,7 @@ impl Scanner {
     /// # }
     /// ```
     pub async fn with_fragment_slices(&mut self, slices: &[FragmentSlice]) -> Result<&mut Self> {
-        let rows = crate::dataset::fragment_slice::physical_rows_from_slices(&self.dataset, slices)
-            .await?;
+        let rows = physical_rows_from_slices_with_context(&self.read_ctx, slices).await?;
         Ok(self.with_physical_row_addr_prefilter(rows))
     }
 
@@ -626,7 +742,7 @@ impl Scanner {
     /// The aggregate expression is parsed immediately using the dataset schema.
     /// For Substrait aggregates, this converts them to DataFusion expressions.
     pub fn aggregate(&mut self, aggregate: AggregateExpr) -> Result<&mut Self> {
-        let schema: Arc<ArrowSchema> = Arc::new(self.dataset.schema().into());
+        let schema: Arc<ArrowSchema> = Arc::new(self.read_ctx.schema().into());
         let parsed = aggregate.parse(schema)?;
         self.aggregate = Some(parsed);
         Ok(self)
@@ -953,8 +1069,8 @@ impl Scanner {
                 "Query vectors must be non-null".to_string(),
             ));
         }
-        let (vector_type, element_type) = get_vector_type(self.dataset.schema(), column)?;
-        let dim = get_vector_dim(self.dataset.schema(), column)?;
+        let (vector_type, element_type) = get_vector_type(self.read_ctx.schema(), column)?;
+        let dim = get_vector_dim(self.read_ctx.schema(), column)?;
         let is_batch_nearest = Self::is_batch_nearest_query(&vector_type, q.data_type());
         let query_count = if is_batch_nearest { q.len() } else { 1 };
         let q = match q.data_type() {
@@ -991,7 +1107,7 @@ impl Scanner {
             ));
         }
 
-        if is_batch_nearest && self.dataset.schema().field(QUERY_INDEX_COL).is_some() {
+        if is_batch_nearest && self.read_ctx.schema().field(QUERY_INDEX_COL).is_some() {
             return Err(Error::invalid_input(format!(
                 "batch nearest neighbor search cannot be used on datasets with column '{QUERY_INDEX_COL}'"
             )));
@@ -1295,7 +1411,7 @@ impl Scanner {
             Error::invalid_input("nearest must be set before refine_column".to_string())
         })?;
         for name in [nearest.column.as_str(), column] {
-            let (vector_type, element_type) = get_vector_type(self.dataset.schema(), name)?;
+            let (vector_type, element_type) = get_vector_type(self.read_ctx.schema(), name)?;
             if !matches!(vector_type, DataType::FixedSizeList(_, _))
                 || element_type != DataType::Float32
             {
@@ -1323,7 +1439,7 @@ impl Scanner {
             ));
         }
 
-        let mut validation = Self::new(self.dataset.clone());
+        let mut validation = self.clone_empty();
         validation.nearest(column, query, nearest.k)?;
         if validation.nearest_query_count != self.nearest_query_count
             || validation.is_batch_nearest != self.is_batch_nearest
@@ -1347,7 +1463,7 @@ impl Scanner {
                 "refine_q must contain only finite, non-null values".to_string(),
             ));
         }
-        let dim = get_vector_dim(self.dataset.schema(), column)?;
+        let dim = get_vector_dim(self.read_ctx.schema(), column)?;
         if metric == MetricType::Cosine
             && values
                 .values()
@@ -1614,27 +1730,28 @@ impl Scanner {
         }
 
         if self.fragments.is_none()
-            && self.dataset.fragment_bitmap().len() < self.dataset.count_fragments() as u64
+            && self.read_ctx.fragment_bitmap().len() < self.read_ctx.fragments().len() as u64
         {
             // Older manifests can reuse an ID, which makes ID-based tags ambiguous.
             // The cached bitmap lets valid manifests skip the duplicate search.
             let mut seen = RoaringBitmap::new();
             if let Some(fragment) = self
-                .dataset
-                .iter_fragments()
+                .read_ctx
+                .fragments()
+                .iter()
                 .find(|fragment| !seen.insert(fragment.id as u32))
             {
                 return Err(Error::invalid_input(format!(
                     "scan_batches cannot tag the default fragment scope with duplicate fragment ID {} in dataset version {}",
                     fragment.id,
-                    self.dataset.version_id(),
+                    self.read_ctx.version(),
                 )));
             }
         }
 
         let projection = &mut self.projection_plan;
         let mut name = "_lance_fragment_id".to_string();
-        while self.dataset.schema().field(&name).is_some()
+        while self.read_ctx.schema().field(&name).is_some()
             || projection
                 .requested_output_expr
                 .iter()
@@ -1680,12 +1797,7 @@ impl Scanner {
         if self.strict_batch_size
             || self.batch_size.is_some()
             || get_default_batch_size().is_some()
-            || !versions::supports_byte_bounded_decode(
-                self.dataset
-                    .manifest()
-                    .data_storage_format
-                    .lance_file_format(),
-            )
+            || !versions::supports_byte_bounded_decode(self.read_ctx.data_storage_format())
         {
             return None;
         }
@@ -1713,14 +1825,18 @@ impl Scanner {
                 .all(|field| !contains_dictionary(field.data_type()))
             {
                 // Reader options are synchronous. A deferred cache read takes the cold path.
-                let measured = column_width::resolve(
-                    &self.dataset.table_state.metadata_cache,
-                    self.dataset.manifest().version,
-                    self.dataset.table_state.manifest_location.e_tag.as_deref(),
-                    variable_fields.clone(),
-                )
-                .now_or_never()
-                .unwrap_or_default();
+                let measured = if self.read_ctx.is_committed() {
+                    column_width::resolve(
+                        &self.read_ctx.storage().metadata_cache,
+                        self.read_ctx.version(),
+                        self.read_ctx.committed_e_tag(),
+                        variable_fields.clone(),
+                    )
+                    .now_or_never()
+                    .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
                 if variable_fields.any(|field| measured.get(field).is_none()) {
                     return Some(TARGET_BYTES);
                 }
@@ -1731,7 +1847,8 @@ impl Scanner {
         } else {
             Default::default()
         };
-        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema(), &measured);
+        let row_width =
+            estimated_batching_bytes_per_row(&schema, self.read_ctx.schema(), &measured);
         // A materialized blob has no reliable width.
         let rows = self.get_batch_size() as f64;
         row_width
@@ -1744,11 +1861,9 @@ impl Scanner {
     /// setting.
     pub(super) fn resolved_file_reader_options(&self) -> Option<FileReaderOptions> {
         let base = self.file_reader_options.clone().or_else(|| {
-            self.dataset
-                .table_state
-                .file_reader_options
-                .as_deref()
-                .cloned()
+            self.read_ctx
+                .file_reader_options()
+                .map(|o| o.as_ref().clone())
         });
         if let Some(budget) = self
             .batch_size_bytes
@@ -1843,7 +1958,7 @@ impl Scanner {
             ));
         }
         projection_exprs.push((
-            Self::create_column_expr(column_name, self.dataset.schema(), input_schema.as_ref())?,
+            Self::create_column_expr(column_name, self.read_ctx.schema(), input_schema.as_ref())?,
             column_name.to_string(),
         ));
 

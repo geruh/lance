@@ -635,10 +635,14 @@ pub async fn plan_optimize_indices(
     let options = observing_options(&stages, options);
     let plan_stage = stages.start("plan");
     let indices = load_all_indices(dataset).await?;
-    let plan =
-        plan_optimize_indices_or_skip(dataset, &indices, &options, OptimizeExecution::Distributed)
-            .await?
-            .unwrap_or_else(|| OptimizeIndicesPlan {
+    let plan = Box::pin(plan_optimize_indices_or_skip(
+        dataset,
+        &indices,
+        &options,
+        OptimizeExecution::Distributed,
+    ))
+    .await?
+    .unwrap_or_else(|| OptimizeIndicesPlan {
                 plan_id: Uuid::new_v4(),
                 read_version: dataset.manifest.version,
                 tasks: Vec::new(),

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arrow_schema::{Field as ArrowField, Fields, Schema as ArrowSchema, SchemaRef};
 use lance_core::datatypes::{Projection, Schema};
 use lance_table::format::Manifest;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Dataset;
 use crate::Result;
@@ -55,6 +56,46 @@ impl TableFilterSchema {
     }
 }
 
+pub(crate) fn filterable_schema_for_read_context(
+    read_ctx: &Arc<FragmentReadContext>,
+    extra_columns: &[ArrowField],
+) -> Result<SchemaRef> {
+    let table = Arc::new(ArrowSchema::from(
+        &Projection::full(read_ctx.clone())
+            .with_row_id()
+            .with_row_addr()
+            .with_row_last_updated_at_version()
+            .with_row_created_at_version()
+            .to_schema(),
+    ));
+    append_extra_filterable_columns(table, extra_columns)
+}
+
+fn append_extra_filterable_columns(
+    table: SchemaRef,
+    extra_columns: &[ArrowField],
+) -> Result<SchemaRef> {
+    if extra_columns
+        .iter()
+        .any(|extra| table.field_with_name(extra.name()).is_ok())
+    {
+        // A name the table already has merges into its field.
+        let merged =
+            Schema::try_from(table.as_ref())?.merge(&ArrowSchema::new(extra_columns.to_vec()))?;
+        return Ok(Arc::new(ArrowSchema::from(&merged)));
+    }
+    let fields = table
+        .fields()
+        .iter()
+        .cloned()
+        .chain(extra_columns.iter().cloned().map(Arc::new))
+        .collect::<Fields>();
+    Ok(Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        table.metadata().clone(),
+    )))
+}
+
 impl Dataset {
     /// The schema a filter resolves against: the table and system columns
     /// plus `extra_columns`.
@@ -72,24 +113,6 @@ impl Dataset {
                     .to_schema(),
             ))
         });
-        if extra_columns
-            .iter()
-            .any(|extra| table.field_with_name(extra.name()).is_ok())
-        {
-            // A name the table already has merges into its field.
-            let merged = Schema::try_from(table.as_ref())?
-                .merge(&ArrowSchema::new(extra_columns.to_vec()))?;
-            return Ok(Arc::new(ArrowSchema::from(&merged)));
-        }
-        let fields = table
-            .fields()
-            .iter()
-            .cloned()
-            .chain(extra_columns.iter().cloned().map(Arc::new))
-            .collect::<Fields>();
-        Ok(Arc::new(ArrowSchema::new_with_metadata(
-            fields,
-            table.metadata().clone(),
-        )))
+        append_extra_filterable_columns(table, extra_columns)
     }
 }

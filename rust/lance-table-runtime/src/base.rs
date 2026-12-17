@@ -179,10 +179,25 @@ impl TableStorage {
         self.base_object_stores = Default::default();
     }
 
-    fn initial_storage_options(&self) -> Option<&HashMap<String, String>> {
+    pub fn initial_storage_options(&self) -> Option<&HashMap<String, String>> {
         self.store_params
             .as_ref()
             .and_then(|params| params.storage_options())
+    }
+
+    pub fn storage_options_accessor(&self) -> Option<Arc<StorageOptionsAccessor>> {
+        self.store_params
+            .as_ref()
+            .and_then(|params| params.get_accessor())
+    }
+
+    pub async fn latest_storage_options(&self) -> Result<Option<StorageOptions>> {
+        if let Some(accessor) = self.storage_options_accessor() {
+            let options = accessor.get_storage_options().await?;
+            return Ok(Some(options));
+        }
+
+        Ok(self.initial_storage_options().cloned().map(StorageOptions))
     }
 
     fn resolve_base_binding(&self, base_path: &BasePath) -> Result<BaseBinding> {
@@ -304,7 +319,7 @@ impl TableStorage {
         self.base.clone().join(DATA_DIR)
     }
 
-    fn indices_dir(&self) -> Path {
+    pub fn indices_dir(&self) -> Path {
         self.base.clone().join(INDICES_DIR)
     }
 

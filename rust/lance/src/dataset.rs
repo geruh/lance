@@ -91,7 +91,7 @@ pub mod sql;
 pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
-mod take;
+pub(crate) mod take;
 pub use staged::{
     StagedCommitBuilder, StagedMergeInsertBuilder, StagedTransaction, StagedUpdateBuilder,
 };
@@ -603,6 +603,14 @@ impl Dataset {
             index_cache: self.index_cache.clone(),
             opened_vector_indices: self.opened_vector_indices.clone(),
             fts_coverage_withdrawals: self.fts_coverage_withdrawals.clone(),
+        }
+    }
+
+    pub(crate) fn index_catalog(&self) -> crate::index::loading::IndexCatalog {
+        if let Some(staged) = &self.staged_indices {
+            crate::index::loading::IndexCatalog::InMemory(staged.metadata.clone())
+        } else {
+            crate::index::loading::IndexCatalog::Committed(Arc::new(self.table_view().to_table()))
         }
     }
 

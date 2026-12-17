@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::Dataset;
 use crate::index::DatasetIndexExt;
 use crate::io::exec::fts::tests::{assert_execution_error, execute_results};
 use crate::io::exec::fts::{FlatStatsScope, FtsCorpusBinding};

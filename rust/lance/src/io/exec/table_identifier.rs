@@ -18,15 +18,16 @@ use crate::dataset::builder::DatasetBuilder;
 pub async fn table_identifier_from_read_context(
     read_ctx: &FragmentReadContext,
 ) -> Result<pb::TableIdentifier> {
-    let location = read_ctx.committed_location().ok_or_else(|| {
-        Error::invalid_input(
+    if !read_ctx.is_committed() {
+        return Err(Error::invalid_input(
             "Cannot serialize TableIdentifier for an uncommitted staged dataset",
-        )
-    })?;
+        ));
+    }
+    let manifest = read_ctx.require_manifest()?;
     Ok(pb::TableIdentifier {
-        uri: read_ctx.storage().uri().to_string(),
-        version: read_ctx.manifest().version,
-        manifest_etag: location.e_tag.clone(),
+        uri: read_ctx.storage().uri.clone(),
+        version: manifest.version,
+        manifest_etag: read_ctx.committed_e_tag().map(str::to_string),
         serialized_manifest: None,
         storage_options: read_ctx
             .storage()
@@ -41,16 +42,17 @@ pub async fn table_identifier_from_read_context(
 pub async fn table_identifier_from_read_context_with_manifest(
     read_ctx: &FragmentReadContext,
 ) -> Result<pb::TableIdentifier> {
-    let location = read_ctx.committed_location().ok_or_else(|| {
-        Error::invalid_input(
+    if !read_ctx.is_committed() {
+        return Err(Error::invalid_input(
             "Cannot serialize TableIdentifier for an uncommitted staged dataset",
-        )
-    })?;
-    let manifest_proto = lance_table::format::pb::Manifest::from(read_ctx.manifest().as_ref());
+        ));
+    }
+    let manifest = read_ctx.require_manifest()?;
+    let manifest_proto = lance_table::format::pb::Manifest::from(manifest.as_ref());
     Ok(pb::TableIdentifier {
-        uri: read_ctx.storage().uri().to_string(),
-        version: read_ctx.manifest().version,
-        manifest_etag: location.e_tag.clone(),
+        uri: read_ctx.storage().uri.clone(),
+        version: manifest.version,
+        manifest_etag: read_ctx.committed_e_tag().map(str::to_string),
         serialized_manifest: Some(manifest_proto.encode_to_vec()),
         storage_options: read_ctx
             .storage()
@@ -151,7 +153,8 @@ mod tests {
         (Arc::new(ds), dir)
     }
 
-    async fn staged_dataset_after_competing_append() -> (Arc<Dataset>, tempfile::TempDir) {
+    async fn staged_read_context_after_competing_append()
+    -> (Arc<FragmentReadContext>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let dataset = Arc::new(
             InsertBuilder::new(dir.path().to_str().unwrap())
@@ -165,7 +168,7 @@ mod tests {
             .await
             .unwrap();
         let scanner = transaction.scan().unwrap();
-        let staged_dataset = scanner.dataset.clone();
+        let staged_ctx = scanner.read_context().clone();
         InsertBuilder::new(dataset)
             .with_params(&WriteParams {
                 mode: WriteMode::Append,
@@ -179,7 +182,7 @@ mod tests {
             staged_rows["x"].as_primitive::<UInt32Type>().values(),
             &[0, 1]
         );
-        (staged_dataset, dir)
+        (staged_ctx, dir)
     }
 
     #[rstest]
@@ -187,11 +190,11 @@ mod tests {
     #[case::embedded_manifest(true)]
     #[tokio::test]
     async fn test_staged_dataset_serialization_is_rejected(#[case] include_manifest: bool) {
-        let (staged_dataset, _dir) = staged_dataset_after_competing_append().await;
+        let (staged_ctx, _dir) = staged_read_context_after_competing_append().await;
         let error = if include_manifest {
-            table_identifier_from_dataset_with_manifest(&staged_dataset).await
+            table_identifier_from_read_context_with_manifest(&staged_ctx).await
         } else {
-            table_identifier_from_dataset(&staged_dataset).await
+            table_identifier_from_read_context(&staged_ctx).await
         }
         .unwrap_err();
         assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
@@ -213,13 +216,16 @@ mod tests {
     #[case::v2_with_table(ScanEncoder::V2WithTable)]
     #[tokio::test]
     async fn test_staged_dataset_scan_serialization_is_rejected(#[case] encoder: ScanEncoder) {
-        let (staged_dataset, _dir) = staged_dataset_after_competing_append().await;
-        let options = FilteredReadOptions::basic_full_read(&staged_dataset);
-        let exec = FilteredReadExec::try_new(staged_dataset.clone(), options, None).unwrap();
+        let (staged_ctx, _dir) = staged_read_context_after_competing_append().await;
+        let options = FilteredReadOptions::new(lance_core::datatypes::Projection::full(
+            staged_ctx.clone(),
+        ));
+        let exec = FilteredReadExec::try_new_with_context(staged_ctx.clone(), options, None)
+            .unwrap();
         let state = SessionContext::new().state();
         let prebuilt_identifier = pb::TableIdentifier {
-            uri: staged_dataset.uri().to_string(),
-            version: staged_dataset.version().version,
+            uri: staged_ctx.storage().uri.clone(),
+            version: staged_ctx.version(),
             ..Default::default()
         };
         let error = match encoder {

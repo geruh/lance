@@ -82,6 +82,8 @@ use lance_io::stream::RecordBatchStream;
 pub use super::fragment_slice::FragmentSlice;
 pub use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table_runtime::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use prost::Message;
 use roaring::RoaringBitmap;
 use tracing::{Span, info_span, instrument};
@@ -90,7 +92,9 @@ use uuid::Uuid;
 use super::Dataset;
 use crate::dataset::utils::to_logical_stream;
 use crate::datatypes::Schema;
-use crate::index::scalar::{IndexDetails, fetch_index_details};
+use crate::index::loading::load_indices_with_context;
+use crate::index::loading::{IndexCaches, IndexCatalog, load_all_indices_with_catalog};
+use crate::index::scalar::{IndexDetails, fetch_index_details, fetch_index_details_with_context};
 use crate::io::exec::LanceFilterExec;
 use crate::io::exec::{FilterPlan as ExprFilterPlan, Planner};
 use crate::{Error, Result};
@@ -282,6 +286,19 @@ impl FilterPlan {
     }
 
     pub async fn refine_columns(&self, dataset: &Arc<Dataset>) -> Result<Vec<String>> {
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        self.refine_columns_with_context(&read_ctx, &catalog, &caches)
+            .await
+    }
+
+    pub(crate) async fn refine_columns_with_context(
+        &self,
+        read_ctx: &FragmentReadContext,
+        catalog: &IndexCatalog,
+        caches: &IndexCaches,
+    ) -> Result<Vec<String>> {
         let mut columns = vec![];
 
         if self.expr_filter_plan.has_refine() {
@@ -292,7 +309,8 @@ impl FilterPlan {
             match &self.query_filter {
                 Some(QueryFilter::Fts(fts_query)) => {
                     let cols = if fts_query.query.is_missing_column() {
-                        let indexed_columns = fts_indexed_columns(dataset.clone()).await?;
+                        let indexed_columns =
+                            fts_indexed_columns_with_context(read_ctx, catalog, caches).await?;
                         let q = fill_fts_query_column(&fts_query.query, &indexed_columns, false)?;
                         q.columns()
                     } else {
@@ -536,7 +554,11 @@ struct ScalarIndexSelection {
 
 #[derive(Clone)]
 pub struct Scanner {
-    pub(crate) dataset: Arc<Dataset>,
+    pub(crate) read_ctx: Arc<FragmentReadContext>,
+    pub(crate) catalog: IndexCatalog,
+    pub(crate) caches: IndexCaches,
+    pub(crate) history: Option<CommitHistory>,
+    pub(crate) committed_dataset: Option<Arc<Dataset>>,
 
     /// The projection plan for the scanner
     ///
@@ -968,24 +990,27 @@ fn reject_incomplete_segment_contributors(
 // Search over all indexed fields including nested ones, collecting columns that have an
 // inverted index. Automatic discovery is intentionally restricted to Row
 // granularity because ListElement queries require an explicit field path.
-async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
+async fn fts_indexed_columns_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+) -> Result<Vec<String>> {
     let mut indexed_columns = Vec::new();
-    let indices = dataset.load_indices().await?;
+    let indices = load_indices_with_context(read_ctx, catalog, caches).await?;
     // Tagged reuse hides withdrawn segments from query planning. Their fields
     // still participate in implicit column selection, just as an explicit
     // query on the same field can scan it without reading stale postings.
-    let stored = crate::index::loading::load_all_indices(&dataset).await?;
+    let stored = load_all_indices_with_catalog(catalog, caches).await?;
     let withdrawn = crate::index::scalar::inverted::withdrawn_fts_definitions(&stored);
     for index in indices.iter().chain(withdrawn) {
         let Some(field_id) = index.fields.first().copied() else {
             continue;
         };
-        let Ok(preliminary_path) = dataset.schema().field_path(field_id) else {
+        let Ok(preliminary_path) = read_ctx.schema().field_path(field_id) else {
             continue;
         };
         let details =
-            crate::index::scalar::fetch_index_details(dataset.as_ref(), &preliminary_path, index)
-                .await?;
+            fetch_index_details_with_context(read_ctx, caches, &preliminary_path, index).await?;
         if !is_inverted_details_type(&details.type_url) {
             continue;
         }
@@ -1000,7 +1025,7 @@ async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
             continue;
         }
         let resolved = crate::index::scalar::inverted::resolve_fts_field_by_id(
-            dataset.schema(),
+            read_ctx.schema(),
             field_id,
             DocumentGranularity::Row,
         )?;

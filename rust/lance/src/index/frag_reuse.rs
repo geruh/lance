@@ -6,7 +6,11 @@ use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, Segm
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,
 };
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{
+    IndexCaches, IndexCatalog, load_all_indices_with_catalog, open_frag_reuse_index_with_context,
+};
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use lance_core::Error;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::deepsize::DeepSizeOf;
@@ -85,6 +89,13 @@ pub(crate) fn v0_cache_identity(dataset: &Dataset, entry: &IndexMetadata) -> Uui
     lance_table_runtime::frag_reuse::v0_cache_identity(&dataset.manifest, entry)
 }
 
+pub(crate) fn v0_cache_identity_for_manifest(
+    manifest: &lance_table::format::Manifest,
+    entry: &IndexMetadata,
+) -> Uuid {
+    lance_table_runtime::frag_reuse::v0_cache_identity(manifest, entry)
+}
+
 /// The FRI identity that belongs in an index's cache namespace, if any.
 ///
 /// Only a v0 history is applied while the index is decoded (its remapper is
@@ -128,11 +139,18 @@ pub(crate) fn scoped_index_cache(
     dataset: &Dataset,
     resolved: &Option<(Uuid, ResolvedRemapping)>,
 ) -> crate::session::index_caches::DSIndexCache {
+    scoped_index_cache_from_cache(&dataset.index_cache, resolved)
+}
+
+pub(crate) fn scoped_index_cache_from_cache(
+    index_cache: &crate::session::index_caches::DSIndexCache,
+    resolved: &Option<(Uuid, ResolvedRemapping)>,
+) -> crate::session::index_caches::DSIndexCache {
     crate::session::index_caches::DSIndexCache(match resolved {
-        Some((_, ResolvedRemapping::V1Translate { fingerprint, .. })) => dataset
-            .index_cache
-            .with_key_prefix(&translated_namespace(fingerprint)),
-        _ => dataset.index_cache.0.clone(),
+        Some((_, ResolvedRemapping::V1Translate { fingerprint, .. })) => {
+            index_cache.with_key_prefix(&translated_namespace(fingerprint))
+        }
+        _ => index_cache.0.clone(),
     })
 }
 
@@ -361,24 +379,64 @@ async fn fri_query_plan(
     mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
     selected: &[&IndexMetadata],
 ) -> lance_core::Result<Arc<FriQueryPlan>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    fri_query_plan_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        fri,
+        stored,
+        mapping,
+        selected,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fri_query_plan_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    fri: &IndexMetadata,
+    stored: &[IndexMetadata],
+    mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
+    selected: &[&IndexMetadata],
+) -> lance_core::Result<Arc<FriQueryPlan>> {
     // The plan is shared across logical indices. Only the selected groups
     // may require publication I/O, and their withdrawals affect translation
     // fingerprints as well as the final row masks.
     let mut fts_withdrawals = HashMap::new();
-    if dataset.manifest.uses_stable_row_ids() {
+    if read_ctx.uses_stable_row_ids() {
         let mut seen = HashSet::new();
         for index in selected {
             if super::provenance::is_plain_address_fts(index) && seen.insert(&index.name) {
-                let removed = dataset.fts_withdrawals(&index.name).await?;
+                let removed = super::provenance::fts_withdrawals_with_context(
+                    read_ctx,
+                    catalog,
+                    caches,
+                    history,
+                    &index.name,
+                )
+                .await?;
                 fts_withdrawals
                     .extend(removed.iter().map(|(uuid, bitmap)| (*uuid, bitmap.clone())));
             }
         }
     }
-    let cache = dataset
-        .table_state
-        .index_listing_cache(&dataset.manifest, &dataset.index_cache)
-        .map(|cache| cache.with_key_prefix(dataset.table_state.manifest_location.path.as_ref()));
+    let cache = match catalog {
+        IndexCatalog::Committed(table) if read_ctx.is_committed() => read_ctx
+            .manifest()
+            .and_then(|manifest| {
+                table.index_listing_cache_for_manifest(manifest, &caches.index_cache)
+            })
+            .map(|cache| cache.with_key_prefix(read_ctx.manifest_path().as_ref())),
+        _ => None,
+    };
     // Keep ordinary opens warm alongside each affected logical index. A
     // representative UUID bounds the number of variants by the segment count
     // even for mixed selections. The full comparison below rejects collisions.
@@ -405,9 +463,12 @@ async fn fri_query_plan(
             // `stored` keeps provenance from before that rewrite. Callers
             // hold metadata returned by load_indices and cannot supply
             // this distinction.
-            let listing = dataset
-                .derive_index_listing(super::loading::load_all_indices(dataset).await?)
-                .await?;
+            let listing = super::lifecycle::derive_index_listing_with_context(
+                read_ctx,
+                caches,
+                load_all_indices_with_catalog(catalog, caches).await?,
+            )
+            .await?;
             unverifiable = listing.unverifiable;
             let indices = listing.indices;
             let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
@@ -458,7 +519,7 @@ async fn fri_query_plan(
                 } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
                     && let Some(bitmap) = &entry.fragment_bitmap
                 {
-                    let mut coverage = bitmap & dataset.table_state.fragment_bitmap.as_ref();
+                    let mut coverage = bitmap & read_ctx.fragment_bitmap().as_ref();
                     if let Some(removed) = fts_withdrawals.get(&source.uuid) {
                         coverage -= removed;
                     }
@@ -495,7 +556,8 @@ async fn fri_query_plan(
                     SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)
                 } else {
                     SegmentRemappingPlan::MissingCoverage(
-                        missing_coverage_reason(dataset, mapping, source).await?,
+                        missing_coverage_reason_with_context(read_ctx, caches, mapping, source)
+                            .await?,
                     )
                 };
                 segments.insert(source.uuid, plan);
@@ -535,8 +597,32 @@ pub(crate) async fn resolve_query_segment_coverages(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
-    let stored = super::loading::load_all_indices(dataset).await?;
-    resolve_query_segment_coverages_from_metadata(dataset, segments, &stored).await
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    resolve_query_segment_coverages_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        segments,
+    )
+    .await
+}
+
+pub(crate) async fn resolve_query_segment_coverages_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    segments: &[&IndexMetadata],
+) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let stored = load_all_indices_with_catalog(catalog, caches).await?;
+    resolve_query_segment_coverages_from_metadata_with_context(
+        read_ctx, catalog, caches, history, segments, &stored,
+    )
+    .await
 }
 
 /// Resolve query coverage using the unfiltered index listing for this snapshot.
@@ -545,9 +631,32 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
     segments: &[&IndexMetadata],
     stored: &[IndexMetadata],
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    resolve_query_segment_coverages_from_metadata_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        segments,
+        stored,
+    )
+    .await
+}
+
+pub(crate) async fn resolve_query_segment_coverages_from_metadata_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    segments: &[&IndexMetadata],
+    stored: &[IndexMetadata],
+) -> lance_core::Result<Vec<RoaringBitmap>> {
     let direct = |segment: &IndexMetadata| {
         segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(read_ctx.fragment_bitmap())
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Index '{}' segment {} is missing fragment coverage",
@@ -572,8 +681,13 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
         )));
     }
 
-    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
-    let plan = fri_query_plan(dataset, fri, stored, &mapping, segments).await?;
+    let mapping =
+        super::frag_reuse_reader::FragmentReuseIndex::open_with_context(read_ctx, caches, fri)
+            .await?;
+    let plan = fri_query_plan_with_context(
+        read_ctx, catalog, caches, history, fri, stored, &mapping, segments,
+    )
+    .await?;
     let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
         stored.iter().map(|entry| (entry.uuid, entry)).collect();
     segments
@@ -761,8 +875,9 @@ pub(crate) async fn tagged_merge_claim(
 
 /// Why the reader derives no coverage for `source`, from what it can see of
 /// the segment without opening its files.
-async fn missing_coverage_reason(
-    dataset: &Dataset,
+async fn missing_coverage_reason_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     mapping: &super::frag_reuse_reader::FragmentReuseIndex,
     source: &IndexMetadata,
 ) -> lance_core::Result<MissingCoverageReason> {
@@ -783,7 +898,11 @@ async fn missing_coverage_reason(
     // Report it as unverifiable for THIS plan, so a later snapshot
     // reclassifies once the store answers again.
     Ok(
-        match super::frag_reuse_reader::segment_supports_batch_remapping(dataset, source).await {
+        match super::frag_reuse_reader::segment_supports_batch_remapping_with_context(
+            read_ctx, caches, source,
+        )
+        .await
+        {
             Ok(Some(true)) => MissingCoverageReason::NoDerivedCoverage,
             Ok(Some(false)) => MissingCoverageReason::Unsupported,
             Ok(None) => MissingCoverageReason::Corrupt,
@@ -1104,16 +1223,77 @@ pub(super) async fn open_row_id_remapping_with_plan(
     purpose: OpenPurpose,
     metrics: &dyn MetricsCollector,
 ) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    open_row_id_remapping_with_plan_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        index,
+        staged,
+        purpose,
+        metrics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn open_row_id_remapping_with_plan_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
+    index: &IndexMetadata,
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
     // The cheap cached stored listing decides the generation; the filtered
     // listing (whose tagged post-processing recomputes coverage) is only
     // consulted inside the once-per-snapshot plan build.
-    let stored = super::loading::load_all_indices(dataset).await?;
-    open_row_id_remapping_from_metadata(dataset, index, &stored, staged, purpose, metrics).await
+    let stored = load_all_indices_with_catalog(catalog, caches).await?;
+    open_row_id_remapping_from_metadata_with_context(
+        read_ctx, catalog, caches, history, index, &stored, staged, purpose, metrics,
+    )
+    .await
 }
 
 /// Resolve the remapper using the unfiltered index listing for this snapshot.
 pub(super) async fn open_row_id_remapping_from_metadata(
     dataset: &Dataset,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
+    let read_ctx = dataset.read_context();
+    let catalog = dataset.index_catalog();
+    let caches = dataset.index_caches();
+    let history = dataset.commit_history();
+    open_row_id_remapping_from_metadata_with_context(
+        &read_ctx,
+        &catalog,
+        &caches,
+        Some(&history),
+        index,
+        stored,
+        staged,
+        purpose,
+        metrics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn open_row_id_remapping_from_metadata_with_context(
+    read_ctx: &FragmentReadContext,
+    catalog: &IndexCatalog,
+    caches: &IndexCaches,
+    history: Option<&CommitHistory>,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
     staged: Option<&SegmentRemappingPlan>,
@@ -1126,25 +1306,27 @@ pub(super) async fn open_row_id_remapping_from_metadata(
     else {
         return Ok(None);
     };
-    super::frag_reuse_with_stable_row_ids::ensure_frag_reuse_applies(
-        &dataset.manifest,
-        stored,
-        index,
-    )?;
+    let manifest = read_ctx.require_manifest()?;
+    super::frag_reuse_with_stable_row_ids::ensure_frag_reuse_applies(manifest, stored, index)?;
     if fri.index_version == 0 {
-        let Some(legacy) = dataset.open_frag_reuse_index(metrics).await? else {
+        let Some(legacy) =
+            open_frag_reuse_index_with_context(read_ctx, catalog, caches, metrics).await?
+        else {
             return Ok(None);
         };
-        let history = v0_cache_identity(dataset, fri);
-        let digests = dataset
+        let history_id = v0_cache_identity_for_manifest(manifest, fri);
+        let digests = caches
             .index_cache
-            .get_or_insert_with_key(V0HistoryDigestsKey { history: &history }, || async {
-                Ok(V0HistoryDigests::new(&legacy.details))
-            })
+            .get_or_insert_with_key(
+                V0HistoryDigestsKey {
+                    history: &history_id,
+                },
+                || async { Ok(V0HistoryDigests::new(&legacy.details)) },
+            )
             .await?;
-        let cache_id = v0_segment_cache_id(history, &legacy.details, &digests, index);
+        let cache_id = v0_segment_cache_id(history_id, &legacy.details, &digests, index);
         return Ok(Some((
-            history,
+            history_id,
             ResolvedRemapping::V0 {
                 remapper: Arc::new(CompactFragReuseIndexHandle(legacy)),
                 cache_id,
@@ -1159,12 +1341,17 @@ pub(super) async fn open_row_id_remapping_from_metadata(
     }
     // Everything below is v1-only code: legacy-only scopes must never get here.
     lance_index::scalar::check_batch_remapping_entry()?;
-    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
+    let mapping =
+        super::frag_reuse_reader::FragmentReuseIndex::open_with_context(read_ctx, caches, fri)
+            .await?;
     let snapshot_plan;
     let plan = match staged {
         Some(plan) => plan,
         None => {
-            snapshot_plan = fri_query_plan(dataset, fri, stored, &mapping, &[index]).await?;
+            snapshot_plan = fri_query_plan_with_context(
+                read_ctx, catalog, caches, history, fri, stored, &mapping, &[index],
+            )
+            .await?;
             match snapshot_plan.segments.get(&index.uuid) {
                 Some(plan) => plan,
                 // A registered segment the reader left out of the plan: it
@@ -1264,6 +1451,15 @@ pub async fn load_frag_reuse_index_details(
     index: &IndexMetadata,
 ) -> lance_core::Result<Arc<FragReuseIndexDetails>> {
     table_fri::load_frag_reuse_index_details(&dataset.table_view().to_table(), index).await
+}
+
+pub(crate) async fn load_frag_reuse_index_details_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    index: &IndexMetadata,
+) -> lance_core::Result<Arc<FragReuseIndexDetails>> {
+    table_fri::load_frag_reuse_index_details_with_context(read_ctx, &caches.index_cache, index)
+        .await
 }
 
 /// open fragment reuse index based on its metadata details

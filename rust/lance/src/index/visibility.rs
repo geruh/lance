@@ -20,19 +20,22 @@ use lance_table::format::overlay::staleness::{
     collect_overlay_stale_rows_for_segment, overlaid_fragments,
 };
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table_runtime::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::Dataset;
-use crate::dataset::rowids::translate_addr_treemap_to_row_ids;
-use crate::index::scalar_logical::load_named_scalar_segments;
+use crate::dataset::rowids::translate_addr_treemap_to_row_ids_with_context;
+use crate::index::loading::{IndexCaches, IndexCatalog};
+use crate::index::scalar_logical::load_named_scalar_segments_with_context;
 
 /// The physical rows that selected index entries cannot answer, with a lazy,
 /// snapshot-pinned selection in the result domain. Share that conversion between
 /// exclusion and replay; a stable ID is not a physical address.
 pub struct IndexVisibility {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     physical_rows: HashMap<u32, RoaringBitmap>,
     result_rows: ResultRows,
     has_stale_unknown_coverage: bool,
@@ -50,8 +53,16 @@ impl IndexVisibility {
         segments: &[IndexMetadata],
         fragments: &[Fragment],
     ) -> Result<Self> {
+        Self::from_segments_with_context(dataset.read_context(), segments, fragments)
+    }
+
+    pub(crate) fn from_segments_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        segments: &[IndexMetadata],
+        fragments: &[Fragment],
+    ) -> Result<Self> {
         let overlaid = overlaid_fragments(fragments);
-        let mut plan = Self::from_physical_rows(dataset, HashMap::new());
+        let mut plan = Self::from_physical_rows_with_context(read_ctx, HashMap::new());
         plan.collect_segments(segments, &overlaid)?;
         Ok(plan)
     }
@@ -72,7 +83,7 @@ impl IndexVisibility {
                     segment,
                     overlaid,
                     &mut stale,
-                    self.dataset.schema(),
+                    self.read_ctx.schema(),
                 )?;
                 self.has_stale_unknown_coverage |= !stale.is_empty();
                 for (fragment, offsets) in stale {
@@ -83,7 +94,7 @@ impl IndexVisibility {
                     segment,
                     overlaid,
                     &mut self.physical_rows,
-                    self.dataset.schema(),
+                    self.read_ctx.schema(),
                 )?;
             }
         }
@@ -94,13 +105,20 @@ impl IndexVisibility {
         dataset: Arc<Dataset>,
         physical_rows: HashMap<u32, RoaringBitmap>,
     ) -> Self {
-        let result_rows = if dataset.manifest().uses_stable_row_ids() {
+        Self::from_physical_rows_with_context(dataset.read_context(), physical_rows)
+    }
+
+    pub(crate) fn from_physical_rows_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        physical_rows: HashMap<u32, RoaringBitmap>,
+    ) -> Self {
+        let result_rows = if read_ctx.uses_stable_row_ids() {
             ResultRows::StableIds(OnceCell::new())
         } else {
             ResultRows::Addresses(OnceLock::new())
         };
         Self {
-            dataset,
+            read_ctx,
             physical_rows,
             result_rows,
             has_stale_unknown_coverage: false,
@@ -115,8 +133,33 @@ impl IndexVisibility {
         fragments: &[Fragment],
         segment_uuids: Option<&HashSet<Uuid>>,
     ) -> Result<Self> {
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = dataset.commit_history();
+        Self::for_scalar_indices_with_context(
+            read_ctx,
+            &catalog,
+            &caches,
+            Some(&history),
+            indices,
+            fragments,
+            segment_uuids,
+        )
+        .await
+    }
+
+    pub(crate) async fn for_scalar_indices_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: &IndexCatalog,
+        caches: &IndexCaches,
+        history: Option<&CommitHistory>,
+        indices: &[(&str, &str)],
+        fragments: &[Fragment],
+        segment_uuids: Option<&HashSet<Uuid>>,
+    ) -> Result<Self> {
         let overlaid = overlaid_fragments(fragments);
-        let mut plan = Self::from_physical_rows(dataset, HashMap::new());
+        let mut plan = Self::from_physical_rows_with_context(read_ctx, HashMap::new());
         if overlaid.is_empty() {
             return Ok(plan);
         }
@@ -128,7 +171,15 @@ impl IndexVisibility {
             .map(|fragment| fragment.id as u32)
             .collect();
         for &(column, name) in indices {
-            let mut segments = load_named_scalar_segments(&plan.dataset, column, name).await?;
+            let mut segments = load_named_scalar_segments_with_context(
+                &plan.read_ctx,
+                catalog,
+                caches,
+                history,
+                column,
+                name,
+            )
+            .await?;
             if let Some(segment_uuids) = segment_uuids {
                 segments.retain(|segment| segment_uuids.contains(&segment.uuid));
             }
@@ -193,7 +244,11 @@ impl IndexVisibility {
                         if self.is_empty() {
                             Ok(physical)
                         } else {
-                            translate_addr_treemap_to_row_ids(&self.dataset, &physical).await
+                            translate_addr_treemap_to_row_ids_with_context(
+                                &self.read_ctx,
+                                &physical,
+                            )
+                            .await
                         }
                     }
                     .boxed();
@@ -321,8 +376,8 @@ mod tests {
         assert!(block.selected(u64::from(fragment_rows + 2)));
         assert!(std::ptr::eq(first, plan.result_rows().await.unwrap()));
         if fragment_rows >= 4096 {
-            let invalid = IndexVisibility::from_physical_rows(
-                plan.dataset.clone(),
+            let invalid = IndexVisibility::from_physical_rows_with_context(
+                plan.read_ctx.clone(),
                 HashMap::from([(1, (0..=fragment_rows).collect())]),
             );
             let error = invalid.result_rows().await.unwrap_err();
