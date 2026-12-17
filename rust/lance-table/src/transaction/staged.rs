@@ -9,9 +9,10 @@ use std::sync::Arc;
 use lance_core::{Error, Result};
 
 use super::action::{
-    Action, AddDataFile, AddFragment, AddFragmentParts, AssertCellsUnchanged, AssertUniqueKeys,
-    CompositeOperation, FieldRef, Ref, RemoveFragment, RowSelection, SetDeletionFile, StepOutcome,
-    TombstoneFieldData, UserStep, WorkingManifest, is_assertable_field,
+    Action, AddDataFile, AddFragment, AddFragmentParts, AddIndexSegment, AddIndexSegmentParts,
+    AssertCellsUnchanged, AssertUniqueKeys, CompositeOperation, FieldRef, Ref, RemoveFragment,
+    RowSelection, SetDeletionFile, StepOutcome, TombstoneFieldData, UserStep, WorkingManifest,
+    is_assertable_field,
 };
 use super::row_version::resolve_rewritten_created_at_versions;
 use super::{Operation, Transaction, TransactionBuilder};
@@ -28,7 +29,6 @@ pub struct StagedChanges {
     steps: Vec<UserStep>,
     next_local_fragment_id: u32,
     requires_original_version: bool,
-    write_schema_dirty: bool,
     cached_manifest: Option<(Manifest, Vec<IndexMetadata>)>,
 }
 
@@ -45,7 +45,6 @@ impl StagedChanges {
             steps: Vec::new(),
             next_local_fragment_id: 0,
             requires_original_version: false,
-            write_schema_dirty: false,
             cached_manifest: None,
         })
     }
@@ -84,15 +83,6 @@ impl StagedChanges {
         self.requires_original_version = true;
     }
 
-    /// Whether an earlier step changed the effective write schema (for example, legacy blob promotion).
-    pub fn write_schema_dirty(&self) -> bool {
-        self.write_schema_dirty
-    }
-
-    pub fn clear_write_schema_dirty(&mut self) {
-        self.write_schema_dirty = false;
-    }
-
     /// Build or return the cached uncommitted `(Manifest, Vec<IndexMetadata>)` for all staged steps.
     pub fn built_manifest(&mut self) -> Result<(Manifest, Vec<IndexMetadata>)> {
         if let Some(cached) = self.cached_manifest.as_ref() {
@@ -123,7 +113,6 @@ impl StagedChanges {
         self.steps.push(step);
         self.next_local_fragment_id = next_local_id;
         self.requires_original_version |= outcome.pins_base_version;
-        self.write_schema_dirty |= outcome.schema_changed;
         self.cached_manifest = outcome.built_manifest.clone();
         Ok(outcome)
     }
@@ -404,6 +393,52 @@ impl<'a> StagedStep<'a> {
         Ok(self)
     }
 
+    /// Stage an [`AddIndexSegment`] action, resolving provisional local IDs in
+    /// `covered_fragments`, `fields`, `covering_fields`, and `base` to their
+    /// corresponding [`Ref::Local`] / [`FieldRef::Local`] tokens.
+    pub fn add_index_segment(&mut self, mut parts: AddIndexSegmentParts) -> Result<&mut Self> {
+        let mut covers_local = false;
+        if let Some(fragments) = parts.covered_fragments.as_mut() {
+            for fragment in fragments.iter_mut() {
+                if let Some(id) = fragment.committed() {
+                    let resolved = self.fragment_ref(id);
+                    if resolved.local().is_some() {
+                        covers_local = true;
+                    }
+                    *fragment = resolved;
+                } else {
+                    covers_local = true;
+                }
+            }
+        }
+        for field in &mut parts.fields {
+            if let FieldRef::Committed(id) = *field {
+                *field = self.changes.working.field_ref_for_id(id);
+            }
+        }
+        for field in &mut parts.covering_fields {
+            if let FieldRef::Committed(id) = *field {
+                *field = self.changes.working.field_ref_for_id(id);
+            }
+        }
+        if let Some(base) = parts.base.as_mut()
+            && let Some(id) = base.committed()
+        {
+            let base_id = u32::try_from(id).map_err(|_| {
+                Error::invalid_input(format!(
+                    "Index segment base id {id} exceeds u32 base-path range"
+                ))
+            })?;
+            *base = self.changes.working.base_ref_for_id(base_id);
+        }
+        if covers_local {
+            parts.dataset_version = None;
+        }
+        self.push_action(Action::AddIndexSegment(AddIndexSegment::try_new_unchecked(
+            parts,
+        )?))
+    }
+
     /// Append a raw [`Action`] to this step.
     ///
     /// Advances the local fragment token allocator if `action` is an [`Action::AddFragment`]
@@ -541,11 +576,13 @@ fn data_file_action(
 
 #[cfg(test)]
 mod tests {
-    use super::super::action::{RefreshRowVersionMetadata, SelectedRows};
+    use super::super::action::{AddBase, AddField, RefreshRowVersionMetadata, SelectedRows};
     use super::*;
     use crate::feature_flags::FLAG_STABLE_ROW_IDS;
-    use crate::format::{DataStorageFormat, RowDatasetVersionSequence, RowIdMeta};
+    use crate::format::{BasePath, DataStorageFormat, RowDatasetVersionSequence, RowIdMeta};
     use crate::rowids::{RowIdSequence, read_row_ids, write_row_ids};
+    use crate::transaction::ReadVersionState;
+    use arrow_schema::{DataType, Field as ArrowField};
     use lance_arrow::BLOB_META_KEY;
     use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
@@ -649,7 +686,6 @@ mod tests {
         assert_eq!(refs1, vec![Ref::Local(0)]);
         assert_eq!(changes.next_local_fragment_id(), 1);
         assert!(!changes.requires_original_version());
-        assert!(!changes.write_schema_dirty());
 
         let (built1, _) = changes.built_manifest().unwrap();
         assert_eq!(built1.fragments.len(), 2);
@@ -705,7 +741,14 @@ mod tests {
             vec![new_fragment("data/v20.lance", 1, ConcreteFileVersion::V2_0)],
         )
         .unwrap();
-        assert!(!changes.write_schema_dirty());
+        assert!(
+            !changes
+                .working_manifest()
+                .effective_write_schema()
+                .unwrap()
+                .fields[0]
+                .is_blob_v2()
+        );
         assert!(changes.cached_manifest.is_none());
 
         stage_append(
@@ -717,12 +760,18 @@ mod tests {
             )],
         )
         .unwrap();
-        assert!(changes.write_schema_dirty());
+        assert!(
+            changes
+                .working_manifest()
+                .effective_write_schema()
+                .unwrap()
+                .fields[0]
+                .is_blob_v2()
+        );
         assert!(changes.cached_manifest.is_some());
 
         let (built, _) = changes.built_manifest().unwrap();
         assert!(built.schema.fields[0].is_blob_v2());
-        changes.clear_write_schema_dirty();
 
         stage_append(
             &mut changes,
@@ -733,7 +782,14 @@ mod tests {
             )],
         )
         .unwrap();
-        assert!(!changes.write_schema_dirty());
+        assert!(
+            changes
+                .working_manifest()
+                .effective_write_schema()
+                .unwrap()
+                .fields[0]
+                .is_blob_v2()
+        );
     }
 
     #[test]
@@ -1329,5 +1385,150 @@ mod tests {
         let outcome = step2.commit().unwrap().unwrap();
         assert!(outcome.pins_base_version);
         assert!(changes.requires_original_version());
+    }
+
+    #[test]
+    fn test_add_index_segment_remaps_local_fragments_fields_and_base() {
+        let base = sample_manifest(false, 1);
+        let base_version = base.version;
+        let mut changes =
+            StagedChanges::new(base, Vec::new(), &ManifestBuildConfig::default()).unwrap();
+
+        let mut step1 = changes.step("add_field_base_and_frag");
+        step1
+            .push_action(Action::AddField(AddField::new(
+                0,
+                lance_core::datatypes::Field::try_from(&ArrowField::new(
+                    "extra",
+                    DataType::Int64,
+                    true,
+                ))
+                .unwrap(),
+            )))
+            .unwrap();
+        step1
+            .push_action(Action::AddBase(AddBase::new(
+                0,
+                BasePath::new(
+                    0,
+                    "file:///tmp/extra_base".into(),
+                    Some("extra".into()),
+                    true,
+                ),
+            )))
+            .unwrap();
+        step1
+            .add_fragments(vec![new_fragment(
+                "data/f1.lance",
+                2,
+                ConcreteFileVersion::V2_1,
+            )])
+            .unwrap();
+        step1.commit().unwrap();
+
+        let (mid, _) = changes.built_manifest().unwrap();
+        let local_field_id = mid.schema.field("extra").unwrap().id;
+        let local_base_id = mid.base_paths.values().next().unwrap().id;
+        let local_frag_id = mid.fragments.last().unwrap().id;
+
+        let mut step2 = changes.step("add_index_over_local_refs");
+        step2
+            .add_index_segment(AddIndexSegmentParts {
+                uuid: uuid::Uuid::new_v4(),
+                name: "extra_idx".into(),
+                fields: vec![FieldRef::Committed(local_field_id)],
+                covering_fields: Vec::new(),
+                index_details: None,
+                index_version: 1,
+                covered_fragments: Some(vec![Ref::Committed(local_frag_id)]),
+                files: Vec::new(),
+                base: Some(Ref::Committed(u64::from(local_base_id))),
+                created_at: None,
+                dataset_version: Some(1),
+                data_change: false,
+                minor_version: 0,
+            })
+            .unwrap();
+        let outcome = step2.commit().unwrap().unwrap();
+        assert!(outcome.pins_base_version);
+
+        let (_, indices) = changes.built_manifest().unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].fields, vec![local_field_id]);
+        assert_eq!(indices[0].base_id, Some(local_base_id));
+        assert!(
+            indices[0]
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .contains(local_frag_id as u32)
+        );
+        // `parts.dataset_version` was cleared when covering a local fragment, so
+        // `WorkingManifest` stamps `read_version` rather than the caller's version.
+        assert_eq!(indices[0].dataset_version, base_version);
+    }
+
+    #[test]
+    fn test_pins_base_version_rejects_rebase_on_newer_manifest() {
+        let base = sample_manifest(false, 1);
+        let base_version = base.version;
+        let mut changes =
+            StagedChanges::new(base.clone(), Vec::new(), &ManifestBuildConfig::default()).unwrap();
+
+        let mut step1 = changes.step("append");
+        step1
+            .add_fragments(vec![new_fragment(
+                "data/f1.lance",
+                2,
+                ConcreteFileVersion::V2_1,
+            )])
+            .unwrap();
+        step1.commit().unwrap();
+
+        let (mid, _) = changes.built_manifest().unwrap();
+        let local_frag_id = mid.fragments.last().unwrap().id;
+        let mut step2 = changes.step("index_local");
+        step2
+            .add_index_segment(AddIndexSegmentParts {
+                uuid: uuid::Uuid::new_v4(),
+                name: "id_idx".into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: Vec::new(),
+                index_details: None,
+                index_version: 1,
+                covered_fragments: Some(vec![Ref::Committed(local_frag_id)]),
+                files: Vec::new(),
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                data_change: false,
+                minor_version: 0,
+            })
+            .unwrap();
+        step2.commit().unwrap();
+
+        let tx = changes
+            .into_transaction("tx-pin-check", None, None)
+            .unwrap();
+
+        let mut advanced = base.as_ref().clone();
+        advanced.version = base_version + 1;
+        let err = tx
+            .build_manifest_with_read_version(
+                Some(&advanced),
+                Vec::new(),
+                "tx.txn",
+                &ManifestBuildConfig::default(),
+                Some(ReadVersionState {
+                    manifest: base.as_ref(),
+                    indices: &[],
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("pins read version {base_version}")),
+            "unexpected error: {err}"
+        );
     }
 }
