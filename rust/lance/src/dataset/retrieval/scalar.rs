@@ -99,8 +99,9 @@ pub async fn evaluate_scoped_exact_scalar_filter(
         });
     }
 
+    let snapshot = dataset.read_state_arc();
     let loader =
-        ScopedScalarIndexLoader::for_expr(&index_expr, dataset, scope_fragments, segment_uuids);
+        ScopedScalarIndexLoader::for_expr(&index_expr, &snapshot, scope_fragments, segment_uuids);
     let result = index_expr
         .evaluate_nullable(&loader, &NoOpMetricsCollector)
         .await?;
@@ -115,7 +116,7 @@ pub async fn evaluate_scoped_exact_scalar_filter(
     };
     let filter = Box::pin(async move { Ok(Arc::new(result.drop_nulls().lower)) });
     let prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
-        dataset.clone(),
+        snapshot,
         scope,
         Some(filter),
         true,
@@ -218,8 +219,12 @@ async fn has_overlay_stale_scalar_rows(
             }
         }
     }
-    let visibility =
-        IndexVisibility::for_scalar_indices(dataset.clone(), &searches, fragments, segment_uuids)
-            .await?;
+    let visibility = IndexVisibility::for_scalar_indices(
+        dataset.read_state_arc(),
+        &searches,
+        fragments,
+        segment_uuids,
+    )
+    .await?;
     Ok(!visibility.is_empty())
 }

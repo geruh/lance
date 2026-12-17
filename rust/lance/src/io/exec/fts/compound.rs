@@ -33,7 +33,7 @@ use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 use rustc_hash::FxHashSet;
 
-use crate::Dataset;
+use crate::dataset::{IntoReadState, ReadState};
 use crate::dataset::mem_wal::index::{QueryLocalFtsIndex, QueryLocalFtsStats};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
@@ -91,14 +91,14 @@ const WAND_TIE_COMPLETION_BUDGET: usize = 128;
 /// # fn rebuild(exec: &CompoundQueryExec) -> Result<CompoundQueryExec> {
 /// let mut rebuilt = if let Some(segments) = exec.preset_segments() {
 ///     CompoundQueryExec::new_with_segments(
-///         exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///         exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///         exec.prefilter_source().clone(), segments.to_vec(),
 ///     )
 /// } else {
 ///     let uuids = exec.explicit_segment_uuids()
 ///         .ok_or_else(|| Error::invalid_input("compound FTS needs an explicit selection"))?;
 ///     CompoundQueryExec::new_with_segment_uuids(
-///         exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///         exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///         exec.prefilter_source().clone(), uuids,
 ///     )
 /// }.with_external_mask(exec.external_mask().cloned());
@@ -128,7 +128,7 @@ enum PreparedCompoundOverride {
 
 #[derive(Debug)]
 pub struct CompoundQueryExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     query: FtsQuery,
     tokenized_query: Arc<OnceLock<TokenizedCompoundQuery>>,
     params: FtsSearchParams,
@@ -153,7 +153,7 @@ impl CompoundQueryExec {
     /// Break score ties by stable row ID before applying the limit.
     /// See [`MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.snapshot.manifest().uses_stable_row_ids();
         self
     }
 
@@ -196,14 +196,14 @@ impl CompoundQueryExec {
     }
 
     pub fn new_with_segments(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: FtsQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
         segments: Vec<IndexMetadata>,
     ) -> Self {
         Self::new_inner(
-            dataset,
+            dataset.into_read_state(),
             query,
             params,
             prefilter_source,
@@ -220,14 +220,14 @@ impl CompoundQueryExec {
     /// with the query column, document granularity, and index settings; it never
     /// falls back to another index. See [`Self`] for an example.
     pub fn new_with_segment_uuids(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: FtsQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
         segment_uuids: Vec<Uuid>,
     ) -> Self {
         Self::new_inner(
-            dataset,
+            dataset.into_read_state(),
             query,
             params,
             prefilter_source,
@@ -236,14 +236,14 @@ impl CompoundQueryExec {
     }
 
     fn new_inner(
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         query: FtsQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
         segment_selection: FtsSegmentSelection,
     ) -> Self {
         Self {
-            dataset,
+            snapshot,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
@@ -299,8 +299,8 @@ impl CompoundQueryExec {
         self
     }
 
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     pub fn query(&self) -> &FtsQuery {
@@ -369,7 +369,7 @@ impl CompoundQueryExec {
         let mut params = self.params.clone();
         params.limit = Some(limit);
         Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params,
@@ -560,7 +560,7 @@ fn residual_bm25_scorer(
 /// exact corpus statistics.
 #[derive(Debug)]
 pub struct HybridCompoundQueryExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     query: FtsQuery,
     params: FtsSearchParams,
     stable_row_id_tiebreak: bool,
@@ -579,7 +579,7 @@ impl HybridCompoundQueryExec {
     /// those candidates using the same tie order. See [`Self::with_indexed_input`]
     /// and [`MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.snapshot.manifest().uses_stable_row_ids();
         self
     }
 
@@ -614,7 +614,7 @@ impl HybridCompoundQueryExec {
     }
 
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: FtsQuery,
         params: FtsSearchParams,
         column: String,
@@ -622,7 +622,7 @@ impl HybridCompoundQueryExec {
         residual_input: Arc<dyn ExecutionPlan>,
     ) -> Self {
         Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             query,
             params,
             stable_row_id_tiebreak: false,
@@ -641,8 +641,8 @@ impl HybridCompoundQueryExec {
         }
     }
 
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     pub fn query(&self) -> &FtsQuery {
@@ -705,7 +705,7 @@ impl HybridCompoundQueryExec {
             ));
         }
         let mut result = Self::new(
-            self.dataset.clone(),
+            self.snapshot.clone(),
             self.query.clone(),
             self.params.clone(),
             self.column.clone(),
@@ -733,7 +733,7 @@ impl HybridCompoundQueryExec {
     /// # fn rebuild(exec: &HybridCompoundQueryExec)
     /// #     -> datafusion::error::Result<HybridCompoundQueryExec> {
     /// let mut rebuilt = HybridCompoundQueryExec::new(
-    ///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+    ///     exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
     ///     exec.column().to_owned(), exec.segments().to_vec(),
     ///     exec.residual_input().clone(),
     /// );
@@ -814,7 +814,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
             DataFusionError::Internal("hybrid compound FTS lost its residual child".to_string())
         })?;
         let mut result = Self::new(
-            self.dataset.clone(),
+            self.snapshot.clone(),
             self.query.clone(),
             self.params.clone(),
             self.column.clone(),
@@ -837,7 +837,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let dataset = self.dataset.clone();
+        let dataset = self.snapshot.clone();
         let query = self.query.clone();
         let params = self.params.clone();
         let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
@@ -853,7 +853,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
         let schema = self.schema();
 
@@ -1318,7 +1318,7 @@ impl ExecutionPlan for CompoundQueryExec {
             }
         };
         Ok(Arc::new(Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
@@ -1339,7 +1339,7 @@ impl ExecutionPlan for CompoundQueryExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let dataset = self.dataset.clone();
+        let dataset = self.snapshot.clone();
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
@@ -1355,7 +1355,7 @@ impl ExecutionPlan for CompoundQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
 
         let stream = stream::once(async move {
@@ -1910,7 +1910,7 @@ struct CompoundColumnSelection {
 /// ordinals are deliberately never paired across columns.
 #[derive(Debug)]
 pub struct CrossColumnCompoundQueryExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     query: FtsQuery,
     tokenized_query: Arc<OnceLock<TokenizedCompoundQuery>>,
     params: FtsSearchParams,
@@ -1928,12 +1928,12 @@ impl CrossColumnCompoundQueryExec {
     /// Break score ties by stable row ID before applying the limit.
     /// See [`MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.snapshot.manifest().uses_stable_row_ids();
         self
     }
 
     pub fn new_with_segments(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: FtsQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -1997,7 +1997,7 @@ impl CrossColumnCompoundQueryExec {
             })
             .collect::<Vec<_>>();
         Ok(Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
@@ -2021,8 +2021,8 @@ impl CrossColumnCompoundQueryExec {
         self
     }
 
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     pub fn query(&self) -> &FtsQuery {
@@ -2052,7 +2052,7 @@ impl CrossColumnCompoundQueryExec {
     ///     .map(|(column, segments)| (column.to_owned(), segments.to_vec()))
     ///     .collect();
     /// Ok(CrossColumnCompoundQueryExec::new_with_segments(
-    ///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+    ///     exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
     ///     exec.prefilter_source().clone(), columns,
     /// )?.with_external_mask(exec.external_mask().cloned()))
     /// # }
@@ -2082,7 +2082,7 @@ impl CrossColumnCompoundQueryExec {
         let mut params = self.params.clone();
         params.limit = Some(limit);
         Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params,
@@ -2156,7 +2156,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
         };
 
         Ok(Arc::new(Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
@@ -2179,7 +2179,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let dataset = self.dataset.clone();
+        let dataset = self.snapshot.clone();
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
@@ -2193,7 +2193,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
 
         let stream = stream::once(async move {
@@ -2502,6 +2502,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_compound_query_exec_with_prepared_leaves_multi_leaf_fuzzy_segment_subset() {
+        use crate::Dataset;
         use crate::dataset::WriteParams;
         use crate::index::DatasetIndexExt;
         use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
@@ -2600,7 +2601,7 @@ mod tests {
 
         // Prepare each leaf over the full corpus (DFS order: should, must).
         let indices = open_fts_segments(
-            &ds,
+            &ds.read_state(),
             "text",
             &segments,
             &crate::io::exec::utils::IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0),

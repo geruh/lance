@@ -6,11 +6,13 @@
 use super::lifecycle::DerivedIndexListing;
 use crate::Dataset;
 use crate::index::frag_reuse::MissingCoverageReason;
+use crate::index::loading::IndexCaches;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_table::format::IndexMetadata;
 use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
+use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -37,12 +39,24 @@ fn check_reader_path() -> Result<()> {
 /// never be persisted back to a manifest: stored segment metadata keeps its
 /// original provenance.
 ///
+#[cfg(test)]
 pub(super) async fn load_indices(
     dataset: &Dataset,
     fri: &IndexMetadata,
     indices: &[IndexMetadata],
 ) -> Result<DerivedIndexListing> {
-    let mapping = FragmentReuseIndex::open(dataset, fri).await?;
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    load_indices_with_context(&read_ctx, &caches, fri, indices).await
+}
+
+pub(super) async fn load_indices_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    fri: &IndexMetadata,
+    indices: &[IndexMetadata],
+) -> Result<DerivedIndexListing> {
+    let mapping = FragmentReuseIndex::open_with_context(read_ctx, caches, fri).await?;
     let mut groups: HashMap<&str, Vec<(usize, &IndexMetadata)>> = HashMap::new();
     let mut result = vec![None; indices.len()];
     for (position, index) in indices.iter().enumerate() {
@@ -71,7 +85,7 @@ pub(super) async fn load_indices(
     for members in groups.into_values() {
         let mut supported = Vec::with_capacity(members.len());
         for (position, index) in members {
-            match coverage_membership(dataset, &mapping, index).await {
+            match coverage_membership_with_context(read_ctx, caches, &mapping, index).await {
                 CoverageMembership::Member => supported.push((position, index)),
                 CoverageMembership::ExcludedNoBatchRemapper
                 | CoverageMembership::ExcludedUnsupportedHistory
@@ -168,6 +182,17 @@ pub(super) async fn coverage_membership(
     mapping: &FragmentReuseIndex,
     index: &IndexMetadata,
 ) -> CoverageMembership {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    coverage_membership_with_context(&read_ctx, &caches, mapping, index).await
+}
+
+pub(super) async fn coverage_membership_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    mapping: &FragmentReuseIndex,
+    index: &IndexMetadata,
+) -> CoverageMembership {
     // A dropped unknown transition loses the record of which fragments it
     // touched, so no user-index segment's stored addresses can be proven
     // translatable (supporting the remap plugin is necessary but not
@@ -185,7 +210,7 @@ pub(super) async fn coverage_membership(
     if !mapping.may_need_translation(index.fragment_bitmap.as_ref()) {
         return CoverageMembership::Member;
     }
-    match segment_supports_batch_remapping(dataset, index).await {
+    match segment_supports_batch_remapping_with_context(read_ctx, caches, index).await {
         Ok(Some(true)) if index.fragment_bitmap.is_some() => CoverageMembership::Member,
         Ok(Some(false)) if batch_remapping_is_decided_by_type(index) => {
             CoverageMembership::ExcludedNoBatchRemapper
@@ -213,17 +238,33 @@ pub(crate) async fn segment_supports_batch_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<Option<bool>> {
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    segment_supports_batch_remapping_with_context(&read_ctx, &caches, index).await
+}
+
+pub(crate) async fn segment_supports_batch_remapping_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    index: &IndexMetadata,
+) -> Result<Option<bool>> {
     let Some(details) = index.index_details.as_ref() else {
         return Ok(None);
     };
     if super::segment::segment_has_vector_details(index) {
         return Ok(Some(
-            super::frag_reuse_remapping::vector_supports_batch_remapping(dataset, index).await?,
+            super::frag_reuse_remapping::vector_supports_batch_remapping_with_context(
+                read_ctx, caches, index,
+            )
+            .await?,
         ));
     }
     if is_inverted_details_type(&details.type_url) {
         return Ok(Some(
-            super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index).await?,
+            super::frag_reuse_remapping::inverted_supports_batch_remapping_with_context(
+                read_ctx, caches, index,
+            )
+            .await?,
         ));
     }
     Ok(super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
@@ -272,9 +313,19 @@ pub struct FragmentReuseIndex {
 impl FragmentReuseIndex {
     /// Open the history for this dataset snapshot without reading mapping labels.
     pub async fn open(dataset: &Dataset, index: &IndexMetadata) -> Result<Arc<Self>> {
+        let read_ctx = dataset.read_context();
+        let caches = dataset.index_caches();
+        Self::open_with_context(&read_ctx, &caches, index).await
+    }
+
+    pub(crate) async fn open_with_context(
+        read_ctx: &FragmentReadContext,
+        caches: &IndexCaches,
+        index: &IndexMetadata,
+    ) -> Result<Arc<Self>> {
         #[cfg(test)]
         check_reader_path()?;
-        let ledger = cache::open_ledger(dataset, index).await?;
+        let ledger = cache::open_ledger_with_context(read_ctx, caches, index).await?;
         if ledger.has_unsupported_transitions() {
             log::debug!(
                 "FRI {} has unsupported mappings; only paths reaching live fragments can provide query coverage",
@@ -283,11 +334,11 @@ impl FragmentReuseIndex {
         }
         let mut readers = Vec::with_capacity(ledger.transitions().len());
         for transition in ledger.transitions() {
-            readers.push(cache::open_mapping(dataset, transition).await?);
+            readers.push(cache::open_mapping_with_context(read_ctx, caches, transition).await?);
         }
         Ok(Arc::new(Self {
             ledger,
-            live_fragments: dataset.table_state.fragment_bitmap.clone(),
+            live_fragments: read_ctx.fragment_bitmap().clone(),
             readers,
         }))
     }
@@ -702,7 +753,15 @@ fn corrupt(message: impl Into<String>) -> Error {
     Error::corrupt_file_named("FRI query", message)
 }
 
+#[cfg(test)]
 async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReuseLedger> {
+    load_ledger_with_context(&dataset.read_context(), index).await
+}
+
+async fn load_ledger_with_context(
+    read_ctx: &FragmentReadContext,
+    index: &IndexMetadata,
+) -> Result<FragReuseLedger> {
     #[cfg(test)]
     check_reader_path()?;
     let details = index
@@ -714,11 +773,11 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
             .offset
             .checked_add(file.size)
             .ok_or_else(|| corrupt("external FRI range overflow"))?;
-        let path = dataset
+        let path = read_ctx
             .indice_files_dir(index)?
             .join(index.uuid.to_string())
             .join(file.path.as_str());
-        dataset
+        read_ctx
             .object_store_for_index(index)
             .await?
             .open(&path)

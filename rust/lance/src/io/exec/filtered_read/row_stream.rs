@@ -650,8 +650,8 @@ impl RowStreamRead {
         let result = if let Some(output_schema) = &self.source.materialization_output_schema {
             let (batch, reservations) = attached.into_parts();
             reservations.into_iter().fold(
-                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                    &self.dataset,
+                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission_on_snapshot(
+                    &self.snapshot,
                     output_schema,
                     batch,
                     &self.materialization_context,
@@ -727,8 +727,8 @@ impl RowStreamRead {
             );
             let (batch, reservations) = attached.into_parts();
             reservations.into_iter().fold(
-                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                    &self.dataset,
+                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission_on_snapshot(
+                    &self.snapshot,
                     output_schema,
                     batch,
                     &self.materialization_context,
@@ -1204,7 +1204,7 @@ impl RowStreamRead {
             .is_some()
         {
             Some(ROW_ADDR)
-        } else if !self.dataset.manifest.uses_stable_row_ids() {
+        } else if !self.snapshot.manifest().uses_stable_row_ids() {
             Some(ROW_ID)
         } else {
             None
@@ -1224,7 +1224,7 @@ impl RowStreamRead {
                 }
                 let width = estimated_bytes_per_row(
                     key_schema.as_ref(),
-                    self.dataset.schema(),
+                    self.snapshot.schema(),
                     &MeasuredWidths::default(),
                 )?;
                 let budget = options.file_reader_options.as_ref()?.batch_size_bytes?;

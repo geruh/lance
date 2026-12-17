@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::dataset::rowids::get_row_id_index;
+use crate::dataset::ReadState;
+use crate::dataset::rowids::get_row_id_index_on_snapshot;
 use crate::dataset::scanner::ExprFilter;
 use crate::{
     Dataset,
@@ -16,7 +17,7 @@ use lance_core::{Error, ROW_ID, Result};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use lance_table_runtime::write::{
-    AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, write_deletions,
+    AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, write_deletions_on_context,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,7 +75,8 @@ pub struct UncommittedDelete {
 ///
 #[derive(Debug, Clone)]
 pub struct DeleteBuilder {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
+    committed_dataset: Option<Arc<Dataset>>,
     filter: ExprFilter,
     conflict_retries: u32,
     retry_timeout: Duration,
@@ -85,8 +87,18 @@ pub struct DeleteBuilder {
 impl DeleteBuilder {
     /// Create a new DeleteBuilder with a SQL predicate string
     pub fn new(dataset: Arc<Dataset>, predicate: impl Into<String>) -> Self {
+        let mut builder = Self::from_read_state(dataset.read_state_arc(), predicate);
+        builder.committed_dataset = Some(dataset);
+        builder
+    }
+
+    pub(crate) fn from_read_state(
+        snapshot: Arc<ReadState>,
+        predicate: impl Into<String>,
+    ) -> Self {
         Self {
-            dataset,
+            snapshot,
+            committed_dataset: None,
             filter: ExprFilter::Sql(predicate.into()),
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
@@ -97,8 +109,15 @@ impl DeleteBuilder {
 
     /// Create a new DeleteBuilder with a DataFusion expression filter
     pub fn from_expr(dataset: Arc<Dataset>, expr: Expr) -> Self {
+        let mut builder = Self::from_snapshot_expr(dataset.read_state_arc(), expr);
+        builder.committed_dataset = Some(dataset);
+        builder
+    }
+
+    pub(crate) fn from_snapshot_expr(snapshot: Arc<ReadState>, expr: Expr) -> Self {
         Self {
-            dataset,
+            snapshot,
+            committed_dataset: None,
             filter: ExprFilter::Datafusion(expr),
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
@@ -135,9 +154,12 @@ impl DeleteBuilder {
 
     /// Execute the delete operation
     pub async fn execute(self) -> Result<DeleteResult> {
+        let dataset = self.committed_dataset.ok_or_else(|| {
+            Error::invalid_input("DeleteBuilder::execute requires a committed Dataset")
+        })?;
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot,
             filter: self.filter,
             deletion_options: self.deletion_options,
             transaction_properties: self.transaction_properties,
@@ -148,7 +170,7 @@ impl DeleteBuilder {
             retry_timeout: self.retry_timeout,
         };
 
-        let result = execute_with_retry(job, self.dataset, config, &scope.stages()).await?;
+        let result = execute_with_retry(job, dataset, config, &scope.stages()).await?;
         scope.finish();
         Ok(result)
     }
@@ -180,9 +202,12 @@ impl DeleteBuilder {
     /// # }
     /// ```
     pub async fn execute_uncommitted(self) -> Result<UncommittedDelete> {
+        let dataset = self.committed_dataset.ok_or_else(|| {
+            Error::invalid_input("DeleteBuilder::execute_uncommitted requires a committed Dataset")
+        })?;
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
-            dataset: self.dataset,
+            snapshot: self.snapshot,
             filter: self.filter,
             deletion_options: self.deletion_options,
             transaction_properties: self.transaction_properties,
@@ -198,9 +223,9 @@ impl DeleteBuilder {
         let AppliedDeletions {
             updated_fragments,
             removed_fragment_ids,
-        } = deletions.into_applied_deletions(job.dataset.table_view())?;
+        } = deletions.into_applied_deletions(dataset.table_view())?;
         let transaction = job.build_transaction(
-            job.dataset.as_ref(),
+            dataset.as_ref(),
             updated_fragments,
             removed_fragment_ids,
         );
@@ -217,7 +242,7 @@ impl DeleteBuilder {
     pub(crate) async fn execute_uncommitted_artifacts(self) -> Result<(DeletionArtifacts, u64)> {
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
-            dataset: self.dataset,
+            snapshot: self.snapshot,
             filter: self.filter,
             deletion_options: self.deletion_options,
             transaction_properties: self.transaction_properties,
@@ -233,7 +258,7 @@ impl DeleteBuilder {
 /// Job that executes the delete operation
 #[derive(Debug, Clone)]
 struct DeleteJob {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     filter: ExprFilter,
     deletion_options: DeletionWriteOptions,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
@@ -276,8 +301,8 @@ impl RetryExecutor<Dataset> for DeleteJob {
     type Result = DeleteResult;
 
     async fn execute_impl(&self) -> Result<Self::Data> {
-        // Create a single scanner for the entire dataset
-        let mut scanner = self.dataset.scan();
+        // Create a single scanner for the entire snapshot
+        let mut scanner = self.snapshot.scan();
         scanner.with_row_id().project(&[ROW_ID])?;
         match &self.filter {
             ExprFilter::Sql(s) => {
@@ -306,24 +331,28 @@ impl RetryExecutor<Dataset> for DeleteJob {
                 Expr::Literal(ScalarValue::Boolean(Some(true)), _)
             ) {
                 // Predicate evaluated to true - delete all fragments
-                let fragments = self.dataset.get_fragments();
-                let trust_metadata = self.dataset.manifest.writer_version.is_some();
+                let fragments = self.snapshot.fragments();
+                let trust_metadata = self.snapshot.manifest().writer_version.is_some();
                 let mut deleted_fragment_ids = Vec::with_capacity(fragments.len());
                 let mut num_deleted_rows = 0_u64;
                 let mut fragments_to_count = Vec::new();
-                for fragment in fragments {
-                    deleted_fragment_ids.push(fragment.id() as u64);
-                    if trust_metadata && let Some(rows) = fragment.metadata().num_rows() {
+                for fragment in fragments.iter() {
+                    deleted_fragment_ids.push(fragment.id);
+                    if trust_metadata && let Some(rows) = fragment.num_rows() {
                         num_deleted_rows += rows as u64;
                     } else {
-                        fragments_to_count.push(fragment);
+                        fragments_to_count.push(fragment.clone());
                     }
                 }
 
                 // Resolve missing or untrustworthy counts before preparing the transaction.
                 if !fragments_to_count.is_empty() {
+                    let read_ctx = self.snapshot.read_context();
                     num_deleted_rows = futures::stream::iter(fragments_to_count)
-                        .map(|fragment| async move { fragment.count_rows(None).await })
+                        .map(|fragment| {
+                            let read_ctx = read_ctx.clone();
+                            async move { read_ctx.live_rows(&fragment).await }
+                        })
                         .buffer_unordered(16)
                         .try_fold(num_deleted_rows, |total, rows| async move {
                             Ok(total + rows as u64)
@@ -341,8 +370,10 @@ impl RetryExecutor<Dataset> for DeleteJob {
             } else {
                 // Regular predicate - scan and collect row addresses to delete
                 let stream = Box::pin(scanner.try_into_stream().await?);
-                let (stream, row_id_rx) =
-                    make_rowid_capture_stream(stream, self.dataset.manifest.uses_stable_row_ids())?;
+                let (stream, row_id_rx) = make_rowid_capture_stream(
+                    stream,
+                    self.snapshot.manifest().uses_stable_row_ids(),
+                )?;
 
                 // Process the stream to capture row addresses
                 // We need to consume the stream to trigger the capture
@@ -355,11 +386,12 @@ impl RetryExecutor<Dataset> for DeleteJob {
                 let removed_row_ids = row_id_rx.try_recv().map_err(|err| {
                     Error::internal(format!("Failed to receive row ids: {}", err))
                 })?;
-                let row_id_index = get_row_id_index(&self.dataset).await?;
+                let row_id_index = get_row_id_index_on_snapshot(&self.snapshot).await?;
                 let removed_row_addrs = removed_row_ids.row_addrs(row_id_index.as_deref())?;
 
-                let deletions = write_deletions(
-                    self.dataset.table_view(),
+                let deletions = write_deletions_on_context(
+                    self.snapshot.read_context(),
+                    self.snapshot.manifest(),
                     &removed_row_addrs,
                     &self.deletion_options,
                 )
@@ -409,7 +441,7 @@ impl RetryExecutor<Dataset> for DeleteJob {
     }
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {
-        self.dataset = dataset;
+        self.snapshot = dataset.read_state_arc();
     }
 }
 
@@ -1160,7 +1192,7 @@ mod tests {
 
         let dataset_arc = Arc::new(dataset);
         let delete_job = DeleteJob {
-            dataset: dataset_arc.clone(),
+            snapshot: dataset_arc.read_state_arc(),
             filter: ExprFilter::Sql("true".to_string()),
             deletion_options: DeletionWriteOptions::default(),
             transaction_properties: None,
@@ -1395,7 +1427,7 @@ mod tests {
         );
 
         let delete_job = DeleteJob {
-            dataset: dataset.clone(),
+            snapshot: dataset.read_state_arc(),
             filter: ExprFilter::Sql("id = 1".to_string()),
             deletion_options: DeletionWriteOptions::default(),
             transaction_properties: None,

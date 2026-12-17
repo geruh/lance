@@ -280,7 +280,7 @@ impl ResolvedVectorTarget {
                 .all(|segment| segment.ownership_mask.is_some());
         let mut prefilter = if let Some(fragments) = &self.requested_fragments {
             DatasetPreFilter::new_restricted_to_fragments_in_domain(
-                dataset.clone(),
+                dataset.read_state_arc(),
                 fragments.clone(),
                 filter,
                 false,
@@ -297,7 +297,7 @@ impl ResolvedVectorTarget {
                 .map(|segment| segment.metadata.clone())
                 .collect();
             DatasetPreFilter::new_with_filter_future_in_domain(
-                dataset.clone(),
+                dataset.read_state_arc(),
                 &indices,
                 filter,
                 false,
@@ -560,7 +560,8 @@ impl Dataset {
         let dataset = Arc::new(self.clone());
         let segment_only =
             request.index_segments.is_some() && request.requested_fragments.is_none();
-        let visibility = IndexVisibility::from_segments(dataset.clone(), &metadata, fragments)?;
+        let visibility =
+            IndexVisibility::from_segments(dataset.read_state_arc(), &metadata, fragments)?;
         if visibility.has_stale_unknown_coverage() {
             if segment_only {
                 return Err(Error::not_supported(
@@ -596,9 +597,11 @@ impl Dataset {
             },
         };
 
+        let snapshot = dataset.read_state_arc();
         let segments: Vec<ResolvedVectorSegment> = stream::iter(metadata)
             .map(|metadata| {
                 let dataset = &dataset;
+                let snapshot = &snapshot;
                 let column = &request.column;
                 async move {
                     let index = dataset
@@ -608,7 +611,7 @@ impl Dataset {
                             &NoOpMetricsCollector,
                         )
                         .await?;
-                    let ownership_mask = segment_ownership_mask(dataset, &metadata).await?;
+                    let ownership_mask = segment_ownership_mask(snapshot, &metadata).await?;
                     Ok::<_, Error>(ResolvedVectorSegment {
                         dataset: dataset.clone(),
                         metadata,

@@ -64,8 +64,9 @@ pub struct IndexSegment {
     index_details: Arc<prost_types::Any>,
     /// The on-disk index version for this segment.
     index_version: i32,
-    /// Dataset version at which this segment's physical contents were built.
-    dataset_version: u64,
+    /// Committed dataset version at which this segment's physical contents were built,
+    /// or `None` when built over an uncommitted snapshot inside a staged transaction.
+    dataset_version: Option<u64>,
     /// The clustering definition this segment was built under, if any.
     clustering_id: Option<u32>,
     /// Generic metadata published with the segment; see `IndexMetadata::metadata`.
@@ -121,7 +122,39 @@ impl IndexSegment {
             covering_fields: covering_fields.into_iter().collect(),
             index_details,
             index_version,
-            dataset_version,
+            dataset_version: Some(dataset_version),
+            clustering_id: None,
+            metadata: HashMap::new(),
+            minor_version: 0,
+            file_metadata_sizes: HashMap::new(),
+            files: None,
+            created_at: None,
+        }
+    }
+
+    /// Create a physical segment built over an uncommitted snapshot (no committed
+    /// `dataset_version` provenance yet; resolved at commit time).
+    pub fn new_uncommitted<I, F, C>(
+        uuid: Uuid,
+        fragment_bitmap: I,
+        fields: F,
+        index_details: Arc<prost_types::Any>,
+        index_version: i32,
+        covering_fields: C,
+    ) -> Self
+    where
+        I: IntoIterator<Item = u32>,
+        F: IntoIterator<Item = i32>,
+        C: IntoIterator<Item = i32>,
+    {
+        Self {
+            uuid,
+            fragment_bitmap: fragment_bitmap.into_iter().collect(),
+            fields: fields.into_iter().collect(),
+            covering_fields: covering_fields.into_iter().collect(),
+            index_details,
+            index_version,
+            dataset_version: None,
             clustering_id: None,
             metadata: HashMap::new(),
             minor_version: 0,
@@ -219,7 +252,7 @@ impl IndexSegment {
             files: self.files.unwrap_or_default(),
             base: None,
             created_at: self.created_at,
-            dataset_version: Some(self.dataset_version),
+            dataset_version: self.dataset_version,
             data_change: false,
             minor_version: self.minor_version,
         })
@@ -328,9 +361,15 @@ impl IndexSegment {
         self.index_version
     }
 
-    /// Return the source dataset version for this segment.
-    pub fn dataset_version(&self) -> u64 {
+    /// Return the committed dataset version for this segment, or `None` if built
+    /// over an uncommitted staged snapshot.
+    pub fn committed_dataset_version(&self) -> Option<u64> {
         self.dataset_version
+    }
+
+    /// Return the source dataset version for this segment (`0` if uncommitted).
+    pub fn dataset_version(&self) -> u64 {
+        self.dataset_version.unwrap_or(0)
     }
 
     pub(crate) fn file_metadata_sizes(&self) -> &HashMap<String, (u64, NonZeroU64)> {
@@ -356,7 +395,7 @@ impl IndexSegment {
             self.covering_fields,
             self.index_details,
             self.index_version,
-            self.dataset_version,
+            self.dataset_version.unwrap_or(0),
         )
     }
 }
@@ -390,7 +429,7 @@ impl IndexSegment {
             fields: self.fields,
             covering_fields: self.covering_fields,
             name: name.to_string(),
-            dataset_version: self.dataset_version,
+            dataset_version: self.dataset_version.unwrap_or(0),
             fragment_bitmap: Some(self.fragment_bitmap),
             index_details: Some(self.index_details),
             index_version: self.index_version,

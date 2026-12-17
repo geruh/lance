@@ -106,7 +106,7 @@ macro_rules! restore_leaf {
         let exec = $exec;
         let mut rebuilt = if let Some(segments) = exec.preset_segments() {
             <$ty>::new_with_segments_and_document_granularity(
-                exec.dataset().clone(),
+                exec.snapshot().clone(),
                 exec.query().clone(),
                 exec.params().clone(),
                 exec.prefilter_source().clone(),
@@ -115,7 +115,7 @@ macro_rules! restore_leaf {
             )
         } else if let Some(uuids) = exec.explicit_segment_uuids() {
             <$ty>::new_with_segment_uuids_and_document_granularity(
-                exec.dataset().clone(),
+                exec.snapshot().clone(),
                 exec.query().clone(),
                 exec.params().clone(),
                 exec.prefilter_source().clone(),
@@ -124,7 +124,7 @@ macro_rules! restore_leaf {
             )
         } else {
             <$ty>::new_with_document_granularity(
-                exec.dataset().clone(),
+                exec.snapshot().clone(),
                 exec.query().clone(),
                 exec.params().clone(),
                 exec.prefilter_source().clone(),

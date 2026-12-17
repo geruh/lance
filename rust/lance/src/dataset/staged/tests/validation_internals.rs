@@ -68,7 +68,7 @@ async fn test_validation_03_failed_steps_preserve_all_internal_transaction_field
         .unwrap();
 
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
-    // Step 1: append a V2_2 fragment that flips write_schema_dirty = true and populates cached_manifest.
+    // Step 1: append a V2_2 fragment that promotes legacy blobs in the working manifest.
     tx.append_with_params(
         vec![batch(1, b"v22")],
         &WriteParams {
@@ -80,16 +80,14 @@ async fn test_validation_03_failed_steps_preserve_all_internal_transaction_field
     .await
     .unwrap();
 
-    // Populate staged_dataset (which also clears write_schema_dirty and advances append_base).
-    let snap_before = tx.staged_dataset().unwrap();
-    let append_base_before = tx.state.append_base.clone();
+    // Populate cached_snapshot.
+    let snap_before = tx.mutation_read_state().unwrap();
     let live_frags_before = tx.state.changes.local_fragment_ids();
     let steps_len_before = tx.state.changes.steps().len();
     let next_local_before = tx.state.changes.next_local_fragment_id();
     let artifacts_frags_before = tx.state.artifacts.data_fragments.len();
     let artifacts_files_before = tx.state.artifacts.data_files.len();
     let artifacts_dels_before = tx.state.artifacts.deletion_files.len();
-    let dirty_before = tx.state.changes.write_schema_dirty();
     let built_before = tx.state.changes.built_manifest().unwrap();
 
     // Failure 1: invalid WriteParams on append_with_params.
@@ -106,7 +104,7 @@ async fn test_validation_03_failed_steps_preserve_all_internal_transaction_field
     );
 
     // Failure 2: corrupted fragment in stage_append.
-    let mut written = InsertBuilder::new(tx.state.append_base.clone())
+    let mut written = InsertBuilder::new(tx.base.clone())
         .with_params(&append_params())
         .write_uncommitted_fragments(vec![batch(2, b"bad")])
         .await
@@ -159,11 +157,9 @@ async fn test_validation_03_failed_steps_preserve_all_internal_transaction_field
         artifacts_dels_before
     );
     assert!(Arc::ptr_eq(
-        tx.state.staged_dataset.as_ref().unwrap(),
+        tx.state.cached_read_state.as_ref().unwrap(),
         &snap_before
     ));
-    assert!(Arc::ptr_eq(&tx.state.append_base, &append_base_before));
-    assert_eq!(tx.state.changes.write_schema_dirty(), dirty_before);
     assert_eq!(tx.state.changes.built_manifest().unwrap(), built_before);
 }
 
@@ -193,8 +189,8 @@ async fn test_validation_13_14_index_segment_ref_local_uncontended(
 
     let mut tx = base.begin_experimental_transaction().await.unwrap();
     tx.append(vec![int_val_batch(&[(2, "two")])]).await.unwrap();
-    let staged_ds = tx.staged_dataset().unwrap();
-    let local_frag_id = u32::try_from(staged_ds.get_fragments()[1].id()).unwrap();
+    let staged_ds = tx.mutation_read_state().unwrap();
+    let local_frag_id = u32::try_from(staged_ds.fragments()[1].id).unwrap();
     assert_eq!(local_frag_id, 1);
 
     let built_segment = staged_ds
@@ -279,8 +275,8 @@ async fn test_validation_13_14_index_segment_ref_local_pins_base_version_and_con
 
     let mut tx = base.begin_experimental_transaction().await.unwrap();
     tx.append(vec![int_val_batch(&[(2, "two")])]).await.unwrap();
-    let staged_ds = tx.staged_dataset().unwrap();
-    let local_frag_id = u32::try_from(staged_ds.get_fragments()[1].id()).unwrap();
+    let staged_ds = tx.mutation_read_state().unwrap();
+    let local_frag_id = u32::try_from(staged_ds.fragments()[1].id).unwrap();
     assert_eq!(local_frag_id, 1);
 
     let built_segment = staged_ds
@@ -391,9 +387,10 @@ async fn test_validation_14_reserved_fragment_id_index_segment_survives_rebase(
     // bakes (reserved_frag_id << 32) | offset into the physical BTree file.
     let mut staged_manifest = reserved.manifest.as_ref().clone();
     Arc::make_mut(&mut staged_manifest.fragments).push(frag.clone());
-    let staged_view = Arc::new(reserved.clone()).with_staged_manifest(
-        staged_manifest,
-        reserved.load_indices().await.unwrap().as_ref().clone(),
+    let staged_view = ReadState::from_uncommitted(
+        &reserved,
+        Arc::new(staged_manifest),
+        reserved.load_indices().await.unwrap(),
     );
     let built_segment = staged_view
         .index_segment_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
@@ -550,8 +547,8 @@ async fn test_validation_15_mem_wal_index_catchup_caps_at_read_when_concurrent_a
         .append(vec![int_val_batch(&[(2, "b")])])
         .await
         .unwrap();
-    let staged_ds = writer_tx.staged_dataset().unwrap();
-    let mut frag = staged_ds.get_fragments()[1].metadata().clone();
+    let staged_ds = writer_tx.mutation_read_state().unwrap();
+    let mut frag = staged_ds.fragments()[1].clone();
     frag.id = u64::from(reserved_frag_id);
     // Re-point a standalone segment built over the fragment assigned the reserved ID.
     let mut tx_for_seg = reserved.begin_experimental_transaction().await.unwrap();
@@ -594,7 +591,7 @@ async fn test_validation_15_mem_wal_index_catchup_caps_at_read_when_concurrent_a
             .unwrap();
     }
     step_data.commit().unwrap();
-    let seg_ds = tx_for_seg.staged_dataset().unwrap();
+    let seg_ds = tx_for_seg.mutation_read_state().unwrap();
     let built_segment = seg_ds
         .index_segment_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
         .fragments(vec![reserved_frag_id])

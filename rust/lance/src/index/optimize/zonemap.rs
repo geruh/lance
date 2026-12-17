@@ -172,7 +172,7 @@ impl ZoneMapMaintenance {
     }
 
     async fn maintain(&self, dataset: &mut Dataset, trigger: Trigger) -> Result<bool> {
-        if dataset.staged_indices.is_some() || is_detached_version(dataset.version_id()) {
+        if is_detached_version(dataset.version_id()) {
             return Err(Error::not_supported(
                 "ZoneMap maintenance requires a committed dataset on a branch",
             ));

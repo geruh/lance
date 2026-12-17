@@ -145,7 +145,8 @@ async fn test_fixed_ivf_sampler_nested_path_and_element_nulls() {
     .await
     .unwrap();
 
-    let sampler_a = FixedIvfTrainingSampler::try_new(&ds_a, "data.embedding")
+    let snap_a = ds_a.read_state();
+    let sampler_a = FixedIvfTrainingSampler::try_new(&snap_a, "data.embedding")
         .unwrap()
         .expect("non-null nested struct + non-null FSL should use FixedIvfTrainingSampler");
     let (sampled_a, _) = sampler_a
@@ -189,14 +190,15 @@ async fn test_fixed_ivf_sampler_nested_path_and_element_nulls() {
     .unwrap();
 
     // `try_new` must detect the nullable ancestor struct and defer to nullable chunk sampling.
+    let snap_b = ds_b.read_state();
     assert!(
-        FixedIvfTrainingSampler::try_new(&ds_b, "data.embedding")
+        FixedIvfTrainingSampler::try_new(&snap_b, "data.embedding")
             .unwrap()
             .is_none()
     );
     // And even if sample_ranges is called directly on a nullable-parent column, null parent rows are excluded.
     let direct_sampler = FixedIvfTrainingSampler {
-        dataset: &ds_b,
+        snapshot: &snap_b,
         column: "data.embedding",
         vector_type: ds_b.schema().field("data.embedding").unwrap().data_type(),
         projection: Arc::new(ds_b.schema().project(&["data.embedding"]).unwrap()),

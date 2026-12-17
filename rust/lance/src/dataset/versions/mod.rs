@@ -11,11 +11,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 use arrow_schema::{DataType, Field as ArrowField};
 use datafusion::catalog::Session;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use lance_core::{
-    Error, Result,
-    datatypes::{Projection, Schema},
-};
+use lance_core::{Error, Result, datatypes::Projection};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::Fragment;
 
@@ -26,71 +22,10 @@ use super::schema_evolution::optimize::{
     ChainedNewColumnTransformOptimizer, SqlToAllNullsOptimizer,
 };
 use super::statistics::FieldStatistics;
-use super::write::GenericWriter;
-use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions};
-use crate::io::exec::read_budget::ScanBudget;
-use crate::io::exec::{
-    AddRowAddrExec, FilterPlan as ExprFilterPlan, LanceScanConfig, LanceStream, TakeExec,
-};
+use crate::io::exec::FilterPlan as ExprFilterPlan;
 pub use lance_table_runtime::write::{schema_compare_options, writes_blob_v2};
 
 pub use lance_table_runtime::fragment::validate_write_version;
-
-#[allow(clippy::too_many_arguments)]
-pub fn create_scan_stream(
-    version: ConcreteFileVersion,
-    dataset: Arc<Dataset>,
-    fragments: Arc<Vec<Fragment>>,
-    offsets: Option<Range<u64>>,
-    projection: Arc<Schema>,
-    config: LanceScanConfig,
-    scan_budget: Option<ScanBudget>,
-    metrics: &ExecutionPlanMetricsSet,
-    partition: usize,
-    fragment_id_column: Option<crate::io::exec::FragmentIdColumn>,
-) -> datafusion::error::Result<LanceStream> {
-    match version {
-        ConcreteFileVersion::V1 => LanceStream::try_new_v1(
-            dataset,
-            fragments,
-            offsets,
-            projection,
-            config,
-            metrics,
-            partition,
-            fragment_id_column,
-        ),
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => LanceStream::try_new_v2(
-            dataset,
-            fragments,
-            offsets,
-            projection,
-            config,
-            scan_budget,
-            metrics,
-            partition,
-        ),
-    }
-}
-
-pub async fn open_update_writer(
-    version: ConcreteFileVersion,
-    dataset: &Dataset,
-    schema: &Schema,
-    allow_external_blob_outside_bases: bool,
-) -> Result<Box<dyn GenericWriter>> {
-    let table = dataset.table_view().to_table();
-    Box::pin(lance_table_runtime::write::open_update_writer(
-        version,
-        &table,
-        schema,
-        allow_external_blob_outside_bases,
-    ))
-    .await
-}
 
 pub async fn create_fragment_from_file(
     file_version: ConcreteFileVersion,
@@ -139,24 +74,6 @@ pub fn index_file_version(version: ConcreteFileVersion) -> ConcreteFileVersion {
         ConcreteFileVersion::V2_1 => ConcreteFileVersion::V2_1,
         ConcreteFileVersion::V2_2 => ConcreteFileVersion::V2_2,
         ConcreteFileVersion::V2_3 => ConcreteFileVersion::V2_3,
-    }
-}
-
-pub async fn row_group_size_for_rewrite(
-    version: ConcreteFileVersion,
-    fragment: &FileFragment,
-) -> Result<Option<u32>> {
-    match version {
-        ConcreteFileVersion::V1 => {
-            let reader = fragment
-                .open_v1_fragment_reader(fragment.schema(), &Default::default())
-                .await?;
-            Ok(reader.num_rows_in_batch(0))
-        }
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => Ok(None),
     }
 }
 
@@ -380,46 +297,6 @@ pub async fn collect_data_stats(
         | ConcreteFileVersion::V2_2
         | ConcreteFileVersion::V2_3 => {
             super::statistics::collect_current_data_stats(dataset, field_stats).await
-        }
-    }
-}
-
-pub fn merge_insert_indexed_take(
-    version: ConcreteFileVersion,
-    dataset: Arc<Dataset>,
-    mut index_mapper: Arc<dyn ExecutionPlan>,
-    projection: Projection,
-    add_row_addr: bool,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    match version {
-        ConcreteFileVersion::V1 => {
-            if add_row_addr {
-                let position = index_mapper.schema().fields().len();
-                index_mapper = Arc::new(AddRowAddrExec::try_new(
-                    index_mapper,
-                    dataset.clone(),
-                    position,
-                )?);
-            }
-            Ok(Arc::new(
-                TakeExec::try_new(dataset, index_mapper, projection)?.ok_or_else(|| {
-                    Error::internal("merge-insert legacy take unexpectedly needed no columns")
-                })?,
-            ))
-        }
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => {
-            let mut projection = projection.with_row_id();
-            if add_row_addr {
-                projection = projection.with_row_addr();
-            }
-            Ok(Arc::new(FilteredReadExec::try_new(
-                dataset,
-                FilteredReadOptions::new(projection),
-                Some(index_mapper),
-            )?))
         }
     }
 }

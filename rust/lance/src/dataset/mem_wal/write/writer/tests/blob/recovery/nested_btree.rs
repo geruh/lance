@@ -149,7 +149,7 @@ impl SsTableWarmer for CachedWarmer {
 
 fn scalar_index_exec<'a>(plan: &'a dyn ExecutionPlan, uri: &str) -> Option<&'a ScalarIndexExec> {
     if let Some(exec) = plan.downcast_ref::<ScalarIndexExec>()
-        && exec.dataset().uri() == uri
+        && exec.snapshot().uri() == uri
     {
         return Some(exec);
     }
@@ -353,9 +353,9 @@ async fn test_nested_btree_uses_published_index_after_takeover(
     )
     .await;
     let exec = scalar_index_exec(direct.as_ref(), &uri).unwrap();
-    assert_eq!(exec.dataset().version_id(), independent.version_id());
+    assert_eq!(exec.snapshot().base_version(), independent.version_id());
     assert!(exec.expr().to_string().contains("@attrs_idx("));
-    let selected = exec.dataset().load_indices_by_name(INDEX).await.unwrap();
+    let selected = exec.snapshot().load_indices_by_name(INDEX).await.unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].uuid, new_index.uuid);
     if let Some(segments) = exec.segment_uuids() {

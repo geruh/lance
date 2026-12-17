@@ -664,7 +664,6 @@ impl<'a> CleanupTask<'a> {
         if let Some(rules) = &operation.retention_policy {
             validate_retention_policy(rules)?;
         }
-        operation.dataset.ensure_published()?;
         // Detached versions have the high bit set, so every attached version could expire.
         let read_version = operation.dataset.version().version;
         if is_detached_version(read_version) {

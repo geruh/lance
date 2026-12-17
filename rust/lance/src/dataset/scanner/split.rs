@@ -16,7 +16,6 @@ use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use roaring::RoaringBitmap;
 
 use super::{ExprFilter, FragmentSlice, Scanner};
-use crate::dataset::fragment::FileFragment;
 
 /// Most splits [`Scanner::plan_splits`] returns.
 const MAX_SPLITS: u64 = 100_000;
@@ -148,7 +147,7 @@ impl Scanner {
                             "cannot plan splits: with_fragments names fragment_id={}, which is \
                              not in version {} of dataset {}",
                             fragment.id,
-                            dataset.version().version,
+                            dataset.base_version(),
                             dataset.uri()
                         ))
                     })?;
@@ -174,7 +173,7 @@ impl Scanner {
                 // Index statistics leave out deleted rows, which this scan returns.
                 kept.extend(
                     dataset
-                        .manifest
+                        .manifest()
                         .fragments
                         .iter()
                         .filter(|fragment| fragment.deletion_file.is_some())
@@ -199,7 +198,7 @@ impl Scanner {
 
         let mut fragments = Vec::with_capacity(candidates.len() as usize);
         let mut planned = RoaringBitmap::new();
-        for fragment in dataset.manifest.fragments.iter() {
+        for fragment in dataset.manifest().fragments.iter() {
             let Some(fragment_id) = u32::try_from(fragment.id)
                 .ok()
                 .filter(|id| candidates.contains(*id))
@@ -212,7 +211,7 @@ impl Scanner {
                 return Err(Error::invalid_input(format!(
                     "cannot plan splits: version {} of dataset {} has more than one fragment \
                      with fragment_id={fragment_id}",
-                    dataset.version().version,
+                    dataset.base_version(),
                     dataset.uri()
                 )));
             }
@@ -234,11 +233,7 @@ impl Scanner {
             // so a missing file size is reported first.
             let rows = match trusted_manifest_physical_rows(dataset.manifest(), fragment) {
                 Some(rows) => rows,
-                None => {
-                    FileFragment::new(dataset.clone(), fragment.clone())
-                        .physical_rows()
-                        .await?
-                }
+                None => dataset.read_context().physical_rows(fragment).await?,
             };
             fragments.push(FragmentSize {
                 fragment_id,

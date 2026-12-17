@@ -26,9 +26,8 @@ use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use serde_json::json;
 
-use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::scalar::{fetch_index_details, index_details_type_matches};
+use crate::dataset::{Dataset, ReadState};
+use crate::index::scalar::{fetch_index_details_on_snapshot, index_details_type_matches};
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
 /// Query-time view that exposes several physical scalar index segments as a single [`ScalarIndex`].
@@ -73,7 +72,7 @@ struct SegmentFanout {
 
 impl SegmentFanout {
     async fn resolve<'a>(
-        dataset: &Dataset,
+        snapshot: &ReadState,
         indices: impl Iterator<Item = &'a IndexMetadata>,
     ) -> Result<Self> {
         let mut plan = Self {
@@ -85,7 +84,7 @@ impl SegmentFanout {
             let limit = match by_base.entry(index.base_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let store = dataset.object_store_for_index(index).await?;
+                    let store = snapshot.object_store_for_index(index).await?;
                     *entry.insert(store.is_local().then(|| store.io_parallelism()))
                 }
             };
@@ -151,12 +150,14 @@ impl LogicalScalarIndex {
         column: String,
         segments: Vec<(IndexMetadata, Arc<dyn ScalarIndex>)>,
     ) -> Result<Self> {
-        let fanout = SegmentFanout::resolve(dataset, segments.iter().map(|(meta, _)| meta)).await?;
-        Self::with_fanout(dataset, name, column, segments, fanout).await
+        let snapshot = dataset.read_state();
+        let fanout =
+            SegmentFanout::resolve(&snapshot, segments.iter().map(|(meta, _)| meta)).await?;
+        Self::with_fanout(&snapshot, name, column, segments, fanout).await
     }
 
     async fn with_fanout(
-        dataset: &Dataset,
+        snapshot: &ReadState,
         name: String,
         column: String,
         segments: Vec<(IndexMetadata, Arc<dyn ScalarIndex>)>,
@@ -190,7 +191,7 @@ impl LogicalScalarIndex {
 
         // Without stable row ids a row id is the row's address.
         let row_domain =
-            if first.results_are_row_addresses() || !dataset.manifest.uses_stable_row_ids() {
+            if first.results_are_row_addresses() || !snapshot.manifest().uses_stable_row_ids() {
                 SegmentRowDomain::RowAddress
             } else {
                 SegmentRowDomain::RowId
@@ -199,7 +200,8 @@ impl LogicalScalarIndex {
             .iter()
             .map(|(metadata, _)| metadata)
             .collect::<Vec<_>>();
-        let coverage = SegmentCoverage::resolve(dataset, &metadata, row_domain).await?;
+        let coverage =
+            SegmentCoverage::resolve_on_snapshot(snapshot, &metadata, row_domain).await?;
 
         Ok(Self {
             name,
@@ -407,9 +409,9 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
     })
 }
 
-fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
+fn index_intersects_snapshot(index: &IndexMetadata, snapshot: &ReadState) -> bool {
     index.fragment_bitmap.as_ref().is_some_and(|index_bitmap| {
-        index_bitmap.intersection_len(&dataset.table_state.fragment_bitmap) > 0
+        index_bitmap.intersection_len(snapshot.fragment_bitmap()) > 0
     })
 }
 
@@ -420,29 +422,26 @@ fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
 /// index is split across multiple segments that a distributed engine may route
 /// to different executors. All returned segments are validated to share the
 /// same underlying index type.
-pub async fn load_named_scalar_segments(
-    dataset: &Dataset,
+pub async fn load_named_scalar_segments_on_snapshot(
+    snapshot: &ReadState,
     column: &str,
     index_name: &str,
 ) -> Result<Vec<IndexMetadata>> {
-    let usable_indices = dataset
+    let usable_indices = snapshot
         .load_indices_with_verified_legacy_json_coverage(index_name)
         .await?
         .into_iter()
-        .filter(|index| index_intersects_dataset(index, dataset))
+        .filter(|index| index_intersects_snapshot(index, snapshot))
         .collect::<Vec<_>>();
 
     let mut index_type_url = None::<String>;
     for index in &usable_indices {
         let segment_type_url = match index.index_details.as_ref() {
             Some(index_details) => index_details.type_url.clone(),
-            None => {
-                // Legacy manifests may omit embedded details, so fetch only the missing ones.
-                fetch_index_details(dataset, column, index)
-                    .await?
-                    .type_url
-                    .clone()
-            }
+            None => fetch_index_details_on_snapshot(snapshot, column, index)
+                .await?
+                .type_url
+                .clone(),
         };
         match &index_type_url {
             Some(expected) if !index_details_type_matches(expected, &segment_type_url) => {
@@ -459,6 +458,14 @@ pub async fn load_named_scalar_segments(
     Ok(usable_indices)
 }
 
+pub async fn load_named_scalar_segments(
+    dataset: &Dataset,
+    column: &str,
+    index_name: &str,
+) -> Result<Vec<IndexMetadata>> {
+    load_named_scalar_segments_on_snapshot(&dataset.read_state(), column, index_name).await
+}
+
 fn union_fragment_bitmaps(indices: &[IndexMetadata], index_name: &str) -> Result<RoaringBitmap> {
     let mut combined = RoaringBitmap::new();
     for index in indices {
@@ -473,17 +480,12 @@ fn union_fragment_bitmaps(indices: &[IndexMetadata], index_name: &str) -> Result
     Ok(combined)
 }
 
-/// Return the union of fragment bitmaps across every usable segment of a named scalar index.
-///
-/// Only segments whose fragment bitmap intersects the dataset's current fragment set are
-/// considered. Returns `Ok(None)` when no such segment exists, `Ok(Some(bitmap))` otherwise.
-/// Errors if the segments disagree on their underlying index type.
-pub async fn scalar_index_fragment_bitmap(
-    dataset: &Dataset,
+pub async fn scalar_index_fragment_bitmap_on_snapshot(
+    snapshot: &ReadState,
     column: &str,
     index_name: &str,
 ) -> Result<Option<RoaringBitmap>> {
-    let indices = load_named_scalar_segments(dataset, column, index_name).await?;
+    let indices = load_named_scalar_segments_on_snapshot(snapshot, column, index_name).await?;
     match indices.len() {
         0 => Ok(None),
         1 => Ok(indices
@@ -494,13 +496,31 @@ pub async fn scalar_index_fragment_bitmap(
     }
 }
 
-/// Open a named scalar index, transparently bundling multiple segments when present.
+/// Return the union of fragment bitmaps across every usable segment of a named scalar index.
 ///
-/// Loads every segment registered under `index_name` whose fragment bitmap intersects the
-/// dataset. If exactly one usable segment exists it is returned directly; if multiple exist
-/// they are wrapped in a [`LogicalScalarIndex`] so the caller sees a single [`ScalarIndex`].
-/// Errors if no usable segment exists (the scanner planned a query against an index that is
-/// not present) or if the segments mix incompatible types.
+/// Only segments whose fragment bitmap intersects the dataset's current fragment set are
+/// considered. Returns `Ok(None)` when no such segment exists, `Ok(Some(bitmap))` otherwise.
+/// Errors if the segments disagree on their underlying index type.
+#[cfg(test)]
+pub async fn scalar_index_fragment_bitmap(
+    dataset: &Dataset,
+    column: &str,
+    index_name: &str,
+) -> Result<Option<RoaringBitmap>> {
+    scalar_index_fragment_bitmap_on_snapshot(&dataset.read_state(), column, index_name).await
+}
+
+/// Open a named scalar index on a [`ReadState`], transparently bundling multiple segments.
+pub async fn open_named_scalar_index_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    index_name: &str,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    open_scalar_index_segments_on_snapshot(snapshot, column, index_name, None, None, metrics).await
+}
+
+#[cfg(test)]
 pub async fn open_named_scalar_index(
     dataset: &Dataset,
     column: &str,
@@ -510,19 +530,15 @@ pub async fn open_named_scalar_index(
     open_scalar_index_segments(dataset, column, index_name, None, None, metrics).await
 }
 
-/// Open selected scalar index segments whose coverage intersects `fragments`.
-///
-/// A `None` scope preserves the unscoped behavior for that dimension. UUID selection happens
-/// before any segment is opened.
-pub async fn open_scalar_index_segments(
-    dataset: &Dataset,
+pub async fn open_scalar_index_segments_on_snapshot(
+    snapshot: &ReadState,
     column: &str,
     index_name: &str,
     fragments: Option<&RoaringBitmap>,
     segment_uuids: Option<&HashSet<uuid::Uuid>>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let mut indices = load_named_scalar_segments(dataset, column, index_name).await?;
+    let mut indices = load_named_scalar_segments_on_snapshot(snapshot, column, index_name).await?;
     if let Some(segment_uuids) = segment_uuids {
         indices.retain(|index| segment_uuids.contains(&index.uuid));
     }
@@ -548,19 +564,19 @@ pub async fn open_scalar_index_segments(
             index_name, column
         ))),
         1 => {
-            dataset
+            snapshot
                 .open_scalar_index(column, &indices[0].uuid, metrics)
                 .await
         }
         _ => {
-            let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
+            let fanout = SegmentFanout::resolve(snapshot, indices.iter()).await?;
             let mut opened: Vec<_> = fanout
                 .run(|i| {
                     let index = &indices[i];
                     async move {
                         Ok::<_, Error>((
                             i,
-                            dataset
+                            snapshot
                                 .open_scalar_index(column, &index.uuid, metrics)
                                 .await?,
                         ))
@@ -575,7 +591,7 @@ pub async fn open_scalar_index_segments(
                 .collect();
             Ok(Arc::new(
                 LogicalScalarIndex::with_fanout(
-                    dataset,
+                    snapshot,
                     index_name.to_string(),
                     column.to_string(),
                     segments,
@@ -585,6 +601,26 @@ pub async fn open_scalar_index_segments(
             ) as Arc<dyn ScalarIndex>)
         }
     }
+}
+
+#[cfg(test)]
+pub async fn open_scalar_index_segments(
+    dataset: &Dataset,
+    column: &str,
+    index_name: &str,
+    fragments: Option<&RoaringBitmap>,
+    segment_uuids: Option<&HashSet<uuid::Uuid>>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    open_scalar_index_segments_on_snapshot(
+        &dataset.read_state(),
+        column,
+        index_name,
+        fragments,
+        segment_uuids,
+        metrics,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -616,6 +652,7 @@ mod tests {
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::write::WriteMode;
     use crate::dataset::{MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched};
+    use crate::index::loading::DatasetIndexInternalExt;
     use crate::index::{DatasetIndexExt, create::CreateIndexBuilder};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
 

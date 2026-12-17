@@ -50,8 +50,9 @@ use super::{
     TargetBaseInfo, WriteMode, WriteParams, validate_and_resolve_target_bases_with_primary,
 };
 use crate::{
-    Dataset, dataset::blob::BlobPayloadInventory, dataset::rowids::inline_row_lineage_max_bytes,
-    dataset::transaction::Transaction, io::exec::Planner,
+    Dataset, dataset::ReadState, dataset::blob::BlobPayloadInventory,
+    dataset::rowids::inline_row_lineage_max_bytes_on_snapshot, dataset::transaction::Transaction,
+    io::exec::Planner,
 };
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
@@ -538,21 +539,21 @@ impl MergeInsertParams {
         (!pk_field_ids.is_empty() && field_ids == pk_field_ids).then_some(field_ids)
     }
 
-    fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
+    fn write_version(&self, snapshot: &ReadState) -> ConcreteFileVersion {
         self.data_storage_version
             .map(|version| version.0)
-            .unwrap_or_else(|| dataset.manifest.data_storage_format.lance_file_format())
+            .unwrap_or_else(|| snapshot.manifest().data_storage_format.lance_file_format())
     }
 
-    fn carried_lineage_spill_budget(&self, dataset: &Dataset) -> Result<Option<usize>> {
-        if dataset.manifest.uses_stable_row_ids()
-            && self.write_version(dataset) != ConcreteFileVersion::V1
+    fn carried_lineage_spill_budget(&self, snapshot: &ReadState) -> Result<Option<usize>> {
+        if snapshot.manifest().uses_stable_row_ids()
+            && self.write_version(snapshot) != ConcreteFileVersion::V1
             && matches!(
                 self.when_matched,
                 WhenMatched::UpdateAll | WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
             )
         {
-            inline_row_lineage_max_bytes(dataset)
+            inline_row_lineage_max_bytes_on_snapshot(snapshot)
         } else {
             Ok(None)
         }
@@ -562,8 +563,9 @@ impl MergeInsertParams {
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
 /// part of a single transaction.
 pub struct MergeInsertJob {
-    // The column to merge the new data into
-    dataset: Arc<Dataset>,
+    // Target table snapshot to merge the new data into
+    snapshot: Arc<ReadState>,
+    committed_dataset: Option<Arc<Dataset>>,
     // The parameters controlling how to merge the two streams
     params: MergeInsertParams,
     // The caller's parameters for the data files this job writes. Kept out of
@@ -627,7 +629,8 @@ pub struct MergeInsertJob {
 ///
 #[derive(Debug, Clone)]
 pub struct MergeInsertBuilder {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
+    committed_dataset: Option<Arc<Dataset>>,
     params: MergeInsertParams,
     write_params: Arc<WriteParams>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
@@ -642,7 +645,7 @@ pub struct MergeInsertBuilder {
 /// Resolution runs once per execution attempt so retries validate against the
 /// manifest version they are writing to.
 async fn resolve_target_bases(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     params: &MergeInsertParams,
 ) -> Result<Option<Vec<TargetBaseInfo>>> {
     if params.target_bases.is_none()
@@ -658,17 +661,17 @@ async fn resolve_target_bases(
         target_bases: params.target_bases.clone(),
         target_base_names_or_paths: params.target_base_names_or_paths.clone(),
         target_all_bases: params.target_all_bases,
-        session: Some(dataset.session.clone()),
-        store_params: dataset.table_state.store_params.as_deref().cloned(),
-        base_store_params: dataset.table_state.base_store_params.as_deref().cloned(),
+        session: Some(snapshot.session()),
+        store_params: snapshot.storage().store_params().cloned(),
+        base_store_params: snapshot.storage().base_store_params().cloned(),
         ..Default::default()
     };
     validate_and_resolve_target_bases_with_primary(
         &mut write_params,
-        Some(&dataset.manifest.base_paths),
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
-        dataset.uri(),
+        Some(snapshot.base_paths()),
+        &snapshot.storage().object_store,
+        &snapshot.storage().base,
+        snapshot.uri(),
     )
     .await
 }
@@ -1018,9 +1021,9 @@ fn fill_missing_target_columns(
 /// How the merge plan reads the target's blob columns: legacy blobs as binary,
 /// Blob v2 as descriptors. The target scan and the deferred take of
 /// `MergeConditionExec` must agree, or a condition sees different types.
-fn target_blob_handling(dataset: &Dataset) -> lance_core::datatypes::BlobHandling {
+fn target_blob_handling(snapshot: &ReadState) -> lance_core::datatypes::BlobHandling {
     lance_core::datatypes::BlobHandling::SomeBlobsBinary(
-        dataset
+        snapshot
             .schema()
             .fields_pre_order()
             .filter(|field| field.is_blob() && !field.is_blob_v2())

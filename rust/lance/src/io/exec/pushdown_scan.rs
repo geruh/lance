@@ -36,15 +36,12 @@ use lance_file::reader::FileReaderOptions;
 use lance_io::ReadBatchParams;
 use lance_table::format::Fragment;
 
+use crate::dataset::IntoReadState;
 use crate::Error;
 use crate::dataset::fragment::FragReadConfig;
 use crate::dataset::scanner::LEGACY_DEFAULT_FRAGMENT_READAHEAD;
 use crate::{
-    Dataset,
-    dataset::{
-        ROW_ID,
-        fragment::{FileFragment, V1FragmentReader},
-    },
+    dataset::{ROW_ID, ReadState, fragment::V1FragmentReader},
     datatypes::Schema,
 };
 
@@ -91,7 +88,7 @@ impl Default for ScanConfig {
 
 #[derive(Debug, Clone)]
 pub struct LancePushdownScanExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     fragments: Arc<Vec<Fragment>>,
     projection: Arc<Schema>,
     predicate_projection: Arc<Schema>,
@@ -104,19 +101,20 @@ pub struct LancePushdownScanExec {
 
 impl LancePushdownScanExec {
     pub fn try_new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         fragments: Arc<Vec<Fragment>>,
         projection: Arc<Schema>,
         predicate: Expr,
         config: ScanConfig,
     ) -> Result<Self> {
+        let snapshot = dataset.into_read_state();
         // This should be infallible.
         let columns: Vec<_> = predicate
             .column_refs()
             .into_iter()
             .map(|col| col.name.as_str())
             .collect();
-        let dataset_schema = dataset.schema();
+        let dataset_schema = snapshot.schema();
         let predicate_projection = Arc::new(dataset_schema.project(&columns)
             .map_err(|err| Error::invalid_input(format!("Filter predicate '{:?}' references columns {:?}, but some of them were not found in the dataset schema: {}\nInner error: {:?}", predicate, columns, dataset_schema, err)))?);
 
@@ -143,7 +141,7 @@ impl LancePushdownScanExec {
         ));
 
         Ok(Self {
-            dataset,
+            snapshot,
             fragments,
             projection,
             predicate,
@@ -153,6 +151,10 @@ impl LancePushdownScanExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 }
 
@@ -219,7 +221,7 @@ impl ExecutionPlan for LancePushdownScanExec {
             |(exec, fragment)| async move {
                 let frag_scanner = FragmentScanner::open(
                     fragment,
-                    exec.dataset,
+                    exec.snapshot,
                     exec.projection,
                     exec.predicate_projection,
                     exec.predicate,
@@ -259,7 +261,7 @@ impl DisplayAs for LancePushdownScanExec {
                 write!(
                     f,
                     "LancePushdownScan: uri={}, projection=[{}], predicate={}, row_id={}, row_addr={}, ordered={}",
-                    self.dataset.data_dir(),
+                    self.snapshot.data_dir(),
                     columns,
                     self.predicate,
                     self.config.with_row_id,
@@ -271,7 +273,7 @@ impl DisplayAs for LancePushdownScanExec {
                 write!(
                     f,
                     "LancePushdownScan\nuri={}\nprojection=[{}]\npredicate={}\nrow_id={}\nrow_addr={}\nordered={}",
-                    self.dataset.data_dir(),
+                    self.snapshot.data_dir(),
                     columns,
                     self.predicate,
                     self.config.with_row_id,
@@ -285,7 +287,7 @@ impl DisplayAs for LancePushdownScanExec {
 
 #[derive(Debug)]
 struct FragmentScanner {
-    fragment: FileFragment,
+    snapshot: Arc<ReadState>,
     projection: Arc<Schema>,
     predicate_projection: Arc<Schema>,
     predicate: Expr,
@@ -297,13 +299,13 @@ struct FragmentScanner {
 impl FragmentScanner {
     pub async fn open(
         fragment: Fragment,
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         projection: Arc<Schema>,
         predicate_projection: Arc<Schema>,
         predicate: Expr,
         config: ScanConfig,
     ) -> Result<Self> {
-        let fragment = FileFragment::new(dataset.clone(), fragment);
+        let read_ctx = snapshot.read_context();
 
         // We will call the reader with projections. In order for this to work
         // we must ensure that we open the fragment with the maximal schema.
@@ -311,8 +313,8 @@ impl FragmentScanner {
         if let Some(file_reader_options) = config.file_reader_options.clone() {
             frag_config = frag_config.with_file_reader_options(file_reader_options);
         }
-        let mut reader = fragment
-            .open_v1_fragment_reader(dataset.schema(), &frag_config)
+        let mut reader = read_ctx
+            .open_v1_fragment_reader(&fragment, snapshot.schema(), &frag_config)
             .await?;
         if config.make_deletions_null {
             reader.with_make_deletions_null();
@@ -322,7 +324,7 @@ impl FragmentScanner {
         let stats = reader.read_page_stats(Some(&predicate_projection)).await?;
 
         Ok(Self {
-            fragment,
+            snapshot,
             projection,
             predicate_projection,
             predicate,
@@ -431,7 +433,7 @@ impl FragmentScanner {
                     .map(|col| col.name.as_str())
                     .collect();
                 let predicate_projection =
-                    Arc::new(self.fragment.dataset().schema().project(&columns).unwrap());
+                    Arc::new(self.snapshot.schema().project(&columns).unwrap());
                 let mut reader = self.reader.clone();
 
                 // Make deletions null so we can have correct indices when we
@@ -759,6 +761,7 @@ mod test {
     use pretty_assertions::assert_eq;
     use tokio::sync::{Semaphore, mpsc};
 
+    use crate::Dataset;
     use crate::dataset::WriteParams;
     use crate::io::exec::{LanceScanConfig, LanceScanExec};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
@@ -1278,7 +1281,7 @@ mod test {
 
         let fragment_scanner = FragmentScanner::open(
             fragment,
-            dataset.clone(),
+            dataset.read_state_arc(),
             schema.clone(),
             schema.clone(),
             predicate.clone(),

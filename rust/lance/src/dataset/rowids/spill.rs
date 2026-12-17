@@ -22,6 +22,7 @@
 //! only marks the sequence as spilled. A fragment's spilled sequences written
 //! here share one such file.
 
+use crate::dataset::ReadState;
 use crate::{Dataset, Result};
 use lance_table::format::RowDatasetVersionSequence;
 use lance_table::rowids::RowIdSequence;
@@ -34,9 +35,16 @@ pub use runtime::{
 #[cfg(test)]
 pub use runtime::{RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
 
+/// Commit-free variant of [`inline_row_lineage_max_bytes`].
+pub fn inline_row_lineage_max_bytes_on_snapshot(
+    snapshot: &ReadState,
+) -> Result<Option<usize>> {
+    runtime::inline_row_lineage_max_bytes_for_manifest(snapshot.manifest())
+}
+
 /// The largest encoded lineage sequence kept inline, if spilling is enabled.
 pub fn inline_row_lineage_max_bytes(dataset: &Dataset) -> Result<Option<usize>> {
-    runtime::inline_row_lineage_max_bytes(&dataset.table_view().to_table())
+    runtime::inline_row_lineage_max_bytes_for_manifest(&dataset.manifest)
 }
 
 /// Place carried lineage inline or in a hidden-column file using the table's spill policy.
@@ -47,14 +55,31 @@ pub async fn place_row_lineage(
     runtime::place_row_lineage(&dataset.table_view().to_table(), lineage).await
 }
 
+/// Commit-free variant of [`place_carried_row_lineage`].
+pub async fn place_carried_row_lineage_on_snapshot(
+    snapshot: &ReadState,
+    limit: usize,
+    row_ids: &RowIdSequence,
+    created_at: &RowDatasetVersionSequence,
+) -> Result<CarriedRowLineage> {
+    runtime::place_carried_row_lineage_with_storage(
+        snapshot.storage(),
+        snapshot.manifest().data_storage_format.lance_file_format(),
+        limit,
+        row_ids,
+        created_at,
+    )
+    .await
+}
+
+#[cfg(test)]
 pub async fn place_carried_row_lineage(
     dataset: &Dataset,
     limit: usize,
     row_ids: &RowIdSequence,
     created_at: &RowDatasetVersionSequence,
 ) -> Result<CarriedRowLineage> {
-    runtime::place_carried_row_lineage(&dataset.table_view().to_table(), limit, row_ids, created_at)
-        .await
+    place_carried_row_lineage_on_snapshot(&dataset.read_state(), limit, row_ids, created_at).await
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use roaring::RoaringBitmap;
 
 fn reconstruct_indexed(exec: &CombinedFieldsQueryExec) -> CombinedFieldsQueryExec {
     let mut rebuilt = CombinedFieldsQueryExec::new(
-        exec.dataset().clone(),
+        exec.snapshot().clone(),
         exec.query().clone(),
         exec.params().clone(),
         exec.prefilter_source().clone(),
@@ -50,7 +50,7 @@ fn reconstruct_flat(
     decoded_input: Arc<dyn ExecutionPlan>,
 ) -> FlatCombinedFieldsExec {
     let mut rebuilt = FlatCombinedFieldsExec::try_new(
-        exec.dataset().clone(),
+        exec.snapshot().clone(),
         exec.query().clone(),
         exec.params().clone(),
         decoded_input,

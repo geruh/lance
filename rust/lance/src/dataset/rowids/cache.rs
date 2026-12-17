@@ -13,9 +13,12 @@ use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
 use rayon::prelude::*;
 
+use crate::dataset::ReadState;
 use crate::session::caches::{DeletionFileKey, RowIdSequenceKey};
 use crate::session::index_caches::{PreparedRowIdFragmentKey, RowIdFragmentDeletionKey};
-use crate::{Dataset, Error, Result};
+use crate::{Error, Result};
+#[cfg(test)]
+use crate::Dataset;
 
 /// Share source preparation and active lookups within each dataset index cache
 /// namespace, including lookups too large for cache admission. A source can
@@ -188,8 +191,8 @@ impl DeepSizeOf for RowIdFragmentRegistry {
     }
 }
 
-pub(super) fn deletion_identity(
-    dataset: &Dataset,
+pub(super) fn deletion_identity_on_snapshot(
+    snapshot: &ReadState,
     fragment: &Fragment,
     needs_deletions: bool,
 ) -> Result<Option<InternalCacheKey>> {
@@ -203,18 +206,27 @@ pub(super) fn deletion_identity(
                 DeletionFileKey::stable_type_id(),
                 DeletionFileKey::schema(),
             );
-            DeletionFileKey::try_new(fragment.id, file, &dataset.manifest.base_paths)?
+            DeletionFileKey::try_new(fragment.id, file, &snapshot.manifest().base_paths)?
                 .write_key(&mut builder);
             if file.inline.is_none() {
-                write_base_identity(dataset, file.base_id, &mut builder)?;
+                write_base_identity(snapshot, file.base_id, &mut builder)?;
             }
             Ok(builder.finish())
         })
         .transpose()
 }
 
-pub(super) async fn load_deletions(
+#[cfg(test)]
+pub(super) fn deletion_identity(
     dataset: &Dataset,
+    fragment: &Fragment,
+    needs_deletions: bool,
+) -> Result<Option<InternalCacheKey>> {
+    deletion_identity_on_snapshot(&dataset.read_state(), fragment, needs_deletions)
+}
+
+pub(super) async fn load_deletions_on_snapshot(
+    snapshot: &ReadState,
     fragment: &Fragment,
     deletion: InternalCacheKey,
 ) -> Result<Arc<DeletionVector>> {
@@ -224,30 +236,36 @@ pub(super) async fn load_deletions(
         .ok_or_else(|| Error::internal("row id deletion identity has no deletion file"))?;
     // Fragment reads use the metadata cache. Share its allocation while keeping
     // the index-cache entry available when the metadata cache is disabled.
-    dataset
-        .index_cache
+    snapshot
+        .index_cache()
         .get_or_insert_unsized_with_key(RowIdFragmentDeletionKey { deletion }, || async {
-            dataset
-                .table_view()
-                .read_deletion_file(fragment.id, file)
-                .await
+            snapshot.read_deletion_file(fragment.id, file).await
         })
         .await
 }
 
-fn write_base_identity(
+#[cfg(test)]
+pub(super) async fn load_deletions(
     dataset: &Dataset,
+    fragment: &Fragment,
+    deletion: InternalCacheKey,
+) -> Result<Arc<DeletionVector>> {
+    load_deletions_on_snapshot(&dataset.read_state(), fragment, deletion).await
+}
+
+fn write_base_identity(
+    snapshot: &ReadState,
     base_id: Option<u32>,
     builder: &mut KeyBuilder,
 ) -> Result<()> {
     if let Some(base_id) = base_id {
-        let base = dataset.manifest.base_paths.get(&base_id).ok_or_else(|| {
+        let base = snapshot.manifest().base_paths.get(&base_id).ok_or_else(|| {
             Error::invalid_input(format!("row id index references unknown base_id {base_id}"))
         })?;
         builder.write_str(&base.path);
         builder.write_u64(base.is_dataset_root as u64);
     } else {
-        builder.write_str(&dataset.table_state.uri);
+        builder.write_str(snapshot.uri());
         builder.write_u64(1);
     }
     Ok(())
@@ -255,11 +273,14 @@ fn write_base_identity(
 
 /// Validate that an external deletion file's `base_id`, if present, exists in
 /// the manifest's `base_paths` without performing any I/O or hashing.
-pub(super) fn validate_deletion_base_id(dataset: &Dataset, fragment: &Fragment) -> Result<()> {
+pub(super) fn validate_deletion_base_id_on_snapshot(
+    snapshot: &ReadState,
+    fragment: &Fragment,
+) -> Result<()> {
     if let Some(file) = &fragment.deletion_file
         && file.inline.is_none()
         && let Some(base_id) = file.base_id
-        && !dataset.manifest.base_paths.contains_key(&base_id)
+        && !snapshot.manifest().base_paths.contains_key(&base_id)
     {
         return Err(Error::invalid_input(format!(
             "row id index references unknown base_id {base_id}"
@@ -295,8 +316,8 @@ pub(super) async fn precompute_inline_digests<'a>(
     Ok(())
 }
 
-pub(super) fn sequence_identity(
-    dataset: &Dataset,
+pub(super) fn sequence_identity_on_snapshot(
+    snapshot: &ReadState,
     fragment: &Fragment,
 ) -> Result<InternalCacheKey> {
     let row_id_meta = fragment.row_id_meta.as_ref().ok_or_else(|| {
@@ -318,13 +339,21 @@ pub(super) fn sequence_identity(
     if let RowIdMeta::Column = row_id_meta {
         let file = file.ok_or_else(|| {
             Error::corrupt_file_named(
-                &dataset.table_state.uri,
+                snapshot.uri(),
                 format!("fragment {} has no spilled row id file", fragment.id),
             )
         })?;
-        write_base_identity(dataset, file.base_id, &mut builder)?;
+        write_base_identity(snapshot, file.base_id, &mut builder)?;
     }
     Ok(builder.finish())
+}
+
+#[cfg(test)]
+pub(super) fn sequence_identity(
+    dataset: &Dataset,
+    fragment: &Fragment,
+) -> Result<InternalCacheKey> {
+    sequence_identity_on_snapshot(&dataset.read_state(), fragment)
 }
 
 #[cfg(test)]

@@ -1116,9 +1116,10 @@ async fn test_update_staging_partial_cache_hit_and_concurrent_cold_rebase() {
         open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
     let _ = direct_tracker.incremental_stats();
     let last_frag_ids = [last_frag.id];
+    let ds_c_snapshot = ds_c.read_state();
     let (loaded_a, loaded_b) = tokio::try_join!(
-        load_touched_fragment_lineage(&ds_c, &last_frag_ids, true),
-        load_touched_fragment_lineage(&ds_c, &last_frag_ids, true),
+        load_touched_fragment_lineage(&ds_c_snapshot, &last_frag_ids, true),
+        load_touched_fragment_lineage(&ds_c_snapshot, &last_frag_ids, true),
     )
     .unwrap();
     assert!(loaded_a.contains_key(&(last_frag.id as u32)));

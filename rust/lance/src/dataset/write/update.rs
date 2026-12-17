@@ -9,10 +9,12 @@ mod staging;
 
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
-use super::{CommitArtifacts, CommitBuilder, WriteParams, write_fragments_internal_impl};
+use super::{CommitArtifacts, CommitBuilder, WriteParams, write_fragments_on_snapshot};
+use crate::dataset::ReadState;
 use crate::dataset::blob::{BlobPayloadInventory, logical_blob_field};
 use crate::dataset::rowids::{
-    get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
+    get_row_id_index_on_snapshot, inline_row_lineage_max_bytes_on_snapshot,
+    place_carried_row_lineage_on_snapshot,
 };
 use crate::dataset::transaction::UpdateMode::RewriteRows;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
@@ -53,7 +55,7 @@ use lance_table::format::{Fragment, RowDatasetVersionMeta, RowDatasetVersionSequ
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
 use lance_table_runtime::write::{
-    AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, write_deletions,
+    AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, write_deletions_on_context,
 };
 use snafu::ResultExt;
 
@@ -91,8 +93,9 @@ fn collect_subtree_field_ids(field: &lance_core::datatypes::Field, out: &mut Vec
 ///
 #[derive(Debug, Clone)]
 pub struct UpdateBuilder {
-    /// The dataset snapshot to update.
-    dataset: Arc<Dataset>,
+    /// The snapshot to update.
+    snapshot: Arc<ReadState>,
+    committed_dataset: Option<Arc<Dataset>>,
     /// The condition to apply to find matching rows to update. If None, all rows are updated.
     condition: Option<Expr>,
     /// Original SQL assignments by the resolved names of the assigned field's
@@ -109,8 +112,15 @@ pub struct UpdateBuilder {
 
 impl UpdateBuilder {
     pub fn new(dataset: Arc<Dataset>) -> Self {
+        let mut builder = Self::from_read_state(dataset.read_state_arc());
+        builder.committed_dataset = Some(dataset);
+        builder
+    }
+
+    pub(crate) fn from_read_state(snapshot: Arc<ReadState>) -> Self {
         Self {
-            dataset,
+            snapshot,
+            committed_dataset: None,
             condition: None,
             updates: HashMap::new(),
             conflict_retries: 10,
@@ -118,6 +128,10 @@ impl UpdateBuilder {
             data_storage_version: None,
             transaction_properties: None,
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     fn filterable_schema(dataset_schema: &lance_core::datatypes::Schema) -> ArrowSchema {
@@ -133,7 +147,7 @@ impl UpdateBuilder {
     }
 
     pub fn update_where(self, filter: &str) -> Result<Self> {
-        let filter_schema = Self::filterable_schema(self.dataset.schema());
+        let filter_schema = Self::filterable_schema(self.snapshot.schema());
         let planner = Planner::new(Arc::new(filter_schema));
         let expr = planner
             .parse_filter(filter)
@@ -142,24 +156,8 @@ impl UpdateBuilder {
         self.update_where_expr(expr)
     }
 
-    /// Set the row filter from a DataFusion expression.
-    ///
-    /// This is equivalent to [`Self::update_where`] for callers that already
-    /// have an expression instead of a SQL string.
-    ///
-    /// ```
-    /// # use lance::{Dataset, Result};
-    /// # use lance::dataset::UpdateBuilder;
-    /// # use datafusion::prelude::{col, lit};
-    /// # use std::sync::Arc;
-    /// # fn example(dataset: Arc<Dataset>) -> Result<()> {
-    /// let builder = UpdateBuilder::new(dataset)
-    ///     .update_where_expr(col("region_id").eq(lit(10)))?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn update_where_expr(mut self, expr: Expr) -> Result<Self> {
-        let filter_schema = Self::filterable_schema(self.dataset.schema());
+        let filter_schema = Self::filterable_schema(self.snapshot.schema());
         let planner = Planner::new(Arc::new(filter_schema));
         self.condition = Some(
             planner
@@ -200,7 +198,7 @@ impl UpdateBuilder {
     /// ```
     pub fn set(mut self, column: impl AsRef<str>, value: &str) -> Result<Self> {
         let column = column.as_ref();
-        let schema = self.dataset.schema();
+        let schema = self.snapshot.schema();
         let fields = resolve_assigned_field(schema, column)?;
         // Validate eagerly, but retain SQL because parsing and optimization can
         // bake in types that a concurrent schema change invalidates on retry.
@@ -278,8 +276,8 @@ impl UpdateBuilder {
 
     pub fn build(self) -> Result<UpdateJob> {
         let default_version = self
-            .dataset
-            .manifest
+            .snapshot
+            .manifest()
             .data_storage_format
             .lance_file_format();
         let write_version = self
@@ -291,10 +289,11 @@ impl UpdateBuilder {
             return Err(Error::invalid_input("No updates provided"));
         }
         // Rejects invalid updates before any IO; each attempt plans again.
-        UpdatePlan::try_new(&self.dataset, &self.updates)?;
+        UpdatePlan::try_new(&self.snapshot, &self.updates)?;
 
         Ok(UpdateJob {
-            dataset: self.dataset,
+            snapshot: self.snapshot,
+            committed_dataset: self.committed_dataset,
             condition: self.condition,
             updates: Arc::new(self.updates),
             conflict_retries: self.conflict_retries,
@@ -410,7 +409,8 @@ fn encode_created_at_meta(created_at: &RowDatasetVersionSequence) -> Result<RowD
 
 #[derive(Debug, Clone)]
 pub struct UpdateJob {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
+    committed_dataset: Option<Arc<Dataset>>,
     condition: Option<Expr>,
     updates: Arc<HashMap<Vec<String>, String>>,
     conflict_retries: u32,
@@ -444,8 +444,8 @@ enum Assignment {
 }
 
 impl UpdatePlan {
-    fn try_new(dataset: &Dataset, updates: &HashMap<Vec<String>, String>) -> Result<Self> {
-        let schema = dataset.schema();
+    fn try_new(snapshot: &ReadState, updates: &HashMap<Vec<String>, String>) -> Result<Self> {
+        let schema = snapshot.schema();
         let assignments = updates
             .iter()
             .map(|(path, value)| {
@@ -715,8 +715,10 @@ impl UpdateJob {
 
     /// Execute the update and commit it, retrying on concurrent conflicts.
     pub async fn execute(self) -> Result<UpdateResult> {
+        let dataset = self.committed_dataset.clone().ok_or_else(|| {
+            Error::invalid_input("UpdateJob::execute requires a committed Dataset")
+        })?;
         let scope = OperationScope::start(ObservedOperation::Update, || None)?;
-        let dataset = self.dataset.clone();
         let config = RetryConfig {
             max_retries: self.conflict_retries,
             retry_timeout: self.retry_timeout,
@@ -745,19 +747,15 @@ impl UpdateJob {
     }
 
     async fn execute_impl(self) -> Result<UncommittedUpdate> {
-        let plan = UpdatePlan::try_new(&self.dataset, &self.updates)?;
-        // Resolved before any IO, so a malformed budget fails the update
-        // before it rewrites the rows rather than after. Only a table with
-        // stable row ids carries lineage over, so no other table depends on
-        // the setting.
-        let spill_budget = if self.dataset.manifest.uses_stable_row_ids() {
-            inline_row_lineage_max_bytes(&self.dataset)?
+        let plan = UpdatePlan::try_new(&self.snapshot, &self.updates)?;
+        let spill_budget = if self.snapshot.manifest().uses_stable_row_ids() {
+            inline_row_lineage_max_bytes_on_snapshot(&self.snapshot)?
         } else {
             None
         };
-        let mut scanner = self.dataset.scan();
+        let mut scanner = self.snapshot.scan();
         let legacy_blob_ids = self
-            .dataset
+            .snapshot
             .schema()
             .fields_pre_order()
             .filter(|field| field.is_blob() && !field.is_blob_v2())
@@ -766,30 +764,22 @@ impl UpdateJob {
         if !legacy_blob_ids.is_empty() {
             scanner.blob_handling(BlobHandling::SomeBlobsBinary(legacy_blob_ids));
         }
-        let use_row_addr_staging = self.dataset.manifest.uses_stable_row_ids()
-            && self.dataset.supports_physical_row_selection();
+        let use_row_addr_staging = self.snapshot.manifest().uses_stable_row_ids()
+            && self.snapshot.supports_physical_row_selection();
         let has_blob_v2_columns = self
-            .dataset
+            .snapshot
             .schema()
             .fields_pre_order()
             .any(|field| field.is_blob_v2());
         let mut projection = plan.scan_schema.clone();
         if use_row_addr_staging {
-            // Capture physical addresses directly from the matched scan so we
-            // avoid eager per-fragment lineage reads on unmatched fragments and
-            // skip the dataset-wide reverse row-ID index build for deletions.
             scanner.with_row_address();
         } else {
             if has_blob_v2_columns {
                 scanner.with_row_address();
             }
             scanner.with_row_id();
-            // The rewritten rows keep their created-at versions. On a table that
-            // may spill, read them here, where the source rows are in hand: once
-            // their row ids spill the commit can no longer look them up. Elsewhere
-            // the commit looks them up from the inline row ids, and reading them
-            // would only build a column for every scanned row.
-            if self.dataset.manifest.uses_stable_row_ids()
+            if self.snapshot.manifest().uses_stable_row_ids()
                 && (spill_budget.is_some() || self.carry_created_at)
             {
                 projection
@@ -807,8 +797,6 @@ impl UpdateJob {
             .try_into_dfstream(scanner.execution_options())
             .await?;
 
-        // Track matched row identities/addresses so we can delete them from the
-        // existing fragments and carry lineage onto the rewritten fragments.
         enum CapturedUpdateRows {
             RowAddrs(std::sync::mpsc::Receiver<staging::CapturedRowAddrs>),
             RowIds(std::sync::mpsc::Receiver<crate::dataset::utils::CapturedRowIds>),
@@ -822,7 +810,7 @@ impl UpdateJob {
         } else {
             let (stream, rx) = make_rowid_capture_stream(
                 from_datafusion_stream(stream),
-                self.dataset.manifest.uses_stable_row_ids(),
+                self.snapshot.manifest().uses_stable_row_ids(),
             )?;
             (stream, CapturedUpdateRows::RowIds(rx))
         };
@@ -838,17 +826,21 @@ impl UpdateJob {
 
         let stream = if has_blob_v2_columns {
             let rewrite_plan = Arc::new(crate::dataset::blob::BlobV2BatchRewritePlan::try_new(
-                self.dataset.schema(),
+                self.snapshot.schema(),
                 scan_schema.as_ref(),
                 false,
                 false,
             )?);
             let output_schema = rewrite_plan.output_schema().clone();
-            let dataset = self.dataset.clone();
+            let snapshot = self.snapshot.clone();
             let transformed = stream.and_then(move |batch| {
-                let dataset = dataset.clone();
+                let snapshot = snapshot.clone();
                 let rewrite_plan = rewrite_plan.clone();
-                async move { rewrite_plan.transform_batch(&dataset, batch).await }
+                async move {
+                    rewrite_plan
+                        .transform_batch_on_snapshot(&snapshot, batch)
+                        .await
+                }
             });
             Box::pin(RecordBatchStreamAdapter::new(output_schema, transformed))
                 as SendableRecordBatchStream
@@ -856,10 +848,8 @@ impl UpdateJob {
             stream
         };
         let scan_schema = stream.schema();
-        // The rewritten rows in dataset order. Assigned columns the scan skipped
-        // take their dataset field, in the logical layout for blob v2.
         let schema = Arc::new(ArrowSchema::new_with_metadata(
-            ArrowSchema::from(self.dataset.schema())
+            ArrowSchema::from(self.snapshot.schema())
                 .fields()
                 .iter()
                 .map(|field| {
@@ -892,10 +882,10 @@ impl UpdateJob {
         let external_base_resolver = if updated_blob_column_indices.is_empty() {
             None
         } else {
-            super::blob_v2_external_base_resolver(
-                Some(self.dataset.as_ref()),
+            super::blob_v2_external_base_resolver_on_snapshot(
+                &self.snapshot,
                 &write_params,
-                self.dataset.schema(),
+                self.snapshot.schema(),
             )
             .await?
         };
@@ -939,12 +929,12 @@ impl UpdateJob {
         let stream = RecordBatchStreamAdapter::new(schema, stream);
 
         let created_blob_payloads = Some(BlobPayloadInventory::default());
-        let (mut new_fragments, _) = write_fragments_internal_impl(
+        let (mut new_fragments, _) = write_fragments_on_snapshot(
             self.write_version,
-            Some(&self.dataset),
-            self.dataset.table_state.object_store.clone(),
-            &self.dataset.table_state.base,
-            self.dataset.schema().clone(),
+            Some(&self.snapshot),
+            self.snapshot.storage().object_store.clone(),
+            &self.snapshot.storage().base,
+            self.snapshot.schema().clone(),
             Box::pin(stream),
             write_params,
             None, // TODO: support multiple bases for update
@@ -968,7 +958,7 @@ impl UpdateJob {
                     Ok(captured) => captured,
                     Err(err) => {
                         cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
+                            &self.snapshot,
                             &new_fragments,
                             &created_blob_payloads,
                         )
@@ -987,7 +977,7 @@ impl UpdateJob {
                     }
                     let include_created_at = spill_budget.is_some() || self.carry_created_at;
                     let loaded = staging::load_touched_fragment_lineage(
-                        &self.dataset,
+                        &self.snapshot,
                         &touched_fragment_ids,
                         include_created_at,
                     )
@@ -1011,7 +1001,7 @@ impl UpdateJob {
                     Ok(row_addrs) => row_addrs,
                     Err(e) => {
                         cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
+                            &self.snapshot,
                             &new_fragments,
                             &created_blob_payloads,
                         )
@@ -1025,7 +1015,7 @@ impl UpdateJob {
                     Ok(ids) => ids,
                     Err(err) => {
                         cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
+                            &self.snapshot,
                             &new_fragments,
                             &created_blob_payloads,
                         )
@@ -1048,7 +1038,7 @@ impl UpdateJob {
                         .await;
                     if let Err(e) = placed {
                         cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
+                            &self.snapshot,
                             &new_fragments,
                             &created_blob_payloads,
                         )
@@ -1058,11 +1048,11 @@ impl UpdateJob {
                 }
 
                 // Apply deletions
-                let row_id_index = match get_row_id_index(&self.dataset).await {
+                let row_id_index = match get_row_id_index_on_snapshot(&self.snapshot).await {
                     Ok(idx) => idx,
                     Err(e) => {
                         cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
+                            &self.snapshot,
                             &new_fragments,
                             &created_blob_payloads,
                         )
@@ -1074,7 +1064,7 @@ impl UpdateJob {
                     Ok(addrs) => addrs.into_owned(),
                     Err(e) => {
                         cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
+                            &self.snapshot,
                             &new_fragments,
                             &created_blob_payloads,
                         )
@@ -1085,7 +1075,7 @@ impl UpdateJob {
             }
         };
 
-        let read_version = self.dataset.manifest.version;
+        let read_version = self.snapshot.base_version();
 
         if row_addrs.is_empty() && new_fragments.is_empty() {
             return Ok(UncommittedUpdate {
@@ -1099,8 +1089,9 @@ impl UpdateJob {
             });
         }
 
-        let deletions = match write_deletions(
-            self.dataset.table_view(),
+        let deletions = match write_deletions_on_context(
+            self.snapshot.read_context(),
+            self.snapshot.manifest(),
             &row_addrs,
             &self.deletion_options,
         )
@@ -1109,7 +1100,7 @@ impl UpdateJob {
             Ok(v) => v,
             Err(e) => {
                 cleanup_uncommitted_update_artifacts(
-                    &self.dataset,
+                    &self.snapshot,
                     &new_fragments,
                     &created_blob_payloads,
                 )
@@ -1119,13 +1110,9 @@ impl UpdateJob {
         };
         let affected_rows = RowAddrTreeMap::from(row_addrs);
 
-        // Assigning a field rewrites all of its descendants. Collect the full field
-        // subtree so an index on a nested child field is recognized as modified and not
-        // wrongly extended over the rewritten fragment. An index on an ancestor of an
-        // assigned nested field depends on it too, while one on a sibling does not.
         let mut fields_for_preserving_frag_bitmap = Vec::new();
         for path in self.updates.keys() {
-            if let Some(field) = self.dataset.schema().field(&field_path(path)) {
+            if let Some(field) = self.snapshot.schema().field(&field_path(path)) {
                 collect_subtree_field_ids(field, &mut fields_for_preserving_frag_bitmap);
             }
         }
@@ -1182,9 +1169,14 @@ impl UpdateJob {
                 for ((fragment, row_ids), created_at) in
                     new_fragments.iter_mut().zip(row_ids).zip(created_at_chunks)
                 {
-                    place_carried_row_lineage(&self.dataset, limit, &row_ids, &created_at)
-                        .await?
-                        .apply(fragment);
+                    place_carried_row_lineage_on_snapshot(
+                        &self.snapshot,
+                        limit,
+                        &row_ids,
+                        &created_at,
+                    )
+                    .await?
+                    .apply(fragment);
                     if self.carry_created_at && fragment.created_at_version_meta.is_none() {
                         fragment.created_at_version_meta =
                             Some(encode_created_at_meta(&created_at)?);
@@ -1330,13 +1322,13 @@ impl UpdateJob {
 }
 
 async fn cleanup_uncommitted_update_artifacts(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     new_fragments: &[Fragment],
     blob_payloads: &Option<BlobPayloadInventory>,
 ) {
     cleanup_data_fragments(
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
+        snapshot.object_store(),
+        &snapshot.storage().base,
         None,
         new_fragments,
     )
@@ -1359,7 +1351,8 @@ impl RetryExecutor<Dataset> for UpdateJob {
     }
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {
-        self.dataset = dataset;
+        self.snapshot = dataset.read_state_arc();
+        self.committed_dataset = Some(dataset);
     }
 }
 
@@ -3398,10 +3391,14 @@ mod tests {
             .await
             .unwrap();
         let mut placed = Vec::new();
+        let committed = job
+            .committed_dataset
+            .as_ref()
+            .expect("test UpdateJob was built from a committed dataset");
         for fragment in &fragments {
-            let ids = read_spilled_row_ids(&job.dataset, fragment).await.unwrap();
+            let ids = read_spilled_row_ids(committed, fragment).await.unwrap();
             let versions =
-                read_spilled_versions(&job.dataset, fragment, ROW_CREATED_AT_VERSION_FIELD_ID)
+                read_spilled_versions(committed, fragment, ROW_CREATED_AT_VERSION_FIELD_ID)
                     .await
                     .unwrap();
             placed.push((

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+#[cfg(feature = "substrait")]
 use crate::Dataset;
+use crate::dataset::ReadState;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -69,21 +71,22 @@ pub fn fragment_slice_planning_metadata(
     (physical_rows, can_split)
 }
 
-pub(super) async fn physical_rows_from_slices(
-    dataset: &Dataset,
+pub(super) async fn physical_rows_from_slices_on_snapshot(
+    snapshot: &ReadState,
     slices: &[FragmentSlice],
 ) -> Result<RowAddrTreeMap> {
     let mut grouped = BTreeMap::<u32, Vec<&FragmentSlice>>::new();
     for slice in slices {
         grouped.entry(slice.fragment_id).or_default().push(slice);
     }
+    let read_ctx = snapshot.read_context();
     let mut rows = RowAddrTreeMap::new();
     for (fragment_id, slices) in grouped {
-        let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| Error::invalid_input(format!(
+        let fragment = snapshot.find_fragment(u64::from(fragment_id)).ok_or_else(|| Error::invalid_input(format!(
             "fragment slice references a fragment that is not present: fragment_id={fragment_id}, row_offset={}, row_count={}, physical_row_count=unknown, dataset_version={}",
-            slices[0].row_offset, slices[0].row_count, dataset.version().version
+            slices[0].row_offset, slices[0].row_count, snapshot.base_version()
         )))?;
-        let physical_row_count = fragment.physical_rows().await? as u64;
+        let physical_row_count = read_ctx.physical_rows(fragment).await? as u64;
         let mut offsets = RoaringBitmap::new();
         for slice in slices {
             let FragmentSlice {
@@ -92,12 +95,12 @@ pub(super) async fn physical_rows_from_slices(
                 ..
             } = *slice;
             let end = row_offset.checked_add(row_count).ok_or_else(|| Error::invalid_input(format!(
-                "fragment slice end overflow: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={}", dataset.version().version
+                "fragment slice end overflow: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={}", snapshot.base_version()
             )))?;
             if end > physical_row_count || end > RowAddress::FRAGMENT_SIZE {
                 return Err(Error::invalid_input(format!(
                     "fragment slice is outside fragment bounds: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={}",
-                    dataset.version().version
+                    snapshot.base_version()
                 )));
             }
             if row_count != 0 {
@@ -113,27 +116,36 @@ pub(super) async fn physical_rows_from_slices(
     Ok(rows)
 }
 
-pub async fn validate_physical_rows(dataset: &Dataset, rows: &RowAddrTreeMap) -> Result<()> {
+pub async fn validate_physical_rows_on_snapshot(
+    snapshot: &ReadState,
+    rows: &RowAddrTreeMap,
+) -> Result<()> {
+    let read_ctx = snapshot.read_context();
     for (fragment_id, selection) in rows.iter() {
-        let fragment = dataset
-                .get_fragment(*fragment_id as usize)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "physical row selection references fragment_id={fragment_id}, which is not present in dataset version={}",
-                        dataset.version().version
-                    ))
-                })?;
+        let fragment = snapshot
+            .find_fragment(u64::from(*fragment_id))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "physical row selection references fragment_id={fragment_id}, which is not present in dataset version={}",
+                    snapshot.base_version()
+                ))
+            })?;
         if let RowAddrSelection::Partial(offsets) = selection
             && let Some(max_offset) = offsets.max()
         {
-            let physical_row_count = fragment.physical_rows().await? as u64;
+            let physical_row_count = read_ctx.physical_rows(fragment).await? as u64;
             if u64::from(max_offset) >= physical_row_count {
                 return Err(Error::invalid_input(format!(
                     "physical row selection for fragment_id={fragment_id} contains row_offset={max_offset}, but the fragment has physical_row_count={physical_row_count} in dataset version={}",
-                    dataset.version().version
+                    snapshot.base_version()
                 )));
             }
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "substrait")]
+pub async fn validate_physical_rows(dataset: &Dataset, rows: &RowAddrTreeMap) -> Result<()> {
+    validate_physical_rows_on_snapshot(&dataset.read_state(), rows).await
 }

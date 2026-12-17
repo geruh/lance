@@ -23,10 +23,8 @@ use roaring::RoaringBitmap;
 
 use super::{ColumnOrdering, FilterPlan, Scanner};
 use crate::Error;
-use crate::index::DatasetIndexExt;
 use crate::index::provenance::OrderedCoverageVerifier;
-use crate::index::scalar::{IndexDetails, fetch_index_details};
-use crate::index::scalar_logical::load_named_scalar_segments;
+use crate::index::scalar::{IndexDetails, fetch_index_details_on_snapshot};
 use crate::io::exec::ordered_index_scan::OrderedIndexScanExec;
 use crate::io::exec::{FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, project};
 
@@ -600,9 +598,13 @@ impl Scanner {
                 };
                 continue;
             }
-            let segments = load_named_scalar_segments(&self.dataset, column, &index.name)
-                .await
-                .map_err(unreadable)?;
+            let segments = crate::index::scalar_logical::load_named_scalar_segments_on_snapshot(
+                &self.dataset,
+                column,
+                &index.name,
+            )
+            .await
+            .map_err(unreadable)?;
             let Some(btree_bitmap) = segments
                 .iter()
                 .try_fold(RoaringBitmap::new(), |indexed, segment| {
@@ -657,7 +659,12 @@ impl Scanner {
                     continue;
                 }
                 if !coverage_verifier
-                    .get_or_insert_with(|| OrderedCoverageVerifier::new(&self.dataset))
+                    .get_or_insert_with(|| {
+                        OrderedCoverageVerifier::with_context(
+                            self.dataset.read_context_arc().clone(),
+                            self.dataset.commit_history().cloned(),
+                        )
+                    })
                     .matches_builds(&active_segments, &usable_bitmap)
                     .await
                     .map_err(unreadable)?
@@ -913,7 +920,8 @@ impl Scanner {
     }
 
     async fn is_ordered_index(&self, column: &str, index: &IndexMetadata) -> crate::Result<bool> {
-        let details = IndexDetails(fetch_index_details(&self.dataset, column, index).await?);
+        let details =
+            IndexDetails(fetch_index_details_on_snapshot(&self.dataset, column, index).await?);
         Ok(!details.is_vector()
             && details.get_plugin()?.ordering_capability(&details.0)
                 == IndexOrderingCapability::Bidirectional)

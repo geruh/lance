@@ -36,10 +36,10 @@ use lance_datafusion::exec::RecordBatchExec;
 use lance_index::scalar::inverted::COVERING_SOURCE;
 use lance_index::scalar::{
     FullTextSearchQuery,
-    lance_format::{BufferedIndexColumn, CoveringFile, LanceIndexStore},
+    lance_format::{BufferedIndexColumn, CoveringFile},
 };
 use lance_table::format::IndexMetadata;
-use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
+use lance_table_runtime::{TakeOptions, TakeProjection};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
@@ -47,13 +47,12 @@ use uuid::Uuid;
 use crate::io::exec::take::batch::array_size;
 use crate::{
     Dataset, Error, Result,
-    dataset::index::LanceIndexStoreExt,
-    index::DatasetIndexExt,
+    dataset::{ReadState, index::open_index_store_on_snapshot},
     io::exec::fts::{fts_doc_location, with_fts_doc_locations},
 };
 
 mod field_identity;
-pub(super) use field_identity::{reconcile_staged_fields, source_snapshot};
+pub(super) use field_identity::{reconcile_staged_fields, source_snapshot_on_snapshot};
 
 fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
     use arrow_schema::DataType;
@@ -71,10 +70,10 @@ fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
             ))
 }
 
-pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
+pub fn resolve_on_snapshot(snapshot: &ReadState, names: &[String]) -> Result<Vec<i32>> {
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
-        let field = dataset
+        let field = snapshot
             .schema()
             .fields
             .iter()
@@ -127,20 +126,24 @@ fn stored_fields_parts<'a>(
 // old hits for an in-place rewrite. Older writers without the hint rebuild safely.
 const POPULATION: &str = "lance.fts.covering_population";
 fn population(segment: &IndexMetadata, dataset: &Dataset) -> Option<String> {
-    population_parts(segment.uuid, segment.fragment_bitmap.as_ref()?, dataset)
+    population_parts_on_snapshot(
+        segment.uuid,
+        segment.fragment_bitmap.as_ref()?,
+        &dataset.read_state(),
+    )
 }
 
-fn population_parts(
+fn population_parts_on_snapshot(
     uuid: Uuid,
     fragment_bitmap: &RoaringBitmap,
-    dataset: &Dataset,
+    snapshot: &ReadState,
 ) -> Option<String> {
     let mut digest = blake3::Hasher::new();
     digest.update(uuid.as_bytes());
     for frag_id in fragment_bitmap {
-        let frag = dataset.find_fragment(frag_id as u64)?;
+        let frag = snapshot.find_fragment(frag_id as u64)?;
         digest.update(&frag_id.to_le_bytes());
-        if dataset.manifest().uses_stable_row_ids() {
+        if snapshot.manifest().uses_stable_row_ids() {
             // A delete+reinsert can give a live row its predecessor's stable ID.
             if let Some(file) = &frag.deletion_file {
                 digest.update(&[1]);
@@ -195,7 +198,7 @@ pub(super) async fn record_build(segment: &mut IndexMetadata, dataset: &Dataset)
     record_population(segment, dataset);
     if stored_fields(segment).is_some() {
         segment.metadata.remove(COVERING_SOURCE);
-        if let Some(source) = source_snapshot(dataset).await? {
+        if let Some(source) = field_identity::source_snapshot(dataset).await? {
             segment.metadata.insert(COVERING_SOURCE.into(), source);
         }
     }
@@ -203,9 +206,9 @@ pub(super) async fn record_build(segment: &mut IndexMetadata, dataset: &Dataset)
 }
 
 /// [`record_build`] directly on an uncommitted [`crate::index::IndexSegment`].
-pub(super) async fn record_build_segment(
+pub(super) async fn record_build_segment_on_snapshot(
     segment: &mut crate::index::IndexSegment,
-    dataset: &Dataset,
+    snapshot: &ReadState,
 ) -> Result<()> {
     let is_covering_fts = stored_fields_parts(
         segment.covering_fields(),
@@ -218,13 +221,15 @@ pub(super) async fn record_build_segment(
     segment
         .files_mut()
         .sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    if let Some(value) = population_parts(segment.uuid(), segment.fragment_bitmap(), dataset) {
+    if let Some(value) =
+        population_parts_on_snapshot(segment.uuid(), segment.fragment_bitmap(), snapshot)
+    {
         segment.metadata_mut().insert(POPULATION.into(), value);
     } else {
         segment.metadata_mut().remove(POPULATION);
     }
     segment.metadata_mut().remove(COVERING_SOURCE);
-    if let Some(source) = source_snapshot(dataset).await? {
+    if let Some(source) = source_snapshot_on_snapshot(snapshot).await? {
         segment
             .metadata_mut()
             .insert(COVERING_SOURCE.into(), source);
@@ -525,7 +530,7 @@ impl std::error::Error for FillDeclined {}
 
 #[derive(Debug)]
 struct Payload {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     field: Field,
     id: i32,
     files: PayloadFiles,
@@ -538,7 +543,7 @@ impl Payload {
         file: &lance_table::format::IndexFile,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<Option<CoveringFile>> {
-        let store = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
+        let store = open_index_store_on_snapshot(&self.snapshot, segment, None).await?;
         let result = if matches!(pool.memory_limit(), MemoryLimit::Infinite) {
             store
                 .open_covering_file(&file.path, file.size_bytes)
@@ -567,7 +572,7 @@ impl Payload {
         if batch.num_rows() < DEFAULT_CLOUD_IO_PARALLELISM {
             return Ok(false);
         }
-        let cache = &self.dataset.index_cache;
+        let cache = &self.snapshot.index_cache();
         let mut checked = HashSet::new();
         let scratch = MemoryConsumer::new("FTS covering route").register(pool);
         for row in 0..batch.num_rows() {
@@ -580,7 +585,7 @@ impl Payload {
             let Some((segment, file)) = self.files.get(uuid, part) else {
                 continue;
             };
-            let store = self.dataset.object_store_for_index(segment).await?;
+            let store = self.snapshot.object_store_for_index(segment).await?;
             if !store.is_cloud() || batch.num_rows() < store.io_parallelism() {
                 return Ok(false);
             }
@@ -625,7 +630,7 @@ impl Payload {
         let Some((segment, file)) = self.files.get(uuid, partition) else {
             return Ok(None);
         };
-        let cache = &self.dataset.index_cache;
+        let cache = &self.snapshot.index_cache();
         let key = PayloadKey(format!("{uuid}/{partition}/{}", self.id));
         let mut demand = false;
         let mut remote_demand = false;
@@ -643,7 +648,7 @@ impl Payload {
                 return Ok(None);
             };
             let remote = self
-                .dataset
+                .snapshot
                 .object_store_for_index(segment)
                 .await?
                 .is_cloud();
@@ -657,7 +662,7 @@ impl Payload {
                 let result = cache
                     .get_or_insert_with_key(key, || async {
                         CoveringFill::run(
-                            &self.dataset.session.fts_covering_fill_bytes,
+                            &self.snapshot.session().fts_covering_fill_bytes,
                             pool,
                             cache,
                             buffers.size(),
@@ -764,8 +769,14 @@ impl Payload {
         // A bounded query uses only an already-proven binding. Walking manifests
         // can load a whole transaction outside the query pool.
         let cache_only = !matches!(pool.memory_limit(), MemoryLimit::Infinite);
-        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only)
-            .await
+        field_identity::field_binding_with_context(
+            self.snapshot.read_context(),
+            self.snapshot.commit_history(),
+            source,
+            &[self.id],
+            cache_only,
+        )
+        .await
             .map(|binding| binding.covers(segment))
             .unwrap_or_else(|error| {
                 log::debug!("Cannot verify stored FTS field {}: {error}", self.id);
@@ -845,18 +856,20 @@ impl Payload {
                 {
                     return Ok(None);
                 }
-                let projection = self.dataset.schema().project_by_ids(&[self.id], true);
+                let projection = self.snapshot.schema().project_by_ids(&[self.id], true);
                 let addresses = unique
                     .iter()
                     .map(|(address, _)| *address)
                     .collect::<Vec<_>>();
-                let table = self.dataset.table_view().to_table();
-                let projection = TakeProjection::try_new(Arc::new(table.clone()), &projection)?;
-                let taken = table
-                    .take_with_options(
-                        TakeSelection::RowAddresses(&addresses),
-                        &projection,
+                let read_ctx = self.snapshot.read_context();
+                let projection = TakeProjection::try_new(self.snapshot.clone(), &projection)?;
+                let taken = projection
+                    .take_with_context(
+                        read_ctx,
+                        self.snapshot.index_cache(),
+                        lance_table_runtime::take::TakeSelection::RowAddresses(&addresses),
                         TakeOptions::default(),
+                        None,
                     )
                     .await?;
                 if taken.num_rows() != addresses.len() {
@@ -962,14 +975,14 @@ impl FtsCoveringExec {
     }
 
     pub(crate) async fn plan(
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         input: Arc<dyn ExecutionPlan>,
         projection: &Projection,
         query: &FullTextSearchQuery,
         index_name: Option<&str>,
         take: impl Fn(Arc<dyn ExecutionPlan>, Projection) -> Result<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if dataset.manifest().reader_feature_flags
+        if snapshot.manifest().reader_feature_flags
             & lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS
             == 0
             || input.schema().column_with_name(ROW_ADDR).is_none()
@@ -985,12 +998,12 @@ impl FtsCoveringExec {
         let Some(key) = columns
             .iter()
             .next()
-            .and_then(|name| dataset.schema().field(name))
+            .and_then(|name| snapshot.schema().field(name))
         else {
             return Ok(input);
         };
 
-        let indices = dataset.load_indices().await?;
+        let indices = snapshot.load_indices().await?;
         let mut payloads = Vec::new();
         for field in projection.to_bare_schema().fields {
             if input.schema().column_with_name(&field.name).is_some() {
@@ -999,7 +1012,7 @@ impl FtsCoveringExec {
             // A partial nested projection or a blob descriptor needs the scanner's
             // own materialization rules.
             if !supports_covering_field(&field)
-                || dataset.schema().field_by_id(field.id) != Some(&field)
+                || snapshot.schema().field_by_id(field.id) != Some(&field)
             {
                 return Ok(input);
             }
@@ -1014,7 +1027,7 @@ impl FtsCoveringExec {
                             .fragment_bitmap
                             .as_ref()
                             .is_some_and(|b| !b.is_empty())
-                        && !dataset.manifest.fragments.iter().any(|f| {
+                        && !snapshot.manifest().fragments.iter().any(|f| {
                             !f.overlays.is_empty()
                                 && segment
                                     .fragment_bitmap
@@ -1037,7 +1050,7 @@ impl FtsCoveringExec {
                 return Ok(input);
             }
             let payload = Payload {
-                dataset: dataset.clone(),
+                snapshot: snapshot.clone(),
                 id: field.id,
                 field: Field::from(&field),
                 files: PayloadFiles {
@@ -1059,7 +1072,7 @@ impl FtsCoveringExec {
             let placeholder = Arc::new(datafusion_physical_plan::empty::EmptyExec::new(
                 plan.schema(),
             ));
-            let mut field = Projection::empty(dataset.clone());
+            let mut field = snapshot.empty_projection();
             field.field_ids.insert(payload.id);
             let fallback = take(placeholder, field)?;
             plan = Arc::new(Self::new(plan, fallback, Arc::new(payload)));

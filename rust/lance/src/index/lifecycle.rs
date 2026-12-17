@@ -23,7 +23,6 @@ use lance_derive::async_trait;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
 use lance_index::scalar::inverted::is_inverted_details_type;
-use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
     FtsPrewarmResult, IndexCriteria, IndexDescription, IndexParams, IndexType, PrewarmOptions,
     frag_reuse::FRAG_REUSE_INDEX_NAME, is_system_index, mem_wal::MEM_WAL_INDEX_NAME,
@@ -36,7 +35,6 @@ use roaring::RoaringBitmap;
 use tracing::instrument;
 use uuid::Uuid;
 
-use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::transaction::{Operation, ReadVersionState, Transaction};
 use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
 use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
@@ -101,11 +99,18 @@ pub(super) async fn build_index_metadata_from_segments(
     // `merge_existing_index_segments`.
     let expected = &segments[0];
     for segment in &segments {
-        if segment.dataset_version() > dataset.manifest.version {
+        let Some(segment_version) = segment.committed_dataset_version() else {
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: segment {} was built over an uncommitted snapshot and must be \
+                 staged through its owning StagedTransaction",
+                segment.uuid()
+            )));
+        };
+        if segment_version > dataset.manifest.version {
             return Err(Error::invalid_input(format!(
                 "CreateIndex: segment {} was built at future dataset version {} (current version {})",
                 segment.uuid(),
-                segment.dataset_version(),
+                segment_version,
                 dataset.manifest.version
             )));
         }
@@ -644,8 +649,42 @@ impl Dataset {
         &self,
         indices: Arc<Vec<IndexMetadata>>,
     ) -> Result<DerivedIndexListing> {
-        // Readers apply the fragment reuse index to every index they open.
-        let indices = if has_frag_reuse_with_stable_row_ids(&self.manifest, &indices)
+        self.read_state().derive_index_listing(indices).await
+    }
+
+    /// A stable-ID wrapper that may have inherited stale coverage from an
+    /// old writer and whose metadata permits building or recovering a parser.
+    pub(super) fn legacy_json_requires_query_verification(&self, index: &IndexMetadata) -> bool {
+        self.read_state()
+            .legacy_json_requires_query_verification(index)
+    }
+
+    /// Resolve coverage for a named consumer without opening unrelated scalar indices.
+    pub(crate) async fn load_indices_with_verified_legacy_json_coverage(
+        &self,
+        name: &str,
+    ) -> Result<Vec<IndexMetadata>> {
+        self.read_state()
+            .load_indices_with_verified_legacy_json_coverage(name)
+            .await
+    }
+
+    pub(super) async fn verified_legacy_json_query_fragments(
+        &self,
+        index: &IndexMetadata,
+    ) -> Option<RoaringBitmap> {
+        self.read_state()
+            .verified_legacy_json_query_fragments(index)
+            .await
+    }
+}
+
+impl crate::dataset::ReadState {
+    pub(super) async fn derive_index_listing(
+        &self,
+        indices: Arc<Vec<IndexMetadata>>,
+    ) -> Result<DerivedIndexListing> {
+        let indices = if has_frag_reuse_with_stable_row_ids(self.manifest(), &indices)
             && indices.iter().any(is_hidden_by_frag_reuse)
         {
             Arc::new(
@@ -659,7 +698,6 @@ impl Dataset {
             indices
         };
         match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
-            // Legacy FRI coverage was already remapped by load_all_indices.
             None
             | Some(IndexMetadata {
                 index_version: 0, ..
@@ -669,7 +707,13 @@ impl Dataset {
                 empty_segments: HashSet::new(),
             }),
             Some(fri) if fri.index_version == 1 => {
-                frag_reuse_reader::load_indices(self, fri, &indices).await
+                frag_reuse_reader::load_indices_with_context(
+                    self.read_context(),
+                    self.index_caches(),
+                    fri,
+                    &indices,
+                )
+                .await
             }
             Some(fri) => Err(Error::not_supported(format!(
                 "FRI index_version {} is unsupported. Please upgrade to a newer version",
@@ -678,15 +722,13 @@ impl Dataset {
         }
     }
 
-    /// A stable-ID wrapper that may have inherited stale coverage from an
-    /// old writer and whose metadata permits building or recovering a parser.
     pub(super) fn legacy_json_requires_query_verification(&self, index: &IndexMetadata) -> bool {
         self.legacy_json_verification_uses_projected_bloom(index)
             .is_some()
     }
 
     fn legacy_json_verification_uses_projected_bloom(&self, index: &IndexMetadata) -> Option<bool> {
-        if !self.manifest.uses_stable_row_ids()
+        if !self.manifest().uses_stable_row_ids()
             || !index.legacy_json_coverage_requires_verification()
         {
             return None;
@@ -703,7 +745,6 @@ impl Dataset {
             )
     }
 
-    /// Resolve coverage for a named consumer without opening unrelated scalar indices.
     pub(crate) async fn load_indices_with_verified_legacy_json_coverage(
         &self,
         name: &str,
@@ -731,9 +772,6 @@ impl Dataset {
             .await
     }
 
-    /// Resolve the registered coverage of a legacy JSON segment on a stable-ID
-    /// snapshot without fragment reuse. The target's physical fragment IDs
-    /// are authoritative for the subset the segment can still serve.
     async fn verify_legacy_json_coverage(
         &self,
         index: &IndexMetadata,
@@ -745,14 +783,15 @@ impl Dataset {
         }
         let open = async {
             if is_bloom_filter {
-                let store = LanceIndexStore::from_dataset_for_existing(self, index).await?;
+                let store =
+                    crate::dataset::index::open_index_store_on_snapshot(self, index, None).await?;
                 return read_bloomfilter_zone_fragments(&store).await.map(Some);
             }
             let field_id = index.keyed_field().ok_or_else(|| {
                 Error::index(format!("JSON segment {} must index one field", index.uuid))
             })?;
             let column = self.schema().field_path(field_id)?;
-            let target = scalar::open_scalar_index_with_remapping(
+            let target = scalar::open_scalar_index_with_remapping_on_snapshot(
                 self,
                 &column,
                 index,
@@ -781,6 +820,131 @@ impl Dataset {
                 None
             }
         }
+    }
+
+    /// List usable index segments on this snapshot.
+    pub async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+        if let crate::index::loading::IndexCatalog::Committed(catalog) = self.index_catalog() {
+            catalog.ensure_branch_exists_for_index_read().await?;
+        }
+        let derive = || async {
+            let indices = crate::index::loading::load_all_indices_on_snapshot(self).await?;
+            let retry_inference = indices
+                .iter()
+                .any(|idx| needs_vector_details_inference(idx, self.schema()));
+            let listing = self.derive_index_listing(indices).await?;
+            Ok(QueryIndexListing {
+                indices: listing.indices,
+                retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
+            })
+        };
+        let crate::index::loading::IndexCatalog::Committed(catalog) = self.index_catalog() else {
+            return Ok(derive().await?.indices);
+        };
+        let e_tag = self.read_context().committed_e_tag();
+        let Some(cache) = catalog
+            .index_listing_cache_for_manifest(self.manifest_arc(), self.index_cache())
+            .filter(|_| e_tag.is_some())
+        else {
+            return Ok(derive().await?.indices);
+        };
+        let derived_key = QueryIndexListingKey(DerivedIndexListingKey {
+            version: self.manifest().version,
+            store_identity: &self.storage().object_store.store_prefix,
+            e_tag,
+        });
+        let (listing, was_cached) = cache
+            .get_or_insert_with_key_hit(derived_key, derive)
+            .await?;
+        if was_cached && listing.retry_derivation {
+            let refreshed = Arc::new(derive().await?);
+            cache.insert_with_key(&derived_key, refreshed.clone()).await;
+            return Ok(refreshed.indices.clone());
+        }
+        Ok(listing.indices.clone())
+    }
+
+    /// Load all usable segments for a named index on this snapshot.
+    pub async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
+        let mut segments: Vec<_> = self
+            .load_indices()
+            .await?
+            .iter()
+            .filter(|idx| idx.name == name)
+            .cloned()
+            .collect();
+        self.verify_fts_coverage(&mut segments).await?;
+        Ok(segments)
+    }
+
+    /// Load a single index segment by name (the newest if multiple exist).
+    pub async fn load_index_by_name(&self, name: &str) -> Result<Option<IndexMetadata>> {
+        self.load_indices_by_name(name)
+            .await
+            .map(|indices| indices.into_iter().max_by_key(|idx| idx.dataset_version))
+    }
+
+    /// Load a single index segment by UUID.
+    pub async fn load_index(&self, uuid: &Uuid) -> Result<Option<IndexMetadata>> {
+        self.load_index_with_purpose(uuid, frag_reuse::OpenPurpose::Query)
+            .await
+    }
+
+    /// Load the first usable scalar index segment matching `criteria`.
+    pub async fn load_scalar_index<'a, 'b>(
+        &'a self,
+        criteria: IndexCriteria<'b>,
+    ) -> Result<Option<IndexMetadata>> {
+        let indices = self.load_indices().await?;
+
+        let mut indices = indices
+            .iter()
+            .filter(|idx| {
+                if idx.fields.is_empty() {
+                    if !is_system_index(idx) {
+                        log::error!("Index {} has no fields", idx.name);
+                    }
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect::<Vec<_>>();
+        indices.sort_by_key(|idx| idx.fields[0]);
+        for group in indices
+            .as_slice()
+            .chunk_by(|a, b| a.fields[0] == b.fields[0])
+        {
+            let has_multiple = group.len() > 1;
+            for &idx in group {
+                let field = self.schema().field_by_id(idx.fields[0]);
+                if let Some(field) = field
+                    && index_matches_criteria(
+                        idx,
+                        &criteria,
+                        &[field],
+                        has_multiple,
+                        self.schema(),
+                    )?
+                {
+                    let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
+                        bitmap.intersection_len(self.fragment_bitmap().as_ref()) > 0
+                    });
+                    let is_fts_index = if let Some(details) = &idx.index_details {
+                        IndexDetails(details.clone()).supports_fts()
+                    } else {
+                        false
+                    };
+                    if non_empty || is_fts_index {
+                        let mut selected = idx.clone();
+                        self.verify_fts_coverage(std::slice::from_mut(&mut selected))
+                            .await?;
+                        return Ok(Some(selected));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1910,63 +2074,11 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
-        let mut segments: Vec<_> = self
-            .load_indices()
-            .await?
-            .iter()
-            .filter(|idx| idx.name == name)
-            .cloned()
-            .collect();
-        self.verify_fts_coverage(&mut segments).await?;
-        Ok(segments)
+        self.read_state().load_indices_by_name(name).await
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
-        // Cached listings belong to the branch incarnation that supplied them.
-        self.table_view()
-            .ensure_branch_exists_for_index_read()
-            .await?;
-        let derive = || async {
-            let indices = load_all_indices(self).await?;
-            // Best-effort inference and unreadable format markers must be
-            // retried on later calls instead of freezing an incomplete listing.
-            let retry_inference = indices
-                .iter()
-                .any(|idx| needs_vector_details_inference(idx, self.schema()));
-            let listing = self.derive_index_listing(indices).await?;
-            Ok(QueryIndexListing {
-                indices: listing.indices,
-                retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
-            })
-        };
-        // The key's e-tag is its generation token. Without one, a dataset
-        // dropped and recreated at this URI restarts its version history, so a
-        // version-only key could serve the previous incarnation's listing from
-        // this cache, which is shared by every dataset opened at the URI.
-        // `None` is not proof that two observations share an incarnation (see
-        // `ManifestLocation::e_tag`), so derive privately and never publish.
-        let e_tag = self.table_state.manifest_location.e_tag.as_deref();
-        let Some(cache) = self
-            .table_state
-            .index_listing_cache(&self.manifest, &self.index_cache)
-            .filter(|_| e_tag.is_some())
-        else {
-            return Ok(derive().await?.indices);
-        };
-        let derived_key = QueryIndexListingKey(DerivedIndexListingKey {
-            version: self.manifest.version,
-            store_identity: &self.table_state.object_store.store_prefix,
-            e_tag,
-        });
-        let (listing, was_cached) = cache
-            .get_or_insert_with_key_hit(derived_key, derive)
-            .await?;
-        if was_cached && listing.retry_derivation {
-            let refreshed = Arc::new(derive().await?);
-            cache.insert_with_key(&derived_key, refreshed.clone()).await;
-            return Ok(refreshed.indices.clone());
-        }
-        Ok(listing.indices.clone())
+        self.read_state().load_indices().await
     }
 
     async fn merge_existing_index_segments(
@@ -2054,68 +2166,7 @@ impl DatasetIndexExt for Dataset {
         &'a self,
         criteria: IndexCriteria<'b>,
     ) -> Result<Option<IndexMetadata>> {
-        let indices = self.load_indices().await?;
-
-        let mut indices = indices
-            .iter()
-            .filter(|idx| {
-                // System indices are fieldless by design. Report malformed user indices,
-                // but don't fail the operation (we might not be using that index).
-                if idx.fields.is_empty() {
-                    if !is_system_index(idx) {
-                        log::error!("Index {} has no fields", idx.name);
-                    }
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect::<Vec<_>>();
-        // This sorting & chunking is only needed to calculate if there are multiple indexes on the same
-        // field.  This fact is only needed for backwards compatibility behavior for indexes that don't have
-        // index details.  At some point we should deprecate indexes without index details.
-        //
-        // TODO: At some point we should just fail if the index details are missing and ask the user to
-        // retrain the index.
-        indices.sort_by_key(|idx| idx.fields[0]);
-        for group in indices
-            .as_slice()
-            .chunk_by(|a, b| a.fields[0] == b.fields[0])
-        {
-            let has_multiple = group.len() > 1;
-            for &idx in group {
-                let field = self.schema().field_by_id(idx.fields[0]);
-                if let Some(field) = field
-                    && index_matches_criteria(
-                        idx,
-                        &criteria,
-                        &[field],
-                        has_multiple,
-                        self.schema(),
-                    )?
-                {
-                    let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                        bitmap.intersection_len(self.table_state.fragment_bitmap.as_ref()) > 0
-                    });
-                    let is_fts_index = if let Some(details) = &idx.index_details {
-                        IndexDetails(details.clone()).supports_fts()
-                    } else {
-                        false
-                    };
-                    // FTS indices must always be returned even if empty, because FTS queries
-                    // require an index to exist. The query execution will handle the empty
-                    // bitmap appropriately and fall back to scanning unindexed data.
-                    // Other index types can be skipped if empty since they're optional optimizations.
-                    if non_empty || is_fts_index {
-                        let mut selected = idx.clone();
-                        self.verify_fts_coverage(std::slice::from_mut(&mut selected))
-                            .await?;
-                        return Ok(Some(selected));
-                    }
-                }
-            }
-        }
-        return Ok(None);
+        self.read_state().load_scalar_index(criteria).await
     }
 
     async fn index_statistics(&self, index_name: &str) -> Result<String> {

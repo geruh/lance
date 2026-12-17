@@ -45,7 +45,7 @@ use tracing::Instrument;
 use lance_table_runtime::FragmentReadContext;
 use lance_table_runtime::fragment::read_defaults::fragment_readahead_for_budget;
 
-use crate::dataset::Dataset;
+use crate::dataset::{IntoReadState, ReadState};
 use crate::dataset::fragment::{BaseSchedulers, FragReadConfig, FragmentOpenCache, FragmentReader};
 use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, LEGACY_DEFAULT_FRAGMENT_READAHEAD,
@@ -354,7 +354,7 @@ impl LanceStream {
     ///  - ***scan_in_order***: whether to scan the fragments in the provided order.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         fragments: Arc<Vec<Fragment>>,
         offsets: Option<Range<u64>>,
         projection: Arc<Schema>,
@@ -364,24 +364,38 @@ impl LanceStream {
         partition: usize,
         fragment_id_column: Option<FragmentIdColumn>,
     ) -> Result<Self> {
-        let version = dataset.manifest().data_storage_format.lance_file_format();
-        crate::dataset::versions::create_scan_stream(
-            version,
-            dataset,
-            fragments,
-            offsets,
-            projection,
-            config,
-            scan_budget,
-            metrics,
-            partition,
-            fragment_id_column,
-        )
+        let snapshot = dataset.into_read_state();
+        let version = snapshot.manifest().data_storage_format.lance_file_format();
+        match version {
+            ConcreteFileVersion::V1 => Self::try_new_v1(
+                snapshot,
+                fragments,
+                offsets,
+                projection,
+                config,
+                metrics,
+                partition,
+                fragment_id_column,
+            ),
+            ConcreteFileVersion::V2_0
+            | ConcreteFileVersion::V2_1
+            | ConcreteFileVersion::V2_2
+            | ConcreteFileVersion::V2_3 => Self::try_new_v2(
+                snapshot,
+                fragments,
+                offsets,
+                projection,
+                config,
+                scan_budget,
+                metrics,
+                partition,
+            ),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_v2(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         fragments: Arc<Vec<Fragment>>,
         offsets: Option<Range<u64>>,
         projection: Arc<Schema>,
@@ -390,6 +404,7 @@ impl LanceStream {
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
     ) -> Result<Self> {
+        let snapshot = dataset.into_read_state();
         let scan_metrics = ScanMetrics::new(metrics, partition);
         let timer = scan_metrics.baseline_metrics.elapsed_compute().timer();
         let materialize_blob_v2_binary =
@@ -422,7 +437,7 @@ impl LanceStream {
         } else {
             projection.clone()
         };
-        let io_parallelism = dataset.table_state.object_store.io_parallelism();
+        let io_parallelism = snapshot.object_store().io_parallelism();
         let frag_parallelism = config
             .fragment_readahead
             .or(*DEFAULT_FRAGMENT_READAHEAD)
@@ -436,7 +451,7 @@ impl LanceStream {
             frag_parallelism
         );
 
-        let read_ctx = Arc::new(dataset.table_view().read_context());
+        let read_ctx = snapshot.read_context_arc().clone();
         let open_cache = Arc::new(FragmentOpenCache::for_context(
             &read_ctx,
             project_schema.clone(),
@@ -491,7 +506,7 @@ impl LanceStream {
         }
 
         let scan_scheduler = ScanScheduler::new(
-            dataset.table_state.object_store.clone(),
+            snapshot.storage().object_store.clone(),
             SchedulerConfig::new(config.io_buffer_size),
         );
         // Shared for this scan so every base file reuses one scheduler per base
@@ -500,7 +515,7 @@ impl LanceStream {
 
         let scan_scheduler_clone = scan_scheduler.clone();
 
-        let materialize_dataset = dataset;
+        let materialize_snapshot = snapshot;
         let materialization_context = crate::dataset::blob::BlobMaterializationContext::new(
             Some(config.io_buffer_size),
             config.materialization_readahead_bytes,
@@ -600,14 +615,14 @@ impl LanceStream {
         let inner_stream = if materialize_blob_v2_binary {
             inner_stream
                 .map_ok(move |batch| {
-                    let dataset = materialize_dataset.clone();
+                    let snapshot = materialize_snapshot.clone();
                     let output_projection = output_projection.clone();
                     let materialization_context = materialization_context.clone();
                     let admission = materialization_context
                         .admission(payload_reader.as_ref().map(BudgetReader::admission));
                     async move {
-                        crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                            &dataset,
+                        crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission_on_snapshot(
+                            &snapshot,
                             output_projection.as_ref(),
                             batch,
                             &materialization_context,
@@ -647,7 +662,7 @@ impl LanceStream {
 
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_v1(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         fragments: Arc<Vec<Fragment>>,
         _offsets: Option<Range<u64>>,
         projection: Arc<Schema>,
@@ -656,6 +671,7 @@ impl LanceStream {
         partition: usize,
         fragment_id_column: Option<FragmentIdColumn>,
     ) -> Result<Self> {
+        let snapshot = dataset.into_read_state();
         let scan_metrics = ScanMetrics::new(metrics, partition);
         let timer = scan_metrics.baseline_metrics.elapsed_compute().timer();
         let project_schema = projection.clone();
@@ -671,7 +687,7 @@ impl LanceStream {
             fragment_readahead, batch_readahead
         );
 
-        let read_ctx = Arc::new(dataset.table_view().read_context());
+        let read_ctx = snapshot.read_context_arc().clone();
         let fragment_list = fragments.iter().cloned().collect::<Vec<_>>();
 
         let readers = buffered_fragment_opens(
@@ -841,7 +857,7 @@ impl Default for LanceScanConfig {
 /// Prefer targeted correctness fixes over general optimization or refactoring.
 #[derive(Debug)]
 pub struct LanceScanExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     fragments: Arc<Vec<Fragment>>,
     range: Option<Range<u64>>,
     projection: Arc<Schema>,
@@ -869,7 +885,7 @@ impl DisplayAs for LanceScanExec {
                 write!(
                     f,
                     "LanceScan: uri={}, projection=[{}], row_id={}, row_addr={}, ordered={}, range={:?}",
-                    self.dataset.data_dir(),
+                    self.snapshot.data_dir(),
                     columns,
                     self.config.with_row_id,
                     self.config.with_row_address,
@@ -881,7 +897,7 @@ impl DisplayAs for LanceScanExec {
                 write!(
                     f,
                     "LanceScan\nuri={}\nprojection=[{}]\nrow_id={}\nrow_addr={}\nordered={}\nrange={:?}",
-                    self.dataset.data_dir(),
+                    self.snapshot.data_dir(),
                     columns,
                     self.config.with_row_id,
                     self.config.with_row_address,
@@ -906,14 +922,14 @@ impl LanceScanExec {
     /// does not call this keeps the schema-only estimate.
     pub fn with_measured_widths(&self, measured: &MeasuredWidths) -> Self {
         Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             fragments: self.fragments.clone(),
             range: self.range.clone(),
             projection: self.projection.clone(),
             decoded_column_widths: self.decoded_column_widths.clone(),
             bytes_per_row: estimated_bytes_per_row(
                 self.output_schema.as_ref(),
-                self.dataset.schema(),
+                self.snapshot.schema(),
                 measured,
             ),
             output_schema: self.output_schema.clone(),
@@ -927,7 +943,7 @@ impl LanceScanExec {
     }
 
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         fragments: Arc<Vec<Fragment>>,
         range: Option<Range<u64>>,
         projection: Arc<Schema>,
@@ -937,13 +953,14 @@ impl LanceScanExec {
     }
 
     pub(crate) fn new_with_fragment_id(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         fragments: Arc<Vec<Fragment>>,
         range: Option<Range<u64>>,
         projection: Arc<Schema>,
         config: LanceScanConfig,
         fragment_id_column: Option<FragmentIdColumn>,
     ) -> Self {
+        let snapshot = dataset.into_read_state();
         let output_projection =
             crate::dataset::blob::public_blob_v2_binary_output_schema(projection.as_ref());
         let mut output_schema: ArrowSchema = (&output_projection).into();
@@ -972,7 +989,7 @@ impl LanceScanExec {
         let output_schema = Arc::new(output_schema);
         let bytes_per_row = estimated_bytes_per_row(
             output_schema.as_ref(),
-            dataset.schema(),
+            snapshot.schema(),
             &MeasuredWidths::default(),
         );
 
@@ -983,7 +1000,7 @@ impl LanceScanExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            snapshot,
             fragments,
             range,
             projection,
@@ -997,9 +1014,9 @@ impl LanceScanExec {
         }
     }
 
-    /// Get the dataset for this scan.
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    /// Get the table snapshot for this scan.
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     /// Get the fragments for this scan.
@@ -1062,7 +1079,7 @@ impl ExecutionPlan for LanceScanExec {
         partition: usize,
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let dataset = self.dataset.clone();
+        let snapshot = self.snapshot.clone();
         let fragments = self.fragments.clone();
         let range = self.range.clone();
         let projection = self.projection.clone();
@@ -1073,7 +1090,7 @@ impl ExecutionPlan for LanceScanExec {
         };
         let metrics = self.metrics.clone();
         let scan_budget =
-            super::utils::query_read_budget(&dataset.session, &context).map(|reader| {
+            super::utils::query_read_budget(&snapshot.session(), &context).map(|reader| {
                 ScanBudget::new(
                     reader,
                     super::budget_wait_time(
@@ -1086,7 +1103,7 @@ impl ExecutionPlan for LanceScanExec {
 
         let lance_fut_stream = stream::once(async move {
             LanceStream::try_new(
-                dataset,
+                snapshot,
                 fragments,
                 range,
                 projection,
@@ -1104,19 +1121,15 @@ impl ExecutionPlan for LanceScanExec {
         // column rather than a slice of it. A matching count or matching ids is
         // not enough: callers can pass duplicates or stale fragments that happen
         // to have the same shape.
+        let (cache_version, cache_etag) = self.snapshot.cache_version_and_etag();
         let representative = self.range.is_none()
-            && Arc::ptr_eq(&self.fragments, self.dataset.fragments())
+            && Arc::ptr_eq(&self.fragments, self.snapshot.fragments())
             && !self.config.with_make_deletions_null;
         let measured_stream = column_width::measuring(
             lance_stream.boxed(),
-            self.dataset.table_state.metadata_cache.clone(),
-            self.dataset.manifest().version,
-            self.dataset
-                .table_state
-                .manifest_location
-                .e_tag
-                .clone()
-                .map(Arc::<str>::from),
+            self.snapshot.storage().metadata_cache.clone(),
+            cache_version,
+            cache_etag.map(|etag| Arc::<str>::from(etag.as_ref())),
             self.schema(),
             representative,
         );
@@ -1130,7 +1143,7 @@ impl ExecutionPlan for LanceScanExec {
     fn partition_statistics(&self, _partition: Option<usize>) -> Result<Arc<Statistics>> {
         if self.config.with_make_deletions_null {
             // Ranges use visible-row offsets. Trust `physical_rows` only with a writer version.
-            if self.range.is_some() || self.dataset.manifest().writer_version.is_none() {
+            if self.range.is_some() || self.snapshot.manifest().writer_version.is_none() {
                 return Ok(Arc::new(Statistics {
                     num_rows: Precision::Absent,
                     ..Statistics::new_unknown(self.schema().as_ref())
@@ -1162,7 +1175,7 @@ impl ExecutionPlan for LanceScanExec {
         // Only the v2 scan honors `range`. `LanceStream::try_new_v1` takes `_offsets`
         // and reads every fragment, leaving the limit to a node above it.
         let honors_range = !matches!(
-            self.dataset
+            self.snapshot
                 .manifest()
                 .data_storage_format
                 .lance_file_format(),
@@ -1215,7 +1228,7 @@ mod tests {
     use lance_file::version::LanceFileVersion;
     use rstest::rstest;
 
-    use crate::dataset::WriteParams;
+    use crate::dataset::{Dataset, WriteParams};
     use crate::dataset::builder::DatasetBuilder;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, NoContextTestFixture};
 

@@ -281,7 +281,10 @@ impl FilterPlan {
         self.expr_filter_plan.has_refine() || self.refine_query_filter
     }
 
-    pub async fn refine_columns(&self, dataset: &Arc<Dataset>) -> Result<Vec<String>> {
+    pub async fn refine_columns(
+        &self,
+        dataset: &Arc<crate::dataset::ReadState>,
+    ) -> Result<Vec<String>> {
         let mut columns = vec![];
 
         if self.expr_filter_plan.has_refine() {
@@ -536,7 +539,7 @@ struct ScalarIndexSelection {
 
 #[derive(Clone)]
 pub struct Scanner {
-    dataset: Arc<Dataset>,
+    dataset: Arc<crate::dataset::ReadState>,
 
     /// The projection plan for the scanner
     ///
@@ -968,13 +971,15 @@ fn reject_incomplete_segment_contributors(
 // Search over all indexed fields including nested ones, collecting columns that have an
 // inverted index. Automatic discovery is intentionally restricted to Row
 // granularity because ListElement queries require an explicit field path.
-async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
+async fn fts_indexed_columns(
+    dataset: Arc<crate::dataset::ReadState>,
+) -> Result<Vec<String>> {
     let mut indexed_columns = Vec::new();
     let indices = dataset.load_indices().await?;
     // Tagged reuse hides withdrawn segments from query planning. Their fields
     // still participate in implicit column selection, just as an explicit
     // query on the same field can scan it without reading stale postings.
-    let stored = crate::index::loading::load_all_indices(&dataset).await?;
+    let stored = crate::index::loading::load_all_indices_on_snapshot(&dataset).await?;
     let withdrawn = crate::index::scalar::inverted::withdrawn_fts_definitions(&stored);
     for index in indices.iter().chain(withdrawn) {
         let Some(field_id) = index.fields.first().copied() else {
@@ -983,9 +988,12 @@ async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
         let Ok(preliminary_path) = dataset.schema().field_path(field_id) else {
             continue;
         };
-        let details =
-            crate::index::scalar::fetch_index_details(dataset.as_ref(), &preliminary_path, index)
-                .await?;
+        let details = crate::index::scalar::fetch_index_details_on_snapshot(
+            dataset.as_ref(),
+            &preliminary_path,
+            index,
+        )
+        .await?;
         if !is_inverted_details_type(&details.type_url) {
             continue;
         }

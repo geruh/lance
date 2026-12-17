@@ -37,7 +37,7 @@ use lance_index::vector::Query;
 use lance_io::scheduler::IoStats;
 use tracing::{Instrument, trace_span};
 
-use crate::dataset::{Dataset, ProjectionRequest};
+use crate::dataset::{ProjectionRequest, IntoReadState, ReadState};
 use crate::index::vector::utils::get_vector_type;
 use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions, coalesce_batches};
 use crate::io::exec::utils::{InstrumentedRecordBatchStreamAdapter, IoMetrics};
@@ -147,7 +147,7 @@ impl ChunkRefiner {
         context: Arc<TaskContext>,
     ) -> Result<Self> {
         let version = node
-            .dataset
+            .snapshot
             .manifest()
             .data_storage_format
             .lance_file_format();
@@ -155,7 +155,7 @@ impl ChunkRefiner {
             None
         } else {
             let projection = node
-                .dataset
+                .snapshot
                 .empty_projection()
                 .union_column(&node.query.column, OnMissing::Error)?
                 .with_row_id();
@@ -249,7 +249,7 @@ pub(super) const EXACT_WORK_BYTES: usize = VECTOR_BATCH_BYTES * 2;
 
 #[derive(Debug)]
 pub struct BatchRefineExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     input: Arc<dyn ExecutionPlan>,
     query: Query,
     query_count: usize,
@@ -264,11 +264,12 @@ pub struct BatchRefineExec {
 
 impl BatchRefineExec {
     pub(crate) fn try_new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         input: Arc<dyn ExecutionPlan>,
         query: Query,
         query_count: usize,
     ) -> Result<Self> {
+        let snapshot = dataset.into_read_state();
         if query_count == 0 || query.k == 0 || !query.key.len().is_multiple_of(query_count) {
             return Err(Error::invalid_input(format!(
                 "Batch refinement requires positive k and a key divisible by query_count: k={}, key_length={}, query_count={query_count}",
@@ -276,7 +277,7 @@ impl BatchRefineExec {
                 query.key.len()
             )));
         }
-        let (vector_type, element_type) = get_vector_type(dataset.schema(), &query.column)?;
+        let (vector_type, element_type) = get_vector_type(snapshot.schema(), &query.column)?;
         let DataType::FixedSizeList(_, dim) = vector_type else {
             return Err(Error::invalid_input(format!(
                 "Batch refinement requires fixed-size vectors, got {vector_type} for '{}'",
@@ -317,14 +318,14 @@ impl BatchRefineExec {
                 )));
             }
         }
-        let projection = dataset
+        let projection = snapshot
             .schema()
             .project_preserve_system_columns(&[query.column.as_str(), ROW_ID])?;
         let vector_row_bytes = row_bytes
             .saturating_add(128)
             .saturating_add(parse_field_path(&query.column)?.len().saturating_mul(32));
         Ok(Self {
-            dataset,
+            snapshot,
             input,
             query,
             query_count,
@@ -358,7 +359,7 @@ impl BatchRefineExec {
         let mut query = self.query.clone();
         query.k = k;
         let mut node = Self::try_new(
-            self.dataset.clone(),
+            self.snapshot.clone(),
             self.input.clone(),
             query,
             self.query_count,
@@ -417,7 +418,7 @@ impl BatchRefineExec {
         // The per-query exact path inherits this metadata from its vector take.
         let schema = Arc::new(Schema::new_with_metadata(
             fields,
-            self.dataset.schema().metadata.clone(),
+            self.snapshot.schema().metadata.clone(),
         ));
         self.properties = Arc::new(
             self.properties
@@ -437,7 +438,7 @@ impl BatchRefineExec {
     ) -> Result<RefinementTake> {
         let projection = ProjectionRequest::Schema(self.projection.clone());
         let batch = self
-            .dataset
+            .snapshot
             .take_builder(row_ids, projection)?
             .execute_with_io_stats(Some(stats.io_stats.recorder()))
             .await?;
@@ -461,7 +462,7 @@ impl BatchRefineExec {
             vec![Arc::new(UInt64Array::from(row_ids))],
         )?;
         let input = MemorySourceConfig::try_new_exec(&[vec![keys]], read.key_schema.clone(), None)?;
-        let take = FilteredReadExec::try_new(self.dataset.clone(), options, Some(input))?;
+        let take = FilteredReadExec::try_new(self.snapshot.clone(), options, Some(input))?;
         let mut batches: Vec<_> = take.execute(0, read.context.clone())?.try_collect().await?;
         // The row stream can split a take at decode boundaries. Gather those
         // pieces before exact scoring so positions refer to the whole take.
@@ -864,7 +865,7 @@ impl ExecutionPlan for BatchRefineExec {
         }
         let input = children.remove(0);
         let mut node = Self::try_new(
-            self.dataset.clone(),
+            self.snapshot.clone(),
             input,
             self.query.clone(),
             self.query_count,
@@ -881,7 +882,7 @@ impl ExecutionPlan for BatchRefineExec {
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let node = Arc::new(Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             input: self.input.clone(),
             query: self.query.clone(),
             query_count: self.query_count,
@@ -972,7 +973,7 @@ mod tests {
     use lance_linalg::distance::DistanceType;
     use rstest::rstest;
 
-    use crate::dataset::WriteParams;
+    use crate::dataset::{Dataset, WriteParams};
     use crate::io::exec::testing::TestingExec;
 
     fn io_counts(metrics: &MetricsSet) -> [usize; 3] {
@@ -1298,7 +1299,7 @@ mod tests {
                         )
                         .unwrap();
                         let reader = FilteredReadExec::try_new(
-                            node.dataset.clone(),
+                            node.snapshot.clone(),
                             read.options.clone().with_batch_size(keys.len() as u32),
                             Some(source),
                         )
@@ -1314,7 +1315,7 @@ mod tests {
                         delta
                     } else {
                         let recorder = IoStats::new();
-                        node.dataset
+                        node.snapshot
                             .take_builder(&keys, node.projection.clone())
                             .unwrap()
                             .execute_with_io_stats(Some(recorder.recorder()))

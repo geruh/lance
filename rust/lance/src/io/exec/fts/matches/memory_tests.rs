@@ -6,6 +6,7 @@ use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use lance_index::scalar::inverted::{DocumentGranularity, FtsIdentityDomain, fts_schema};
 
 use super::*;
+use crate::Dataset;
 use crate::dataset::WriteParams;
 
 #[tokio::test]
@@ -113,9 +114,10 @@ async fn stable_row_id_lookup_reserves_retained_metadata() {
     let fragments = roaring::RoaringBitmap::from_iter([fragment_id]);
 
     dataset.table_state.metadata_cache.clear().await;
+    let snapshot = dataset.read_state();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required - 1));
     let memory = FtsSearchMemory::for_pool(&pool).unwrap();
-    let error = stable_row_id_lookup_for_fragments(&dataset, fragments.clone(), Some(&memory))
+    let error = stable_row_id_lookup_for_fragments(&snapshot, fragments.clone(), Some(&memory))
         .await
         .err()
         .expect("cold lookup must reserve the lazy segment index");
@@ -127,10 +129,10 @@ async fn stable_row_id_lookup_reserves_retained_metadata() {
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required + lookup_bytes));
     let memory = FtsSearchMemory::for_pool(&pool).unwrap();
-    let first = stable_row_id_lookup_for_fragments(&dataset, fragments.clone(), Some(&memory))
+    let first = stable_row_id_lookup_for_fragments(&snapshot, fragments.clone(), Some(&memory))
         .await
         .unwrap();
-    let second = stable_row_id_lookup_for_fragments(&dataset, fragments, Some(&memory))
+    let second = stable_row_id_lookup_for_fragments(&snapshot, fragments, Some(&memory))
         .await
         .unwrap();
     assert_eq!(pool.reserved(), required + lookup_bytes);
@@ -170,13 +172,14 @@ async fn native_stable_row_id_cutoff_orders_list_elements_by_coordinate() {
     // Leave room for the retained row-ID lookup and Arrow output buffers.
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
     let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let snapshot = dataset.read_state();
     let batch = native_scored_documents_batch(
         schema,
         documents,
         true,
         Some(1),
         Some(&memory),
-        Some(&dataset),
+        Some(&snapshot),
     )
     .await
     .unwrap();

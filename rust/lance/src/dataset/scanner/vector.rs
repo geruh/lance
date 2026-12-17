@@ -48,10 +48,7 @@ use lance_select::RowAddrMask;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
-use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
-use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::scalar_logical::scalar_index_fragment_bitmap;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
@@ -1323,18 +1320,20 @@ impl Scanner {
             ScalarIndexExpr::Or(lhs, rhs) => Ok(self.fragments_covered_by_index_query(lhs).await?
                 & self.fragments_covered_by_index_query(rhs).await?),
             ScalarIndexExpr::Not(expr) => self.fragments_covered_by_index_query(expr).await,
-            ScalarIndexExpr::Query(search) => scalar_index_fragment_bitmap(
-                self.dataset.as_ref(),
-                &search.column,
-                &search.index_name,
-            )
-            .await?
-            .ok_or_else(|| {
-                crate::Error::internal(format!(
-                    "Index not found even though it must have been found earlier: {}",
-                    search.index_name
-                ))
-            }),
+            ScalarIndexExpr::Query(search) => {
+                crate::index::scalar_logical::scalar_index_fragment_bitmap_on_snapshot(
+                    self.dataset.as_ref(),
+                    &search.column,
+                    &search.index_name,
+                )
+                .await?
+                .ok_or_else(|| {
+                    crate::Error::internal(format!(
+                        "Index not found even though it must have been found earlier: {}",
+                        search.index_name
+                    ))
+                })
+            }
         }
     }
 
@@ -1559,7 +1558,7 @@ impl Scanner {
         if let Some(fragments) = &self.fragments {
             RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32))
         } else {
-            self.dataset.table_state.fragment_bitmap.as_ref().clone()
+            self.dataset.fragment_bitmap().as_ref().clone()
         }
     }
 
@@ -1698,7 +1697,7 @@ impl Scanner {
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() && !indices.is_empty() {
             let excluded_fragments =
-                self.dataset.table_state.fragment_bitmap.as_ref() - &self.get_fragments_as_bitmap();
+                self.dataset.fragment_bitmap().as_ref() - &self.get_fragments_as_bitmap();
             let has_full_index_coverage = indices.iter().all(|index| {
                 index
                     .fragment_bitmap
@@ -1727,7 +1726,7 @@ impl Scanner {
                     && self.fragments.is_none()
                     && self.index_segments.is_none()
                     && self.physical_row_addr_prefilter.is_none()
-                    && self.get_indexed_frags(index) == *self.dataset.table_state.fragment_bitmap
+                    && self.get_indexed_frags(index) == **self.dataset.fragment_bitmap()
             })
             .map(|query| QuantizedRefinementOptions {
                 result_count: query.k,
@@ -1919,10 +1918,10 @@ impl Scanner {
         if filter_plan.is_empty() {
             let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
                 let selected: HashSet<_> = fragments.iter().map(|fragment| fragment.id).collect();
-                selected.len() == self.dataset.manifest.fragments.len()
+                selected.len() == self.dataset.manifest().fragments.len()
                     && self
                         .dataset
-                        .manifest
+                        .manifest()
                         .fragments
                         .iter()
                         .all(|fragment| selected.contains(&fragment.id))
@@ -1939,7 +1938,7 @@ impl Scanner {
         // get fragments covered by index
         let fragments: Vec<Fragment> = self
             .dataset
-            .manifest
+            .manifest()
             .fragments
             .iter()
             .filter(|f| required_frags.contains(f.id as u32))
@@ -2097,6 +2096,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::dataset::scanner::test_dataset::TestVectorDataset;
+    use crate::index::DatasetIndexExt;
 
     #[rstest]
     #[case::covered(vec![Some(vec![0])], true)]

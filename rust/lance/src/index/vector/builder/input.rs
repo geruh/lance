@@ -363,7 +363,7 @@ fn bound_raw_batch(batch: RecordBatch, column: &str, budget: usize) -> Result<Ve
 pub(in crate::index::vector) enum RawVectorSource {
     Empty,
     Dataset {
-        dataset: Arc<crate::Dataset>,
+        snapshot: Arc<crate::dataset::ReadState>,
         column: String,
         fragments: Option<Vec<u32>>,
         replay: Arc<tokio::sync::OnceCell<RawReplay>>,
@@ -376,7 +376,7 @@ impl RawVectorSource {
         match self {
             Self::Empty => Ok(stream::empty().boxed()),
             Self::Dataset {
-                dataset,
+                snapshot,
                 column,
                 fragments,
                 replay,
@@ -387,7 +387,7 @@ impl RawVectorSource {
                 replay
                     .get_or_try_init(|| async {
                         let input = super::pipeline::scan_dataset_vectors(
-                            dataset,
+                            snapshot,
                             column,
                             fragments.as_deref(),
                         )
@@ -399,7 +399,7 @@ impl RawVectorSource {
                             column,
                             budget,
                         ))
-                        .finish(dataset.session().spill_store())
+                        .finish(snapshot.session().spill_store())
                         .await
                     })
                     .await?

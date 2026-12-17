@@ -20,8 +20,10 @@ use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
+#[cfg(test)]
 use crate::Dataset;
-use crate::index::frag_reuse::resolve_query_segment_coverages;
+use crate::dataset::ReadState;
+use crate::index::frag_reuse::resolve_query_segment_coverages_on_snapshot;
 use crate::index::prefilter::DatasetPreFilter;
 
 /// The row domain produced by an index segment.
@@ -55,7 +57,7 @@ pub struct SegmentCoverage {
 #[derive(Debug)]
 enum Restriction {
     /// Stable row ids: the live rows currently stored in the segment's fragments.
-    LiveRowIds(Arc<Dataset>),
+    LiveRowIds(Arc<ReadState>),
     /// Row addresses: the segment's fragments.
     Fragments,
 }
@@ -99,8 +101,8 @@ impl SegmentCoverage {
     /// `None` for a single segment, whose coverage is the union the scan already applies, and
     /// for row-id hits on a table without stable row ids. Callers should pass
     /// [`SegmentRowDomain::RowAddress`] for those ids so fragment restrictions apply.
-    pub(crate) async fn resolve(
-        dataset: &Dataset,
+    pub(crate) async fn resolve_on_snapshot(
+        snapshot: &ReadState,
         segments: &[&IndexMetadata],
         row_domain: SegmentRowDomain,
     ) -> Result<Option<Self>> {
@@ -109,17 +111,26 @@ impl SegmentCoverage {
         }
         let restriction = match row_domain {
             SegmentRowDomain::RowAddress => Restriction::Fragments,
-            SegmentRowDomain::RowId if dataset.manifest.uses_stable_row_ids() => {
-                Restriction::LiveRowIds(Arc::new(dataset.clone()))
+            SegmentRowDomain::RowId if snapshot.manifest().uses_stable_row_ids() => {
+                Restriction::LiveRowIds(Arc::new(snapshot.clone()))
             }
             SegmentRowDomain::RowId => return Ok(None),
         };
 
-        let fragments = resolve_query_segment_coverages(dataset, segments).await?;
+        let fragments = resolve_query_segment_coverages_on_snapshot(snapshot, segments).await?;
         Ok(Some(Self {
             fragments,
             restriction,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn resolve(
+        dataset: &Dataset,
+        segments: &[&IndexMetadata],
+        row_domain: SegmentRowDomain,
+    ) -> Result<Option<Self>> {
+        Self::resolve_on_snapshot(&dataset.read_state(), segments, row_domain).await
     }
 
     fn coverage(&self, index: usize) -> Result<&RoaringBitmap> {

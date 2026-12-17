@@ -95,9 +95,7 @@ use crate::index::append::build_old_data_filter;
 use crate::index::vector::bounded_partition_stream::{
     BoundedPartitionStream, Budgeted, OrderedPartitionResults, WeightedJob,
 };
-use crate::index::vector::utils::{
-    estimate_multivector_vectors_per_row, infer_vector_dim, multivector_row_bytes,
-};
+use crate::index::vector::utils::{infer_vector_dim, multivector_row_bytes};
 
 use super::v2::IVFIndex;
 use super::{
@@ -215,19 +213,27 @@ pub(in crate::index) fn configure_constrained_vector_scan(
     column: &str,
     batch_bytes: usize,
 ) -> Result<()> {
-    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    configure_constrained_vector_scan_for_schema(scanner, dataset.schema(), column, batch_bytes)
+}
+
+pub(in crate::index) fn configure_constrained_vector_scan_for_schema(
+    scanner: &mut crate::dataset::scanner::Scanner,
+    schema: &lance_core::datatypes::Schema,
+    column: &str,
+    batch_bytes: usize,
+) -> Result<()> {
+    let (vector_type, _) = get_vector_type(schema, column)?;
     let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
     let batch_rows = if is_multivector {
         // Multivector row widths are unknown until read: decode one row at a
         // time so we never materialize a 64-row sample or multi-row buffer.
         1
     } else {
-        let field = dataset
-            .schema()
+        let field = schema
             .field(column)
             .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
         let arrow_field = Field::from(field);
-        let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+        let dimension = utils::get_vector_dim(schema, column)?;
         let row_bytes = dimension
             .saturating_mul(vector_field_element_width(&arrow_field))
             .saturating_add(size_of::<u64>());
@@ -992,7 +998,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     fn build_options(&self) -> pipeline::BuildOptions<'_, S, Q> {
         pipeline::BuildOptions {
-            dataset: self.dataset.clone(),
+            dataset: self.dataset.as_ref().map(Dataset::read_state),
             column: self.column.clone(),
             store: self.store.clone(),
             index_dir: self.index_dir.clone(),
@@ -2302,7 +2308,7 @@ async fn shuffle_transformed(
 /// The raw vectors of `row_ids` in chunks of `rows_per_chunk` rows with up
 /// to `prefetch` chunks in flight, each batch with schema | row_id | vector |.
 async fn take_vectors_stream(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     row_ids: &[u64],
     rows_per_chunk: usize,

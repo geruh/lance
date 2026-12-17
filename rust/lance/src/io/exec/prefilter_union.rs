@@ -30,7 +30,8 @@ use super::{
     scalar_index::finalize_to_row_ids,
     utils::{FilteredRowIdsToPrefilter, InstrumentedRecordBatchStreamAdapter},
 };
-use crate::{Dataset, index::prefilter::DatasetPreFilter};
+use crate::dataset::IntoReadState;
+use crate::{dataset::ReadState, index::prefilter::DatasetPreFilter};
 
 /// Bound an exact scalar mask to its current fragment membership and union it
 /// with matching row IDs from fragments missing scalar-index coverage.
@@ -41,7 +42,7 @@ use crate::{Dataset, index::prefilter::DatasetPreFilter};
 /// children recursively, then reconstruct the node with [`Self::new`].
 #[derive(Debug)]
 pub struct PrefilterUnionExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     scalar: Arc<dyn ExecutionPlan>,
     missing: Option<Arc<dyn ExecutionPlan>>,
     scope: RoaringBitmap,
@@ -80,13 +81,14 @@ impl PrefilterUnionExec {
     /// # }
     /// ```
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         scalar: Arc<dyn ExecutionPlan>,
         missing: Option<Arc<dyn ExecutionPlan>>,
         scope: RoaringBitmap,
         coverage: RoaringBitmap,
         format: IndexExprResultWireFormat,
     ) -> Self {
+        let snapshot = dataset.into_read_state();
         let coalesce = |child: Arc<dyn ExecutionPlan>| {
             if child.properties().partitioning.partition_count() == 1 {
                 child
@@ -97,7 +99,7 @@ impl PrefilterUnionExec {
         let scalar = coalesce(scalar);
         let missing = missing.map(coalesce);
         Self {
-            dataset,
+            snapshot,
             scalar,
             missing,
             scope,
@@ -113,12 +115,9 @@ impl PrefilterUnionExec {
         }
     }
 
-    /// The immutable dataset snapshot whose row IDs the children produce.
-    ///
-    /// A codec must preserve its URI, version and storage configuration, or resolve
-    /// the same snapshot from an external dataset registry before decoding.
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    /// The immutable table snapshot whose row IDs the children produce.
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     /// Current fragment IDs to which the scalar result must be restricted.
@@ -138,25 +137,25 @@ impl PrefilterUnionExec {
     }
 
     pub(super) async fn selection(
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         scope: RoaringBitmap,
     ) -> lance_core::Result<Arc<RowAddrMask>> {
         if scope.is_empty() {
             return Ok(Arc::new(RowAddrMask::allow_nothing()));
         }
-        let missing = &scope - dataset.table_state.fragment_bitmap.as_ref();
+        let missing = &scope - snapshot.fragment_bitmap().as_ref();
         if !missing.is_empty() {
             return Err(Error::internal(format!(
                 "prefilter scope contains missing fragment_ids={missing:?}, dataset_version={}",
-                dataset.version_id()
+                snapshot.base_version()
             )));
         }
-        if dataset.manifest().uses_stable_row_ids() {
+        if snapshot.manifest().uses_stable_row_ids() {
             // Stable IDs must be selected by their current fragment membership.
-            return DatasetPreFilter::do_create_deletion_mask_row_id(dataset, Some(scope)).await;
+            return DatasetPreFilter::do_create_deletion_mask_row_id(snapshot, Some(scope)).await;
         }
         Ok(Arc::new(RowAddrMask::from_allowed(
-            Self::fragment_address_range(&dataset, &scope)?,
+            Self::fragment_address_range(&snapshot, &scope)?,
         )))
     }
 
@@ -164,11 +163,11 @@ impl PrefilterUnionExec {
     /// the address-domain shape of a fragment restriction, usable to trim an
     /// address-domain mask before a reverse (address -> id) conversion.
     fn fragment_address_range(
-        dataset: &Dataset,
+        snapshot: &ReadState,
         scope: &RoaringBitmap,
     ) -> lance_core::Result<RowAddrTreeMap> {
         let mut addresses = RowAddrTreeMap::new();
-        for fragment in dataset
+        for fragment in snapshot
             .manifest()
             .fragments
             .iter()
@@ -237,7 +236,7 @@ impl ExecutionPlan for PrefilterUnionExec {
             )));
         }
         Ok(Arc::new(Self::new(
-            self.dataset.clone(),
+            self.snapshot.clone(),
             children[0].clone(),
             children.get(1).cloned(),
             self.scope.clone(),
@@ -261,11 +260,11 @@ impl ExecutionPlan for PrefilterUnionExec {
             .as_ref()
             .map(|child| child.execute(0, context))
             .transpose()?;
-        let selection = Self::selection(self.dataset.clone(), self.scope.clone());
+        let selection = Self::selection(self.snapshot.clone(), self.scope.clone());
         let coverage = self.coverage.clone();
         let format = self.format;
         let metrics = self.metrics.clone();
-        let dataset = self.dataset.clone();
+        let snapshot = self.snapshot.clone();
         let scope = self.scope.clone();
         let future = async move {
             let scalar_future = async {
@@ -300,13 +299,13 @@ impl ExecutionPlan for PrefilterUnionExec {
                 // row-id-sequence load: a shared index segment can list matches
                 // outside `scope`, and converting those would do real I/O whose
                 // result the later `& selection` step discards anyway.
-                let scope_addresses = Self::fragment_address_range(&dataset, &scope)?;
+                let scope_addresses = Self::fragment_address_range(&snapshot, &scope)?;
                 let restricted = match result.upper {
                     RowAddrMask::AllowList(set) => RowAddrMask::AllowList(set & scope_addresses),
                     RowAddrMask::BlockList(set) => RowAddrMask::BlockList(set & scope_addresses),
                 };
                 let result =
-                    finalize_to_row_ids(&dataset, IndexExprResult::exact(restricted)).await?;
+                    finalize_to_row_ids(&snapshot, IndexExprResult::exact(restricted)).await?;
                 Ok(result.upper)
             };
             let missing_future = async {
@@ -374,9 +373,10 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let error = PrefilterUnionExec::selection(dataset.clone(), [9].into_iter().collect())
-            .await
-            .unwrap_err();
+        let error =
+            PrefilterUnionExec::selection(dataset.read_state_arc(), [9].into_iter().collect())
+                .await
+                .unwrap_err();
         assert!(matches!(error, Error::Internal { .. }));
         assert!(error.to_string().contains("missing fragment_ids"));
         assert!(error.to_string().contains('9'));

@@ -40,7 +40,7 @@ use crate::dataset::fragment_slice::validate_physical_rows;
 use super::filtered_read::{
     FilteredReadExec, FilteredReadOptions, FilteredReadPlan, FilteredReadThreadingMode,
 };
-use super::table_identifier::{resolve_dataset, table_identifier_from_dataset};
+use super::table_identifier::resolve_dataset;
 
 // =============================================================================
 // FilteredReadExec <-> Proto
@@ -61,7 +61,9 @@ pub async fn filtered_read_exec_to_proto(
     exec: &FilteredReadExec,
     state: &SessionState,
 ) -> Result<pb::FilteredReadExecProto> {
-    let table = table_identifier_from_dataset(exec.dataset()).await?;
+    let table =
+        super::table_identifier::table_identifier_from_read_context(exec.snapshot().read_context())
+            .await?;
     filtered_read_exec_to_proto_with_table(exec, state, table)
 }
 
@@ -112,7 +114,9 @@ pub async fn filtered_read_exec_to_proto_v2(
     exec: &FilteredReadExec,
     state: &SessionState,
 ) -> Result<pb::FilteredReadExecV2Proto> {
-    let table = table_identifier_from_dataset(exec.dataset()).await?;
+    let table =
+        super::table_identifier::table_identifier_from_read_context(exec.snapshot().read_context())
+            .await?;
     filtered_read_exec_to_proto_with_table_v2(exec, state, table)
 }
 
@@ -164,8 +168,12 @@ fn encode_filtered_read(
     state: &SessionState,
     table: pb::TableIdentifier,
 ) -> Result<pb::FilteredReadExecProto> {
-    exec.dataset().ensure_published()?;
-    let dataset_schema: ArrowSchema = exec.dataset().schema().into();
+    if !exec.snapshot().is_committed() {
+        return Err(Error::invalid_input(
+            "Cannot serialize FilteredReadExec for an uncommitted staged transaction",
+        ));
+    }
+    let dataset_schema: ArrowSchema = exec.snapshot().schema().into();
     let plan = exec.plan();
     for expr in exec
         .options()
@@ -182,7 +190,7 @@ fn encode_filtered_read(
     // Use the pruned dataset schema for filter encoding — filters can reference columns
     // outside the projection (e.g. SELECT name WHERE age > 10), and some dataset columns
     // may have types that Substrait cannot serialize (e.g. FixedSizeList, Float16).
-    let filter_schema = Arc::new(prune_schema_for_substrait(&exec.dataset().schema().into()));
+    let filter_schema = Arc::new(prune_schema_for_substrait(&dataset_schema));
     let options = fr_options_to_proto(exec.options(), &filter_schema, state)?;
 
     let plan = match plan {

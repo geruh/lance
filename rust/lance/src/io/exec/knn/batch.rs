@@ -36,7 +36,7 @@ use super::{
     explicit_target_partitions, knn_empty_result_schema, normalize_batch_query_for_index,
     prefilter_for_segment, segment_ownership_mask,
 };
-use crate::dataset::Dataset;
+use crate::dataset::{IntoReadState, ReadState};
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::ivf::search_memory::{PartitionSearchMemory, SegmentSearchMemory};
 use crate::{Error, Result};
@@ -45,7 +45,7 @@ use crate::{Error, Result};
 ///
 /// `query.key` must hold all `query_count` query vectors concatenated.
 pub fn new_knn_batch_exec(
-    dataset: Arc<Dataset>,
+    dataset: impl IntoReadState,
     indices: &[IndexMetadata],
     query: &Query,
     query_count: usize,
@@ -88,7 +88,7 @@ pub fn new_knn_batch_exec(
 /// the `batch_probe` module. With fixed nprobes the late search never runs.
 #[derive(Clone, Debug)]
 pub struct ANNIvfBatchExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     indices: Vec<IndexMetadata>,
     /// Vector query whose `key` holds all `query_count` vectors concatenated.
     query: Query,
@@ -101,7 +101,7 @@ pub struct ANNIvfBatchExec {
 
 impl ANNIvfBatchExec {
     pub fn try_new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         indices: Vec<IndexMetadata>,
         query: Query,
         query_count: usize,
@@ -125,7 +125,7 @@ impl ANNIvfBatchExec {
             Boundedness::Bounded,
         ));
         Ok(Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             indices,
             query,
             query_count,
@@ -165,7 +165,7 @@ impl ANNIvfBatchExec {
             context.clone(),
             partition,
             &self.prefilter_source,
-            self.dataset.clone(),
+            self.snapshot.clone(),
             &self.indices,
             PreFilterMasks {
                 overlay_block: None,
@@ -175,7 +175,7 @@ impl ANNIvfBatchExec {
         )?;
         let metrics = Arc::new(
             AnnIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
         let metrics_clone = metrics.clone();
         let vector_partitions_loaded = self
@@ -248,9 +248,9 @@ impl ANNIvfBatchExec {
         self.query_count
     }
 
-    /// Returns a reference to the dataset.
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    /// Returns a reference to the table snapshot.
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     /// Returns a reference to the index metadata.
@@ -359,7 +359,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
             }
         };
         Ok(Arc::new(Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             indices: self.indices.clone(),
             query: self.query.clone(),
             query_count: self.query_count,
@@ -382,14 +382,14 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 self.execute_quantized(partition, context, None)?,
             )));
         }
-        let ds = self.dataset.clone();
+        let ds = self.snapshot.clone();
         let column = self.query.column.clone();
         let indices = self.indices.clone();
         let query = self.query.clone();
         let query_count = self.query_count;
         let metrics = Arc::new(
             AnnIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
         let metrics_clone = metrics.clone();
         let timer = Instant::now();

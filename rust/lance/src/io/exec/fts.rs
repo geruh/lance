@@ -641,7 +641,7 @@ mod tests {
                     super::selection::FtsIndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
                 selection
                     .resolve(
-                        &dataset,
+                        &dataset.read_state(),
                         "text",
                         DocumentGranularity::Row,
                         &metrics.segment_bind_duration,
@@ -755,7 +755,7 @@ mod tests {
             .with_document_granularity(DocumentGranularity::Row);
         let params = FtsSearchParams::default().with_limit(Some(10));
         let metrics = IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
+        let indices = open_fts_segments(&dataset.read_state(), "text", &segments, &metrics)
             .await
             .unwrap();
         let mut tokenizer = indices[0].tokenizer_for_match_query(query.fuzziness);
@@ -890,7 +890,7 @@ mod tests {
         );
         let params = FtsSearchParams::default().with_limit(Some(limit));
         let metrics = IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
+        let indices = open_fts_segments(&dataset.read_state(), "text", &segments, &metrics)
             .await
             .unwrap();
         let tokens = Tokens::new(vec![term.to_string()], indices[0].tokenizer().doc_type());
@@ -928,7 +928,7 @@ mod tests {
         residual: Arc<dyn ExecutionPlan>,
     ) -> DataFusionResult<HybridCompoundQueryExec> {
         let mut rebuilt = HybridCompoundQueryExec::new(
-            exec.dataset().clone(),
+            exec.snapshot().clone(),
             exec.query().clone(),
             exec.params().clone(),
             exec.column().to_owned(),
@@ -977,11 +977,11 @@ mod tests {
         );
         // Scanner plans retain execution state, so the comparison needs an
         // independent residual scan over the same immutable dataset snapshot.
-        let mut scanner = hybrid.dataset().scan();
+        let mut scanner = hybrid.snapshot().scan();
         scanner.project(&[hybrid.column()]).unwrap();
         scanner
             .with_row_address()
-            .with_fragments(vec![hybrid.dataset().fragments().last().unwrap().clone()]);
+            .with_fragments(vec![hybrid.snapshot().fragments().last().unwrap().clone()]);
         let mut children = replaced.children().into_iter().cloned().collect::<Vec<_>>();
         children[0] = scanner.create_plan().await.unwrap();
         let rewritten = replaced
@@ -1029,7 +1029,7 @@ mod tests {
         assert!(error.to_string().contains("one partition"));
 
         let unbounded = HybridCompoundQueryExec::new(
-            hybrid.dataset().clone(),
+            hybrid.snapshot().clone(),
             hybrid.query().clone(),
             hybrid.params().clone().with_limit(None),
             hybrid.column().to_string(),
@@ -1129,7 +1129,7 @@ mod tests {
         ])
         .into();
         let metrics = IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let indices = open_fts_segments(fixture.dataset(), "text", fixture.segments(), &metrics)
+        let indices = open_fts_segments(fixture.snapshot(), "text", fixture.segments(), &metrics)
             .await
             .unwrap();
         let tokens = Tokens::new(
@@ -1144,7 +1144,7 @@ mod tests {
         let selected = vec![fixture.segments()[1].clone()];
         let indexed: Arc<dyn ExecutionPlan> = Arc::new(
             CompoundQueryExec::new_with_segments(
-                fixture.dataset().clone(),
+                fixture.snapshot().clone(),
                 query.clone(),
                 fixture.params().clone(),
                 PreFilterSource::None,
@@ -1152,21 +1152,21 @@ mod tests {
             )
             .with_base_scorer(committed.clone()),
         );
-        let residual = |dataset: Arc<Dataset>| async move {
-            let mut scan = dataset.scan();
+        let residual = |snapshot: Arc<crate::dataset::ReadState>| async move {
+            let mut scan = snapshot.scan();
             scan.project(&["text"])
                 .unwrap()
                 .with_row_address()
-                .with_fragments(vec![dataset.fragments().last().unwrap().clone()]);
+                .with_fragments(vec![snapshot.fragments().last().unwrap().clone()]);
             scan.create_plan().await.unwrap()
         };
         let mut original = HybridCompoundQueryExec::new(
-            fixture.dataset().clone(),
+            fixture.snapshot().clone(),
             query.clone(),
             fixture.params().clone(),
             "text".into(),
             selected.clone(),
-            residual(fixture.dataset().clone()).await,
+            residual(fixture.snapshot().clone()).await,
         )
         .with_index_name(&selected[0].name)
         .unwrap();
@@ -1174,7 +1174,7 @@ mod tests {
             original = original.with_indexed_input(indexed, committed).unwrap();
         }
         let restored =
-            reconstruct_hybrid(&original, residual(fixture.dataset().clone()).await).unwrap();
+            reconstruct_hybrid(&original, residual(fixture.snapshot().clone()).await).unwrap();
         assert_eq!(restored.index_name(), original.index_name());
         assert_eq!(restored.indexed_input().is_some(), has_indexed_input);
         let actual = execute_results(&restored).await.unwrap();
@@ -1185,12 +1185,12 @@ mod tests {
             // The worker searches one segment, but its supplied scorer describes
             // every committed segment. Dropping the pair changes real scores.
             let local = HybridCompoundQueryExec::new(
-                fixture.dataset().clone(),
+                fixture.snapshot().clone(),
                 query,
                 fixture.params().clone(),
                 "text".into(),
                 selected,
-                residual(fixture.dataset().clone()).await,
+                residual(fixture.snapshot().clone()).await,
             );
             let mut local = execute_results(&local).await.unwrap();
             let mut actual = actual;
@@ -1464,7 +1464,7 @@ mod tests {
         // An independent reconstruction must keep the candidate domain separate
         // from the corpus, including when the input column is aliased.
         let independent = FlatMatchQueryExec::new_with_document_granularity(
-            filtered.dataset().clone(),
+            filtered.snapshot().clone(),
             filtered.query().clone(),
             filtered.params().clone(),
             corpus.clone(),
@@ -2104,7 +2104,7 @@ mod tests {
             .expect("FTS index just created");
             let metrics_set = ExecutionPlanMetricsSet::new();
             let indices = open_fts_segments(
-                &dataset,
+                &dataset.read_state(),
                 column,
                 &segments,
                 &IndexMetrics::new(&metrics_set, 0),
@@ -2730,7 +2730,7 @@ mod tests {
         .expect("FTS index just created");
         let metrics_set = ExecutionPlanMetricsSet::new();
         let metrics = IndexMetrics::new(&metrics_set, 0);
-        let indices = open_fts_segments(&dataset, "text", &preset_segments, &metrics)
+        let indices = open_fts_segments(&dataset.read_state(), "text", &preset_segments, &metrics)
             .await
             .unwrap();
         assert!(
@@ -3005,7 +3005,7 @@ mod tests {
         let search_params = FtsSearchParams::default().with_limit(Some(10));
         let metrics_set = ExecutionPlanMetricsSet::new();
         let metrics = IndexMetrics::new(&metrics_set, 0);
-        let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
+        let indices = open_fts_segments(&dataset.read_state(), "text", &segments, &metrics)
             .await
             .unwrap();
 
@@ -3663,7 +3663,7 @@ mod tests {
         let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
         let metrics_set = ExecutionPlanMetricsSet::new();
         let metrics = IndexMetrics::new(&metrics_set, 0);
-        let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
+        let indices = open_fts_segments(&dataset.read_state(), "text", &segments, &metrics)
             .await
             .unwrap();
         let query = MatchQuery::new("hello".to_string()).with_column(Some("text".to_string()));

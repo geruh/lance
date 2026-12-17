@@ -20,7 +20,7 @@ use lance_arrow::json::JsonEncoding;
 use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
 
-use crate::Dataset;
+use crate::dataset::{IntoReadState, ReadState};
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::scalar::inverted::{
     ResolvedFtsField, flatten_fts_document_column, resolve_fts_field,
@@ -95,7 +95,7 @@ pub enum FlatStatsScope {
 ///     return Err(Error::invalid_input("reconstruct the enclosing corpus owner"));
 /// }
 /// let mut rebuilt = FlatCombinedFieldsExec::try_new(
-///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///     exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///     exec.children()[0].clone(), exec.scanned_fragments().clone(),
 ///     exec.stats_scope().clone(), exec.emit_prefilter().clone(),
 /// )?;
@@ -107,7 +107,7 @@ pub enum FlatStatsScope {
 /// ```
 #[derive(Debug, Clone)]
 pub struct FlatCombinedFieldsExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     query: CombinedFieldsQuery,
     index_name: Option<String>,
     /// Tokens `execute()` actually produced, for `analyze_plan`. Single snapshot
@@ -184,7 +184,7 @@ impl FlatCombinedFieldsExec {
     /// string or JSON column aliased to the query path. The input also needs UInt64
     /// `_rowid`. See [`Self`] for a reconstruction example.
     pub fn try_new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: CombinedFieldsQuery,
         params: FtsSearchParams,
         unindexed_input: Arc<dyn ExecutionPlan>,
@@ -192,6 +192,7 @@ impl FlatCombinedFieldsExec {
         stats_scope: FlatStatsScope,
         emit_prefilter: PreFilterSource,
     ) -> Result<Self> {
+        let snapshot = dataset.into_read_state();
         let num_columns = query.column_names().len();
         let num_coverage = match &stats_scope {
             FlatStatsScope::PerColumn(coverage) => coverage.len(),
@@ -205,7 +206,7 @@ impl FlatCombinedFieldsExec {
         }
         let resolved_fields = query
             .column_names()
-            .map(|column| resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row))
+            .map(|column| resolve_fts_field(snapshot.schema(), column, DocumentGranularity::Row))
             .collect::<Result<Vec<_>>>()?;
         let input_schema = unindexed_input.schema();
         let row_addr = input_schema
@@ -230,7 +231,7 @@ impl FlatCombinedFieldsExec {
             })?;
             let is_valid = if resolved.has_lists() {
                 // This root is already resolved; do not parse literal quotes again.
-                dataset
+                snapshot
                     .schema()
                     .fields
                     .iter()
@@ -256,7 +257,7 @@ impl FlatCombinedFieldsExec {
             Boundedness::Bounded,
         ));
         Ok(Self {
-            dataset,
+            snapshot,
             query,
             index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
@@ -313,8 +314,8 @@ impl FlatCombinedFieldsExec {
 
     /// Snapshot whose schema resolves query paths and whose indices supply
     /// tokenizer and corpus statistics. See [`Self`] for reconstruction.
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     /// Query paths and field weights in the order used by the statistics scope.
@@ -401,7 +402,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
             ));
         };
         Ok(Arc::new(Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
@@ -427,7 +428,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         let query = self.query.clone();
         let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
-        let ds = self.dataset.clone();
+        let ds = self.snapshot.clone();
         let stats_scope = self.stats_scope.clone();
         let stale_rows_per_column: Vec<Arc<RowAddrTreeMap>> = match &stats_scope {
             FlatStatsScope::PerColumn(coverage) => coverage
@@ -440,11 +441,11 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         let preset_base_scorer = self.base_scorer.clone();
         let scanned_fragments = self.scanned_fragments.clone();
         let prefilter_context = context.clone();
-        let stats_mask_ds = self.dataset.clone();
+        let stats_mask_ds = self.snapshot.clone();
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
         let metrics_clone = metrics.clone();
         let target_batch_size = context.session_config().batch_size();
@@ -539,7 +540,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                 let fragment_mask = |fragments: roaring::RoaringBitmap| {
                     let ds = stats_mask_ds.clone();
                     async move {
-                        match DatasetPreFilter::create_restricted_deletion_mask_in_row_addr_domain(
+                        match DatasetPreFilter::create_restricted_deletion_mask_in_row_addr_domain_on_snapshot(
                             ds, fragments,
                         ) {
                             Some(mask) => mask.await,

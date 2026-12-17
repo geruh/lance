@@ -26,10 +26,10 @@ use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 use futures::StreamExt;
 use lance_core::ROW_ADDR;
 use lance_select::RowAddrTreeMap;
-use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
+use lance_table_runtime::write::{DeletionWriteOptions, write_deletions_on_context};
 use roaring::RoaringTreemap;
 
-use crate::Dataset;
+use crate::dataset::ReadState;
 use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilterBuilder;
 use crate::dataset::write::merge_insert::{
@@ -54,7 +54,7 @@ use super::{
 #[derive(Debug)]
 pub struct DeleteOnlyMergeInsertExec {
     input: Arc<dyn ExecutionPlan>,
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     params: MergeInsertParams,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -66,7 +66,7 @@ pub struct DeleteOnlyMergeInsertExec {
 impl DeleteOnlyMergeInsertExec {
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         params: MergeInsertParams,
         source_skipped_duplicates: Arc<AtomicU64>,
     ) -> DFResult<Self> {
@@ -80,7 +80,7 @@ impl DeleteOnlyMergeInsertExec {
 
         Ok(Self {
             input,
-            dataset,
+            snapshot,
             params,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -223,7 +223,7 @@ impl DisplayAs for DeleteOnlyMergeInsertExec {
                 )
             }
             datafusion::physical_plan::DisplayFormatType::TreeRender => {
-                write!(f, "DeleteOnlyMergeInsert[{}]", self.dataset.uri())
+                write!(f, "DeleteOnlyMergeInsert[{}]", self.snapshot.uri())
             }
         }
     }
@@ -260,7 +260,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
         }
         Ok(Arc::new(Self {
             input: children[0].clone(),
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             params: self.params.clone(),
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
@@ -301,7 +301,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
         let metrics = MergeInsertMetrics::new(&self.metrics, partition);
         let input_stream = self.input.execute(partition, context)?;
 
-        let dataset = self.dataset.clone();
+        let snapshot = self.snapshot.clone();
         let params = self.params.clone();
         let output_holder = self.output.clone();
         let source_dedupe_behavior = self.params.source_dedupe_behavior;
@@ -314,7 +314,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             let _write_timer = write_time.timer();
             // Delete-only merges write no data files, but still validate any
             // requested target bases so unknown bases fail on every path.
-            resolve_target_bases(&dataset, &params).await?;
+            resolve_target_bases(&snapshot, &params).await?;
             // `metrics` is moved into `collect_deletions`; keep a handle on the
             // skipped-duplicate counter so it can be folded into the stats below.
             let skipped_duplicates = metrics.num_skipped_duplicates.clone();
@@ -327,8 +327,9 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             )
             .await?;
 
-            let deletions = write_deletions(
-                dataset.table_view(),
+            let deletions = write_deletions_on_context(
+                snapshot.read_context(),
+                snapshot.manifest(),
                 &delete_row_addrs,
                 deletion_write_options
                     .as_ref()
@@ -341,7 +342,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             // An empty filter records that dependency without claiming any inserted keys.
             let inserted_rows_filter = if params.deletes_only_unmatched_targets() {
                 params
-                    .primary_key_field_ids(dataset.schema())
+                    .primary_key_field_ids(snapshot.schema())
                     .map(|ids| KeyExistenceFilterBuilder::new(ids).build())
             } else {
                 None
@@ -366,12 +367,12 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             };
 
             let output = MergeInsertOutput {
-                read_version: dataset.manifest.version,
+                read_version: snapshot.base_version(),
                 write_result: MergeInsertWriteResult::RewriteRows {
                     deletions,
                     updated_fragments: Vec::new(),
                     inserted_fragments: Vec::new(),
-                    fields_for_preserving_frag_bitmap: all_preserving_field_ids(dataset.schema()),
+                    fields_for_preserving_frag_bitmap: all_preserving_field_ids(snapshot.schema()),
                     affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs)),
                 },
                 inserted_rows_filter,

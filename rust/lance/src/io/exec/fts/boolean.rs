@@ -37,14 +37,14 @@ use super::matches::{
     fused_documents_batch, native_search_error,
 };
 use super::selection::FtsIndexMetrics;
-use crate::Dataset;
+use crate::dataset::{IntoReadState, ReadState};
 
 #[derive(Debug)]
 
 pub struct BoostQueryExec {
     query: BoostQuery,
     params: FtsSearchParams,
-    stable_row_id_dataset: Option<Arc<Dataset>>,
+    stable_row_id_snapshot: Option<Arc<ReadState>>,
     positive: Arc<dyn ExecutionPlan>,
     negative: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
@@ -78,8 +78,9 @@ impl BoostQueryExec {
     /// Break score ties by stable row ID from `dataset` before applying the limit.
     /// The children must supply candidates from that snapshot, with any child
     /// cutoffs using the same tie order. See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
-    pub fn with_stable_row_id_tiebreak(mut self, dataset: Arc<Dataset>) -> Self {
-        self.stable_row_id_dataset = dataset.manifest.uses_stable_row_ids().then_some(dataset);
+    pub fn with_stable_row_id_tiebreak(mut self, dataset: impl IntoReadState) -> Self {
+        let snapshot = dataset.into_read_state();
+        self.stable_row_id_snapshot = snapshot.manifest().uses_stable_row_ids().then_some(snapshot);
         self
     }
 
@@ -99,7 +100,7 @@ impl BoostQueryExec {
         Self {
             query,
             params,
-            stable_row_id_dataset: None,
+            stable_row_id_snapshot: None,
             positive,
             negative,
             schema,
@@ -165,7 +166,7 @@ impl ExecutionPlan for BoostQueryExec {
         Ok(Arc::new(Self {
             query: self.query.clone(),
             params: self.params.clone(),
-            stable_row_id_dataset: self.stable_row_id_dataset.clone(),
+            stable_row_id_snapshot: self.stable_row_id_snapshot.clone(),
             positive,
             negative,
             schema: self.schema.clone(),
@@ -182,8 +183,8 @@ impl ExecutionPlan for BoostQueryExec {
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let query = self.query.clone();
         let params = self.params.clone();
-        let stable_row_id_dataset = self.stable_row_id_dataset.clone();
-        let memory = stable_row_id_dataset
+        let stable_row_id_snapshot = self.stable_row_id_snapshot.clone();
+        let memory = stable_row_id_snapshot
             .as_ref()
             .and_then(|_| FtsSearchMemory::for_pool(context.memory_pool()));
         let positive = self.positive.execute(partition, context.clone())?;
@@ -213,7 +214,7 @@ impl ExecutionPlan for BoostQueryExec {
                 schema,
                 res.into_iter(),
                 params.limit,
-                stable_row_id_dataset.as_deref(),
+                stable_row_id_snapshot.as_deref(),
                 memory.as_deref(),
             )
             .await
@@ -343,7 +344,7 @@ pub fn build_boolean_query_children_with_schema(
 pub struct BooleanQueryExec {
     query: BooleanQuery,
     params: FtsSearchParams,
-    stable_row_id_dataset: Option<Arc<Dataset>>,
+    stable_row_id_snapshot: Option<Arc<ReadState>>,
     should: Arc<dyn ExecutionPlan>,
     must: Option<Arc<dyn ExecutionPlan>>,
     must_not: Arc<dyn ExecutionPlan>,
@@ -384,8 +385,9 @@ impl BooleanQueryExec {
     /// Break score ties by stable row ID from `dataset` before applying the limit.
     /// The children must supply candidates from that snapshot, with any child
     /// cutoffs using the same tie order. See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
-    pub fn with_stable_row_id_tiebreak(mut self, dataset: Arc<Dataset>) -> Self {
-        self.stable_row_id_dataset = dataset.manifest.uses_stable_row_ids().then_some(dataset);
+    pub fn with_stable_row_id_tiebreak(mut self, dataset: impl IntoReadState) -> Self {
+        let snapshot = dataset.into_read_state();
+        self.stable_row_id_snapshot = snapshot.manifest().uses_stable_row_ids().then_some(snapshot);
         self
     }
 
@@ -406,7 +408,7 @@ impl BooleanQueryExec {
         Self {
             query,
             params,
-            stable_row_id_dataset: None,
+            stable_row_id_snapshot: None,
             must,
             should,
             must_not,
@@ -475,7 +477,7 @@ impl ExecutionPlan for BooleanQueryExec {
                 Ok(Arc::new(Self {
                     query: self.query.clone(),
                     params: self.params.clone(),
-                    stable_row_id_dataset: self.stable_row_id_dataset.clone(),
+                    stable_row_id_snapshot: self.stable_row_id_snapshot.clone(),
                     should,
                     must: None,
                     must_not: self.must_not.clone(),
@@ -490,7 +492,7 @@ impl ExecutionPlan for BooleanQueryExec {
                 Ok(Arc::new(Self {
                     query: self.query.clone(),
                     params: self.params.clone(),
-                    stable_row_id_dataset: self.stable_row_id_dataset.clone(),
+                    stable_row_id_snapshot: self.stable_row_id_snapshot.clone(),
                     should,
                     must: None,
                     must_not,
@@ -506,7 +508,7 @@ impl ExecutionPlan for BooleanQueryExec {
                 Ok(Arc::new(Self {
                     query: self.query.clone(),
                     params: self.params.clone(),
-                    stable_row_id_dataset: self.stable_row_id_dataset.clone(),
+                    stable_row_id_snapshot: self.stable_row_id_snapshot.clone(),
                     should,
                     must: Some(must),
                     must_not,
@@ -528,8 +530,8 @@ impl ExecutionPlan for BooleanQueryExec {
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let params = self.params.clone();
-        let stable_row_id_dataset = self.stable_row_id_dataset.clone();
-        let memory = stable_row_id_dataset
+        let stable_row_id_snapshot = self.stable_row_id_snapshot.clone();
+        let memory = stable_row_id_snapshot
             .as_ref()
             .and_then(|_| FtsSearchMemory::for_pool(context.memory_pool()));
         let should_plan = self.should.clone();
@@ -613,7 +615,7 @@ impl ExecutionPlan for BooleanQueryExec {
                 schema,
                 res.into_iter(),
                 params.limit,
-                stable_row_id_dataset.as_deref(),
+                stable_row_id_snapshot.as_deref(),
                 memory.as_deref(),
             )
             .await

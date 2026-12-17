@@ -7,10 +7,11 @@ use super::builder::pipeline::{BuildInput, BuildOptions, VectorInput, build_ivf_
 use super::details::target_partition_size_from_details;
 use super::{
     LogicalIvfView, derive_hnsw_params,
-    pq::{PQIndex, build_pq_model},
+    pq::PQIndex,
     utils::{
         copy_valid_fsl_rows, field_path_is_nullable, filter_finite_training_data,
-        get_column_from_batch, maybe_sample_ivf_training_data, sample_unseen_training_data,
+        get_column_from_batch, maybe_sample_ivf_training_data_on_snapshot,
+        sample_unseen_training_data_on_snapshot,
     },
 };
 use super::{
@@ -1859,6 +1860,31 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
     sample_loss: SampleLoss,
 ) -> Result<IvfModel> {
+    build_ivf_model_with_sample_loss_on_snapshot(
+        &dataset.read_state(),
+        column,
+        dim,
+        metric_type,
+        params,
+        fragment_ids,
+        progress,
+        sample_loss,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[instrument(level = "debug", skip_all, name = "build_ivf_model")]
+pub(crate) async fn build_ivf_model_with_sample_loss_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
+    column: &str,
+    dim: usize,
+    metric_type: MetricType,
+    params: &IvfBuildParams,
+    fragment_ids: Option<&[u32]>,
+    progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    sample_loss: SampleLoss,
+) -> Result<IvfModel> {
     // Checked before supplied centroids skip training, so the request is
     // rejected either way.
     params
@@ -1906,7 +1932,7 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
             );
             let start = std::time::Instant::now();
             let ivf = train_streaming_ivf_model(
-                dataset,
+                snapshot,
                 column,
                 dim,
                 metric_type,
@@ -1928,8 +1954,13 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
         "Loading training data for IVF. Sample size: {}",
         sample_size_hint
     );
-    let training_data =
-        maybe_sample_ivf_training_data(dataset, column, sample_size_hint, fragment_ids).await?;
+    let training_data = maybe_sample_ivf_training_data_on_snapshot(
+        snapshot,
+        column,
+        sample_size_hint,
+        fragment_ids,
+    )
+    .await?;
     info!(
         "Finished loading training data in {:02} seconds",
         start.elapsed().as_secs_f32()
@@ -2114,7 +2145,7 @@ async fn train_ivf_model_from_sample_with_loss(
 }
 
 async fn build_ivf_model_and_pq(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     metric_type: MetricType,
     ivf_params: &IvfBuildParams,
@@ -2136,7 +2167,7 @@ async fn build_ivf_model_and_pq(
     get_vector_type(dataset.schema(), column)?;
     let dim = get_vector_dim(dataset.schema(), column)?;
 
-    let ivf_model = build_ivf_model(
+    let ivf_model = build_ivf_model_with_sample_loss_on_snapshot(
         dataset,
         column,
         dim,
@@ -2144,6 +2175,7 @@ async fn build_ivf_model_and_pq(
         ivf_params,
         None,
         progress,
+        SampleLoss::Skip,
     )
     .await?;
 
@@ -2153,13 +2185,22 @@ async fn build_ivf_model_and_pq(
         None
     };
 
-    let pq = build_pq_model(dataset, column, dim, metric_type, pq_params, ivf_residual).await?;
+    let pq = super::pq::build_pq_model_in_fragments_on_read_state(
+        dataset,
+        column,
+        dim,
+        metric_type,
+        pq_params,
+        ivf_residual,
+        None,
+    )
+    .await?;
 
     Ok((ivf_model, pq))
 }
 
 async fn scan_index_field_stream(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
 ) -> Result<impl RecordBatchStream + Unpin + 'static> {
     let mut scanner = dataset.scan();
@@ -2199,6 +2240,30 @@ pub async fn build_ivf_pq_index(
     pq_params: &PQBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
+    build_ivf_pq_index_on_read_state(
+        &dataset.read_state(),
+        column,
+        index_name,
+        uuid,
+        metric_type,
+        ivf_params,
+        pq_params,
+        progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_ivf_pq_index_on_read_state(
+    dataset: &crate::dataset::ReadState,
+    column: &str,
+    index_name: &str,
+    uuid: Uuid,
+    metric_type: MetricType,
+    ivf_params: &IvfBuildParams,
+    pq_params: &PQBuildParams,
+    progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+) -> Result<Vec<IndexFile>> {
     let (ivf_model, pq) = build_ivf_model_and_pq(
         dataset,
         column,
@@ -2212,12 +2277,12 @@ pub async fn build_ivf_pq_index(
     let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
 
     let file = write_ivf_pq_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.object_store(),
         dataset.indices_dir(),
         column,
         index_name,
         uuid,
-        dataset.version().version,
+        dataset.base_version(),
         ivf_model,
         pq,
         metric_type,
@@ -2242,8 +2307,9 @@ pub async fn build_ivf_hnsw_pq_index(
     hnsw_params: &HnswBuildParams,
     pq_params: &PQBuildParams,
 ) -> Result<()> {
+    let read_state = dataset.read_state();
     let (ivf_model, pq) = build_ivf_model_and_pq(
-        dataset,
+        &read_state,
         column,
         metric_type,
         ivf_params,
@@ -2251,7 +2317,7 @@ pub async fn build_ivf_hnsw_pq_index(
         lance_index::progress::noop_progress(),
     )
     .await?;
-    let stream = scan_index_field_stream(dataset, column).await?;
+    let stream = scan_index_field_stream(&read_state, column).await?;
     let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
 
     write_ivf_hnsw_file(
@@ -3647,7 +3713,7 @@ where
 /// Given `drawn_offsets`, the chunk takes only rows absent from that set and
 /// stops drawing once the set holds the paired number of offsets.
 async fn sample_ivf_training_chunk(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     sample_size_hint: usize,
     metric_type: MetricType,
@@ -3656,8 +3722,8 @@ async fn sample_ivf_training_chunk(
 ) -> Result<(FixedSizeListArray, MetricType)> {
     let training_data = match drawn_offsets {
         Some((drawn_offsets, max_drawn)) => {
-            sample_unseen_training_data(
-                dataset,
+            sample_unseen_training_data_on_snapshot(
+                snapshot,
                 column,
                 sample_size_hint,
                 fragment_ids,
@@ -3667,7 +3733,13 @@ async fn sample_ivf_training_chunk(
             .await?
         }
         None => {
-            maybe_sample_ivf_training_data(dataset, column, sample_size_hint, fragment_ids).await?
+            maybe_sample_ivf_training_data_on_snapshot(
+                snapshot,
+                column,
+                sample_size_hint,
+                fragment_ids,
+            )
+            .await?
         }
     };
     let (training_data, mt) = if metric_type == MetricType::Cosine {
@@ -4022,7 +4094,7 @@ fn fsl_values_to_fixed_array(
 }
 
 struct FixedIvfTrainingSampler<'a> {
-    dataset: &'a Dataset,
+    snapshot: &'a crate::dataset::ReadState,
     column: &'a str,
     vector_type: DataType,
     projection: Arc<lance_core::datatypes::Schema>,
@@ -4030,21 +4102,24 @@ struct FixedIvfTrainingSampler<'a> {
 }
 
 impl<'a> FixedIvfTrainingSampler<'a> {
-    fn try_new(dataset: &'a Dataset, column: &'a str) -> Result<Option<Self>> {
-        let vector_field = dataset.schema().field(column).ok_or(Error::index(format!(
+    fn try_new(
+        snapshot: &'a crate::dataset::ReadState,
+        column: &'a str,
+    ) -> Result<Option<Self>> {
+        let vector_field = snapshot.schema().field(column).ok_or(Error::index(format!(
             "Sample training data: column {} does not exist in schema",
             column
         )))?;
-        if field_path_is_nullable(dataset.schema(), column)
+        if field_path_is_nullable(snapshot.schema(), column)
             || !matches!(vector_field.data_type(), DataType::FixedSizeList(_, _))
         {
             return Ok(None);
         }
         Ok(Some(Self {
-            dataset,
+            snapshot,
             column,
             vector_type: vector_field.data_type(),
-            projection: Arc::new(dataset.schema().project(&[column])?),
+            projection: Arc::new(snapshot.schema().project(&[column])?),
             byte_width: vector_field
                 .data_type()
                 .byte_width_opt()
@@ -4065,7 +4140,7 @@ impl<'a> FixedIvfTrainingSampler<'a> {
             split_ranges_by_row_count(ranges, streaming_ivf_take_range_rows(self.byte_width));
         let range_stream = stream::iter(read_ranges.into_iter().map(Ok));
         let batch_readahead = streaming_ivf_prefetch_depth();
-        let mut batch_stream = self.dataset.take_scan(
+        let mut batch_stream = self.snapshot.take_scan(
             Box::pin(range_stream),
             self.projection.clone(),
             batch_readahead,
@@ -4176,7 +4251,7 @@ fn prepare_streaming_coreset_sample<T: StreamingKMeansArrowType>(
 }
 
 struct StreamingCoresetTrainingRequest<'a> {
-    dataset: &'a Dataset,
+    dataset: &'a crate::dataset::ReadState,
     column: &'a str,
     dimension: usize,
     metric_type: MetricType,
@@ -4642,7 +4717,7 @@ async fn refine_streaming_kmeans_with_sampler<T: StreamingKMeansArrowType>(
 
 #[allow(clippy::too_many_arguments)]
 async fn refine_streaming_kmeans_with_resampling<T: StreamingKMeansArrowType>(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     metric_type: MetricType,
     total_sample_rate: usize,
@@ -4740,7 +4815,7 @@ async fn refine_streaming_hamming_kmodes_with_sampler(
 
 #[allow(clippy::too_many_arguments)]
 async fn refine_streaming_hamming_kmodes_with_resampling(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     total_sample_rate: usize,
     streaming_sample_rate: usize,
@@ -5665,7 +5740,7 @@ async fn finish_streaming_ivf_training<T>(
 }
 
 async fn train_streaming_coreset_ivf_model(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     dimension: usize,
     metric_type: MetricType,
@@ -5751,7 +5826,7 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
         generate_fixed_training_ranges(
             selection_rows,
             selection_rows.min(requested_rows),
-            dataset.table_state.object_store.as_ref().block_size(),
+            dataset.object_store().block_size(),
             sampler.byte_width,
         )
     });
@@ -5965,7 +6040,7 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
 }
 
 async fn train_streaming_ivf_model(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     dimension: usize,
     metric_type: MetricType,
@@ -7915,8 +7990,9 @@ mod tests {
         let mut trainer = tokio::spawn({
             let dataset = dataset.clone();
             async move {
+                let snapshot = dataset.read_state();
                 train_streaming_ivf_model(
-                    dataset.as_ref(),
+                    &snapshot,
                     "vector",
                     DIM - 1,
                     MetricType::L2,
@@ -9685,7 +9761,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let sampler = FixedIvfTrainingSampler::try_new(&dataset, "vector")
+        let snapshot = dataset.read_state();
+        let sampler = FixedIvfTrainingSampler::try_new(&snapshot, "vector")
             .unwrap()
             .unwrap();
         let (sample, metric) = sampler
@@ -9724,7 +9801,8 @@ mod tests {
         .await
         .unwrap();
         let initial = streaming_kmeans_fsl_from_values::<Float64Type>(vec![BASE], 1).unwrap();
-        let sampler = FixedIvfTrainingSampler::try_new(&dataset, "vector")
+        let snapshot = dataset.read_state();
+        let sampler = FixedIvfTrainingSampler::try_new(&snapshot, "vector")
             .unwrap()
             .unwrap();
         let ranges = FixedIvfTrainingRanges::new(vec![0..2]);
@@ -9745,7 +9823,7 @@ mod tests {
             .map(|fragment| fragment.id() as u32)
             .collect::<Vec<_>>();
         let resampled = refine_streaming_kmeans_with_resampling::<Float64Type>(
-            &dataset,
+            &snapshot,
             "vector",
             MetricType::L2,
             2,

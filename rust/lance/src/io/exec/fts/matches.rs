@@ -29,8 +29,8 @@ use lance_index::scalar::inverted::{
 
 use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank};
 use super::selection::FtsIndexMetrics;
-use crate::Dataset;
-use crate::dataset::rowids::{FragmentRowIdLookup, load_row_id_sequence};
+use crate::dataset::ReadState;
+use crate::dataset::rowids::{FragmentRowIdLookup, load_row_id_sequence_on_snapshot};
 
 #[derive(Clone)]
 pub struct PreparedMatch {
@@ -193,10 +193,10 @@ pub(super) async fn native_scored_documents_batch(
     rerank: bool,
     limit: Option<usize>,
     memory: Option<&FtsSearchMemory>,
-    stable_row_id_dataset: Option<&Dataset>,
+    stable_row_id_snapshot: Option<&ReadState>,
 ) -> Result<RecordBatch> {
-    if let Some(dataset) = stable_row_id_dataset {
-        let order = stable_row_id_rank_order(dataset, &documents.rows, limit, memory, |doc| {
+    if let Some(snapshot) = stable_row_id_snapshot {
+        let order = stable_row_id_rank_order(snapshot, &documents.rows, limit, memory, |doc| {
             (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
         })
         .await?;
@@ -227,7 +227,7 @@ struct RetainedFragmentRowIds {
 
 /// Only pin row-ID metadata for fragments that may produce candidates.
 pub(super) async fn stable_row_id_lookup_for_fragments(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     fragments: roaring::RoaringBitmap,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<FtsStableRowIdFn> {
@@ -237,14 +237,19 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
     // across another read or sharing it with a scorer.
     let loads = stream::iter(fragments)
         .map(|id| async move {
-            let Some(fragment) = dataset.get_fragment(id as usize) else {
+            let Some(fragment) = snapshot.find_fragment(u64::from(id)) else {
                 return Result::Ok(None);
             };
-            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+            let sequence = load_row_id_sequence_on_snapshot(snapshot, fragment).await?;
             let sequence_pin = memory
                 .map(|memory| memory.pin_cached_metadata(&sequence))
                 .transpose()?;
-            let deletions = fragment.get_deletion_vector().await?;
+            let deletions = match &fragment.deletion_file {
+                Some(deletion_file) => {
+                    Some(snapshot.read_deletion_file(fragment.id, deletion_file).await?)
+                }
+                None => None,
+            };
             let deletion_pin = memory
                 .zip(deletions.as_ref())
                 .map(|(memory, deletions)| memory.pin_cached_metadata(deletions))
@@ -267,7 +272,7 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
                 },
             )))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(snapshot.object_store().io_parallelism());
     futures::pin_mut!(loads);
     while let Some(entry) = loads.try_next().await? {
         if let Some(entry) = entry {
@@ -285,20 +290,20 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
 }
 
 pub(super) async fn stable_row_id_lookup(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     row_addrs: impl Iterator<Item = u64> + Send,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<FtsStableRowIdFn> {
     let fragments = row_addrs
         .map(|addr| RowAddress::from(addr).fragment_id())
         .collect();
-    stable_row_id_lookup_for_fragments(dataset, fragments, memory).await
+    stable_row_id_lookup_for_fragments(snapshot, fragments, memory).await
 }
 
 /// Rank the completed candidates without changing the addresses in the output.
 /// The legacy merge orders tied list elements of one row by coordinate.
 pub(super) async fn stable_row_id_rank_order<D: Sync>(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     hits: &[D],
     limit: Option<usize>,
     memory: Option<&FtsSearchMemory>,
@@ -307,7 +312,7 @@ pub(super) async fn stable_row_id_rank_order<D: Sync>(
     if hits.is_empty() || limit == Some(0) {
         return Ok(FtsSearchResults::unaccounted(Vec::new()));
     }
-    let lookup = stable_row_id_lookup(dataset, hits.iter().map(|hit| key(hit).0), memory).await?;
+    let lookup = stable_row_id_lookup(snapshot, hits.iter().map(|hit| key(hit).0), memory).await?;
     let mut order = FtsSearchResults::with_capacity(hits.len(), memory)?;
     // An address with no live ID denotes a stale hit, as in legacy FTS reads.
     for (index, hit) in hits.iter().enumerate() {
@@ -541,12 +546,12 @@ pub(super) async fn fused_documents_batch(
     schema: SchemaRef,
     documents: impl Iterator<Item = (DocumentKey, f32)> + Send,
     limit: Option<usize>,
-    stable_row_id_dataset: Option<&Dataset>,
+    stable_row_id_snapshot: Option<&ReadState>,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<RecordBatch> {
-    if let Some(dataset) = stable_row_id_dataset {
+    if let Some(snapshot) = stable_row_id_snapshot {
         let mut documents = documents.collect::<Vec<_>>();
-        let order = stable_row_id_rank_order(dataset, &documents, limit, memory, |(doc, score)| {
+        let order = stable_row_id_rank_order(snapshot, &documents, limit, memory, |(doc, score)| {
             (doc.row_id, *score, &doc.doc_index)
         })
         .await?;

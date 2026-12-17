@@ -40,10 +40,7 @@ use lance_select::{IndexExprResult, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
-use crate::dataset::rowids::{
-    translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
-};
-use crate::dataset::{row_offsets_to_row_addresses, versions};
+use crate::dataset::versions;
 use crate::datatypes::Schema;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::filtered_read::{
@@ -551,7 +548,7 @@ impl Scanner {
                 .iter()
                 .map(|fragment| fragment.id as u32)
                 .collect::<RoaringBitmap>();
-            let fragment_scope = ScalarIndexExec::fragments_covered_by_index_query(
+            let fragment_scope = ScalarIndexExec::fragments_covered_by_index_query_on_snapshot(
                 &index_query,
                 self.dataset.as_ref(),
             )
@@ -720,7 +717,11 @@ impl Scanner {
         &self,
         row_ids: RowAddrTreeMap,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let addrs = translate_row_id_treemap_to_row_addrs(&self.dataset, &row_ids).await?;
+        let addrs = crate::dataset::rowids::translate_row_id_treemap_to_row_addrs_on_snapshot(
+            &self.dataset,
+            &row_ids,
+        )
+        .await?;
         self.mask_as_take_input(RowAddrMask::from_allowed(addrs))
             .await
     }
@@ -737,7 +738,11 @@ impl Scanner {
             return Ok(None);
         };
         Ok(Some(
-            translate_row_id_plain_mask_to_row_addrs(&self.dataset, external.clone()).await?,
+            crate::dataset::rowids::translate_row_id_plain_mask_to_row_addrs_on_snapshot(
+                &self.dataset,
+                external.clone(),
+            )
+            .await?,
         ))
     }
 
@@ -757,7 +762,7 @@ impl Scanner {
             None => mask,
         };
         let index_result = IndexExprResult::exact(mask);
-        let fragments_covered = self.dataset.table_state.fragment_bitmap.as_ref().clone();
+        let fragments_covered = self.dataset.fragment_bitmap().as_ref().clone();
         let format = self.index_expr_result_format();
         let batch = index_result.serialize(&fragments_covered, format)?;
         // An index result is one control frame. Preserve both rows even when
@@ -832,7 +837,11 @@ impl Scanner {
             TakeOperation::RowAddrs(addrs) => self.row_addrs_as_take_input(addrs).await,
             TakeOperation::RowOffsets(offsets) => {
                 let mut addrs =
-                    row_offsets_to_row_addresses(&self.dataset.get_fragments(), &offsets).await?;
+                    lance_table_runtime::take::row_offsets_to_row_addresses_with_context(
+                        self.dataset.read_context(),
+                        &offsets,
+                    )
+                    .await?;
                 addrs.retain(|addr| *addr != RowAddress::TOMBSTONE_ROW);
                 self.row_addrs_as_take_input(addrs).await
             }

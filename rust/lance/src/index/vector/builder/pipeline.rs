@@ -10,7 +10,7 @@ use roaring::RoaringTreemap;
 /// Immutable configuration shared by the stages. Models and prepared data are
 /// separate inputs, so an append can reuse a model without merging its source.
 pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantization> {
-    pub dataset: Option<Dataset>,
+    pub dataset: Option<crate::dataset::ReadState>,
     pub column: String,
     pub store: ObjectStore,
     pub index_dir: Path,
@@ -35,7 +35,7 @@ pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantiza
 impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::index::vector) fn new(
-        dataset: Dataset,
+        dataset: impl Into<crate::dataset::ReadState>,
         column: String,
         index_dir: Path,
         distance_type: DistanceType,
@@ -45,10 +45,11 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
         sub_index_params: S::BuildParams,
         frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     ) -> Self {
+        let snapshot: crate::dataset::ReadState = dataset.into();
         Self {
-            store: dataset.table_state.object_store.as_ref().clone(),
-            format_version: dataset_format_version(&dataset),
-            dataset: Some(dataset),
+            store: snapshot.object_store().clone(),
+            format_version: crate::dataset::index::snapshot_format_version(&snapshot),
+            dataset: Some(snapshot),
             column,
             index_dir,
             distance_type,
@@ -311,7 +312,7 @@ pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization
     }
     let source = match input {
         VectorInput::Dataset => RawVectorSource::Dataset {
-            dataset: Arc::new(options.dataset.clone().ok_or_else(|| {
+            snapshot: Arc::new(options.dataset.clone().ok_or_else(|| {
                 Error::invalid_input("dataset missing before replaying IVF input")
             })?),
             column: options.column.clone(),
@@ -418,7 +419,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
         VectorInput::Dataset => (
             dataset_shuffle_input(options).boxed().await?,
             Some(RawVectorSource::Dataset {
-                dataset: Arc::new(
+                snapshot: Arc::new(
                     options
                         .dataset
                         .clone()
@@ -477,7 +478,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
 /// the pending reread set, not from the input stream: a multivector row can span
 /// several input batches and every vector must survive.
 pub(super) fn select_vectors(
-    dataset: Option<&Dataset>,
+    dataset: Option<&crate::dataset::ReadState>,
     column: &str,
     input: BatchStream,
     reassign_ids: RoaringTreemap,
@@ -792,7 +793,7 @@ pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'stati
     let effective_ivf_params = auto_ivf_params.as_ref().unwrap_or(ivf_params);
 
     // The merge replaces the model's loss with the shuffle's.
-    crate::index::vector::ivf::build_ivf_model_with_sample_loss(
+    crate::index::vector::ivf::build_ivf_model_with_sample_loss_on_snapshot(
         dataset,
         &options.column,
         dim,
@@ -978,7 +979,7 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         && quantizer_params.is_precomputed()
     {
         info!("Precomputed quantizer provided, skipping training data sampling");
-        let empty_sample = utils::maybe_sample_training_data(
+        let empty_sample = utils::maybe_sample_training_data_on_snapshot(
             dataset,
             &options.column,
             0,
@@ -1023,7 +1024,7 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         "loading training data for quantizer. sample size: {}",
         sample_size_hint
     );
-    let training_data = utils::maybe_sample_training_data(
+    let training_data = utils::maybe_sample_training_data_on_snapshot(
         dataset,
         &options.column,
         sample_size_hint,
@@ -1118,7 +1119,7 @@ pub(super) async fn open_precomputed_partition_artifact<
                 "partition artifact has {} encoded vectors for column '{}', exceeding the {live_rows} live rows in dataset version {}",
                 reader.num_rows(),
                 options.column,
-                dataset.version().version
+                dataset.base_version()
             )));
         }
     }
@@ -1183,12 +1184,12 @@ pub(super) async fn dataset_shuffle_input<S: IvfSubIndex + 'static, Q: Quantizat
 }
 
 pub(super) async fn scan_dataset_vectors(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     fragment_filter: Option<&[u32]>,
 ) -> Result<BatchStream> {
     log::info!("shuffle column {} over dataset", column);
-    let mut builder = dataset.scan();
+    let mut builder = dataset.scan_ref();
     builder
         .batch_readahead(get_num_compute_intensive_cpus())
         .project(&[column])?
@@ -1207,7 +1208,12 @@ pub(super) async fn scan_dataset_vectors(
     let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
     let constrained_bytes = constrained_vector_batch_bytes();
     if let Some(batch_bytes) = constrained_bytes {
-        configure_constrained_vector_scan(&mut builder, dataset, column, batch_bytes)?;
+        configure_constrained_vector_scan_for_schema(
+            &mut builder,
+            dataset.schema(),
+            column,
+            batch_bytes,
+        )?;
     }
     if is_multivector {
         // A scan batch stays near the vector byte budget however many
@@ -1224,12 +1230,14 @@ pub(super) async fn scan_dataset_vectors(
                 Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
                 None => dataset.count_rows(None).await?,
             };
-            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
-                dataset,
-                column,
-                num_rows,
-                fragment_filter,
-            ))
+            let vectors_per_row = Box::pin(
+                utils::estimate_multivector_vectors_per_row_on_snapshot(
+                    dataset,
+                    column,
+                    num_rows,
+                    fragment_filter,
+                ),
+            )
             .await?;
             let (batch_size, readahead) = multivector_scan_shape(
                 vectors_per_row.saturating_mul(vector_bytes),
@@ -1987,8 +1995,9 @@ mod tests {
         }
         let id = Uuid::new_v4();
         let options = options::<S>(&dataset, id, params);
+        let snapshot = dataset.read_state();
         let selected = select_vectors(
-            Some(&dataset),
+            Some(&snapshot),
             "vec",
             stream::iter([Ok(supplied)]).boxed(),
             reassign.clone(),
@@ -2610,10 +2619,10 @@ mod tests {
             ))
             .await
         } else {
-            check_join_storage::<FlatIndex, _>(
+            Box::pin(check_join_storage::<FlatIndex, _>(
                 lance_index::vector::sq::ScalarQuantizer::with_bounds(8, 8, 0.0..25.0),
                 (),
-            )
+            ))
             .await
         }
     }
@@ -3224,8 +3233,9 @@ mod tests {
             slices.next().map(|batch| (Ok(batch), slices))
         })
         .boxed();
+        let snapshot = dataset.read_state();
         let selected = select_vectors(
-            Some(&dataset),
+            Some(&snapshot),
             "vec",
             input,
             RoaringTreemap::from_iter([ids.value(0), ids.value(1)]),
@@ -3387,8 +3397,9 @@ mod tests {
         .expect("256 MiB retry should acquire budget");
 
         // Verify empty reassign_ids with active budget still slices oversized batches.
+        let snapshot = dataset.read_state();
         let bounded = select_vectors(
-            Some(&dataset),
+            Some(&snapshot),
             "vec",
             stream::iter([Ok(rows.clone())]).boxed(),
             RoaringTreemap::new(),

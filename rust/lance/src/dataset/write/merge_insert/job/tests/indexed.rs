@@ -94,7 +94,7 @@ async fn test_indexed_merge_releases_reservations_between_stages() {
         .unwrap();
     job.spill_execution_options.mem_pool_size = Some(4 * 1024 * 1024);
     let session = new_session_context(&job.spill_execution_options);
-    let scope = analysis::AnalysisScope::observing_subplan_starts(job.dataset.uri());
+    let scope = analysis::AnalysisScope::observing_subplan_starts(job.snapshot.uri());
     job.spill_session_context = SessionContext::new_with_config_rt(
         session.copied_config().with_extension(scope.clone()),
         session.runtime_env(),

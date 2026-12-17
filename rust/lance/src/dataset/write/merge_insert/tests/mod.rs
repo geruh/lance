@@ -96,9 +96,11 @@ async fn check_then_refresh_dataset(
     keys_from_right: &[u32],
     stats: &[u64],
 ) -> Arc<Dataset> {
-    let mut dataset = (*job.dataset).clone();
+    let mut dataset = (**job.committed_dataset.as_ref().unwrap()).clone();
     dataset.restore().await.unwrap();
-    job.dataset = Arc::new(dataset);
+    let dataset = Arc::new(dataset);
+    job.snapshot = dataset.read_state_arc();
+    job.committed_dataset = Some(dataset);
 
     let schema = new_data.schema();
     let new_reader = Box::new(RecordBatchIterator::new([Ok(new_data)], schema.clone()));

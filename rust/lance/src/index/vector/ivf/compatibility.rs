@@ -27,9 +27,8 @@ use lance_table::{
 use uuid::Uuid;
 
 use crate::{
-    dataset::{Dataset, transaction::Operation},
+    dataset::{Dataset, ReadState, transaction::Operation},
     index::{
-        DatasetIndexExt,
         append::is_definition_only_segment,
         frag_reuse::{OpenPurpose, SegmentRemappingPlan},
         vector::{
@@ -259,7 +258,7 @@ impl CacheKey for VectorFileTypeKey {
     }
 }
 
-impl Dataset {
+impl ReadState {
     pub(crate) async fn vector_index_types_for_segments(
         &self,
         column: &str,
@@ -285,22 +284,6 @@ impl Dataset {
             .map(|segment| segment.uuid)
             .collect::<Vec<_>>();
         self.vector_index_capabilities(column, &uuids).await
-    }
-
-    /// Returns the physical index types of the query-visible segments on `column`,
-    /// in the order of the supplied UUIDs. A UUID outside this snapshot's query
-    /// listing or belonging to another column is an error.
-    ///
-    /// For current formats the type is read from the index file schema and cached
-    /// without loading IVF centroids, partitions, or quantizers. Older formats and
-    /// index extensions report their type through the ordinary query opener.
-    pub async fn vector_index_types(&self, column: &str, uuids: &[Uuid]) -> Result<Vec<IndexType>> {
-        Ok(self
-            .vector_index_capabilities(column, uuids)
-            .await?
-            .into_iter()
-            .map(|(index_type, _)| index_type)
-            .collect())
     }
 
     async fn vector_index_capabilities(
@@ -338,7 +321,7 @@ impl Dataset {
         // single query can construct concurrently even on a high-parallelism store.
         stream::iter(uuids.iter().copied())
             .map(read)
-            .buffered(self.table_state.object_store.io_parallelism().min(8))
+            .buffered(self.object_store().io_parallelism().min(8))
             .try_collect()
             .await
     }
@@ -354,8 +337,7 @@ impl Dataset {
             .join(segment.uuid.to_string())
             .join(INDEX_FILE_NAME);
         let cache = self
-            .table_state
-            .metadata_cache
+            .metadata_cache()
             .file_metadata_cache(&path)
             .with_key_prefix(&store.store_prefix);
         let file_type = cache
@@ -410,6 +392,35 @@ impl Dataset {
                 Ok((index.index_type(), index.supports_batch_partition_search()))
             }
         }
+    }
+}
+
+impl Dataset {
+    pub(crate) async fn vector_index_types_for_segments(
+        &self,
+        column: &str,
+        segments: &[TableIndexMetadata],
+    ) -> Result<Vec<IndexType>> {
+        self.read_state()
+            .vector_index_types_for_segments(column, segments)
+            .await
+    }
+
+    /// Returns the physical index types of the query-visible segments on `column`,
+    /// in the order of the supplied UUIDs. A UUID outside this snapshot's query
+    /// listing or belonging to another column is an error.
+    ///
+    /// For current formats the type is read from the index file schema and cached
+    /// without loading IVF centroids, partitions, or quantizers. Older formats and
+    /// index extensions report their type through the ordinary query opener.
+    pub async fn vector_index_types(&self, column: &str, uuids: &[Uuid]) -> Result<Vec<IndexType>> {
+        Ok(self
+            .read_state()
+            .vector_index_capabilities(column, uuids)
+            .await?
+            .into_iter()
+            .map(|(index_type, _)| index_type)
+            .collect())
     }
 }
 

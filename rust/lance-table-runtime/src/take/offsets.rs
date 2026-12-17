@@ -10,6 +10,7 @@ use lance_core::utils::{
     address::RowAddress,
     deletion::{DeletionVector, OffsetMapper},
 };
+use lance_table::format::Fragment;
 use lance_table::rowids::FragmentRowOffset;
 
 use crate::fragment::FragmentReadContext;
@@ -84,8 +85,18 @@ pub async fn row_offsets_to_row_addresses_with_context(
     ctx: &FragmentReadContext,
     row_indices: &[u64],
 ) -> Result<Vec<u64>> {
+    row_offsets_to_row_addresses_in_fragments_with_context(ctx, ctx.fragments(), row_indices).await
+}
+
+/// Convert logical row offsets within a chosen slice of fragments into physical
+/// row addresses using a commit-free [`FragmentReadContext`].
+pub async fn row_offsets_to_row_addresses_in_fragments_with_context(
+    ctx: &FragmentReadContext,
+    fragments: &[Fragment],
+    row_indices: &[u64],
+) -> Result<Vec<u64>> {
     map_row_offsets_to_row_addresses(
-        ctx.fragments().iter(),
+        fragments.iter(),
         row_indices,
         |fragment| fragment.id as u32,
         |fragment| async move {

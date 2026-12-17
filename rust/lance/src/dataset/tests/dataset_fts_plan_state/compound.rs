@@ -10,14 +10,14 @@ use lance_index::scalar::inverted::query::{BooleanQuery, BoostQuery, Occur};
 pub(super) fn restore(exec: &CompoundQueryExec) -> CompoundQueryExec {
     let mut rebuilt = match exec.preset_segments() {
         Some(segments) => CompoundQueryExec::new_with_segments(
-            exec.dataset().clone(),
+            exec.snapshot().clone(),
             exec.query().clone(),
             exec.params().clone(),
             exec.prefilter_source().clone(),
             segments.to_vec(),
         ),
         None => CompoundQueryExec::new_with_segment_uuids(
-            exec.dataset().clone(),
+            exec.snapshot().clone(),
             exec.query().clone(),
             exec.params().clone(),
             exec.prefilter_source().clone(),

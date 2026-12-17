@@ -44,13 +44,13 @@ use lance_select::bitmap_to_ranges;
 use roaring::RoaringBitmap;
 use tracing::error;
 
-use crate::dataset::Dataset;
+use crate::dataset::{IntoReadState, ReadState};
 use crate::dataset::blob::{
     BlobMaterializationContext, MaterializedBlobBatch,
-    materialize_blob_v2_binary_batch_with_admission,
+    materialize_blob_v2_binary_batch_with_admission_on_snapshot,
 };
 use crate::dataset::fragment::{FragReadConfig, FragmentReader};
-use crate::dataset::rowids::get_row_id_index;
+use crate::dataset::rowids::get_row_id_index_on_snapshot;
 use crate::datatypes::Schema;
 use crate::index::prefilter::DatasetPreFilter;
 
@@ -85,8 +85,8 @@ impl TakeStreamMetrics {
 }
 
 struct TakeStream {
-    /// The dataset to take from
-    dataset: Arc<Dataset>,
+    /// The table snapshot to take from
+    snapshot: Arc<ReadState>,
     /// The fields to take from the input stream
     fields_to_take: Arc<Schema>,
     /// The descriptor-view schema used for storage reads when blob payloads
@@ -117,7 +117,7 @@ struct TakeStream {
 impl TakeStream {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         fields_to_take: Arc<Schema>,
         output_schema: SchemaRef,
         scan_scheduler: Arc<ScanScheduler>,
@@ -136,7 +136,7 @@ impl TakeStream {
             fields_to_take.clone()
         };
         Self {
-            dataset,
+            snapshot,
             fields_to_take,
             read_fields,
             materialize_blob_v2_binary,
@@ -152,29 +152,34 @@ impl TakeStream {
 
     async fn do_open_reader(&self, fragment_id: u32) -> DataFusionResult<Arc<FragmentReader>> {
         let fragment = self
-            .dataset
-            .get_fragment(fragment_id as usize)
+            .snapshot
+            .find_fragment(u64::from(fragment_id))
             .ok_or_else(|| {
                 let branch = self
-                    .dataset
+                    .snapshot
                     .manifest()
                     .branch
                     .as_deref()
                     .unwrap_or("main");
+                let manifest_path = if self.snapshot.is_committed() {
+                    self.snapshot.read_context().manifest_path().as_ref()
+                } else {
+                    "<uncommitted>"
+                };
                 error!(
                     fragment_id,
-                    dataset_uri = %self.dataset.uri(),
-                    manifest_version = self.dataset.manifest().version,
-                    manifest_path = %self.dataset.manifest_location().path,
-                    branch = ?self.dataset.manifest().branch,
+                    dataset_uri = %self.snapshot.uri(),
+                    manifest_version = self.snapshot.base_version(),
+                    manifest_path = %manifest_path,
+                    branch = ?self.snapshot.manifest().branch,
                     "Missing fragment id during take operation",
                 );
                 DataFusionError::Execution(format!(
                     "The input to a take operation specified fragment id {} but this fragment does not exist in the dataset (uri={}, version={}, manifest={}, branch={})",
                     fragment_id,
-                    self.dataset.uri(),
-                    self.dataset.manifest().version,
-                    self.dataset.manifest_location().path,
+                    self.snapshot.uri(),
+                    self.snapshot.base_version(),
+                    manifest_path,
                     branch
                 ))
             })?;
@@ -184,7 +189,15 @@ impl TakeStream {
         if self.materialize_blob_v2_binary {
             read_config = read_config.with_row_address(true);
         }
-        let reader = Arc::new(fragment.open(&self.read_fields, read_config).await?);
+        let reader = Arc::new(
+            FragmentReader::open(
+                self.snapshot.read_context(),
+                fragment,
+                &self.read_fields,
+                read_config,
+            )
+            .await?,
+        );
 
         let mut readers = self.readers_cache.lock().unwrap();
         readers.insert(fragment_id, reader.clone());
@@ -221,7 +234,7 @@ impl TakeStream {
         } else {
             let row_id_array = batch.column_by_name(ROW_ID).expect_ok()?;
 
-            if let Some(row_id_index) = get_row_id_index(&self.dataset).await? {
+            if let Some(row_id_index) = get_row_id_index_on_snapshot(&self.snapshot).await? {
                 let row_id_array = row_id_array.as_primitive::<UInt64Type>();
                 Self::resolve_row_addrs(row_id_array, |id| Ok(row_id_index.get(id)?.map(u64::from)))
             } else {
@@ -231,9 +244,10 @@ impl TakeStream {
                     .iter()
                     .map(|id| RowAddress::from(*id).fragment_id())
                     .collect();
-                if let Some(mask) =
-                    DatasetPreFilter::create_deletion_mask(self.dataset.clone(), fragments)
-                {
+                if let Some(mask) = DatasetPreFilter::create_deletion_mask_on_snapshot(
+                    self.snapshot.clone(),
+                    fragments,
+                ) {
                     let mask = mask.await?;
                     Self::resolve_row_addrs(row_id_array, |id| Ok(mask.selected(id).then_some(id)))
                 } else {
@@ -356,12 +370,7 @@ impl TakeStream {
                 _ => groups.push((addr.fragment_id(), vec![addr.row_offset()])),
             }
         }
-        let io_parallelism = self
-            .dataset
-            .object_store(None)
-            .await?
-            .io_parallelism()
-            .clamp(1, 16);
+        let io_parallelism = self.snapshot.object_store().io_parallelism().clamp(1, 16);
         let fragment_ids: Vec<u32> = groups.iter().map(|(fid, _)| *fid).collect();
         let readers: Vec<_> = futures::stream::iter(fragment_ids)
             .map(|fragment_id| self.open_reader(fragment_id))
@@ -491,8 +500,8 @@ impl TakeStream {
                     .as_ref()
                     .map(|unit_reservation| unit_reservation.payload_reader().admission());
                 let (materialized, payload_reservations) =
-                    materialize_blob_v2_binary_batch_with_admission(
-                        &self.dataset,
+                    materialize_blob_v2_binary_batch_with_admission_on_snapshot(
+                        &self.snapshot,
                         self.fields_to_take.as_ref(),
                         new_data,
                         context,
@@ -585,8 +594,8 @@ impl TakeStream {
 /// Prefer targeted correctness fixes over general optimization or refactoring.
 #[derive(Debug)]
 pub struct TakeExec {
-    // The dataset to take from
-    dataset: Arc<Dataset>,
+    // The table snapshot to take from
+    snapshot: Arc<ReadState>,
     // The desired output projection of the relation (input schema + take schema)
     //
     // This is used to re-calculate output_projection and extra_schema when
@@ -651,7 +660,7 @@ impl TakeExec {
     ///
     /// Returns None if no extra columns are required (everything in the projection exists in the input schema).
     pub fn try_new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         input: Arc<dyn ExecutionPlan>,
         projection: Projection,
     ) -> Result<Option<Self>> {
@@ -660,11 +669,12 @@ impl TakeExec {
 
     /// Create a [`TakeExec`] node with an explicit byte budget for output batches.
     pub fn try_new_with_batch_size(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         input: Arc<dyn ExecutionPlan>,
         projection: Projection,
         batch_size_bytes: Option<u64>,
     ) -> Result<Option<Self>> {
+        let snapshot = dataset.into_read_state();
         let original_projection = projection.clone();
         let projection =
             projection.subtract_arrow_schema(input.schema().as_ref(), OnMissing::Ignore)?;
@@ -690,7 +700,7 @@ impl TakeExec {
         );
 
         let output_schema =
-            Self::calculate_output_schema(dataset.schema(), &input.schema(), &projection);
+            Self::calculate_output_schema(snapshot.schema(), &input.schema(), &projection);
         let output_schema = Arc::new(crate::dataset::blob::public_blob_v2_binary_output_schema(
             &output_schema,
         ));
@@ -717,12 +727,12 @@ impl TakeExec {
         let schema_to_take = projection.into_schema_ref();
         let bytes_per_row = estimated_bytes_per_row(
             output_arrow.as_ref(),
-            dataset.schema(),
+            snapshot.schema(),
             &MeasuredWidths::default(),
         );
 
         Ok(Some(Self {
-            dataset,
+            snapshot,
             output_projection: original_projection,
             schema_to_take,
             input,
@@ -803,9 +813,9 @@ impl TakeExec {
         }
     }
 
-    /// Get the dataset.
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    /// Get the table snapshot.
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 }
 
@@ -857,7 +867,7 @@ impl ExecutionPlan for TakeExec {
         let projection = self.output_projection.clone();
 
         let plan = Self::try_new_with_batch_size(
-            self.dataset.clone(),
+            self.snapshot.clone(),
             children[0].clone(),
             projection,
             self.batch_size_bytes,
@@ -877,7 +887,7 @@ impl ExecutionPlan for TakeExec {
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let scan_budget =
-            super::utils::query_read_budget(&self.dataset.session, &context).map(|reader| {
+            super::utils::query_read_budget(&self.snapshot.session(), &context).map(|reader| {
                 ScanBudget::new(
                     reader,
                     super::budget_wait_time(
@@ -887,7 +897,7 @@ impl ExecutionPlan for TakeExec {
                 )
             });
         let input_stream = self.input.execute(partition, context)?;
-        let dataset = self.dataset.clone();
+        let snapshot = self.snapshot.clone();
         let schema_to_take = self.schema_to_take.clone();
         let output_schema = self.output_schema.clone();
         let metrics = self.metrics.clone();
@@ -897,13 +907,13 @@ impl ExecutionPlan for TakeExec {
         // We aren't allowed to do work in `execute` and so we defer creation of the
         // TakeStream until the stream is polled.
         let lazy_take_stream = futures::stream::once(async move {
-            let obj_store = dataset.table_state.object_store.clone();
+            let obj_store = snapshot.storage().object_store.clone();
             let scheduler_config = SchedulerConfig::max_bandwidth(&obj_store);
             // unwrap is safe since SchedulerConfig::max_bandwidth is always valid
             let scan_scheduler = ScanScheduler::new(obj_store, scheduler_config);
 
             let take_stream = Arc::new(TakeStream::new(
-                dataset,
+                snapshot,
                 schema_to_take,
                 output_schema,
                 scan_scheduler,
@@ -980,7 +990,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        dataset::{UpdateBuilder, WriteParams},
+        dataset::{Dataset, UpdateBuilder, WriteParams},
         index::DatasetIndexExt,
         io::exec::{LanceScanConfig, LanceScanExec},
         utils::test::{NoContextTestFixture, copy_test_data_to_tmp},
@@ -1395,7 +1405,7 @@ mod tests {
             SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
         );
         let mut stream = TakeStream::new(
-            dataset,
+            dataset.read_state_arc(),
             plan.schema_to_take.clone(),
             plan.schema(),
             scheduler,

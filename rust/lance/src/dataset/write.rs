@@ -16,7 +16,6 @@ use lance_file::{version::ConcreteFileVersion, writer::FileWriterOptions};
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource as RuntimeWriteSource};
 use lance_table::format::{BasePath, DataFile, Fragment};
-use lance_table_runtime::WriteSeedHook;
 use lance_table_runtime::blob::ExternalBaseResolver;
 use lance_table_runtime::commit::CommitDestination;
 use lance_table_runtime::write::FragmentWriteOptions;
@@ -74,12 +73,32 @@ pub(super) async fn blob_v2_external_base_resolver(
     params: &WriteParams,
     schema: &Schema,
 ) -> Result<Option<Arc<ExternalBaseResolver>>> {
-    let table = dataset.map(|dataset| dataset.table_view().to_table());
+    match dataset {
+        Some(dataset) => {
+            blob_v2_external_base_resolver_on_snapshot(&dataset.read_state(), params, schema).await
+        }
+        None => {
+            let params = into_runtime_write_params(params.clone());
+            Box::pin(lance_table_runtime::write::blob_v2_external_base_resolver(
+                None, &params, schema,
+            ))
+            .await
+        }
+    }
+}
+
+pub(super) async fn blob_v2_external_base_resolver_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
+    params: &WriteParams,
+    schema: &Schema,
+) -> Result<Option<Arc<ExternalBaseResolver>>> {
     let params = into_runtime_write_params(params.clone());
-    Box::pin(lance_table_runtime::write::blob_v2_external_base_resolver(
-        table.as_ref(),
+    Box::pin(lance_table_runtime::write::blob_base_resolver_for_storage(
+        Some(snapshot.storage()),
+        Some(snapshot.base_paths()),
         &params,
         schema,
+        Some((snapshot.object_store(), &snapshot.storage().base)),
     ))
     .await
 }
@@ -443,11 +462,52 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
     created_blob_payloads: Option<BlobPayloadInventory>,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
 ) -> Result<(Vec<Fragment>, Schema)> {
-    let hook = dataset.map(|dataset| seeds::LanceWriteSeedHook::new(dataset.session.clone()));
-    let table = dataset.map(|dataset| dataset.table_view().to_table());
+    let snapshot = dataset.map(Dataset::read_state);
+    write_fragments_on_snapshot(
+        storage_version,
+        snapshot.as_ref(),
+        object_store,
+        base_dir,
+        schema,
+        data,
+        params,
+        target_bases_info,
+        file_row_counts,
+        preassigned_data_file_name,
+        inherited_field_ids,
+        disable_dictionary_split,
+        created_blob_payloads,
+        sidecar_rewrite,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::dataset) async fn write_fragments_on_snapshot(
+    storage_version: ConcreteFileVersion,
+    snapshot: Option<&crate::dataset::ReadState>,
+    object_store: Arc<ObjectStore>,
+    base_dir: &Path,
+    schema: Schema,
+    data: SendableRecordBatchStream,
+    params: WriteParams,
+    target_bases_info: Option<Vec<TargetBaseInfo>>,
+    file_row_counts: Option<Vec<usize>>,
+    preassigned_data_file_name: Option<Arc<String>>,
+    inherited_field_ids: bool,
+    disable_dictionary_split: bool,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+    sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+) -> Result<(Vec<Fragment>, Schema)> {
+    let seed_collector = match snapshot {
+        Some(snap) if snap.is_committed() => Some(
+            seeds::collect_write_seeds_for_read_state(storage_version, snap, &schema).await?,
+        ),
+        _ => None,
+    };
     Box::pin(lance_table_runtime::write::write_fragments(
         storage_version,
-        table.as_ref(),
+        None,
         object_store,
         base_dir,
         schema,
@@ -461,7 +521,10 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
             disable_dictionary_split,
             created_blob_payloads,
             sidecar_rewrite,
-            seed_hook: hook.as_ref().map(|hook| hook as &dyn WriteSeedHook),
+            seed_hook: None,
+            seed_collector,
+            existing_schema: snapshot.map(|snap| snap.schema()),
+            existing_storage: snapshot.map(|snap| (snap.storage().as_ref(), snap.base_paths())),
         },
     ))
     .await

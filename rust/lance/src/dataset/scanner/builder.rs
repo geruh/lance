@@ -67,8 +67,12 @@ use super::{
 
 impl Scanner {
     pub fn new(dataset: Arc<Dataset>) -> Self {
+        Self::from_read_state(dataset.read_state_arc())
+    }
+
+    pub fn from_read_state(dataset: Arc<crate::dataset::ReadState>) -> Self {
         let projection_plan = ProjectionPlan::full(dataset.clone()).unwrap();
-        let file_reader_options = dataset.table_state.file_reader_options.as_deref().cloned();
+        let file_reader_options = dataset.file_reader_options().map(|o| o.as_ref().clone());
         let mut scanner = Self {
             dataset,
             projection_plan,
@@ -287,7 +291,7 @@ impl Scanner {
         get_default_batch_size().unwrap_or_else(|| {
             self.batch_size.unwrap_or_else(|| {
                 std::cmp::max(
-                    self.dataset.table_state.object_store.as_ref().block_size() / 4,
+                    self.dataset.object_store().block_size() / 4,
                     BATCH_SIZE_FALLBACK,
                 )
             })
@@ -477,8 +481,11 @@ impl Scanner {
     /// # }
     /// ```
     pub async fn with_fragment_slices(&mut self, slices: &[FragmentSlice]) -> Result<&mut Self> {
-        let rows = crate::dataset::fragment_slice::physical_rows_from_slices(&self.dataset, slices)
-            .await?;
+        let rows = crate::dataset::fragment_slice::physical_rows_from_slices_on_snapshot(
+            &self.dataset,
+            slices,
+        )
+        .await?;
         Ok(self.with_physical_row_addr_prefilter(rows))
     }
 
@@ -1323,7 +1330,7 @@ impl Scanner {
             ));
         }
 
-        let mut validation = Self::new(self.dataset.clone());
+        let mut validation = Self::from_read_state(self.dataset.clone());
         validation.nearest(column, query, nearest.k)?;
         if validation.nearest_query_count != self.nearest_query_count
             || validation.is_batch_nearest != self.is_batch_nearest
@@ -1627,7 +1634,7 @@ impl Scanner {
                 return Err(Error::invalid_input(format!(
                     "scan_batches cannot tag the default fragment scope with duplicate fragment ID {} in dataset version {}",
                     fragment.id,
-                    self.dataset.version_id(),
+                    self.dataset.base_version(),
                 )));
             }
         }
@@ -1713,10 +1720,11 @@ impl Scanner {
                 .all(|field| !contains_dictionary(field.data_type()))
             {
                 // Reader options are synchronous. A deferred cache read takes the cold path.
+                let (cache_version, cache_etag) = self.dataset.cache_version_and_etag();
                 let measured = column_width::resolve(
-                    &self.dataset.table_state.metadata_cache,
-                    self.dataset.manifest().version,
-                    self.dataset.table_state.manifest_location.e_tag.as_deref(),
+                    self.dataset.metadata_cache(),
+                    cache_version,
+                    cache_etag.as_deref(),
                     variable_fields.clone(),
                 )
                 .now_or_never()
@@ -1743,13 +1751,14 @@ impl Scanner {
     /// `file_reader_options`, the dataset-level defaults, and the `batch_size_bytes`
     /// setting.
     pub(super) fn resolved_file_reader_options(&self) -> Option<FileReaderOptions> {
-        let base = self.file_reader_options.clone().or_else(|| {
-            self.dataset
-                .table_state
-                .file_reader_options
-                .as_deref()
-                .cloned()
-        });
+        let base = self
+            .file_reader_options
+            .clone()
+            .or_else(|| {
+                self.dataset
+                    .file_reader_options()
+                    .map(|o| o.as_ref().clone())
+            });
         if let Some(budget) = self
             .batch_size_bytes
             .or_else(|| base.as_ref().and_then(|options| options.batch_size_bytes))

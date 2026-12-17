@@ -25,8 +25,6 @@ use lance_index::scalar::minhash_lsh::{MinHashLshIndexParams, MinHashQuery};
 use lance_index::vector::DIST_COL;
 use lance_table::format::Fragment;
 
-use crate::index::DatasetIndexExt;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::knn_empty_result_schema;
 use crate::io::exec::{

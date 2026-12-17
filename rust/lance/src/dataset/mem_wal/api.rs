@@ -721,18 +721,7 @@ impl DatasetMemWalExt for Dataset {
     }
 
     async fn mem_wal_index_details(&self) -> Result<Option<MemWalIndexDetails>> {
-        // Stored list, not the derived listing: a history this writer cannot decode must
-        // not block add_columns.
-        let Some(index_meta) = crate::index::loading::load_all_indices(self)
-            .await?
-            .iter()
-            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
-            .cloned()
-        else {
-            return Ok(None);
-        };
-
-        load_mem_wal_index_details(index_meta).map(Some)
+        self.read_state().mem_wal_index_details().await
     }
 
     async fn update_mem_wal_maintained_indexes_with(

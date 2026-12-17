@@ -339,7 +339,7 @@ async fn plan(
             // row-ID index. Its old IDs then survive in storage even though no
             // fragment has a deletion file: require current row-ID membership.
             DatasetPreFilter::do_create_deletion_mask_row_id(
-                dataset.clone(),
+                dataset.read_state_arc(),
                 meta.fragment_bitmap.clone(),
             )
             .await?

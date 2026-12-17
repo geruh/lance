@@ -82,7 +82,7 @@ async fn test_indexed_merge_insert_spills_wide_source() {
         .with_runtime_env(runtime)
         .try_build()
         .unwrap();
-    let scope = analysis::AnalysisScope::observing_subplan_starts(job.dataset.uri());
+    let scope = analysis::AnalysisScope::observing_subplan_starts(job.snapshot.uri());
     let session = &job.spill_session_context;
     job.spill_session_context = SessionContext::new_with_config_rt(
         session

@@ -36,7 +36,7 @@ pub(in crate::index::vector) struct JoinAssignment {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn update(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     distance_type: DistanceType,
     transformer: Arc<IvfTransformer>,
@@ -832,7 +832,7 @@ mod tests {
         let store = &dataset.table_state.object_store;
         store.io_stats_incremental();
         let (model, update) = update(
-            &dataset,
+            &dataset.read_state(),
             "vec",
             DistanceType::L2,
             transformer,
@@ -909,7 +909,7 @@ mod tests {
                 .await?,
         );
         let (model, update) = update(
-            &dataset,
+            &dataset.read_state(),
             "vec",
             DistanceType::L2,
             transformer,

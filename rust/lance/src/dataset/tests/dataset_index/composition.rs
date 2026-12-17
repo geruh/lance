@@ -17,7 +17,7 @@ fn reconstruct(exec: &CrossColumnCompoundQueryExec) -> CrossColumnCompoundQueryE
         .map(|(column, segments)| (column.to_owned(), segments.to_vec()))
         .collect();
     CrossColumnCompoundQueryExec::new_with_segments(
-        exec.dataset().clone(),
+        exec.snapshot().clone(),
         exec.query().clone(),
         exec.params().clone(),
         exec.prefilter_source().clone(),

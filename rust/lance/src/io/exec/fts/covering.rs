@@ -28,7 +28,7 @@ use lance_index::scalar::inverted::{
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
-use crate::Dataset;
+use crate::dataset::ReadState;
 
 use super::{
     FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec,
@@ -82,7 +82,7 @@ pub fn with_fts_doc_locations(
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(m) = plan.downcast_ref::<MatchQueryExec>() {
         if m.document_granularity() != DocumentGranularity::Row
-            || m.dataset().schema().field(FTS_DOC_LOCATION).is_some()
+            || m.snapshot().schema().field(FTS_DOC_LOCATION).is_some()
         {
             return Ok(None);
         }
@@ -244,13 +244,13 @@ pub(super) async fn located_documents_batch(
     completing_ties: bool,
     limit: Option<usize>,
     memory: Option<&FtsSearchMemory>,
-    stable_row_id_dataset: Option<&Dataset>,
+    stable_row_id_snapshot: Option<&ReadState>,
 ) -> Result<RecordBatch> {
     for hit in &mut hits.rows {
         hit.document.score.0 *= boost;
     }
-    if let Some(dataset) = stable_row_id_dataset {
-        let order = stable_row_id_rank_order(dataset, &hits.rows, limit, memory, |hit| {
+    if let Some(snapshot) = stable_row_id_snapshot {
+        let order = stable_row_id_rank_order(snapshot, &hits.rows, limit, memory, |hit| {
             let doc = &hit.document;
             (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
         })

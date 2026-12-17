@@ -54,11 +54,9 @@ use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::scalar::fetch_index_details;
+use crate::index::scalar::fetch_index_details_on_snapshot;
 use crate::index::scalar::inverted::{
-    load_segment_details, normalize_inverted_details, resolve_fts_field,
+    load_segment_details_on_snapshot, normalize_inverted_details, resolve_fts_field,
     resolve_query_document_granularity, validate_combined_fields_target_column,
 };
 use crate::index::visibility::IndexVisibility;
@@ -170,11 +168,11 @@ fn collect_phrase_columns(query: &FtsQuery, columns: &mut HashSet<String>) {
 }
 
 pub(super) async fn load_physical_fts_details(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     segment: &IndexMetadata,
 ) -> Result<InvertedIndexDetails> {
-    let details = fetch_index_details(dataset, column, segment).await?;
+    let details = fetch_index_details_on_snapshot(dataset, column, segment).await?;
     let details = InvertedIndexDetails::decode(details.value.as_slice()).map_err(|err| {
         Error::io(format!(
             "failed to decode InvertedIndexDetails payload: {err}"
@@ -455,7 +453,7 @@ impl Scanner {
                     "No Inverted index found for column {column} and document granularity {document_granularity:?}"
                 ))
             })?;
-        load_segment_details(&self.dataset, &column, &segments).await?;
+        load_segment_details_on_snapshot(&self.dataset, &column, &segments).await?;
         let indices = open_fts_segments_without_coverage(
             &self.dataset,
             &column,
@@ -581,9 +579,14 @@ impl Scanner {
                 )))?
             )));
         }
+        let dataset_version = self.dataset.committed_version().ok_or_else(|| {
+            Error::invalid_input(
+                "FTS global statistics proto requires a committed read state",
+            )
+        })?;
         Ok(crate::pb::FtsGlobalStatisticsProto {
             schema_version: crate::pb::FtsGlobalStatisticsSchemaVersion::V1 as i32,
-            dataset_version: self.dataset.version_id(),
+            dataset_version,
             terms,
             corpora: vec![crate::pb::FtsCorpusStatisticsProto {
                 index_name,
@@ -1273,7 +1276,7 @@ impl Scanner {
                     }
                     // Preserve the established semantic mismatch error before
                     // constructing query-local postings with the same tokenizer.
-                    load_segment_details(&self.dataset, &column, &segments).await?;
+                    load_segment_details_on_snapshot(&self.dataset, &column, &segments).await?;
                 }
 
                 if cross_column {
@@ -1301,7 +1304,7 @@ impl Scanner {
                         return Ok(None);
                     }
                 } else if phrase_columns.contains(&column) {
-                    let details = load_segment_details(&self.dataset, &column, &segments).await?;
+                    let details = load_segment_details_on_snapshot(&self.dataset, &column, &segments).await?;
                     if !details.with_position {
                         return Err(Error::invalid_input(
                             "position is not found but required for phrase queries, try recreating the index with position"
@@ -1770,7 +1773,7 @@ impl Scanner {
                             ))
                         })?,
                 };
-                let details = load_segment_details(&self.dataset, &column, &segments).await?;
+                let details = load_segment_details_on_snapshot(&self.dataset, &column, &segments).await?;
                 if !details.with_position {
                     return Err(Error::invalid_input("position is not found but required for phrase queries, try recreating the index with position"
                         .to_string()));

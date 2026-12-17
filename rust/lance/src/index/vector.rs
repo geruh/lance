@@ -631,29 +631,40 @@ impl IndexParams for VectorIndexParams {
 /// The metadata-only row total settles anything already short of the floor, so
 /// the validity count runs only where its answer can change the verdict.
 pub async fn has_vectors_to_train(dataset: &Dataset, column: &str, minimum: usize) -> Result<bool> {
-    let total = dataset.count_rows(None).await?;
-    if total < minimum && !is_multivector(dataset, column)? {
-        return Ok(false);
-    }
-    Ok(count_trainable_vectors(dataset, column, total, minimum).await? >= minimum)
+    has_vectors_to_train_on_snapshot(&dataset.read_state(), column, minimum).await
 }
 
-/// Vectors in `column` available to train from.
-///
-/// A multivector row holds a list, so its rows bound the vectors from neither
-/// side — ten rows can carry a thousand, and an empty list carries none. Those
-/// are summed from the lists themselves; everything else counts the rows that
-/// hold a vector. Both callers compare the count with a threshold, so `enough`
-/// stops the walk as soon as the answer is settled.
+pub(crate) async fn has_vectors_to_train_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
+    column: &str,
+    minimum: usize,
+) -> Result<bool> {
+    let total = snapshot.count_rows(None).await?;
+    if total < minimum && !is_multivector_on_snapshot(snapshot, column)? {
+        return Ok(false);
+    }
+    Ok(count_trainable_vectors_on_snapshot(snapshot, column, total, minimum).await? >= minimum)
+}
+
+#[cfg(test)]
 pub(crate) async fn count_trainable_vectors(
     dataset: &Dataset,
     column: &str,
     total_rows: usize,
     enough: usize,
 ) -> Result<usize> {
-    let is_multivector = is_multivector(dataset, column)?;
+    count_trainable_vectors_on_snapshot(&dataset.read_state(), column, total_rows, enough).await
+}
+
+pub(crate) async fn count_trainable_vectors_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
+    column: &str,
+    total_rows: usize,
+    enough: usize,
+) -> Result<usize> {
+    let is_multivector = is_multivector_on_snapshot(snapshot, column)?;
     if !is_multivector
-        && dataset
+        && snapshot
             .schema()
             .field(column)
             .is_some_and(|field| !field.nullable)
@@ -668,11 +679,11 @@ pub(crate) async fn count_trainable_vectors(
     // run of null rows says nothing about the size of the rows after it.
     let batch_size = if is_multivector {
         // Boxed so it adds nothing to the size of an index build's future.
-        Box::pin(multivector_count_batch_rows(dataset, column, total_rows)).await?
+        Box::pin(multivector_count_batch_rows(snapshot, column, total_rows)).await?
     } else {
         1024
     };
-    let mut scanner = dataset.scan();
+    let mut scanner = snapshot.scan_ref();
     scanner.project(&[column])?;
     // These callers need a threshold, not a full count. Bound prefetch so a
     // small training floor does not schedule reads from the rest of the table.
@@ -710,38 +721,36 @@ const COUNT_VECTORS_READ_BYTES: usize = 32 * 1024 * 1024;
 
 /// Rows of multivector `column` that fit one `COUNT_VECTORS_READ_BYTES` batch.
 async fn multivector_count_batch_rows(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     total_rows: usize,
 ) -> Result<usize> {
     let vectors_per_row =
-        utils::estimate_multivector_vectors_per_row(dataset, column, total_rows, None).await?;
-    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+        utils::estimate_multivector_vectors_per_row_on_snapshot(snapshot, column, total_rows, None)
+            .await?;
+    let (vector_type, _) = get_vector_type(snapshot.schema(), column)?;
     let row_bytes = utils::multivector_row_bytes(&vector_type, vectors_per_row)?;
     Ok((COUNT_VECTORS_READ_BYTES / row_bytes).clamp(1, 1024))
 }
 
-fn is_multivector(dataset: &Dataset, column: &str) -> Result<bool> {
-    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+fn is_multivector_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
+    column: &str,
+) -> Result<bool> {
+    let (vector_type, _) = get_vector_type(snapshot.schema(), column)?;
     Ok(matches!(vector_type, DataType::List(_)))
 }
 
-/// The partition count a whole-table build can train.
-///
-/// A partition's centroid is what search ranks to choose partitions, so one
-/// built from a handful of vectors prunes nothing while still paying the
-/// quantizer's precision loss. The vectors available therefore cap the count,
-/// at `vectors_per_partition` each.
 async fn supported_num_partitions(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     stages: &[StageParams],
     requested: usize,
     mode: &str,
 ) -> Result<usize> {
-    let total = dataset.count_rows(None).await?;
+    let total = snapshot.count_rows(None).await?;
     let enough = vectors_for_partitions(stages, requested);
-    let vectors = count_trainable_vectors(dataset, column, total, enough).await?;
+    let vectors = count_trainable_vectors_on_snapshot(snapshot, column, total, enough).await?;
     if vectors >= enough {
         return Ok(requested);
     }
@@ -835,7 +844,7 @@ pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
 /// The returned shuffler owns the scratch directory it shuffles into, so callers
 /// do not have to keep a guard alive for the build.
 async fn prepare_vector_segment_build(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     params: &VectorIndexParams,
     progress: Arc<dyn IndexBuildProgress>,
@@ -935,8 +944,8 @@ async fn prepare_vector_segment_build(
                 None => dataset.count_rows(None).await?,
             };
             // Partitions hold vectors, so a multivector row counts once per vector.
-            let num_vectors = if is_multivector(dataset, column)? {
-                let per_row = utils::estimate_multivector_vectors_per_row(
+            let num_vectors = if is_multivector_on_snapshot(dataset, column)? {
+                let per_row = utils::estimate_multivector_vectors_per_row_on_snapshot(
                     dataset,
                     column,
                     num_rows,
@@ -953,7 +962,7 @@ async fn prepare_vector_segment_build(
     let mut ivf_params = ivf_params0.clone();
     ivf_params.num_partitions = Some(num_partitions);
 
-    let format_version = dataset_format_version(dataset);
+    let format_version = crate::dataset::index::snapshot_format_version(dataset);
     let shuffler = create_owned_ivf_shuffler(num_partitions, format_version, Some(progress))?;
 
     Ok((element_type, index_type, ivf_params, shuffler))
@@ -963,7 +972,7 @@ async fn prepare_vector_segment_build(
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip(dataset))]
 pub(crate) async fn build_distributed_vector_index(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     _name: &str,
     uuid: Uuid,
@@ -1460,7 +1469,7 @@ pub(crate) struct BuiltVectorSegment {
 /// Build a Vector Index
 #[instrument(level = "debug", skip(dataset))]
 pub(crate) async fn build_vector_index(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     name: &str,
     uuid: Uuid,
@@ -1482,12 +1491,6 @@ pub(crate) async fn build_vector_index(
     .await
 }
 
-/// Train a vector index's IVF model and quantizer from the whole table, or
-/// from `fragment_ids` alone, and write a segment that carries that model and
-/// no rows.
-///
-/// A distributed rebuild hands this segment to every build task as the model
-/// to encode against; the segment itself is never committed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_vector_model_segment(
     dataset: &Dataset,
@@ -1500,7 +1503,7 @@ pub(crate) async fn build_vector_model_segment(
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<BuiltVectorSegment> {
     build_vector_index_impl(
-        dataset,
+        &dataset.read_state(),
         column,
         name,
         uuid,
@@ -1516,7 +1519,7 @@ pub(crate) async fn build_vector_model_segment(
 /// Build a standalone vector index segment over a subset of fragments.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_filtered_vector_index(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     name: &str,
     uuid: Uuid,
@@ -1541,7 +1544,7 @@ pub(crate) async fn build_filtered_vector_index(
 
 #[allow(clippy::too_many_arguments)]
 async fn build_vector_index_impl(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     name: &str,
     uuid: Uuid,
@@ -1668,7 +1671,7 @@ async fn build_vector_index_impl(
                                 .to_string(),
                         ));
                     }
-                    let files = build_ivf_pq_index(
+                    let files = ivf::build_ivf_pq_index_on_read_state(
                         dataset,
                         column,
                         name,
@@ -2042,7 +2045,7 @@ async fn build_vector_index_impl(
         params.stages.first(),
         Some(StageParams::Ivf(ivf)) if ivf.num_partitions.is_some() || ivf.centroids.is_some()
     );
-    let multivector = is_multivector(dataset, column)?;
+    let multivector = is_multivector_on_snapshot(dataset, column)?;
     let target_partition_size = explicit_target.or_else(|| {
         (partition_count_given
             && fragment_ids.is_none()
@@ -2419,7 +2422,7 @@ pub(crate) async fn build_vector_index_incremental(
 /// trains it once the column holds enough vectors.
 #[instrument(level = "debug", skip_all)]
 pub(crate) async fn build_empty_vector_index(
-    _dataset: &Dataset,
+    _snapshot: &crate::dataset::ReadState,
     _column: &str,
     _name: &str,
     _uuid: Uuid,
@@ -2486,9 +2489,9 @@ pub(crate) async fn remap_vector_index(
 }
 
 /// Open the Vector index on dataset, specified by the `uuid`.
-#[instrument(level = "debug", skip(dataset, vec_idx, reader))]
+#[instrument(level = "debug", skip(snapshot, vec_idx, reader))]
 pub(crate) async fn open_vector_index(
-    dataset: Arc<Dataset>,
+    snapshot: &crate::dataset::ReadState,
     uuid: &Uuid,
     vec_idx: &lance_index::pb::VectorIndex,
     reader: Arc<dyn Reader>,
@@ -2499,7 +2502,7 @@ pub(crate) async fn open_vector_index(
 
     let mut last_stage: Option<Arc<dyn VectorIndex>> = None;
 
-    let frag_reuse_uuid = crate::index::loading::frag_reuse_cache_scope(&dataset).await;
+    let frag_reuse_uuid = crate::index::loading::frag_reuse_cache_scope_on_snapshot(snapshot).await;
 
     for stg in vec_idx.stages.iter().rev() {
         match stg.stage.as_ref() {
@@ -2526,8 +2529,8 @@ pub(crate) async fn open_vector_index(
                     reader.clone(),
                     last_stage.unwrap(),
                     metric_type,
-                    dataset
-                        .index_cache
+                    snapshot
+                        .index_cache()
                         .for_index(uuid, frag_reuse_uuid.as_ref()),
                 )?));
             }
@@ -2627,11 +2630,12 @@ pub(crate) async fn open_cache_reader(
 
 #[instrument(
     level = "debug",
-    skip(dataset, index_meta, reader),
+    skip(snapshot, index_meta, reader),
     fields(uuid = %index_meta.uuid)
 )]
 pub(crate) async fn open_vector_index_v2(
-    dataset: Arc<Dataset>,
+    snapshot: &crate::dataset::ReadState,
+    dataset_for_legacy_extension: Option<Arc<Dataset>>,
     column: &str,
     index_meta: &IndexMetadata,
     reader: V1FileReader,
@@ -2646,11 +2650,11 @@ pub(crate) async fn open_vector_index_v2(
     let index_metadata: lance_index::IndexMetadata = serde_json::from_str(index_metadata)?;
     let distance_type = DistanceType::try_from(index_metadata.distance_type.as_str())?;
 
-    let frag_reuse_uuid = crate::index::loading::frag_reuse_cache_scope(&dataset).await;
+    let frag_reuse_uuid = crate::index::loading::frag_reuse_cache_scope_on_snapshot(snapshot).await;
     // From the caller's metadata, not the listing: a segment a commit is
     // about to publish is not listed yet.
-    let index_dir = dataset.indice_files_dir(index_meta)?;
-    let object_store = dataset.object_store_for_index(index_meta).await?;
+    let index_dir = snapshot.indice_files_dir(index_meta)?;
+    let object_store = snapshot.object_store_for_index(index_meta).await?;
     let file_sizes = index_meta.file_size_map();
 
     let index: Arc<dyn VectorIndex> = match index_metadata.index_type.as_str() {
@@ -2686,8 +2690,8 @@ pub(crate) async fn open_vector_index_v2(
                 reader.object_reader.clone(),
                 Arc::new(hnsw),
                 distance_type,
-                dataset
-                    .index_cache
+                snapshot
+                    .index_cache()
                     .for_index(uuid, frag_reuse_uuid.as_ref()),
             )?)
         }
@@ -2725,24 +2729,29 @@ pub(crate) async fn open_vector_index_v2(
                 reader.object_reader.clone(),
                 Arc::new(hnsw),
                 distance_type,
-                dataset
-                    .index_cache
+                snapshot
+                    .index_cache()
                     .for_index(uuid, frag_reuse_uuid.as_ref()),
             )?)
         }
 
         index_type => {
-            if let Some(ext) = dataset
-                .session
+            if let Some(ext) = snapshot
+                .session()
                 .index_extensions
                 .get(&(IndexType::Vector, index_type.to_string()))
             {
+                let dataset = dataset_for_legacy_extension.ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "Legacy v0.2 vector index extension '{index_type}' requires a committed Dataset"
+                    ))
+                })?;
                 ext.clone()
                     .to_vector()
                     .ok_or(Error::internal(
                         "unable to cast index extension to vector".to_string(),
                     ))?
-                    .load_index(dataset.clone(), column, uuid, reader)
+                    .load_index(dataset, column, uuid, reader)
                     .await?
             } else {
                 return Err(Error::index(format!(
@@ -3451,7 +3460,7 @@ mod tests {
             ..Default::default()
         });
         build_vector_index(
-            &dataset,
+            &dataset.read_state(),
             "vector",
             "vector_idx",
             Uuid::new_v4(),
@@ -3516,7 +3525,7 @@ mod tests {
             ..Default::default()
         });
         let result = build_vector_index(
-            &dataset,
+            &dataset.read_state(),
             "vector",
             "vector_idx",
             Uuid::new_v4(),
@@ -3583,8 +3592,9 @@ mod tests {
             .execute_uncommitted()
             .await
             .map(|_| ());
+        let snapshot = dataset.read_state();
         let whole_table = build_vector_index(
-            &dataset,
+            &snapshot,
             "vector",
             "vector_idx",
             Uuid::new_v4(),
@@ -3595,7 +3605,7 @@ mod tests {
         .await
         .map(|_| ());
         let fragment = build_distributed_vector_index(
-            &dataset,
+            &snapshot,
             "vector",
             "vector_idx",
             Uuid::new_v4(),
@@ -4441,7 +4451,7 @@ mod tests {
         let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf_params);
 
         let result = build_distributed_vector_index(
-            &dataset,
+            &dataset.read_state(),
             "vector",
             "vector_ivf_flat_dist",
             uuid,
@@ -4494,7 +4504,7 @@ mod tests {
         let fragments: Vec<u32> = dataset.fragments().iter().map(|f| f.id as u32).collect();
 
         let error = build_distributed_vector_index(
-            &dataset,
+            &dataset.read_state(),
             "vector",
             "vector_ivf_pq_dist",
             Uuid::new_v4(),
@@ -4549,7 +4559,7 @@ mod tests {
         let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf_params);
 
         let result = build_distributed_vector_index(
-            &dataset,
+            &dataset.read_state(),
             "vector",
             "vector_ivf_flat_dist",
             uuid,
@@ -4622,7 +4632,7 @@ mod tests {
         });
 
         build_vector_index(
-            &dataset,
+            &dataset.read_state(),
             "vector",
             "vector_ivf_flat_progress",
             uuid,
@@ -4693,7 +4703,7 @@ mod tests {
 
         let valid_id = fragments[0].id as u32;
         let result = build_distributed_vector_index(
-            &dataset,
+            &dataset.read_state(),
             "vector",
             "vector_ivf_flat_dist",
             uuid,

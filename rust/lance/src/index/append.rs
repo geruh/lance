@@ -598,7 +598,7 @@ fn block_stale_rows(
 
 /// Reads one column's write seeds from fragments' current data files.
 pub struct SeedHarvester<'a> {
-    dataset: &'a Dataset,
+    snapshot: crate::dataset::ReadState,
     field: &'a lance_core::datatypes::Field,
     /// One scheduler per base store, shared by concurrent harvests.
     schedulers: std::sync::Mutex<HashMap<Option<u32>, Arc<ScanScheduler>>>,
@@ -612,7 +612,20 @@ impl<'a> SeedHarvester<'a> {
     pub fn for_field_id(dataset: &'a Dataset, field_id: i32) -> Option<Self> {
         let field = dataset.schema().fields.iter().find(|f| f.id == field_id)?;
         Some(Self {
-            dataset,
+            snapshot: dataset.read_state(),
+            field,
+            schedulers: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Snapshot-backed equivalent of [`Self::for_field_id`].
+    pub(crate) fn for_field_id_on_snapshot(
+        snapshot: &'a crate::dataset::ReadState,
+        field_id: i32,
+    ) -> Option<Self> {
+        let field = snapshot.schema().fields.iter().find(|f| f.id == field_id)?;
+        Some(Self {
+            snapshot: snapshot.clone(),
             field,
             schedulers: std::sync::Mutex::new(HashMap::new()),
         })
@@ -622,6 +635,7 @@ impl<'a> SeedHarvester<'a> {
     /// may be quoted. A nested path has no seed of its own and yields `None`;
     /// resolving the path keeps it apart from a top-level name that reads
     /// the same.
+    #[cfg(test)]
     pub fn for_column(dataset: &'a Dataset, column: &str) -> Option<Self> {
         let path = dataset.schema().resolve(column)?;
         let [field] = path.as_slice() else {
@@ -630,13 +644,25 @@ impl<'a> SeedHarvester<'a> {
         Self::for_field_id(dataset, field.id)
     }
 
+    /// Snapshot-backed equivalent of `Self::for_column`.
+    pub(crate) fn for_column_on_snapshot(
+        snapshot: &'a crate::dataset::ReadState,
+        column: &str,
+    ) -> Option<Self> {
+        let path = snapshot.schema().resolve(column)?;
+        let [field] = path.as_slice() else {
+            return None;
+        };
+        Self::for_field_id_on_snapshot(snapshot, field.id)
+    }
+
     /// The scan scheduler for `base_id`, created on first use. A concurrent
     /// first use may build one twice; the first one cached wins.
     async fn scheduler(&self, base_id: Option<u32>) -> Result<Arc<ScanScheduler>> {
         if let Some(scheduler) = self.schedulers.lock().unwrap().get(&base_id) {
             return Ok(scheduler.clone());
         }
-        let store = self.dataset.object_store(base_id).await?;
+        let store = self.snapshot.object_store_for_base(base_id).await?;
         let config = SchedulerConfig::max_bandwidth(&store);
         let scheduler = ScanScheduler::new(store, config);
         Ok(self
@@ -655,7 +681,7 @@ impl<'a> SeedHarvester<'a> {
     /// validation (e.g. `rows_per_zone` checks) is left to the caller via
     /// [`FragmentSeed::metadata_value`].
     pub async fn harvest(&self, fragment: &Fragment) -> Result<Option<FragmentSeed>> {
-        let dataset = self.dataset;
+        let snapshot = &self.snapshot;
         let field = self.field;
         // An overlay on the column (or a field it contains or is nested in)
         // changes values the base file's seed never saw, so that seed is no
@@ -666,7 +692,7 @@ impl<'a> SeedHarvester<'a> {
                 .data_file
                 .fields
                 .iter()
-                .any(|field_id| field_affects_index(*field_id, &indexed, dataset.schema()))
+                .any(|field_id| field_affects_index(*field_id, &indexed, snapshot.schema()))
         }) {
             return Ok(None);
         }
@@ -674,14 +700,14 @@ impl<'a> SeedHarvester<'a> {
         // Its seed still describes the old values, even after the manifest
         // stops mapping this column to that file.
         let Some(data_file) = fragment.files.iter().rev().find(|file| {
-            file.schema(dataset.schema())
+            file.schema(snapshot.schema())
                 .field_by_id(field.id)
                 .is_some()
         }) else {
             return Ok(None);
         };
 
-        let (_, path) = dataset.resolve_data_file_location(data_file).await?;
+        let (_, path) = snapshot.resolve_data_file_location(data_file).await?;
         let scheduler = self.scheduler(data_file.base_id).await?;
         // The manifest's size for the serving file, when it has one; the
         // scheduler probes and caches it otherwise.
@@ -694,10 +720,7 @@ impl<'a> SeedHarvester<'a> {
             file_scheduler,
             None,
             Default::default(),
-            &dataset
-                .table_state
-                .metadata_cache
-                .file_metadata_cache(&path),
+            &snapshot.metadata_cache().file_metadata_cache(&path),
             FileReaderOptions::default(),
         )
         .await
@@ -838,8 +861,9 @@ async fn rebuild_scalar_segment(
             params.params.as_deref().unwrap_or("{}"),
         )?;
         let index_store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
-        let created = crate::index::scalar::zonemap::build_segment_with_seeds(
-            dataset,
+        let snapshot = dataset.read_state();
+        let created = crate::index::scalar::zonemap::build_segment_with_seeds_on_snapshot(
+            &snapshot,
             field_path,
             zone_map_params,
             zone_map.value_type(),

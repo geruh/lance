@@ -21,7 +21,7 @@ use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
-use crate::Dataset;
+use crate::dataset::{IntoReadState, ReadState};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
@@ -62,17 +62,17 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// }
 /// let mut rebuilt = if let Some(segments) = exec.preset_segments() {
 ///     PhraseQueryExec::new_with_segments_and_document_granularity(
-///         exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///         exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///         exec.prefilter_source().clone(), segments.to_vec(), exec.document_granularity(),
 ///     )
 /// } else if let Some(uuids) = exec.explicit_segment_uuids() {
 ///     PhraseQueryExec::new_with_segment_uuids_and_document_granularity(
-///         exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///         exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///         exec.prefilter_source().clone(), uuids, exec.document_granularity(),
 ///     )
 /// } else {
 ///     PhraseQueryExec::new_with_document_granularity(
-///         exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///         exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///         exec.prefilter_source().clone(), exec.document_granularity(),
 ///     )
 /// }.with_external_mask(exec.external_mask().cloned());
@@ -93,7 +93,7 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// ```
 #[derive(Debug)]
 pub struct PhraseQueryExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     query: PhraseQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
@@ -174,7 +174,7 @@ impl PhraseQueryExec {
     }
 
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: PhraseQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -192,7 +192,7 @@ impl PhraseQueryExec {
     }
 
     pub fn new_with_document_granularity(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: PhraseQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -208,7 +208,7 @@ impl PhraseQueryExec {
         let params = params.with_phrase_slop(Some(query.slop));
 
         Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
@@ -228,7 +228,7 @@ impl PhraseQueryExec {
 
     /// See [`super::MatchQueryExec::new_with_segments`].
     pub fn new_with_segments(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: PhraseQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -248,7 +248,7 @@ impl PhraseQueryExec {
     }
 
     pub fn new_with_segments_and_document_granularity(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: PhraseQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -265,7 +265,7 @@ impl PhraseQueryExec {
         let params = params.with_phrase_slop(Some(query.slop));
 
         Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
@@ -293,7 +293,7 @@ impl PhraseQueryExec {
     /// belong to one committed FTS index with compatible query column, document
     /// granularity, and index settings. It never falls back to another index.
     pub fn new_with_segment_uuids(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: PhraseQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -319,7 +319,7 @@ impl PhraseQueryExec {
     /// unset. UUID resolution remains deferred until execution, with the same
     /// validation as [`Self::new_with_segment_uuids`]. See [`Self`] for an example.
     pub fn new_with_segment_uuids_and_document_granularity(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: PhraseQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -336,7 +336,7 @@ impl PhraseQueryExec {
         let params = params.with_phrase_slop(Some(query.slop));
 
         Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
@@ -377,7 +377,7 @@ impl PhraseQueryExec {
         scorer: Arc<SharedFtsScorer>,
     ) -> Arc<dyn ExecutionPlan> {
         Arc::new(Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
@@ -429,8 +429,8 @@ impl PhraseQueryExec {
         &self.params
     }
 
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     pub fn prefilter_source(&self) -> &PreFilterSource {
@@ -468,7 +468,7 @@ impl PhraseQueryExec {
     /// Use stable row IDs and document coordinates to break score ties.
     /// See [`MatchQueryExec::with_stable_row_id_tiebreak`](super::MatchQueryExec::with_stable_row_id_tiebreak).
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.snapshot.manifest().uses_stable_row_ids();
         self
     }
 
@@ -481,7 +481,7 @@ impl PhraseQueryExec {
         let mut params = self.params.clone();
         params.limit = Some(limit);
         Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params,
@@ -536,7 +536,7 @@ impl ExecutionPlan for PhraseQueryExec {
                     ));
                 }
                 Self {
-                    dataset: self.dataset.clone(),
+                    snapshot: self.snapshot.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
                     params: self.params.clone(),
@@ -557,7 +557,7 @@ impl ExecutionPlan for PhraseQueryExec {
                 let src = children.pop().unwrap();
                 let prefilter_source = self.prefilter_source.with_execution_plan(src)?;
                 Self {
-                    dataset: self.dataset.clone(),
+                    snapshot: self.snapshot.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
                     params: self.params.clone(),
@@ -593,7 +593,7 @@ impl ExecutionPlan for PhraseQueryExec {
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
         let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
-        let ds = self.dataset.clone();
+        let ds = self.snapshot.clone();
         let prefilter_source = self.prefilter_source.clone();
         let external_mask = self.external_mask.clone();
         let preset_base_scorer = self.base_scorer.clone();
@@ -605,7 +605,7 @@ impl ExecutionPlan for PhraseQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
@@ -983,7 +983,7 @@ mod tests {
         let resolved = rewritten
             .segment_selection
             .resolve(
-                &dataset,
+                &dataset.read_state(),
                 "text",
                 DocumentGranularity::Row,
                 &resolver_metrics.segment_bind_duration,

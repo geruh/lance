@@ -220,7 +220,7 @@ async fn collect_indexed(
         if let Some(search) = node.downcast_ref::<MatchQueryExec>() {
             assert_eq!(search.query().column.as_deref(), Some("text"));
             assert_eq!(
-                search.dataset().version().version,
+                search.snapshot().base_version(),
                 dataset.version().version
             );
             if let Some(selected) = search.explicit_segment_uuids() {

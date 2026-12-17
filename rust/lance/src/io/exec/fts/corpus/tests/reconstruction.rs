@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::Dataset;
 use crate::index::DatasetIndexExt;
 use crate::io::exec::fts::tests::{assert_execution_error, execute_results};
 use crate::io::exec::fts::{FlatStatsScope, FtsCorpusBinding};
@@ -538,7 +539,7 @@ async fn shared_corpus_binding_rejects_different_field_weights() {
                     .try_with_boosts(vec![2.0, 1.0])
                     .unwrap();
                 let node = CombinedFieldsQueryExec::new(
-                    node.dataset().clone(),
+                    node.snapshot().clone(),
                     query,
                     node.params().clone(),
                     node.prefilter_source().clone(),

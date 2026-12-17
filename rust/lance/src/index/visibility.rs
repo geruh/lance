@@ -24,15 +24,17 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+#[cfg(test)]
 use crate::Dataset;
-use crate::dataset::rowids::translate_addr_treemap_to_row_ids;
-use crate::index::scalar_logical::load_named_scalar_segments;
+use crate::dataset::ReadState;
+use crate::dataset::rowids::translate_addr_treemap_to_row_ids_on_snapshot;
+use crate::index::scalar_logical::load_named_scalar_segments_on_snapshot;
 
 /// The physical rows that selected index entries cannot answer, with a lazy,
 /// snapshot-pinned selection in the result domain. Share that conversion between
 /// exclusion and replay; a stable ID is not a physical address.
 pub struct IndexVisibility {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     physical_rows: HashMap<u32, RoaringBitmap>,
     result_rows: ResultRows,
     has_stale_unknown_coverage: bool,
@@ -46,12 +48,12 @@ enum ResultRows {
 
 impl IndexVisibility {
     pub(crate) fn from_segments(
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         segments: &[IndexMetadata],
         fragments: &[Fragment],
     ) -> Result<Self> {
         let overlaid = overlaid_fragments(fragments);
-        let mut plan = Self::from_physical_rows(dataset, HashMap::new());
+        let mut plan = Self::from_physical_rows(snapshot, HashMap::new());
         plan.collect_segments(segments, &overlaid)?;
         Ok(plan)
     }
@@ -72,7 +74,7 @@ impl IndexVisibility {
                     segment,
                     overlaid,
                     &mut stale,
-                    self.dataset.schema(),
+                    self.snapshot.schema(),
                 )?;
                 self.has_stale_unknown_coverage |= !stale.is_empty();
                 for (fragment, offsets) in stale {
@@ -83,7 +85,7 @@ impl IndexVisibility {
                     segment,
                     overlaid,
                     &mut self.physical_rows,
-                    self.dataset.schema(),
+                    self.snapshot.schema(),
                 )?;
             }
         }
@@ -91,16 +93,16 @@ impl IndexVisibility {
     }
 
     pub(crate) fn from_physical_rows(
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         physical_rows: HashMap<u32, RoaringBitmap>,
     ) -> Self {
-        let result_rows = if dataset.manifest().uses_stable_row_ids() {
+        let result_rows = if snapshot.manifest().uses_stable_row_ids() {
             ResultRows::StableIds(OnceCell::new())
         } else {
             ResultRows::Addresses(OnceLock::new())
         };
         Self {
-            dataset,
+            snapshot,
             physical_rows,
             result_rows,
             has_stale_unknown_coverage: false,
@@ -110,25 +112,23 @@ impl IndexVisibility {
     /// Load only the chosen scalar segments, and avoid metadata loading entirely
     /// when none of the requested fragments carries overlays.
     pub(crate) async fn for_scalar_indices(
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         indices: &[(&str, &str)],
         fragments: &[Fragment],
         segment_uuids: Option<&HashSet<Uuid>>,
     ) -> Result<Self> {
         let overlaid = overlaid_fragments(fragments);
-        let mut plan = Self::from_physical_rows(dataset, HashMap::new());
+        let mut plan = Self::from_physical_rows(snapshot, HashMap::new());
         if overlaid.is_empty() {
             return Ok(plan);
         }
-        // Scalar expressions and composite key probes require every selected
-        // leaf to cover a fragment. Anything else is already read in full by
-        // their fallback, and must not also receive stale-row replay.
         let mut covered: RoaringBitmap = fragments
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect();
         for &(column, name) in indices {
-            let mut segments = load_named_scalar_segments(&plan.dataset, column, name).await?;
+            let mut segments =
+                load_named_scalar_segments_on_snapshot(&plan.snapshot, column, name).await?;
             if let Some(segment_uuids) = segment_uuids {
                 segments.retain(|segment| segment_uuids.contains(&segment.uuid));
             }
@@ -193,7 +193,8 @@ impl IndexVisibility {
                         if self.is_empty() {
                             Ok(physical)
                         } else {
-                            translate_addr_treemap_to_row_ids(&self.dataset, &physical).await
+                            translate_addr_treemap_to_row_ids_on_snapshot(&self.snapshot, &physical)
+                                .await
                         }
                     }
                     .boxed();
@@ -246,7 +247,7 @@ mod tests {
             .into_reader_rows(RowCount::from(4), BatchCount::from(1));
         let dataset = Dataset::write(reader, "memory://", None).await.unwrap();
         let plan = IndexVisibility::from_physical_rows(
-            Arc::new(dataset),
+            Arc::new(dataset).read_state_arc(),
             HashMap::from([(0, [1].into_iter().collect())]),
         );
         poll_fn(|context| {
@@ -296,7 +297,7 @@ mod tests {
             .unwrap();
         let offsets: RoaringBitmap = (0..fragment_rows).collect();
         let plan = IndexVisibility::from_physical_rows(
-            Arc::new(dataset),
+            Arc::new(dataset).read_state_arc(),
             HashMap::from([(1, offsets.clone())]),
         );
         let mut physical = RowAddrTreeMap::new();
@@ -322,7 +323,7 @@ mod tests {
         assert!(std::ptr::eq(first, plan.result_rows().await.unwrap()));
         if fragment_rows >= 4096 {
             let invalid = IndexVisibility::from_physical_rows(
-                plan.dataset.clone(),
+                plan.snapshot.clone(),
                 HashMap::from([(1, (0..=fragment_rows).collect())]),
             );
             let error = invalid.result_rows().await.unwrap_err();
@@ -375,7 +376,8 @@ mod tests {
             local_fragment_aliases: Default::default(),
             minor_version: 0,
         };
-        let plan = IndexVisibility::from_segments(dataset, &[segment], &fragments).unwrap();
+        let plan =
+            IndexVisibility::from_segments(dataset.read_state_arc(), &[segment], &fragments).unwrap();
         assert_eq!(plan.has_stale_unknown_coverage(), is_unknown);
         assert_eq!(plan.is_empty(), coverage.is_some_and(|c| c.is_empty()));
     }

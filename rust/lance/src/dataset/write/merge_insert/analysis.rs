@@ -109,10 +109,10 @@ impl AnalysisScope {
 
     pub fn record_target_reads(&self, plan: &dyn ExecutionPlan) {
         let dataset = if let Some(scan) = plan.downcast_ref::<FilteredReadExec>() {
-            Some(scan.dataset())
+            Some(scan.snapshot())
         } else {
             plan.downcast_ref::<LanceScanExec>()
-                .map(|scan| scan.dataset())
+                .map(|scan| scan.snapshot())
         };
         // Merge target scans carry row identities for the writer. Native source
         // scans do not, even when the source is the target dataset itself.

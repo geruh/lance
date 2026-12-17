@@ -9,6 +9,7 @@ use lance_core::{Result, datatypes::Schema};
 use lance_table_runtime::blob::BlobV2BatchRewritePlan as RuntimeRewritePlan;
 
 use crate::Dataset;
+use crate::dataset::ReadState;
 
 pub use lance_table_runtime::blob::field_contains_blob_v2;
 
@@ -48,6 +49,19 @@ impl BlobV2BatchRewritePlan {
         self.0.output_schema()
     }
 
+    /// Commit-free variant of [`Self::transform_batch`] over a [`ReadState`].
+    pub async fn transform_batch_on_snapshot(
+        &self,
+        snapshot: &ReadState,
+        batch: RecordBatch,
+    ) -> Result<RecordBatch> {
+        Box::pin(
+            self.0
+                .transform_batch_on_storage(snapshot.storage(), snapshot.manifest(), batch),
+        )
+        .await
+    }
+
     /// Rewrite a batch using Blob payloads from `dataset`.
     ///
     /// `batch` must match the planned schema and contain valid, non-null `UInt64`
@@ -60,8 +74,8 @@ impl BlobV2BatchRewritePlan {
         dataset: &Arc<Dataset>,
         batch: RecordBatch,
     ) -> Result<RecordBatch> {
-        let table = dataset.table_view().to_table();
-        Box::pin(self.0.transform_batch(&table, batch)).await
+        self.transform_batch_on_snapshot(&dataset.read_state(), batch)
+            .await
     }
 }
 
@@ -72,9 +86,10 @@ pub async fn transform_blob_v2_batch(
     batch: RecordBatch,
     keep_row_addr: bool,
 ) -> Result<RecordBatch> {
-    let table = dataset.table_view().to_table();
-    Box::pin(lance_table_runtime::blob::transform_blob_v2_batch(
-        &table,
+    let storage = dataset.table_state.to_storage();
+    Box::pin(lance_table_runtime::blob::transform_blob_v2_batch_on_storage(
+        &storage,
+        &dataset.manifest,
         schema,
         batch,
         keep_row_addr,

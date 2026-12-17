@@ -11,8 +11,6 @@ use lance_core::Result;
 use lance_derive::async_trait;
 use lance_linalg::distance::MetricType;
 
-use crate::dataset::Dataset;
-
 use super::{
     FixedIvfTrainingRanges, FixedIvfTrainingSampler, KMeansProgressCallback,
     StreamingKMeansMetricPolicy,
@@ -79,7 +77,7 @@ pub(in crate::index::vector::ivf) trait StreamingCoresetAlgorithm:
     #[allow(clippy::too_many_arguments)]
     async fn refine_with_resampling(
         &self,
-        dataset: &Dataset,
+        snapshot: &crate::dataset::ReadState,
         column: &str,
         total_sample_rate: usize,
         streaming_sample_rate: usize,

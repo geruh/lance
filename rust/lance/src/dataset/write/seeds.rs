@@ -56,8 +56,9 @@ pub use lance_table::feature_flags::{
 use lance_table::format::IndexMetadata;
 use lance_table::format::index_seed::IndexSeedWriter;
 
-use crate::index::scalar::zonemap::stored_null_bitmap_policy;
-use crate::index::scalar::{IndexDetails, fetch_index_details};
+use crate::dataset::ReadState;
+use crate::index::scalar::zonemap::stored_null_bitmap_policy_on_read_state;
+use crate::index::scalar::{IndexDetails, fetch_index_details, fetch_index_details_on_snapshot};
 use crate::index::{loading::load_all_indices, segment::index_is_usable};
 use crate::{Dataset, session::Session};
 use lance_table_runtime::write::SeedCollector;
@@ -94,7 +95,14 @@ impl WriteSeedHook for LanceWriteSeedHook {
             ZoneMapSeedVersion::V0
         };
         let config = ZoneWriteSeedsConfig::from_config(&table.manifest().config);
-        seed_writers_for(&dataset, &indices, schema, config, zone_map_seed_version).await
+        seed_writers_for(
+            &dataset.read_state(),
+            &indices,
+            schema,
+            config,
+            zone_map_seed_version,
+        )
+        .await
     }
 
     async fn index_rows_per_zone(&self, table: &Table) -> Result<HashMap<i32, u64>> {
@@ -152,14 +160,45 @@ fn seeded_rows_per_zone(indices: impl IntoIterator<Item = (bool, Option<u64>)>) 
         .min()
 }
 
+pub async fn collect_write_seeds_for_read_state(
+    version: ConcreteFileVersion,
+    read_state: &ReadState,
+    schema: &Schema,
+) -> Result<SeedCollector> {
+    if version == ConcreteFileVersion::V1 {
+        return Ok(SeedCollector::disabled());
+    }
+    let indices = read_state.load_indices().await?;
+    let manifest = read_state.manifest();
+    let config = ZoneWriteSeedsConfig::from_config(&manifest.config);
+    let zone_map_seed_version = if write_v1_zone_write_seeds(manifest) {
+        ZoneMapSeedVersion::V1
+    } else {
+        ZoneMapSeedVersion::V0
+    };
+    let writers = seed_writers_for(
+        read_state,
+        indices.as_slice(),
+        schema,
+        config,
+        zone_map_seed_version,
+    )
+    .await?;
+    Ok(SeedCollector::from_writers(
+        version,
+        writers,
+        manifest.reader_feature_flags,
+        manifest.writer_feature_flags,
+    ))
+}
+
+#[cfg(test)]
 pub async fn collect_write_seeds(
     version: ConcreteFileVersion,
     dataset: &Dataset,
     schema: &Schema,
 ) -> Result<SeedCollector> {
-    let hook = LanceWriteSeedHook::new(dataset.session.clone());
-    let table = dataset.table_view().to_table();
-    SeedCollector::for_write(version, Some(&table), schema, Some(&hook)).await
+    collect_write_seeds_for_read_state(version, &dataset.read_state(), schema).await
 }
 
 /// The seed writers that the usable indices in `indices` request for the
@@ -171,10 +210,10 @@ pub async fn collect_write_seeds(
 /// details or stored null-bitmap policy cannot be read), the column falls
 /// back to the configured seed if the setting is on.
 ///
-/// `dataset` resolves index details that are not inline in the metadata; it
+/// `read_state` resolves index details that are not inline in the metadata; it
 /// only has to share its index store with `indices`.
 async fn seed_writers_for(
-    dataset: &Dataset,
+    read_state: &ReadState,
     indices: &[IndexMetadata],
     schema: &Schema,
     config: Option<ZoneWriteSeedsConfig>,
@@ -198,7 +237,9 @@ async fn seed_writers_for(
         let Some(field) = schema.fields.iter().find(|f| f.id == field_id) else {
             continue;
         };
-        let Ok(index_details) = fetch_index_details(dataset, &field.name, index).await else {
+        let Ok(index_details) =
+            fetch_index_details_on_snapshot(read_state, &field.name, index).await
+        else {
             continue;
         };
         if let Ok(zone_map) = index_details.to_msg::<pbold::ZoneMapIndexDetails>() {
@@ -214,7 +255,7 @@ async fn seed_writers_for(
             // The policy is optional metadata: a segment that cannot be read
             // right now costs this file its seed for that index, never the
             // write itself.
-            let positions = match stored_null_bitmap_policy(dataset, index).await {
+            let positions = match stored_null_bitmap_policy_on_read_state(read_state, index).await {
                 Ok(positions) => positions,
                 Err(err) => {
                     log::warn!(

@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use roaring::RoaringTreemap;
 use tokio::sync::Mutex;
 
-use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder, row_offsets_to_row_addresses};
+use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::{Error, Result};
 
 // Target the vector payload size, independently of the storage block size.
@@ -282,8 +282,19 @@ pub(crate) fn multivector_row_bytes(
     Ok((vectors_per_row * dim * element_bytes).max(1))
 }
 
+#[cfg(test)]
 pub(crate) async fn estimate_multivector_vectors_per_row(
     dataset: &Dataset,
+    column: &str,
+    num_rows: usize,
+    fragments: Option<&[u32]>,
+) -> Result<usize> {
+    estimate_multivector_vectors_per_row_on_snapshot(&dataset.read_state(), column, num_rows, fragments)
+        .await
+}
+
+pub(crate) async fn estimate_multivector_vectors_per_row_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     num_rows: usize,
     fragments: Option<&[u32]>,
@@ -292,14 +303,14 @@ pub(crate) async fn estimate_multivector_vectors_per_row(
         return Ok(1030);
     }
 
-    let projection = dataset.schema().project(&[column])?;
+    let projection = snapshot.schema().project(&[column])?;
 
     // Try a few random samples first (fast path). The first is one row, which
     // sizes the rest so a sample of large rows stays near
     // MIN_MULTIVECTOR_SAMPLE_BYTES.
     let mut sample_rows = 1;
     for _ in 0..8 {
-        let batch = dataset
+        let batch = snapshot
             .sample(sample_rows.min(num_rows), &projection, fragments)
             .await?;
         let array = get_column_from_batch(&batch, column)?;
@@ -330,10 +341,10 @@ pub(crate) async fn estimate_multivector_vectors_per_row(
     // Fallback: scan a small prefix to find a non-null example. This avoids rare
     // flakiness when values are extremely sparse. One row at a time: nothing
     // is known yet about how large a row is.
-    let mut scanner = dataset.scan();
+    let mut scanner = snapshot.scan_ref();
     scanner.project(&[column])?;
     if let Some(fragments) = fragments {
-        scanner.with_fragments(resolve_scan_fragments(dataset, fragments)?);
+        scanner.with_fragments(resolve_scan_fragments(snapshot, fragments)?);
     }
     let column_expr = lance_datafusion::logical_expr::field_path_to_expr(column)?;
     scanner.filter_expr(column_expr.is_not_null());
@@ -488,10 +499,13 @@ fn infer_vector_element_type_impl(
     }
 }
 
-async fn count_rows(dataset: &Dataset, fragment_ids: Option<&[u32]>) -> Result<usize> {
+async fn count_rows(
+    snapshot: &crate::dataset::ReadState,
+    fragment_ids: Option<&[u32]>,
+) -> Result<usize> {
     match fragment_ids {
-        None => dataset.count_rows(None).await,
-        Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await,
+        None => snapshot.count_rows(None).await,
+        Some(fragment_ids) => snapshot.count_rows_in_fragments(fragment_ids).await,
     }
 }
 
@@ -505,29 +519,39 @@ pub async fn maybe_sample_training_data(
     sample_size_hint: usize,
     fragment_ids: Option<&[u32]>,
 ) -> Result<FixedSizeListArray> {
-    sample_or_scan_training_data(dataset, column, sample_size_hint, fragment_ids, 1).await
+    maybe_sample_training_data_on_snapshot(&dataset.read_state(), column, sample_size_hint, fragment_ids)
+        .await
+}
+
+pub(crate) async fn maybe_sample_training_data_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
+    column: &str,
+    sample_size_hint: usize,
+    fragment_ids: Option<&[u32]>,
+) -> Result<FixedSizeListArray> {
+    sample_or_scan_training_data(snapshot, column, sample_size_hint, fragment_ids, 1).await
 }
 
 /// [`maybe_sample_training_data`] for the IVF centroid sample, which honors
 /// [`IVF_TRAINING_SAMPLE_BLOCK_ROWS_ENV`].
-pub(crate) async fn maybe_sample_ivf_training_data(
-    dataset: &Dataset,
+pub(crate) async fn maybe_sample_ivf_training_data_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     sample_size_hint: usize,
     fragment_ids: Option<&[u32]>,
 ) -> Result<FixedSizeListArray> {
     let block_rows = ivf_training_sample_block_rows()?;
-    sample_or_scan_training_data(dataset, column, sample_size_hint, fragment_ids, block_rows).await
+    sample_or_scan_training_data(snapshot, column, sample_size_hint, fragment_ids, block_rows).await
 }
 
 async fn sample_or_scan_training_data(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     sample_size_hint: usize,
     fragment_ids: Option<&[u32]>,
     block_rows: usize,
 ) -> Result<FixedSizeListArray> {
-    let vector_field = dataset.schema().field(column).ok_or(Error::index(format!(
+    let vector_field = snapshot.schema().field(column).ok_or(Error::index(format!(
         "Sample training data: column {} does not exist in schema",
         column
     )))?;
@@ -544,19 +568,14 @@ async fn sample_or_scan_training_data(
         return Ok(new_empty_array(&fsl_type).as_fixed_size_list().clone());
     }
 
-    let num_rows = count_rows(dataset, fragment_ids).await?;
+    let num_rows = count_rows(snapshot, fragment_ids).await?;
 
-    let is_nullable = field_path_is_nullable(dataset.schema(), column);
+    let is_nullable = field_path_is_nullable(snapshot.schema(), column);
 
     let sample_size_hint = match vector_field.data_type() {
         arrow::datatypes::DataType::List(_) => {
-            // for multivector, we need `sample_size_hint` vectors for training,
-            // but each multivector is a list of vectors, but we don't know how many
-            // vectors are in each multivector. Estimate this from a sample of rows.
-            // The multivector futures are boxed so they add nothing to the
-            // size of an index build's future.
-            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
-                dataset,
+            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row_on_snapshot(
+                snapshot,
                 column,
                 num_rows,
                 fragment_ids,
@@ -567,7 +586,7 @@ async fn sample_or_scan_training_data(
                 let rows =
                     (LARGE_ROW_SAMPLE_READ_BYTES / row_bytes).clamp(1, LARGE_ROW_SAMPLE_ROWS);
                 return Box::pin(sample_across_rows(
-                    dataset,
+                    snapshot,
                     column,
                     sample_size_hint,
                     rows,
@@ -591,7 +610,7 @@ async fn sample_or_scan_training_data(
             sample_size_hint, num_rows, column, block_rows
         );
         sample_training_data(
-            dataset,
+            snapshot,
             column,
             sample_size_hint,
             num_rows,
@@ -611,7 +630,7 @@ async fn sample_or_scan_training_data(
             && let Some(batch_bytes) = super::builder::constrained_vector_batch_bytes()
         {
             return scan_all_fsl_training_data_constrained(
-                dataset,
+                snapshot,
                 column,
                 vector_field,
                 is_nullable,
@@ -621,7 +640,7 @@ async fn sample_or_scan_training_data(
             )
             .await;
         }
-        let batch = scan_all_training_data(dataset, column, is_nullable, fragment_ids).await?;
+        let batch = scan_all_training_data(snapshot, column, is_nullable, fragment_ids).await?;
         vector_column_to_fsl(&batch, column)
     }
 }
@@ -639,7 +658,7 @@ const LARGE_ROW_SAMPLE_ROWS: usize = 64;
 /// except across runs of rows that hold nothing. When fewer than `rows` rows
 /// hold vectors, those rows are read again for a larger share each.
 async fn sample_across_rows(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     num_vectors: usize,
     rows: usize,
@@ -648,7 +667,7 @@ async fn sample_across_rows(
 ) -> Result<FixedSizeListArray> {
     let rows = rows.clamp(1, num_rows.max(1));
     let per_row = num_vectors.div_ceil(rows);
-    let projection = dataset.schema().project(&[column])?;
+    let projection = snapshot.schema().project(&[column])?;
     let mut samples: Vec<ArrayRef> = Vec::with_capacity(rows);
     let mut sampled_offsets = Vec::with_capacity(rows);
     // Every row is a candidate, so a sparse column still yields its vectors.
@@ -661,7 +680,7 @@ async fn sample_across_rows(
             .map(|&offset| offset as u64)
             .collect::<Vec<_>>();
         offsets.sort_unstable();
-        let batch = dataset
+        let batch = snapshot
             .take_offsets(&offsets, &projection, fragment_ids)
             .await?;
         let lists = get_column_from_batch(&batch, column)?;
@@ -686,7 +705,7 @@ async fn sample_across_rows(
     if samples.len() < rows && sampled < num_vectors {
         let per_row = num_vectors.div_ceil(samples.len().max(1));
         for (sample, offset) in samples.iter_mut().zip(sampled_offsets) {
-            let batch = dataset
+            let batch = snapshot
                 .take_offsets(&[offset], &projection, fragment_ids)
                 .await?;
             let lists = get_column_from_batch(&batch, column)?;
@@ -727,6 +746,7 @@ fn sample_row_vectors(vectors: ArrayRef, count: usize) -> Result<ArrayRef> {
 /// The set holds row offsets within the selected fragments, so every call
 /// sharing it must select the same fragments. Drawing stops once the set holds
 /// `max_drawn` offsets, nulls included, so the sample can hold fewer vectors.
+#[cfg(test)]
 pub(crate) async fn sample_unseen_training_data(
     dataset: &Dataset,
     column: &str,
@@ -735,7 +755,26 @@ pub(crate) async fn sample_unseen_training_data(
     drawn_offsets: Arc<Mutex<RoaringTreemap>>,
     max_drawn: usize,
 ) -> Result<FixedSizeListArray> {
-    let vector_field = dataset.schema().field(column).ok_or(Error::index(format!(
+    sample_unseen_training_data_on_snapshot(
+        &dataset.read_state(),
+        column,
+        sample_size,
+        fragment_ids,
+        drawn_offsets,
+        max_drawn,
+    )
+    .await
+}
+
+pub(crate) async fn sample_unseen_training_data_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
+    column: &str,
+    sample_size: usize,
+    fragment_ids: Option<&[u32]>,
+    drawn_offsets: Arc<Mutex<RoaringTreemap>>,
+    max_drawn: usize,
+) -> Result<FixedSizeListArray> {
+    let vector_field = snapshot.schema().field(column).ok_or(Error::index(format!(
         "Sample training data: column {} does not exist in schema",
         column
     )))?;
@@ -749,7 +788,7 @@ pub(crate) async fn sample_unseen_training_data(
         .data_type()
         .byte_width_opt()
         .unwrap_or(4 * 1024);
-    let num_rows = count_rows(dataset, fragment_ids).await?;
+    let num_rows = count_rows(snapshot, fragment_ids).await?;
     // Reserve no more than the rows the cap still lets this call draw
     let sample_size = sample_size.min(
         max_drawn
@@ -758,14 +797,14 @@ pub(crate) async fn sample_unseen_training_data(
     );
     let still_needed = Arc::new(AtomicUsize::new(sample_size));
     let scan = sample_training_data_scan_by_indices(
-        dataset,
+        snapshot,
         column,
         num_rows,
         training_sample_batch_rows(byte_width)?,
         training_sample_readahead(
             sample_size,
             byte_width,
-            dataset.table_state.object_store.io_parallelism(),
+            snapshot.object_store().io_parallelism(),
         )?,
         fragment_ids,
         still_needed.clone(),
@@ -896,15 +935,15 @@ fn vector_column_to_fsl(batch: &RecordBatch, column: &str) -> Result<FixedSizeLi
 ///
 /// Used when the dataset is small enough that random sampling is unnecessary.
 async fn scan_all_training_data(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     is_nullable: bool,
     fragment_ids: Option<&[u32]>,
 ) -> Result<RecordBatch> {
-    let mut scanner = dataset.scan();
+    let mut scanner = snapshot.scan_ref();
     scanner.project(&[column])?;
     if let Some(fragment_ids) = fragment_ids {
-        scanner.with_fragments(resolve_scan_fragments(dataset, fragment_ids)?);
+        scanner.with_fragments(resolve_scan_fragments(snapshot, fragment_ids)?);
     }
     if is_nullable {
         let column_expr = lance_datafusion::logical_expr::field_path_to_expr(column)?;
@@ -922,7 +961,7 @@ async fn scan_all_training_data(
 /// constrained cgroups (`< 2 GiB`), avoiding `try_into_batch()` holding all
 /// source batches alongside a concatenated copy.
 async fn scan_all_fsl_training_data_constrained(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     vector_field: &lance_core::datatypes::Field,
     is_nullable: bool,
@@ -934,16 +973,21 @@ async fn scan_all_fsl_training_data_constrained(
         .data_type()
         .byte_width_opt()
         .unwrap_or(4 * 1024);
-    let mut scanner = dataset.scan();
+    let mut scanner = snapshot.scan_ref();
     scanner.project(&[column])?;
     if let Some(fragment_ids) = fragment_ids {
-        scanner.with_fragments(resolve_scan_fragments(dataset, fragment_ids)?);
+        scanner.with_fragments(resolve_scan_fragments(snapshot, fragment_ids)?);
     }
     if is_nullable {
         let column_expr = lance_datafusion::logical_expr::field_path_to_expr(column)?;
         scanner.filter_expr(column_expr.is_not_null());
     }
-    super::builder::configure_constrained_vector_scan(&mut scanner, dataset, column, batch_bytes)?;
+    super::builder::configure_constrained_vector_scan_for_schema(
+        &mut scanner,
+        snapshot.schema(),
+        column,
+        batch_bytes,
+    )?;
     let mut stream = scanner.try_into_stream().await?;
     let mut values_buf = MutableBuffer::with_capacity(num_rows.saturating_mul(byte_width));
     let mut total_rows = 0usize;
@@ -973,7 +1017,7 @@ async fn scan_all_fsl_training_data_constrained(
 /// - Non-FSL (multivector): [`sample_nullable_fallback`] — streaming range-based reads.
 #[allow(clippy::too_many_arguments)]
 async fn sample_training_data(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     sample_size_hint: usize,
     num_rows: usize,
@@ -990,18 +1034,15 @@ async fn sample_training_data(
     let batch_readahead = training_sample_readahead(
         sample_size_hint,
         byte_width,
-        dataset.table_state.object_store.io_parallelism(),
+        snapshot.object_store().io_parallelism(),
     )?;
 
     if let Some(fragment_ids) = fragment_ids {
-        // `Dataset::sample` draws rows independently and buffers the full sample
-        // without constrained batch/readahead bounds, so block sampling and
-        // constrained FSL reads take the bounded index scan below.
         let is_fsl = matches!(vector_field.data_type(), DataType::FixedSizeList(_, _));
         let constrained = super::builder::constrained_vector_batch_bytes().is_some();
         if !is_nullable && !(is_fsl && (block_rows > 1 || constrained)) {
-            let projection = dataset.schema().project(&[column])?;
-            let batch = dataset
+            let projection = snapshot.schema().project(&[column])?;
+            let batch = snapshot
                 .sample(sample_size_hint, &projection, Some(fragment_ids))
                 .await?;
             info!(
@@ -1010,12 +1051,9 @@ async fn sample_training_data(
             );
             return vector_column_to_fsl(&batch, column);
         }
-        // Rows the consumer still needs. The fragment producer sizes each
-        // prefetch round to this outstanding demand, keeping reads bounded by
-        // the requested sample size.
         let still_needed = Arc::new(AtomicUsize::new(sample_size_hint));
         let scan = sample_training_data_scan_by_indices(
-            dataset,
+            snapshot,
             column,
             num_rows,
             batch_rows,
@@ -1054,7 +1092,7 @@ async fn sample_training_data(
     match vector_field.data_type() {
         DataType::FixedSizeList(_, _) if !is_nullable && block_rows == 1 => {
             sample_fsl_uniform(
-                dataset,
+                snapshot,
                 column,
                 sample_size_hint,
                 num_rows,
@@ -1066,7 +1104,7 @@ async fn sample_training_data(
         DataType::FixedSizeList(_, _) => {
             let still_needed = Arc::new(AtomicUsize::new(sample_size_hint));
             let scan = sample_training_data_scan_by_indices(
-                dataset,
+                snapshot,
                 column,
                 num_rows,
                 batch_rows,
@@ -1088,8 +1126,13 @@ async fn sample_training_data(
             .await
         }
         _ => {
-            let scan =
-                sample_training_data_scan(dataset, column, sample_size_hint, num_rows, byte_width)?;
+            let scan = sample_training_data_scan(
+                snapshot,
+                column,
+                sample_size_hint,
+                num_rows,
+                byte_width,
+            )?;
             sample_nullable_fallback(column, sample_size_hint, is_nullable, scan, None).await
         }
     }
@@ -1097,18 +1140,18 @@ async fn sample_training_data(
 
 /// Create a streaming scan over random ranges for sampling.
 fn sample_training_data_scan(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     sample_size_hint: usize,
     num_rows: usize,
     byte_width: usize,
 ) -> Result<crate::dataset::scanner::DatasetRecordBatchStream> {
-    let block_size = dataset.table_state.object_store.as_ref().block_size();
+    let block_size = snapshot.object_store().block_size();
     let ranges = random_ranges(num_rows, sample_size_hint, block_size, byte_width);
-    Ok(dataset.take_scan(
+    Ok(snapshot.take_scan(
         Box::pin(futures::stream::iter(ranges).map(Ok)),
-        Arc::new(dataset.schema().project(&[column])?),
-        dataset.table_state.object_store.as_ref().io_parallelism(),
+        Arc::new(snapshot.schema().project(&[column])?),
+        snapshot.object_store().io_parallelism(),
     ))
 }
 
@@ -1130,7 +1173,7 @@ fn sample_training_data_scan(
 /// than `block_rows` more.
 #[allow(clippy::too_many_arguments)]
 fn sample_training_data_scan_by_indices(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     num_rows: usize,
     batch_rows: usize,
@@ -1148,26 +1191,26 @@ fn sample_training_data_scan_by_indices(
     }
 
     let selected_fragments = Arc::new(match fragment_ids {
-        Some(ids) => dataset.get_fragments_from_ids(ids)?,
-        None => dataset.get_fragments(),
+        Some(ids) => snapshot.get_fragment_metadata_from_ids(ids)?,
+        None => snapshot.fragments().as_ref().clone(),
     });
-    let dataset = Arc::new(dataset.clone());
+    let snapshot = Arc::new(snapshot.clone());
     let projection = Arc::new(
-        ProjectionRequest::from(dataset.schema().project(&[column])?)
-            .into_projection_plan(dataset.clone())?,
+        ProjectionRequest::from(snapshot.schema().project(&[column])?)
+            .into_projection_plan_for(snapshot.clone())?,
     );
     let max_drawn = max_drawn.map_or(num_rows, |max_drawn| max_drawn.min(num_rows));
 
     let stream = stream::try_unfold(
         (
-            dataset,
+            snapshot,
             projection,
             selected_fragments,
             drawn_offsets.unwrap_or_default(),
             SmallRng::from_os_rng(),
             still_needed,
         ),
-        move |(dataset, projection, selected_fragments, drawn_offsets, mut rng, still_needed)| async move {
+        move |(snapshot, projection, selected_fragments, drawn_offsets, mut rng, still_needed)| async move {
             let still = still_needed.load(Ordering::Relaxed);
             let mut seen_offsets = drawn_offsets.lock().await;
             if still == 0 || seen_offsets.len() as usize >= max_drawn {
@@ -1177,8 +1220,6 @@ fn sample_training_data_scan_by_indices(
             let remaining = num_rows.saturating_sub(seen_offsets.len() as usize);
             let target = still.min(max_drawn - seen_offsets.len() as usize);
             let mut sampled_offsets = if remaining <= target.saturating_mul(4) {
-                // Few offsets remain unseen, so shuffling the unseen set is
-                // cheaper than repeatedly rejecting already-sampled offsets.
                 let mut unseen_indices = (0..num_rows as u64)
                     .filter(|index| !seen_offsets.contains(*index))
                     .collect::<Vec<_>>();
@@ -1189,9 +1230,6 @@ fn sample_training_data_scan_by_indices(
             } else {
                 let mut sampled_offsets = Vec::with_capacity(target);
                 while sampled_offsets.len() < target {
-                    // A partial run would take the first rows of its run. A null
-                    // refill shorter than a null run prefix would then read only
-                    // such prefixes, so the tail of a round draws single rows.
                     let run_rows = if target - sampled_offsets.len() < block_rows {
                         1
                     } else {
@@ -1216,21 +1254,26 @@ fn sample_training_data_scan_by_indices(
                     let chunk = offsets.by_ref().take(batch_rows).collect::<Vec<_>>();
                     (!chunk.is_empty()).then_some((chunk, offsets))
                 });
-            let read_dataset = dataset.clone();
+            let read_snapshot = snapshot.clone();
             let read_projection = projection.clone();
             let read_fragments = selected_fragments.clone();
             let batches = chunks
                 .map(move |offsets| {
-                    let dataset = read_dataset.clone();
+                    let snapshot = read_snapshot.clone();
                     let projection = read_projection.clone();
                     let fragments = read_fragments.clone();
                     async move {
-                        let mut row_addrs =
-                            row_offsets_to_row_addresses(&fragments, &offsets).await?;
+                        let mut row_addrs = snapshot
+                            .row_offsets_to_row_addresses_in_fragments(&fragments, &offsets)
+                            .await?;
                         row_addrs.sort_unstable();
-                        TakeBuilder::try_new_from_addresses(dataset, row_addrs, projection)?
-                            .execute()
-                            .await
+                        TakeBuilder::try_new_from_snapshot_addresses(
+                            snapshot,
+                            row_addrs,
+                            projection,
+                        )?
+                        .execute()
+                        .await
                     }
                 })
                 .buffered(batch_readahead);
@@ -1238,7 +1281,7 @@ fn sample_training_data_scan_by_indices(
             Ok::<_, Error>(Some((
                 batches,
                 (
-                    dataset,
+                    snapshot,
                     projection,
                     selected_fragments,
                     drawn_offsets,
@@ -1252,10 +1295,10 @@ fn sample_training_data_scan_by_indices(
 }
 
 fn resolve_scan_fragments(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     fragment_ids: &[u32],
 ) -> Result<Vec<lance_table::format::Fragment>> {
-    dataset.get_fragment_metadata_from_ids(fragment_ids)
+    snapshot.get_fragment_metadata_from_ids(fragment_ids)
 }
 
 /// Build a FixedSizeListArray from raw flat value bytes.
@@ -1419,7 +1462,7 @@ where
 /// byte buffer and dropped immediately, keeping peak memory proportional to the
 /// output sample.
 async fn sample_fsl_uniform(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     sample_size_hint: usize,
     num_rows: usize,
@@ -1428,26 +1471,26 @@ async fn sample_fsl_uniform(
 ) -> Result<FixedSizeListArray> {
     let indices = generate_random_indices(num_rows, sample_size_hint);
     if samples_by_scan(num_rows, indices.len(), byte_width) {
-        return sample_fsl_by_scan(dataset, column, &indices, byte_width, vector_field).await;
+        return sample_fsl_by_scan(snapshot, column, &indices, byte_width, vector_field).await;
     }
-    let projection = Arc::new(dataset.schema().project(&[column])?);
+    let projection = Arc::new(snapshot.schema().project(&[column])?);
 
     let batch_rows = training_sample_batch_rows(byte_width)?;
     let batch_readahead = training_sample_readahead(
         sample_size_hint,
         byte_width,
-        dataset.table_state.object_store.io_parallelism(),
+        snapshot.object_store().io_parallelism(),
     )?;
     let mut values_buf = MutableBuffer::with_capacity(sample_size_hint * byte_width);
     let mut total_rows: usize = 0;
 
     let total_chunks = indices.len().div_ceil(batch_rows);
-    let dataset = Arc::new(dataset.clone());
+    let snapshot = Arc::new(snapshot.clone());
     let mut batches = stream::iter(indices.chunks(batch_rows).map(<[u64]>::to_vec))
         .map(move |chunk| {
-            let dataset = dataset.clone();
+            let snapshot = snapshot.clone();
             let projection = projection.clone();
-            async move { dataset.take(&chunk, projection).await }
+            async move { snapshot.take(&chunk, projection).await }
         })
         .buffered(batch_readahead)
         .enumerate();
@@ -1480,26 +1523,19 @@ async fn sample_fsl_uniform(
     fsl_values_to_array(vector_field, values_buf, total_rows)
 }
 
-/// Read the rows at sorted `indices` with one sequential scan of `column`
-/// instead of `take`: the same uniform sample, read at scan speed.
-///
-/// `take` of a dense sample is bound by the latency of one small read per row,
-/// while a scan streams whole pages, so once the sample is dense enough (see
-/// [`DENSE_SAMPLE_SCAN_BYTES_PER_ROW`]) reading every row and keeping the
-/// sampled ones is faster.
 async fn sample_fsl_by_scan(
-    dataset: &Dataset,
+    snapshot: &crate::dataset::ReadState,
     column: &str,
     indices: &[u64],
     byte_width: usize,
     vector_field: &lance_core::datatypes::Field,
 ) -> Result<FixedSizeListArray> {
-    let mut scanner = dataset.scan();
+    let mut scanner = snapshot.scan_ref();
     scanner.project(&[column])?.scan_in_order(true);
     if let Some(batch_bytes) = super::builder::constrained_vector_batch_bytes() {
-        super::builder::configure_constrained_vector_scan(
+        super::builder::configure_constrained_vector_scan_for_schema(
             &mut scanner,
-            dataset,
+            snapshot.schema(),
             column,
             batch_bytes,
         )?;
@@ -1965,9 +2001,10 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 4);
 
+        let snapshot = dataset.read_state();
         let still_needed = Arc::new(AtomicUsize::new(SAMPLE_ROWS));
         let mut scan = sample_training_data_scan_by_indices(
-            &dataset,
+            &snapshot,
             "vec",
             ROWS,
             training_sample_batch_rows(2048 * 4).unwrap(),
@@ -1988,7 +2025,7 @@ mod tests {
         // vector and a 4 KiB local block it returns one row per batch.
         dataset.table_state.object_store.io_stats_incremental();
         let point_scan =
-            sample_training_data_scan(&dataset, "vec", SAMPLE_ROWS, ROWS, 2048 * 4).unwrap();
+            sample_training_data_scan(&snapshot, "vec", SAMPLE_ROWS, ROWS, 2048 * 4).unwrap();
         let point_sample = sample_nullable_fsl(
             "vec",
             SAMPLE_ROWS,
@@ -2086,11 +2123,12 @@ mod tests {
 
         // Exercise chunk boundaries with a small budget so the fixture stays
         // lightweight independently of the production 64 MiB batch target.
+        let snapshot = dataset.read_state();
         let still_needed = Arc::new(AtomicUsize::new(sample_size));
         let scan = sample_training_data_scan_by_indices(
-            &dataset,
+            &snapshot,
             "vec",
-            count_rows(&dataset, fragments.as_deref()).await.unwrap(),
+            count_rows(&snapshot, fragments.as_deref()).await.unwrap(),
             32,
             batch_readahead,
             fragments.as_deref(),
@@ -2132,11 +2170,12 @@ mod tests {
         const BLOCK_ROWS: usize = 16;
         let (dataset, _) = write_id_vectors(1024, false, fragments.as_deref()).await;
         // A non-nullable column must leave the independent-row paths too.
+        let snapshot = dataset.read_state();
         let sample = sample_training_data(
-            &dataset,
+            &snapshot,
             "vec",
             SAMPLE_ROWS,
-            count_rows(&dataset, fragments.as_deref()).await.unwrap(),
+            count_rows(&snapshot, fragments.as_deref()).await.unwrap(),
             dataset.schema().field("vec").unwrap(),
             false,
             fragments.as_deref(),
@@ -2191,8 +2230,9 @@ mod tests {
         let rounds = Arc::new(AtomicUsize::new(0));
         let round_count = rounds.clone();
         // One batch per round, so batches count the sequential refill rounds.
+        let snapshot = dataset.read_state();
         let scan = sample_training_data_scan_by_indices(
-            &dataset,
+            &snapshot,
             "vec",
             ROWS,
             SAMPLE_ROWS,
@@ -2253,7 +2293,7 @@ mod tests {
         #[values(None, Some(vec![1, 3]))] fragments: Option<Vec<u32>>,
     ) {
         let (dataset, expected) = write_id_vectors(256, true, fragments.as_deref()).await;
-        let num_rows = count_rows(&dataset, fragments.as_deref()).await.unwrap();
+        let num_rows = count_rows(&dataset.read_state(), fragments.as_deref()).await.unwrap();
         let drawn_offsets = Arc::new(Mutex::new(RoaringTreemap::new()));
         let mut sampled = roaring::RoaringBitmap::new();
         let mut sample = async |sample_size: usize, max_drawn: usize| {
@@ -2442,7 +2482,7 @@ mod tests {
         let num_rows = dataset.count_rows(None).await.unwrap();
         let indices = generate_random_indices(num_rows, num_rows / 2);
         let field = dataset.schema().field("vec").unwrap().clone();
-        let scanned = sample_fsl_by_scan(&dataset, "vec", &indices, 8 * 4, &field)
+        let scanned = sample_fsl_by_scan(&dataset.read_state(), "vec", &indices, 8 * 4, &field)
             .await
             .unwrap();
 
@@ -2624,10 +2664,11 @@ mod tests {
         let dataset = multivector_rows(&lengths).await;
         let rows: Vec<usize> = rows.into_iter().collect();
         let fragment_ids = fragment_ids.as_deref();
-        let num_rows = count_rows(&dataset, fragment_ids).await.unwrap();
+        let snapshot = dataset.read_state();
+        let num_rows = count_rows(&snapshot, fragment_ids).await.unwrap();
 
         let sample = sample_across_rows(
-            &dataset,
+            &snapshot,
             "mv",
             rows.len() * 10,
             rows.len(),
@@ -2825,7 +2866,7 @@ mod tests {
     async fn test_count_rows_none() {
         let dataset = make_three_fragment_dataset().await;
         assert_eq!(dataset.get_fragments().len(), 3);
-        assert_eq!(count_rows(&dataset, None).await.unwrap(), 450);
+        assert_eq!(count_rows(&dataset.read_state(), None).await.unwrap(), 450);
     }
 
     #[tokio::test]
@@ -2837,7 +2878,7 @@ mod tests {
             .map(|f| f.id() as u32)
             .collect();
         // Skip the middle fragment (200 rows); expect 100 + 150 = 250.
-        let result = count_rows(&dataset, Some(&[ids[0], ids[2]])).await.unwrap();
+        let result = count_rows(&dataset.read_state(), Some(&[ids[0], ids[2]])).await.unwrap();
         assert_eq!(result, 250);
     }
 
@@ -2850,7 +2891,7 @@ mod tests {
             .map(|f| f.id() as u32)
             .collect();
         // Pass the same two fragments in reverse (unsorted) order; result must match.
-        let result = count_rows(&dataset, Some(&[ids[2], ids[0]])).await.unwrap();
+        let result = count_rows(&dataset.read_state(), Some(&[ids[2], ids[0]])).await.unwrap();
         assert_eq!(result, 250);
     }
 
@@ -2924,13 +2965,14 @@ mod tests {
             .iter()
             .map(|f| f.id() as u32)
             .collect();
-        let num_rows = count_rows(&dataset, Some(&fragment_ids)).await.unwrap();
+        let snapshot = dataset.read_state();
+        let num_rows = count_rows(&snapshot, Some(&fragment_ids)).await.unwrap();
 
         // Use small batches to exercise prefetch across a round without
         // allocating the production 64 MiB per batch.
         let still_needed = Arc::new(AtomicUsize::new(still));
         let mut scan = sample_training_data_scan_by_indices(
-            &dataset,
+            &snapshot,
             "vec",
             num_rows,
             128,
@@ -3110,7 +3152,7 @@ mod tests {
         .await
         .unwrap();
         let field_a = ds_a.schema().field("vec").unwrap();
-        let sampled_a = sample_fsl_by_scan(&ds_a, "vec", &[0, 1, 2, 3], byte_width, field_a)
+        let sampled_a = sample_fsl_by_scan(&ds_a.read_state(), "vec", &[0, 1, 2, 3], byte_width, field_a)
             .await
             .unwrap();
         assert_eq!(sampled_a.len(), 3);
@@ -3154,7 +3196,7 @@ mod tests {
         assert!(field_path_is_nullable(ds_b.schema(), "data.embedding"));
         let field_b = ds_b.schema().field("data.embedding").unwrap();
         let sampled_b =
-            sample_fsl_by_scan(&ds_b, "data.embedding", &[0, 1, 2, 3], byte_width, field_b)
+            sample_fsl_by_scan(&ds_b.read_state(), "data.embedding", &[0, 1, 2, 3], byte_width, field_b)
                 .await
                 .unwrap();
         assert_eq!(sampled_b.len(), 3);

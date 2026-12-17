@@ -63,7 +63,7 @@ fn query(column: &str, granularity: Option<DocumentGranularity>) -> MatchQuery {
 fn restore(exec: &FlatMatchFilterExec, decoded: Arc<dyn ExecutionPlan>) -> FlatMatchFilterExec {
     FlatMatchFilterExec::try_new(
         decoded,
-        exec.dataset().clone(),
+        exec.snapshot().clone(),
         exec.query().clone(),
         exec.params().clone(),
         exec.document_binding(),

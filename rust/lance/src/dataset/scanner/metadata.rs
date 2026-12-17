@@ -21,7 +21,6 @@ use lance_index::scalar::inverted::{DOC_INDEX_COL, SCORE_COL};
 use lance_io::stream::RecordBatchStream;
 
 use super::{DatasetRecordBatchStream, Scanner};
-use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::{Error, Result};
 
 /// Precision requested for the number of distinct visible matches before paging.

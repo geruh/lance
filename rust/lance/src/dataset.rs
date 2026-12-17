@@ -14,10 +14,8 @@ use lance_core::deepsize::DeepSizeOf;
 use crate::dataset::metadata::UpdateFieldMetadataBuilder;
 use crate::dataset::transaction::translate_schema_metadata_updates;
 use crate::session::index_caches::DSIndexCache;
-use itertools::Itertools;
 use lance_core::datatypes::{OnMissing, OnTypeMismatch, Projectable, Projection};
 use lance_core::traits::DatasetTakeRows;
-use lance_core::utils::address::RowAddress;
 use lance_core::utils::tracing::{
     DATASET_DELETING_EVENT, DATASET_DROPPING_COLUMN_EVENT, TRACE_DATASET_EVENTS,
 };
@@ -50,8 +48,6 @@ pub use lance_table_runtime::{Version, VersionRef, VersionTransaction};
 use object_store::path::Path;
 use rand::{Rng, seq::index::sample as sample_indices};
 use roaring::RoaringBitmap;
-use rowids::get_row_id_index;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::num::NonZero;
@@ -86,8 +82,10 @@ pub mod retrieval;
 pub mod rowids;
 pub mod scanner;
 mod schema_evolution;
+mod read_state;
 mod snapshot_identity;
 pub mod sql;
+pub use read_state::{IntoReadState, ReadState};
 pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
@@ -133,8 +131,6 @@ pub mod write;
 pub use data_file::DataFileTarget;
 pub use fragment_slice::fragment_slice_planning_metadata;
 pub use lance_table_runtime::write::DataFilePart;
-
-pub(crate) use take::row_offsets_to_row_addresses;
 
 use self::builder::DatasetBuilder;
 use self::cleanup::RemovalStats;
@@ -266,8 +262,6 @@ pub struct Dataset {
     pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
-    /// Index metadata held in memory for an uncommitted staged dataset.
-    pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -570,8 +564,42 @@ impl Dataset {
             opened_vector_indices: Arc::default(),
             fts_coverage_withdrawals: Arc::default(),
             filter_schema: Default::default(),
-            staged_indices: None,
         }
+    }
+
+    /// Borrow this committed dataset as an immutable, commit-free [`ReadState`].
+    pub fn read_state(&self) -> ReadState {
+        ReadState::from_committed(self)
+    }
+
+    /// Wrap this committed dataset as an `Arc<ReadState>`.
+    pub fn read_state_arc(self: &Arc<Self>) -> Arc<ReadState> {
+        Arc::new(ReadState::from_committed(self))
+    }
+
+    pub(crate) fn read_context(&self) -> lance_table_runtime::FragmentReadContext {
+        self.table_view().read_context()
+    }
+
+    pub(crate) fn commit_history(&self) -> lance_table_runtime::CommitHistory {
+        self.table_view().commit_history()
+    }
+
+    pub(crate) fn index_caches(&self) -> crate::index::loading::IndexCaches {
+        crate::index::loading::IndexCaches {
+            session: self.session.clone(),
+            index_cache: self.index_cache.clone(),
+            opened_vector_indices: self.opened_vector_indices.clone(),
+            fts_coverage_withdrawals: self.fts_coverage_withdrawals.clone(),
+        }
+    }
+
+    pub(crate) fn index_catalog(&self) -> crate::index::loading::IndexCatalog {
+        crate::index::loading::IndexCatalog::Committed(
+            lance_table_runtime::CommittedIndexCatalog::from_table(Arc::new(
+                self.table_view().to_table(),
+            )),
+        )
     }
 
     pub(crate) fn table_view(&self) -> TableView<'_> {
@@ -628,7 +656,6 @@ impl Dataset {
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
         self.filter_schema = Default::default();
-        self.staged_indices = None;
     }
 
     /// Check out the latest version of the branch.
@@ -1187,7 +1214,6 @@ impl Dataset {
     /// If there was no transaction file written for this version of the dataset
     /// then this will return None.
     pub async fn read_transaction(&self) -> Result<Option<Transaction>> {
-        self.ensure_published()?;
         self.table_view().read_transaction().await
     }
 
@@ -2025,79 +2051,7 @@ impl Dataset {
         projection: &Schema,
         fragment_ids: Option<&[u32]>,
     ) -> Result<RecordBatch> {
-        match fragment_ids {
-            None => {
-                let num_rows = self.count_rows(None).await?;
-                let offsets = sample_row_offsets(&mut rand::rng(), num_rows, n);
-                self.take(&offsets, projection.clone()).await
-            }
-            Some(fragment_ids) => {
-                if fragment_ids.is_empty() {
-                    return Err(Error::invalid_input(
-                        "Dataset::sample does not accept an empty fragment_ids list".to_string(),
-                    ));
-                }
-
-                let selected_fragments = self.get_fragments_from_ids(fragment_ids)?;
-
-                let num_rows = stream::iter(selected_fragments.iter().cloned())
-                    .map(|fragment| async move { fragment.count_rows(None).await })
-                    .buffer_unordered(16)
-                    .try_fold(0_u64, |acc, rows| async move {
-                        acc.checked_add(rows as u64).ok_or_else(|| {
-                            Error::invalid_input(format!(
-                                "Dataset::sample selected live row count overflow: {acc} + {rows}"
-                            ))
-                        })
-                    })
-                    .await?;
-
-                let num_rows = usize::try_from(num_rows).map_err(|_| {
-                    Error::invalid_input(format!(
-                        "Dataset::sample selected live row count {num_rows} exceeds usize::MAX ({})",
-                        usize::MAX
-                    ))
-                })?;
-                let offsets = sample_row_offsets(&mut rand::rng(), num_rows, n);
-
-                self.take_offsets_in_fragments(&selected_fragments, &offsets, projection)
-                    .await
-            }
-        }
-    }
-
-    /// The rows at `offsets`, counted over the live rows of `fragment_ids`, or
-    /// of the whole dataset when `None`.
-    pub(crate) async fn take_offsets(
-        &self,
-        offsets: &[u64],
-        projection: &Schema,
-        fragment_ids: Option<&[u32]>,
-    ) -> Result<RecordBatch> {
-        match fragment_ids {
-            None => self.take(offsets, projection.clone()).await,
-            Some(fragment_ids) => {
-                let fragments = self.get_fragments_from_ids(fragment_ids)?;
-                self.take_offsets_in_fragments(&fragments, offsets, projection)
-                    .await
-            }
-        }
-    }
-
-    async fn take_offsets_in_fragments(
-        &self,
-        fragments: &[FileFragment],
-        offsets: &[u64],
-        projection: &Schema,
-    ) -> Result<RecordBatch> {
-        let row_addrs = row_offsets_to_row_addresses(fragments, offsets).await?;
-        let dataset = Arc::new(self.clone());
-        let projection = Arc::new(
-            ProjectionRequest::from(projection.clone()).into_projection_plan(dataset.clone())?,
-        );
-        TakeBuilder::try_new_from_addresses(dataset, row_addrs, projection)?
-            .execute()
-            .await
+        self.read_state().sample(n, projection, fragment_ids).await
     }
 
     /// Delete rows based on a predicate.
@@ -2892,7 +2846,6 @@ impl Dataset {
 
     /// Return whether the dataset has a newer committed version.
     pub async fn is_stale(&self) -> Result<bool> {
-        self.ensure_published()?;
         self.table_view().is_stale().await
     }
 
@@ -2904,7 +2857,6 @@ impl Dataset {
     /// [`Self::is_stale`].
     #[doc(hidden)]
     pub async fn has_successor_version(&self) -> Result<bool> {
-        self.ensure_published()?;
         self.table_view().has_successor_version().await
     }
 
@@ -2981,48 +2933,8 @@ impl Dataset {
         Ok(fragments.into_iter().flatten().collect())
     }
 
-    pub(crate) fn get_existing_fragments_from_ids(
-        &self,
-        fragment_ids: &[u32],
-    ) -> Vec<FileFragment> {
-        let ordered_ids = Self::normalize_fragment_ids(fragment_ids);
-        self.get_frags_from_ordered_ids(&ordered_ids)
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-
-    pub(crate) fn get_fragment_metadata_from_ids(
-        &self,
-        fragment_ids: &[u32],
-    ) -> Result<Vec<Fragment>> {
-        Ok(self
-            .get_fragments_from_ids(fragment_ids)?
-            .into_iter()
-            .map(|fragment| fragment.metadata().clone())
-            .collect())
-    }
-
-    pub(crate) fn get_existing_fragment_metadata_from_ids(
-        &self,
-        fragment_ids: &[u32],
-    ) -> Vec<Fragment> {
-        self.get_existing_fragments_from_ids(fragment_ids)
-            .into_iter()
-            .map(|fragment| fragment.metadata().clone())
-            .collect()
-    }
-
     pub(crate) async fn count_rows_in_fragments(&self, fragment_ids: &[u32]) -> Result<usize> {
         let fragments = self.get_fragments_from_ids(fragment_ids)?;
-        self.count_rows_in_resolved_fragments(fragments).await
-    }
-
-    pub(crate) async fn count_rows_in_existing_fragments(
-        &self,
-        fragment_ids: &[u32],
-    ) -> Result<usize> {
-        let fragments = self.get_existing_fragments_from_ids(fragment_ids);
         self.count_rows_in_resolved_fragments(fragments).await
     }
 
@@ -3060,145 +2972,9 @@ impl Dataset {
     }
 
     // This method filters deleted items from `addr_or_ids` using `addrs` as a reference
-    async fn filter_addr_or_ids(&self, addr_or_ids: &[u64], addrs: &[u64]) -> Result<Vec<u64>> {
-        // The final zip pairs these positionally; misalignment must fail
-        // loud rather than truncate.
-        if addr_or_ids.len() != addrs.len() {
-            return Err(Error::internal(format!(
-                "filter_addr_or_ids: addr_or_ids has {} entries but addrs has {}",
-                addr_or_ids.len(),
-                addrs.len()
-            )));
-        }
-        if addrs.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut perm = permutation::sort(addrs);
-        // First we sort the addrs, then we transform from Vec<u64> to Vec<Option<u64>> and then
-        // we un-sort and use the None values to filter `addr_or_ids`
-        let sorted_addrs = perm.apply_slice(addrs);
-
-        // Only collect deletion vectors for the fragments referenced by the given addrs
-        let referenced_frag_ids = sorted_addrs
-            .iter()
-            .map(|addr| RowAddress::from(*addr).fragment_id())
-            .dedup()
-            .collect::<Vec<_>>();
-        let frags = self.get_frags_from_ordered_ids(&referenced_frag_ids);
-        let dv_futs = frags
-            .iter()
-            .map(|frag| {
-                if let Some(frag) = frag {
-                    frag.get_deletion_vector().boxed()
-                } else {
-                    std::future::ready(Ok(None)).boxed()
-                }
-            })
-            .collect::<Vec<_>>();
-        let dvs = stream::iter(dv_futs)
-            .buffered(self.table_state.object_store.io_parallelism())
-            .try_collect::<Vec<_>>()
-            .await?;
-
-        // Iterate through the sorted addresses and sorted fragments (and sorted deletion vectors)
-        // and filter out addresses that have been deleted
-        let mut filtered_sorted_addrs = Vec::with_capacity(sorted_addrs.len());
-        let mut sorted_addr_iter = sorted_addrs.into_iter().map(RowAddress::from);
-        let mut next_addr = sorted_addr_iter.next().unwrap();
-        let mut exhausted = false;
-
-        for frag_dv in frags.iter().zip(dvs).zip(referenced_frag_ids.iter()) {
-            let ((frag, dv), frag_id) = frag_dv;
-            if frag.is_some() {
-                // Frag exists
-                if let Some(dv) = dv.as_ref() {
-                    // Deletion vector exists, scan DV
-                    for deleted in dv.to_sorted_iter() {
-                        while next_addr.fragment_id() == *frag_id
-                            && next_addr.row_offset() < deleted
-                        {
-                            filtered_sorted_addrs.push(Some(u64::from(next_addr)));
-                            if let Some(next) = sorted_addr_iter.next() {
-                                next_addr = next;
-                            } else {
-                                exhausted = true;
-                                break;
-                            }
-                        }
-                        if exhausted {
-                            break;
-                        }
-                        if next_addr.fragment_id() != *frag_id {
-                            break;
-                        }
-                        if next_addr.row_offset() == deleted {
-                            filtered_sorted_addrs.push(None);
-                            if let Some(next) = sorted_addr_iter.next() {
-                                next_addr = next;
-                            } else {
-                                exhausted = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if exhausted {
-                    break;
-                }
-                // Either no deletion vector, or we've exhausted it, keep everything else
-                // in this frag
-                while next_addr.fragment_id() == *frag_id {
-                    filtered_sorted_addrs.push(Some(u64::from(next_addr)));
-                    if let Some(next) = sorted_addr_iter.next() {
-                        next_addr = next;
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                // Frag doesn't exist (possibly deleted), delete all items
-                while next_addr.fragment_id() == *frag_id {
-                    filtered_sorted_addrs.push(None);
-                    if let Some(next) = sorted_addr_iter.next() {
-                        next_addr = next;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // filtered_sorted_ids is now a Vec with the same size as sorted_addrs, but with None
-        // values where the corresponding address was deleted.  We now need to un-sort it and
-        // filter out the deleted addresses.
-        perm.apply_inv_slice_in_place(&mut filtered_sorted_addrs);
-        Ok(addr_or_ids
-            .iter()
-            .zip(filtered_sorted_addrs)
-            .filter_map(|(addr_or_id, maybe_addr)| maybe_addr.map(|_| *addr_or_id))
-            .collect())
-    }
-
+    #[cfg(test)]
     pub(crate) async fn filter_deleted_ids(&self, ids: &[u64]) -> Result<Vec<u64>> {
-        let (ids, addresses) = if let Some(row_id_index) = get_row_id_index(self).await? {
-            // Ids absent from the deletion-aware index are deleted; drop
-            // them from both lists to keep the zip aligned. ids.len() is an
-            // upper bound on the output size, so allocate once up front.
-            let mut live_ids = Vec::with_capacity(ids.len());
-            let mut addresses = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(address) = row_id_index.get(*id)? {
-                    live_ids.push(*id);
-                    addresses.push(u64::from(address));
-                }
-            }
-            (Cow::Owned(live_ids), Cow::Owned(addresses))
-        } else {
-            (Cow::Borrowed(ids), Cow::Borrowed(ids))
-        };
-
-        self.filter_addr_or_ids(&ids, &addresses).await
+        self.read_state().filter_deleted_ids(ids).await
     }
 
     /// Gets the number of files that are so small they don't even have a full

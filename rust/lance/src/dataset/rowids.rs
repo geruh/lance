@@ -9,7 +9,7 @@ mod spill;
 #[cfg(test)]
 mod validate;
 
-use super::Dataset;
+use super::{Dataset, ReadState};
 use crate::{Error, Result};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::utils::address::RowAddress;
@@ -27,7 +27,9 @@ use lance_table::{
 use std::sync::{Arc, OnceLock};
 
 pub use lance_table_runtime::rowids::RowVersionKind;
-pub(crate) use spill::place_carried_row_lineage;
+pub(crate) use spill::{
+    inline_row_lineage_max_bytes_on_snapshot, place_carried_row_lineage_on_snapshot,
+};
 pub use spill::{
     DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES, INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY,
     PlacedRowLineage, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY, inline_row_lineage_max_bytes,
@@ -35,6 +37,18 @@ pub use spill::{
 };
 #[cfg(test)]
 pub(crate) use spill::{RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
+
+/// Load a row id sequence from the given snapshot and fragment.
+pub(crate) async fn load_row_id_sequence_on_snapshot(
+    snapshot: &ReadState,
+    fragment: &Fragment,
+) -> Result<Arc<RowIdSequence>> {
+    lance_table_runtime::rowids::load_row_id_sequence_from_context(
+        snapshot.read_context(),
+        fragment,
+    )
+    .await
+}
 
 /// Load a row id sequence from the given dataset and fragment.
 pub async fn load_row_id_sequence(
@@ -49,12 +63,35 @@ pub async fn load_row_id_sequence(
 }
 
 /// Decode the row id sequence of `fragment`, bypassing every cache.
-async fn read_row_id_sequence(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
+async fn read_row_id_sequence_on_snapshot(
+    snapshot: &ReadState,
+    fragment: &Fragment,
+) -> Result<RowIdSequence> {
     match &fragment.row_id_meta {
         None => Err(Error::internal("Missing row id meta")),
         Some(RowIdMeta::Inline(data)) => read_row_ids(data),
-        Some(RowIdMeta::Column) => read_spilled_row_ids(dataset, fragment).await,
+        Some(RowIdMeta::Column) => {
+            lance_table_runtime::rowids::read_spilled_row_ids_from_context(
+                snapshot.read_context(),
+                fragment,
+            )
+            .await
+        }
     }
+}
+
+/// Load one of the fragment's per-row version sequences on a [`ReadState`].
+pub(crate) async fn load_row_version_sequence_on_snapshot(
+    snapshot: &ReadState,
+    fragment: &Fragment,
+    kind: RowVersionKind,
+) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
+    lance_table_runtime::rowids::load_row_version_sequence_from_context(
+        snapshot.read_context(),
+        fragment,
+        kind,
+    )
+    .await
 }
 
 /// Load one of the fragment's per-row version sequences, wherever it is stored.
@@ -112,6 +149,24 @@ pub(super) async fn validate_stable_row_ids(dataset: &Dataset) -> Result<()> {
     lance_table_runtime::rowids::validate_stable_row_ids(&dataset.table_view().to_table()).await
 }
 
+/// Load row id sequences from the given snapshot and fragments.
+pub(crate) fn load_row_id_sequences_on_snapshot<'a>(
+    snapshot: &'a ReadState,
+    fragments: &'a [Fragment],
+) -> impl Stream<Item = Result<(u32, Arc<RowIdSequence>)>> + 'a {
+    let read_ctx = Arc::new(snapshot.read_context());
+    futures::stream::iter(fragments)
+        .map(move |fragment| {
+            let read_ctx = read_ctx.clone();
+            async move {
+                lance_table_runtime::rowids::load_row_id_sequence_from_context(&read_ctx, fragment)
+                    .map_ok(move |seq| (fragment.id as u32, seq))
+                    .await
+            }
+        })
+        .buffer_unordered(snapshot.object_store().io_parallelism())
+}
+
 /// Load row id sequences from the given dataset and fragments.
 ///
 /// Returned as a stream of (fragment_id, sequence) pairs. These are not
@@ -133,11 +188,35 @@ pub fn load_row_id_sequences<'a>(
         .buffer_unordered(dataset.table_state.object_store.io_parallelism())
 }
 
+pub(crate) async fn get_row_id_index_on_snapshot(
+    snapshot: &ReadState,
+) -> Result<Option<Arc<RowIdIndex>>> {
+    get_row_id_index_with_on_snapshot(snapshot, true).await
+}
+
 pub async fn get_row_id_index(dataset: &Dataset) -> Result<Option<Arc<RowIdIndex>>> {
     get_row_id_index_with(dataset, true).await
 }
 
+#[cfg(test)]
 pub(crate) use resolve::resolve_row_ids;
+pub(crate) use resolve::resolve_row_ids_on_snapshot;
+
+pub(crate) async fn get_row_id_index_with_on_snapshot(
+    snapshot: &ReadState,
+    with_deletions: bool,
+) -> Result<Option<Arc<RowIdIndex>>> {
+    if !snapshot.manifest().uses_stable_row_ids() {
+        return Ok(None);
+    }
+    let _ = snapshot;
+    lance_table_runtime::rowids::get_row_id_index_with_context(
+        snapshot.read_context(),
+        with_deletions,
+        snapshot.index_cache(),
+    )
+    .await
+}
 
 /// The row id index, built with or without the deletion vectors.
 ///
@@ -149,47 +228,54 @@ pub(crate) async fn get_row_id_index_with(
     dataset: &Dataset,
     with_deletions: bool,
 ) -> Result<Option<Arc<RowIdIndex>>> {
-    lance_table_runtime::rowids::get_row_id_index_with_cache(
-        &dataset.table_view().to_table(),
-        with_deletions,
-        &dataset.index_cache,
-    )
-    .await
+    get_row_id_index_with_on_snapshot(&dataset.read_state(), with_deletions).await
 }
 
+pub(crate) async fn resolve_take_row_ids_on_snapshot(
+    snapshot: &ReadState,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    if !snapshot.manifest().uses_stable_row_ids() {
+        return Ok(None);
+    }
+    if let Some(addresses) =
+        resolve::try_resolve_inline_take_row_ids(snapshot, row_ids, with_deletions).await?
+    {
+        return Ok(Some(addresses));
+    }
+    resolve_row_ids_on_snapshot(snapshot, row_ids, with_deletions).await
+}
+
+#[cfg(test)]
 pub(super) async fn resolve_take_row_ids(
     dataset: &Dataset,
     row_ids: &[u64],
     with_deletions: bool,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    if !dataset.manifest.uses_stable_row_ids() {
+    resolve_take_row_ids_on_snapshot(&dataset.read_state(), row_ids, with_deletions).await
+}
+
+/// The [`RowIdIndex`] a row-id -> row-address translation needs, or `None` when
+/// the snapshot has no stable row ids.
+pub(crate) async fn row_id_index_for_translation_on_snapshot(
+    snapshot: &ReadState,
+) -> Result<Option<Arc<RowIdIndex>>> {
+    if !snapshot.manifest().uses_stable_row_ids() {
         return Ok(None);
     }
-    if let Some(addresses) =
-        resolve::try_resolve_inline_take_row_ids(dataset, row_ids, with_deletions).await?
-    {
-        return Ok(Some(addresses));
-    }
-    resolve_row_ids(dataset, row_ids, with_deletions).await
+    get_row_id_index_on_snapshot(snapshot)
+        .await?
+        .map(Some)
+        .ok_or_else(|| {
+            Error::internal("dataset uses stable row ids but has no row id index to translate with")
+        })
 }
-/// The [`RowIdIndex`] a row-id -> row-address translation needs, or `None` when
-/// the dataset has no stable row ids and an id already *is* an address, so there
-/// is nothing to translate.
-///
-/// [`get_row_id_index`] returns `None` for exactly that one case, so a stable-row-id
-/// dataset without an index is a broken invariant rather than a case for the caller
-/// to guess at — guessing is how a block-list mask ends up inverted into "allow
-/// nothing". Use this for callers that require a complete synchronous lookup;
-/// mask translations use [`resolve_row_ids`] to avoid eagerly building one.
+
 pub(crate) async fn row_id_index_for_translation(
     dataset: &Dataset,
 ) -> Result<Option<Arc<RowIdIndex>>> {
-    if !dataset.manifest.uses_stable_row_ids() {
-        return Ok(None);
-    }
-    get_row_id_index(dataset).await?.map(Some).ok_or_else(|| {
-        Error::internal("dataset uses stable row ids but has no row id index to translate with")
-    })
+    row_id_index_for_translation_on_snapshot(&dataset.read_state()).await
 }
 
 /// Map a set of physical row addresses to their stable row ids
@@ -614,46 +700,42 @@ where
     }
 }
 
-pub(crate) async fn translate_addr_treemap_to_row_ids(
-    dataset: &Dataset,
+pub(crate) async fn translate_addr_treemap_to_row_ids_on_snapshot(
+    snapshot: &ReadState,
     addrs: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
-    let max_batch_fragments = dataset
-        .table_state
-        .object_store
+    let max_batch_fragments = snapshot
+        .object_store()
         .io_parallelism()
         .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
+    let read_ctx = Arc::new(snapshot.read_context());
     translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
-        dataset
-            .get_fragment(fragment_id as usize)
-            .map(|file_fragment| async move {
-                let sequence_fut = load_row_id_sequence(dataset, file_fragment.metadata());
-                let deletion_fut = file_fragment.get_deletion_vector();
+        snapshot.find_fragment(u64::from(fragment_id)).map(|fragment| {
+            let read_ctx = read_ctx.clone();
+            async move {
+                let sequence_fut =
+                    lance_table_runtime::rowids::load_row_id_sequence_from_context(&read_ctx, fragment);
+                let deletion_fut = read_ctx.get_deletion_vector(fragment);
                 let (sequence, deletion_vector) = tokio::join!(sequence_fut, deletion_fut);
                 Ok((sequence?, deletion_vector?))
-            })
+            }
+        })
     })
     .await
 }
 
-/// Translate stable row ids into their current physical row addresses using
-/// cache-owned fragment lookups instead of a whole-dataset [`RowIdIndex`].
-/// This reverses [`translate_addr_treemap_to_row_ids`] to bring a
-/// row-id-domain scalar-index result into row-address domain (see
-/// `ScalarIndexLoader::row_id_result_to_row_addrs`).
-///
-/// An id with no live address (deleted, or superseded by compaction) is
-/// silently dropped, mirroring the "no live counterpart -> not part of the
-/// answer" contract of [`translate_addr_treemap_to_row_ids`]. `ids` must not
-/// contain a `RowAddrSelection::Full` marker — that is an address-domain-only
-/// shortcut ("this whole physical fragment matches") that no row-id-domain
-/// index ever produces, since a row-id-domain index has no notion of
-/// physical fragment layout to begin with.
-pub(crate) async fn translate_row_id_treemap_to_row_addrs(
+pub(crate) async fn translate_addr_treemap_to_row_ids(
     dataset: &Dataset,
+    addrs: &RowAddrTreeMap,
+) -> Result<RowAddrTreeMap> {
+    translate_addr_treemap_to_row_ids_on_snapshot(&dataset.read_state(), addrs).await
+}
+
+pub(crate) async fn translate_row_id_treemap_to_row_addrs_on_snapshot(
+    snapshot: &ReadState,
     ids: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
-    if !dataset.manifest.uses_stable_row_ids() {
+    if !snapshot.manifest().uses_stable_row_ids() {
         return Ok(ids.clone());
     }
     let Some(id_iter) = ids.row_addrs() else {
@@ -663,59 +745,60 @@ pub(crate) async fn translate_row_id_treemap_to_row_addrs(
         ));
     };
     let ids: Vec<u64> = id_iter.map(u64::from).collect();
-    let addrs = resolve_row_ids(dataset, &ids, true).await?.ok_or_else(|| {
-        Error::internal("dataset uses stable row ids but resolver returned no mapping")
-    })?;
+    let addrs = resolve_row_ids_on_snapshot(snapshot, &ids, true)
+        .await?
+        .ok_or_else(|| {
+            Error::internal("dataset uses stable row ids but resolver returned no mapping")
+        })?;
     Ok(RowAddrTreeMap::from_iter(
         addrs.into_iter().flatten().map(u64::from),
     ))
 }
 
-async fn translate_row_id_set_to_row_addrs(
-    dataset: &Dataset,
+async fn translate_row_id_set_to_row_addrs_on_snapshot(
+    snapshot: &ReadState,
     set: NullableRowAddrSet,
 ) -> Result<NullableRowAddrSet> {
     let (selected, nulls) = set.into_parts();
     Ok(NullableRowAddrSet::new(
-        translate_row_id_treemap_to_row_addrs(dataset, &selected).await?,
-        translate_row_id_treemap_to_row_addrs(dataset, &nulls).await?,
+        translate_row_id_treemap_to_row_addrs_on_snapshot(snapshot, &selected).await?,
+        translate_row_id_treemap_to_row_addrs_on_snapshot(snapshot, &nulls).await?,
     ))
 }
 
-/// Translate a row-id-domain [`NullableRowAddrMask`] into the row-address
-/// domain. Unlike the address -> row-id direction, both `AllowList` and
-/// `BlockList` are supported here: either way, only the ids actually listed
-/// in the mask need a lookup, never the full id universe (see
-/// [`translate_row_id_treemap_to_row_addrs`]).
-pub(crate) async fn translate_row_id_mask_to_row_addrs(
-    dataset: &Dataset,
+pub(crate) async fn translate_row_id_mask_to_row_addrs_on_snapshot(
+    snapshot: &ReadState,
     mask: NullableRowAddrMask,
 ) -> Result<NullableRowAddrMask> {
     match mask {
         NullableRowAddrMask::AllowList(set) => Ok(NullableRowAddrMask::AllowList(
-            translate_row_id_set_to_row_addrs(dataset, set).await?,
+            translate_row_id_set_to_row_addrs_on_snapshot(snapshot, set).await?,
         )),
         NullableRowAddrMask::BlockList(set) => Ok(NullableRowAddrMask::BlockList(
-            translate_row_id_set_to_row_addrs(dataset, set).await?,
+            translate_row_id_set_to_row_addrs_on_snapshot(snapshot, set).await?,
         )),
     }
 }
 
-/// Plain-[`RowAddrMask`] (post-`drop_nulls`) sibling of
-/// [`translate_row_id_mask_to_row_addrs`], for finalizing an
-/// [`lance_select::IndexExprResult`] to row-address domain.
-pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
-    dataset: &Dataset,
+pub(crate) async fn translate_row_id_plain_mask_to_row_addrs_on_snapshot(
+    snapshot: &ReadState,
     mask: RowAddrMask,
 ) -> Result<RowAddrMask> {
     match mask {
         RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
-            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
+            translate_row_id_treemap_to_row_addrs_on_snapshot(snapshot, &set).await?,
         )),
         RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
-            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
+            translate_row_id_treemap_to_row_addrs_on_snapshot(snapshot, &set).await?,
         )),
     }
+}
+
+pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
+    dataset: &Dataset,
+    mask: RowAddrMask,
+) -> Result<RowAddrMask> {
+    translate_row_id_plain_mask_to_row_addrs_on_snapshot(&dataset.read_state(), mask).await
 }
 
 /// Resolve row addresses to row ids, positionally: `addr = (fragment << 32) | offset`
@@ -726,12 +809,12 @@ pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
 /// resolve — a missing fragment, an out-of-range offset, or a `None` input —
 /// yield `None`. On datasets without stable row ids, addresses are the row
 /// ids, so the input is returned unchanged.
-pub async fn row_addrs_to_row_ids(
-    dataset: &Dataset,
+pub(crate) async fn row_addrs_to_row_ids_on_snapshot(
+    snapshot: &ReadState,
     addrs: impl IntoIterator<Item = Option<u64>>,
 ) -> Result<Vec<Option<u64>>> {
     let addrs: Vec<Option<u64>> = addrs.into_iter().collect();
-    if !dataset.manifest.uses_stable_row_ids() {
+    if !snapshot.manifest().uses_stable_row_ids() {
         return Ok(addrs);
     }
 
@@ -749,10 +832,10 @@ pub async fn row_addrs_to_row_ids(
 
     let mut ids: Vec<Option<u64>> = vec![None; addrs.len()];
     for (fragment_id, mut entries) in entries_by_fragment {
-        let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+        let Some(fragment) = snapshot.find_fragment(u64::from(fragment_id)) else {
             continue;
         };
-        let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+        let sequence = load_row_id_sequence_on_snapshot(snapshot, fragment).await?;
         entries.sort_unstable_by_key(|&(offset, _)| offset);
         let segments = sequence.segments();
         let mut seg_idx = 0usize;
@@ -799,6 +882,13 @@ pub async fn row_addrs_to_row_ids(
         }
     }
     Ok(ids)
+}
+
+pub async fn row_addrs_to_row_ids(
+    dataset: &Dataset,
+    addrs: impl IntoIterator<Item = Option<u64>>,
+) -> Result<Vec<Option<u64>>> {
+    row_addrs_to_row_ids_on_snapshot(&dataset.read_state(), addrs).await
 }
 
 /// Resolve row ids to their current row addresses, in input order.
@@ -910,40 +1000,52 @@ impl FragmentRowIdLookup {
 /// The returned lookup yields `None` for an address in a fragment outside
 /// `fragment_ids` or no longer in the dataset, past the end of its fragment,
 /// or at a deleted physical slot. Requires stable row ids.
-pub(crate) async fn live_row_addr_to_row_id_lookup(
-    dataset: &Dataset,
+pub(crate) async fn live_row_addr_to_row_id_lookup_on_snapshot(
+    snapshot: &ReadState,
     fragment_ids: impl IntoIterator<Item = u32>,
-) -> Result<impl Fn(u64) -> Option<u64> + Send + Sync + 'static> {
-    // Loaded concurrently (bounded by io_parallelism): on a dataset with many
-    // fragments, loading each one's row id sequence and deletion vector in
-    // turn serializes IO that has no reason to wait on the last one.
+) -> Result<Box<dyn Fn(u64) -> Option<u64> + Send + Sync>> {
+    let read_ctx = Arc::new(snapshot.read_context());
     let to_load: Vec<_> = fragment_ids
         .into_iter()
         .filter_map(|fragment_id| {
-            dataset
-                .get_fragment(fragment_id as usize)
-                .map(|fragment| (fragment_id, fragment))
+            snapshot
+                .find_fragment(u64::from(fragment_id))
+                .map(|fragment| (fragment_id, fragment.clone()))
         })
         .collect();
     let loaded: Vec<_> = futures::stream::iter(to_load)
-        .map(|(fragment_id, fragment)| async move {
-            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
-            let deletion_vector = fragment.get_deletion_vector().await?;
-            Result::Ok((fragment_id, sequence, deletion_vector))
+        .map(|(fragment_id, fragment)| {
+            let read_ctx = read_ctx.clone();
+            async move {
+                let sequence = lance_table_runtime::rowids::load_row_id_sequence_from_context(
+                    &read_ctx, &fragment,
+                )
+                .await?;
+                let deletion_vector = read_ctx.get_deletion_vector(&fragment).await?;
+                Result::Ok((fragment_id, sequence, deletion_vector))
+            }
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(snapshot.object_store().io_parallelism())
         .try_collect()
         .await?;
     let fragments: std::collections::HashMap<_, _> = loaded
         .into_iter()
         .map(|(id, sequence, deletions)| (id, FragmentRowIdLookup::new(sequence, deletions)))
         .collect();
-    Ok(move |addr| {
+    Ok(Box::new(move |addr| {
         let address = RowAddress::from(addr);
         fragments
             .get(&address.fragment_id())?
             .get(address.row_offset())
-    })
+    }))
+}
+
+pub(crate) async fn live_row_addr_to_row_id_lookup(
+    dataset: &Dataset,
+    fragment_ids: impl IntoIterator<Item = u32>,
+) -> Result<Box<dyn Fn(u64) -> Option<u64> + Send + Sync>> {
+    let snapshot = dataset.read_state();
+    live_row_addr_to_row_id_lookup_on_snapshot(&snapshot, fragment_ids).await
 }
 
 #[cfg(test)]
@@ -1364,7 +1466,7 @@ mod test {
             .unwrap();
         let store = dataset.object_store(None).await.unwrap();
         let visibility = IndexVisibility::from_physical_rows(
-            Arc::new(dataset),
+            Arc::new(dataset).read_state_arc(),
             HashMap::from([(fragment_id, [1, 2, 3].into_iter().collect())]),
         );
         failing.fail_when("get_opts", "data/", "injected row-id sequence failure");
@@ -1433,7 +1535,7 @@ mod test {
         );
 
         let visibility = IndexVisibility::from_physical_rows(
-            Arc::new(dataset.clone()),
+            Arc::new(dataset.clone()).read_state_arc(),
             HashMap::from([(0, [4].into_iter().collect())]),
         );
         let error = visibility.block_mask().await.unwrap_err();

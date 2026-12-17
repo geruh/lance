@@ -8,7 +8,7 @@ use super::{
 use crate::dataset::write::merge_insert::job::merge_insert_execution_options;
 use crate::{
     Dataset,
-    dataset::{ExternalBlobMode, WriteMode, WriteParams, versions},
+    dataset::{ExternalBlobMode, ReadState, WriteMode, WriteParams, versions},
 };
 use datafusion::execution::{memory_pool::MemoryLimit, runtime_env::RuntimeEnv};
 use itertools::Itertools;
@@ -31,9 +31,18 @@ impl MergeInsertBuilder {
     /// Join keys must identify top-level columns, including when inferred from
     /// the schema's unenforced primary key.
     pub fn try_new(dataset: Arc<Dataset>, on: Vec<String>) -> Result<Self> {
+        let mut builder = Self::try_new_for_snapshot(dataset.read_state_arc(), on)?;
+        builder.committed_dataset = Some(dataset);
+        Ok(builder)
+    }
+
+    pub(crate) fn try_new_for_snapshot(
+        snapshot: Arc<ReadState>,
+        on: Vec<String>,
+    ) -> Result<Self> {
         // Determine the join keys to use. If `on` is empty, fall back to the
         // schema's unenforced primary key (if configured).
-        let schema = dataset.schema();
+        let schema = snapshot.schema();
         let nested_key = |path: &str| {
             Error::invalid_input(format!(
                 "Merge insert key '{path}' must be a top-level column"
@@ -93,7 +102,8 @@ impl MergeInsertBuilder {
         };
 
         Ok(Self {
-            dataset,
+            snapshot,
+            committed_dataset: None,
             params: MergeInsertParams {
                 on: resolved_on,
                 when_matched: WhenMatched::DoNothing,
@@ -424,16 +434,20 @@ impl MergeInsertBuilder {
         self
     }
 
+    pub(crate) fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
+    }
+
     pub(in crate::dataset) fn params(&self) -> &MergeInsertParams {
         &self.params
     }
 
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
-        let write_version = self.params.write_version(&self.dataset);
+        let write_version = self.params.write_version(&self.snapshot);
         versions::validate_write_version(
-            self.dataset
-                .manifest
+            self.snapshot
+                .manifest()
                 .data_storage_format
                 .lance_file_format(),
             write_version,
@@ -473,7 +487,8 @@ impl MergeInsertBuilder {
             new_session_context(&spill_execution_options)
         };
         Ok(MergeInsertJob {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
+            committed_dataset: self.committed_dataset.clone(),
             params,
             spill_session_context,
             spill_execution_options,

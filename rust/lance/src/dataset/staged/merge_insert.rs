@@ -20,7 +20,6 @@ use lance_table_runtime::commit::{
 };
 
 use super::StagedTransaction;
-use crate::Dataset;
 use crate::dataset::WriteParams;
 use crate::dataset::write::merge_insert::exec::{MergeInsertOutput, MergeInsertWriteResult};
 use crate::dataset::write::merge_insert::{
@@ -32,7 +31,6 @@ use crate::dataset::write::merge_insert::{
 /// Builder for executing a merge-insert step inside a [`StagedTransaction`].
 pub struct StagedMergeInsertBuilder<'a> {
     tx: &'a mut StagedTransaction,
-    target: Arc<Dataset>,
     builder: MergeInsertBuilder,
 }
 
@@ -43,13 +41,9 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         S: AsRef<str>,
     {
         let on: Vec<String> = on.into_iter().map(|s| s.as_ref().to_owned()).collect();
-        let target = tx.staged_dataset()?;
-        let builder = MergeInsertBuilder::try_new(target.clone(), on)?;
-        Ok(Self {
-            tx,
-            target,
-            builder,
-        })
+        let target = tx.mutation_read_state()?;
+        let builder = MergeInsertBuilder::try_new_for_snapshot(target, on)?;
+        Ok(Self { tx, builder })
     }
 
     /// Specify what should happen when a target row matches a row in the source.
@@ -166,7 +160,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         output: MergeInsertOutput,
     ) -> Result<MergeStats> {
         let stats = output.stats.clone();
-        let schema = self.target.schema();
+        let schema = self.builder.snapshot().schema();
         let key_filter = params.primary_key_field_ids(schema).map(|pk_ids| {
             output
                 .inserted_rows_filter

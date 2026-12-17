@@ -106,32 +106,53 @@ pub(crate) struct QuantizedRefinementCache {
 }
 
 impl QuantizedRefinementCache {
+    #[cfg(test)]
     pub async fn for_segment(
         dataset: &crate::Dataset,
         index: &IndexMetadata,
         original_query: &Query,
         options: QuantizedRefinementOptions,
     ) -> crate::Result<Option<Self>> {
-        Ok(Self::segment_identity(dataset, index, options)
-            .await?
-            .and_then(|segment| segment.for_query(original_query)))
+        let read_ctx = dataset.read_context();
+        let caches = dataset.index_caches();
+        Self::for_segment_with_context(&read_ctx, &caches, index, original_query, options).await
     }
 
-    pub async fn segment_identity(
-        dataset: &crate::Dataset,
+    pub async fn for_segment_with_context(
+        read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+        caches: &crate::index::loading::IndexCaches,
+        index: &IndexMetadata,
+        original_query: &Query,
+        options: QuantizedRefinementOptions,
+    ) -> crate::Result<Option<Self>> {
+        Ok(
+            Self::segment_identity_with_context(read_ctx, caches, index, options)
+                .await?
+                .and_then(|segment| segment.for_query(original_query)),
+        )
+    }
+
+    pub async fn segment_identity_with_context(
+        read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+        caches: &crate::index::loading::IndexCaches,
         index: &IndexMetadata,
         options: QuantizedRefinementOptions,
     ) -> crate::Result<Option<Self>> {
-        let location = dataset.manifest_location();
-        let manifest = dataset.manifest();
+        if !read_ctx.is_committed() {
+            return Ok(None);
+        }
+        let Some(manifest) = read_ctx.manifest() else {
+            return Ok(None);
+        };
+        let e_tag = read_ctx.committed_e_tag();
         // Transactions have unique names even after overwrite/recreation. A
         // manifest path/version alone cannot establish the dataset incarnation.
-        if dataset.index_cache.capacity_bytes() == Some(0)
+        if caches.index_cache.capacity_bytes() == Some(0)
             || (manifest
                 .transaction_file
                 .as_deref()
                 .is_none_or(str::is_empty)
-                && location.e_tag.as_deref().is_none_or(str::is_empty))
+                && e_tag.is_none_or(str::is_empty))
         {
             return Ok(None);
         }
@@ -140,9 +161,9 @@ impl QuantizedRefinementCache {
             QuantizedRefinementKey::type_name(),
             QuantizedRefinementKey::schema(),
         );
-        builder.write_str(dataset.uri());
-        builder.write_str(&dataset.object_store(None).await?.store_prefix);
-        builder.write_str(location.path.as_ref());
+        builder.write_str(&read_ctx.storage().uri);
+        builder.write_str(&read_ctx.storage().object_store.store_prefix);
+        builder.write_str(read_ctx.manifest_path().as_ref());
         builder.write_u64(manifest.version);
         builder.write_u64(options.result_count as u64);
         match options.exact_factor {
@@ -155,7 +176,7 @@ impl QuantizedRefinementCache {
         for value in [
             manifest.branch.as_deref(),
             manifest.transaction_file.as_deref(),
-            location.e_tag.as_deref(),
+            e_tag,
         ] {
             match value {
                 Some(value) => {
@@ -165,15 +186,15 @@ impl QuantizedRefinementCache {
                 None => builder.write_none(),
             }
         }
-        let store = dataset.object_store_for_index(index).await?;
+        let store = read_ctx.object_store_for_index(index).await?;
         builder.write_str(&store.store_prefix);
-        builder.write_str(dataset.indice_files_dir(index)?.as_ref());
+        builder.write_str(read_ctx.indice_files_dir(index)?.as_ref());
         write_index_identity(&mut builder, &index.uuid, None);
         // The authoritative manifest generation binds both FRI contents and
         // the segment's effective coverage. Never reuse rankings across snapshots,
         // even when the native immutable-data/translation caches remain reusable.
         Ok(Some(Self {
-            cache: dataset.index_cache.0.clone(),
+            cache: caches.index_cache.0.clone(),
             identity: builder.finish(),
         }))
     }
@@ -378,6 +399,7 @@ impl DeepSizeOf for GlobalIndexCache {
 
 /// A type-safe wrapper around a LanceCache that enforces namespaces and keys
 /// for dataset-specific index data.
+#[derive(Debug)]
 pub struct DSIndexCache(pub(crate) LanceCache);
 
 impl Deref for DSIndexCache {

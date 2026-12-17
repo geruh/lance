@@ -1054,9 +1054,10 @@ async fn test_limit_replaces_the_default_io_buffer() {
     write(&dir, LanceFileVersion::V2_2, Shape::Int, 1, None).await;
     let dataset = open(&dir, Some(64 * 1024 * 1024)).await;
     let options = FilteredReadOptions::basic_full_read(&dataset);
-    assert_eq!(io_buffer_size(&dataset, &options), Some(0));
+    let snapshot = dataset.read_state();
+    assert_eq!(io_buffer_size(&snapshot, &options), Some(0));
     let options = options.with_io_buffer_size(4096);
-    assert_eq!(io_buffer_size(&dataset, &options), Some(4096));
+    assert_eq!(io_buffer_size(&snapshot, &options), Some(4096));
 }
 
 /// A limit that never binds makes exactly the storage requests an unlimited
@@ -1084,7 +1085,8 @@ async fn test_unbinding_limit_adds_no_requests(
     let (expected, unbudgeted_io) =
         with_io_stats(&unbudgeted, read_all(&unbudgeted, 1024, rows)).await;
     let dataset = open(&dir, Some(u64::MAX)).await;
-    let (actual, io) = with_io_stats(&dataset, within(300, read_all(&dataset, 1024, rows))).await;
+    let (actual, io) =
+        Box::pin(with_io_stats(&dataset, within(300, read_all(&dataset, 1024, rows)))).await;
     assert_eq!(actual, expected);
     assert_eq!(
         io.read_iops, unbudgeted_io.read_iops,

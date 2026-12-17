@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use lance_table_runtime::FragmentReadContext;
 use sha2::{Digest, Sha256};
 
 use super::Dataset;
@@ -21,12 +22,40 @@ use super::Dataset;
 pub struct SnapshotIdentity(String);
 
 impl SnapshotIdentity {
+    /// Compute the revision identity for a committed [`FragmentReadContext`].
+    ///
+    /// Returns `None` for uncommitted contexts or manifests lacking a
+    /// `<read-version>-<uuid>.txn` transaction filename with a non-nil UUID or
+    /// a non-zero commit timestamp.
+    pub fn for_read_context(read_ctx: &FragmentReadContext) -> Option<Self> {
+        if !read_ctx.is_committed() {
+            return None;
+        }
+        let manifest = read_ctx.manifest()?;
+        Self::from_parts(
+            read_ctx.storage().uri.as_str(),
+            read_ctx.manifest_path().as_ref(),
+            manifest,
+        )
+    }
+
     /// Compute the revision identity for an opened [`Dataset`] snapshot.
     ///
     /// Returns `None` for historical manifests that lack a `<read-version>-<uuid>.txn`
     /// transaction filename with a non-nil UUID or a non-zero commit timestamp.
     pub fn for_dataset(dataset: &Dataset) -> Option<Self> {
-        let manifest = dataset.manifest();
+        Self::from_parts(
+            dataset.uri(),
+            dataset.manifest_location().path.as_ref(),
+            dataset.manifest(),
+        )
+    }
+
+    fn from_parts(
+        uri: &str,
+        manifest_path: &str,
+        manifest: &lance_table::format::Manifest,
+    ) -> Option<Self> {
         let transaction = manifest.transaction_file.as_deref()?;
         // Native commits name their transaction `<read-version>-<uuid>.txn`.
         // Historical manifests without this non-reused identity cannot safely
@@ -41,8 +70,8 @@ impl SnapshotIdentity {
         }
         let revision = serde_json::to_vec(&(
             "lancedb-query-snapshot-v1",
-            dataset.uri(),
-            dataset.manifest_location().path.to_string(),
+            uri,
+            manifest_path,
             manifest.version,
             transaction,
             manifest.timestamp_nanos.to_string(),

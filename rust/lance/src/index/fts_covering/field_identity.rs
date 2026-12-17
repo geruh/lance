@@ -10,12 +10,14 @@ use lance_index::scalar::{IndexStore, inverted::COVERING_SOURCE, lance_format::L
 use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::transaction::{Operation, Transaction, action::Action};
 use lance_table_runtime::caches::ManifestTransactionKey;
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use roaring::RoaringBitmap;
 
 use crate::{
     Dataset, Error, Result, dataset::index::LanceIndexStoreExt,
-    index::provenance::verified_field_fragments,
+    index::provenance::verified_field_fragments_with_context,
 };
 
 /// A version number alone can also refer to an independently written branch.
@@ -25,6 +27,24 @@ pub(in crate::index) async fn source_snapshot(dataset: &Dataset) -> Result<Optio
         .await?
         .filter(|tx| !tx.uuid.is_empty())
         .map(|tx| format!("{}/{}", dataset.manifest.version, tx.uuid)))
+}
+
+/// ReadState-backed equivalent of [`source_snapshot`]. Uncommitted read states
+/// have no published transaction identity yet and return `None`.
+pub(in crate::index) async fn source_snapshot_on_snapshot(
+    snapshot: &crate::dataset::ReadState,
+) -> Result<Option<String>> {
+    if !snapshot.is_committed() {
+        return Ok(None);
+    }
+    let Some(history) = snapshot.commit_history() else {
+        return Ok(None);
+    };
+    Ok(history
+        .read_transaction_by_version(snapshot.manifest().version)
+        .await?
+        .filter(|tx| !tx.uuid.is_empty())
+        .map(|tx| format!("{}/{}", snapshot.manifest().version, tx.uuid)))
 }
 
 pub(super) enum FieldBinding {
@@ -68,36 +88,56 @@ pub(super) async fn field_binding(
     ids: &[i32],
     cache_only: bool,
 ) -> Result<Arc<FieldBinding>> {
+    let read_ctx = dataset.read_context();
+    let history = dataset.commit_history();
+    field_binding_with_context(&read_ctx, Some(&history), source, ids, cache_only).await
+}
+
+pub(super) async fn field_binding_with_context(
+    read_ctx: &FragmentReadContext,
+    history: Option<&CommitHistory>,
+    source: &str,
+    ids: &[i32],
+    cache_only: bool,
+) -> Result<Arc<FieldBinding>> {
+    let Some(history) = history else {
+        return Ok(Arc::new(FieldBinding::Unverified));
+    };
+    if !read_ctx.is_committed() {
+        return Ok(Arc::new(FieldBinding::Unverified));
+    }
     let Some((version, uuid)) = source.split_once('/') else {
         return Ok(Arc::new(FieldBinding::Unverified));
     };
     let Ok(version) = version.parse::<u64>() else {
         return Ok(Arc::new(FieldBinding::Unverified));
     };
-    let current = dataset.manifest.version;
+    let current = read_ctx.version();
     if version == 0
         || version > current
         || uuid.is_empty()
         || ids
             .iter()
-            .any(|id| dataset.schema().field_by_id(*id).is_none())
+            .any(|id| read_ctx.schema().field_by_id(*id).is_none())
     {
         return Ok(Arc::new(FieldBinding::Unverified));
     }
-    let verify = || verify_lineage(dataset, version, uuid, ids);
-    let state = &dataset.table_state;
-    if let Some(landing) =
-        ManifestTransactionKey::new(&state.object_store, dataset.manifest_location())
+    let verify = || verify_lineage_with_context(read_ctx, history, version, uuid, ids);
+    let storage = read_ctx.storage();
+    if read_ctx.is_committed()
+        && history.manifest_location.version == current
+        && let Some(landing) =
+            ManifestTransactionKey::new(&storage.object_store, &history.manifest_location)
     {
         let key = FieldBindingKey(format!("{}/{source}/{ids:?}", landing.key()));
         if cache_only {
-            return Ok(state
+            return Ok(storage
                 .metadata_cache
                 .get_with_key(&key)
                 .await
                 .unwrap_or_else(|| Arc::new(FieldBinding::Unverified)));
         }
-        return state
+        return storage
             .metadata_cache
             .get_or_insert_with_key(key, verify)
             .await;
@@ -117,20 +157,21 @@ fn same_types(schema: &Schema, current: &Schema, ids: &[i32]) -> bool {
     })
 }
 
-async fn verify_lineage(
-    dataset: &Dataset,
+async fn verify_lineage_with_context(
+    read_ctx: &FragmentReadContext,
+    history: &CommitHistory,
     source: u64,
     uuid: &str,
     ids: &[i32],
 ) -> Result<FieldBinding> {
-    let cursor = dataset.manifest.version;
-    let Some(transaction) = dataset.read_transaction().await? else {
+    let cursor = read_ctx.version();
+    let Some(transaction) = history.read_transaction_by_version(cursor).await? else {
         return Ok(FieldBinding::Unverified);
     };
     if cursor == source {
         return Ok(if transaction.uuid == uuid {
             FieldBinding::Verified {
-                verified_fragments: dataset.fragment_bitmap().as_ref().clone(),
+                verified_fragments: read_ctx.fragment_bitmap().as_ref().clone(),
             }
         } else {
             FieldBinding::Unverified
@@ -139,44 +180,52 @@ async fn verify_lineage(
     if is_detached_version(cursor) || is_detached_version(source) {
         return Ok(FieldBinding::Unverified);
     }
-    let built = match dataset.checkout_version(source).await {
+    let (_, built) = match history.checkout_read_context(source).await {
         Ok(snapshot) => snapshot,
         Err(e) if e.is_not_found() || matches!(e, Error::DatasetNotFound { .. }) => {
             return Ok(FieldBinding::Unverified);
         }
         Err(e) => return Err(e),
     };
-    if !same_types(built.schema(), dataset.schema(), ids)
-        || !built
-            .read_transaction()
+    if !same_types(built.schema(), read_ctx.schema(), ids)
+        || !history
+            .read_transaction_by_version(source)
             .await?
             .is_some_and(|tx| tx.uuid == uuid)
     {
         return Ok(FieldBinding::Unverified);
     }
-    let non_reusable = built.manifest.uses_non_reusable_field_ids()
-        && dataset.manifest.uses_non_reusable_field_ids();
-    if !non_reusable && !legacy_fields_survived(dataset, source, transaction, ids).await? {
+    let non_reusable = built
+        .manifest()
+        .is_some_and(|m| m.uses_non_reusable_field_ids())
+        && read_ctx
+            .manifest()
+            .is_some_and(|m| m.uses_non_reusable_field_ids());
+    if !non_reusable
+        && !legacy_fields_survived_with_context(read_ctx, history, source, transaction, ids).await?
+    {
         return Ok(FieldBinding::Unverified);
     }
     Ok(FieldBinding::Verified {
-        verified_fragments: verified_field_fragments(&built, dataset, ids).await?,
+        verified_fragments: verified_field_fragments_with_context(&built, read_ctx, history, ids)
+            .await?,
     })
 }
 
-async fn legacy_fields_survived(
-    dataset: &Dataset,
+async fn legacy_fields_survived_with_context(
+    read_ctx: &FragmentReadContext,
+    history: &CommitHistory,
     source: u64,
     mut transaction: Transaction,
     ids: &[i32],
 ) -> Result<bool> {
-    let mut cursor = dataset.manifest.version;
+    let mut cursor = read_ctx.version();
     loop {
         cursor = match &transaction.operation {
             // Restore inherits the target's schema, skipping the discarded history.
             Operation::Restore { version } if *version < cursor => *version,
             Operation::Merge { schema, .. } | Operation::Project { schema, .. }
-                if same_types(schema, dataset.schema(), ids) =>
+                if same_types(schema, read_ctx.schema(), ids) =>
             {
                 cursor - 1
             }
@@ -208,7 +257,7 @@ async fn legacy_fields_survived(
         if cursor <= source {
             return Ok(cursor == source);
         }
-        transaction = match dataset.read_transaction_by_version(cursor).await {
+        transaction = match history.read_transaction_by_version(cursor).await {
             Ok(Some(tx)) => tx,
             Ok(None) => return Ok(false),
             Err(e) if e.is_not_found() || matches!(e, Error::DatasetNotFound { .. }) => {

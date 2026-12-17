@@ -57,7 +57,6 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
-use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::io::exec::{AddRowOffsetExec, get_physical_optimizer};
 use crate::{Error, Result};
 

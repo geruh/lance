@@ -190,9 +190,9 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         );
         return Ok(None);
     }
-    let dataset = filtered_read.dataset().clone();
+    let snapshot = filtered_read.snapshot().clone();
     let dataset_fragments: RoaringBitmap =
-        dataset.fragments().iter().map(|f| f.id as u32).collect();
+        snapshot.fragments().iter().map(|f| f.id as u32).collect();
     let fragment_scope = if let Some(fragments) = options.fragments.as_ref() {
         let fragment_scope = fragments
             .iter()
@@ -206,11 +206,11 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
             let Ok(fragment_id) = u32::try_from(fragment.id) else {
                 return false;
             };
-            if !dataset.table_state.fragment_bitmap.contains(fragment_id) {
+            if !snapshot.fragment_bitmap().contains(fragment_id) {
                 return false;
             }
-            let fragment_index = dataset.table_state.fragment_bitmap.rank(fragment_id) as usize - 1;
-            dataset.fragments().get(fragment_index) == Some(fragment)
+            let fragment_index = snapshot.fragment_bitmap().rank(fragment_id) as usize - 1;
+            snapshot.fragments().get(fragment_index) == Some(fragment)
         });
         if has_duplicate_fragments || !descriptors_are_current {
             return Ok(None);
@@ -262,7 +262,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         None => {
             // No prefilter at all (verified above): nothing to restrict.
             let exec = CountFromMaskExec::try_new_restricted(
-                dataset,
+                snapshot,
                 aggr_exprs.clone(),
                 prefilter_input,
                 fragment_scope,
@@ -274,7 +274,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
             // Prefilter exists and the index covers every targeted fragment —
             // safe to push the whole count down.
             let exec = CountFromMaskExec::try_new_restricted(
-                dataset,
+                snapshot,
                 aggr_exprs.clone(),
                 prefilter_input,
                 fragment_scope,
@@ -290,7 +290,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
                 return Ok(None);
             }
             let pushdown_exec = CountFromMaskExec::try_new_restricted(
-                dataset,
+                snapshot,
                 aggr_exprs.clone(),
                 prefilter_input,
                 Some(covered),
@@ -361,8 +361,8 @@ fn build_scan_branch(
     uncovered: &RoaringBitmap,
     aggr_exprs: Vec<Arc<AggregateFunctionExpr>>,
 ) -> DFResult<Arc<dyn ExecutionPlan>> {
-    let dataset = filtered_read.dataset().clone();
-    let uncovered_fragments: Vec<_> = dataset
+    let snapshot = filtered_read.snapshot().clone();
+    let uncovered_fragments: Vec<_> = snapshot
         .manifest()
         .fragments
         .iter()
@@ -371,7 +371,7 @@ fn build_scan_branch(
         .collect();
     let mut scan_options = options.clone();
     scan_options.fragments = Some(Arc::new(uncovered_fragments));
-    let scan = FilteredReadExec::try_new(dataset, scan_options, None)?;
+    let scan = FilteredReadExec::try_new(snapshot, scan_options, None)?;
     let scan: Arc<dyn ExecutionPlan> = Arc::new(scan);
     let scan_schema = scan.schema();
     // Per-aggregate `FILTER (WHERE ...)` placeholders — see the matching

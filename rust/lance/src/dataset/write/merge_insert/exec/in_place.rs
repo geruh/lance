@@ -26,7 +26,7 @@ use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::exec::LanceExecutionOptions;
 use roaring::RoaringTreemap;
 
-use crate::Dataset;
+use crate::dataset::ReadState;
 use crate::dataset::write::WriteParams;
 use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::{
@@ -58,7 +58,7 @@ use super::{MergeInsertMetrics, MergeInsertOutput, MergeInsertWriteResult};
 /// column-write implementation rather than adding a second one.
 pub struct InPlaceMergeInsertExec {
     input: Arc<dyn ExecutionPlan>,
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     params: MergeInsertParams,
     /// Duplicates the source stream dropped before the join, in `FirstSeen`
     /// mode. Counted there rather than here, so it has to be folded into the
@@ -79,7 +79,7 @@ impl std::fmt::Debug for InPlaceMergeInsertExec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InPlaceMergeInsertExec")
             .field("input", &self.input)
-            .field("dataset", &self.dataset)
+            .field("snapshot", &self.snapshot)
             .field("params", &self.params)
             .field("source_skipped_duplicates", &self.source_skipped_duplicates)
             .field("spill_execution_options", &self.spill_execution_options)
@@ -94,7 +94,7 @@ impl std::fmt::Debug for InPlaceMergeInsertExec {
 impl InPlaceMergeInsertExec {
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         params: MergeInsertParams,
         source_skipped_duplicates: Arc<AtomicU64>,
         spill_session_context: SessionContext,
@@ -111,7 +111,7 @@ impl InPlaceMergeInsertExec {
 
         Ok(Self {
             input,
-            dataset,
+            snapshot,
             params,
             source_skipped_duplicates,
             spill_session_context,
@@ -185,7 +185,7 @@ impl InPlaceMergeInsertExec {
             arrow_schema::DataType::UInt64,
             true,
         ))];
-        for dataset_field in self.dataset.schema().fields.iter() {
+        for dataset_field in self.snapshot.schema().fields.iter() {
             if let Some(idx) = by_name.remove(dataset_field.name.as_str()) {
                 data_column_indices.push(idx);
                 output_fields.push(Arc::new(input_schema.field(idx).clone()));
@@ -376,7 +376,7 @@ impl DisplayAs for InPlaceMergeInsertExec {
                 )
             }
             datafusion::physical_plan::DisplayFormatType::TreeRender => {
-                write!(f, "InPlaceMergeInsert[{}]", self.dataset.uri())
+                write!(f, "InPlaceMergeInsert[{}]", self.snapshot.uri())
             }
         }
     }
@@ -413,7 +413,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         }
         Ok(Arc::new(Self {
             input: children[0].clone(),
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             params: self.params.clone(),
             source_skipped_duplicates: self.source_skipped_duplicates.clone(),
             spill_session_context: self.spill_session_context.clone(),
@@ -459,7 +459,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let input_stream = self.input.execute(partition, context)?;
         let patch_stream = self.create_patch_stream(input_stream, &metrics)?;
 
-        let dataset = self.dataset.clone();
+        let snapshot = self.snapshot.clone();
         let params = self.params.clone();
         let output_holder = self.output.clone();
         let source_skipped_duplicates = self.source_skipped_duplicates.clone();
@@ -470,14 +470,14 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let result_stream = stream::once(async move {
             // Time lazy execution, including upstream waits, rather than stream construction.
             let _write_timer = write_time.timer();
-            let target_bases_info = resolve_target_bases(&dataset, &params).await?;
+            let target_bases_info = resolve_target_bases(&snapshot, &params).await?;
             let write_result = MergeInsertJob::update_fragments(
-                dataset.clone(),
+                snapshot.clone(),
                 patch_stream,
                 target_bases_info.clone(),
                 &spill_session_context,
                 &spill_execution_options,
-                params.write_version(&dataset),
+                params.write_version(&snapshot),
                 &params.on,
                 write_params,
                 false,
@@ -527,7 +527,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 })?;
 
             let output = MergeInsertOutput {
-                read_version: dataset.manifest.version,
+                read_version: snapshot.base_version(),
                 write_result,
                 inserted_rows_filter: None,
                 target_bases_info,

@@ -199,7 +199,7 @@ pub async fn resolve_fts_target(
         false
     };
 
-    let visibility = IndexVisibility::from_segments(dataset.clone(), &metadata, &fragments)?;
+    let visibility = IndexVisibility::from_segments(dataset.read_state_arc(), &metadata, &fragments)?;
     let replay_unknown = if visibility.has_stale_unknown_coverage() {
         if segment_only {
             return Err(Error::not_supported(
@@ -231,8 +231,9 @@ pub async fn resolve_fts_target(
             .collect()
     };
 
-    let address_domain = fts_segments_are_address_domain(dataset, &metadata)?;
-    let opened = open_fts_segments(dataset, column, &metadata, metrics).await?;
+    let snapshot = dataset.read_state();
+    let address_domain = fts_segments_are_address_domain(&snapshot, &metadata)?;
+    let opened = open_fts_segments(&snapshot, column, &metadata, metrics).await?;
     let segments = metadata
         .into_iter()
         .zip(opened)
@@ -428,14 +429,14 @@ pub async fn search_prepared_fts_segments(
         .collect();
     let mut prefilter = if let Some(scope) = &target.indexed_fragments {
         DatasetPreFilter::new_restricted_to_fragments_in_domain(
-            dataset.clone(),
+            dataset.read_state_arc(),
             scope.clone(),
             filter,
             target.address_domain,
         )
     } else {
         DatasetPreFilter::new_with_filter_future_in_domain(
-            dataset.clone(),
+            dataset.read_state_arc(),
             &metadata,
             filter,
             target.address_domain,
@@ -473,8 +474,9 @@ pub async fn search_prepared_fts_segments(
         .iter()
         .map(|segment| segment.index.clone())
         .collect();
+    let snapshot = dataset.read_state();
     let indices = filter_segments_for_prefilter(
-        dataset,
+        &snapshot,
         &indices,
         &metadata,
         &prefilter,
@@ -486,7 +488,7 @@ pub async fn search_prepared_fts_segments(
     }
 
     let requested_limit = params.limit;
-    let completing_ties = fts_completes_cutoff_ties(dataset);
+    let completing_ties = fts_completes_cutoff_ties(&snapshot);
     params.limit = widen_limit_for_tie_rerank(requested_limit, completing_ties);
     let prefilter = Arc::new(prefilter);
 
@@ -524,7 +526,7 @@ pub async fn search_prepared_fts_segments(
     if !target.address_domain {
         // Legacy row-ID segments translate hits into `_rowaddr` before cutoff
         // tie-breaking so selection order matches `MatchQueryExec`.
-        translate_legacy_row_ids(dataset, &mut documents).await?;
+        translate_legacy_row_ids(&snapshot, &mut documents).await?;
     }
 
     documents.retain(|doc| !doc.score.0.is_nan());

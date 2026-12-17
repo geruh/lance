@@ -27,8 +27,8 @@ use lance_index::scalar::inverted::{
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
-use crate::Dataset;
-use crate::dataset::rowids::get_row_id_index;
+use crate::dataset::{IntoReadState, ReadState};
+use crate::dataset::rowids::get_row_id_index_on_snapshot;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 
@@ -82,7 +82,7 @@ pub enum IndexedFtsLeaf<'a> {
 /// pagination path without extending legacy readers.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_indexed_fts_search_after(
-    dataset: Arc<Dataset>,
+    dataset: impl IntoReadState,
     column: &str,
     leaf: IndexedFtsLeaf<'_>,
     segments: &[IndexMetadata],
@@ -97,7 +97,8 @@ pub async fn execute_indexed_fts_search_after(
         return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
     }
 
-    let Some(search) = IndexedFtsSearch::open(&dataset, column, segments, context).await? else {
+    let snapshot = dataset.into_read_state();
+    let Some(search) = IndexedFtsSearch::open(&snapshot, column, segments, context).await? else {
         return Ok(None);
     };
     search
@@ -116,7 +117,7 @@ pub async fn execute_indexed_fts_search_after(
 /// The opened indexed arm of a direct cursor page. Legacy segments decline
 /// this path before a mixed page starts retaining hits from the flat arm.
 pub struct IndexedFtsSearch<'a> {
-    dataset: &'a Arc<Dataset>,
+    snapshot: &'a Arc<ReadState>,
     #[cfg(test)]
     column: &'a str,
     segments: &'a [IndexMetadata],
@@ -130,21 +131,21 @@ pub struct IndexedFtsSearch<'a> {
 
 impl<'a> IndexedFtsSearch<'a> {
     pub async fn open(
-        dataset: &'a Arc<Dataset>,
+        snapshot: &'a Arc<ReadState>,
         column: &'a str,
         segments: &'a [IndexMetadata],
         context: Arc<TaskContext>,
     ) -> Result<Option<Self>> {
         let metrics_set = ExecutionPlanMetricsSet::new();
         let metrics = Arc::new(FtsIndexMetrics::new(&metrics_set, 0));
-        let address_domain = fts_segments_are_address_domain(dataset, segments)?;
-        let indices = open_fts_segments(dataset, column, segments, &metrics.index_metrics).await?;
+        let address_domain = fts_segments_are_address_domain(snapshot, segments)?;
+        let indices = open_fts_segments(snapshot, column, segments, &metrics.index_metrics).await?;
         if indices.iter().any(|index| index.is_legacy()) {
             return Ok(None);
         }
         let memory = FtsSearchMemory::for_pool(context.memory_pool());
         Ok(Some(Self {
-            dataset,
+            snapshot,
             #[cfg(test)]
             column,
             segments,
@@ -171,7 +172,7 @@ impl<'a> IndexedFtsSearch<'a> {
         external_mask: Option<Arc<RowAddrMask>>,
     ) -> Result<FtsSearchResults<(u64, f32)>> {
         let Self {
-            dataset,
+            snapshot,
             #[cfg(test)]
             column,
             segments,
@@ -190,7 +191,7 @@ impl<'a> IndexedFtsSearch<'a> {
             context,
             0,
             prefilter_source,
-            dataset.clone(),
+            snapshot.clone(),
             segments,
             PreFilterMasks {
                 overlay_block: None,
@@ -269,7 +270,7 @@ impl<'a> IndexedFtsSearch<'a> {
 
         pre_filter.wait_for_ready().await?;
         let surviving_indices = segments_the_prefilter_may_match(
-            dataset,
+            snapshot,
             &indices,
             segments,
             pre_filter.as_ref(),
@@ -287,8 +288,8 @@ impl<'a> IndexedFtsSearch<'a> {
         // inside `bm25_search_prepared_after` so every segment's local collector orders
         // and prunes in the canonical `(score DESC, _rowaddr ASC)` domain.
         let row_id_to_addr: Option<RowIdToAddrFn> =
-            if !address_domain && dataset.manifest.uses_stable_row_ids() {
-                let row_id_index = get_row_id_index(dataset).await?.ok_or_else(|| {
+            if !address_domain && snapshot.manifest().uses_stable_row_ids() {
+                let row_id_index = get_row_id_index_on_snapshot(snapshot).await?.ok_or_else(|| {
                     Error::internal(
                         "stable_row_ids dataset is missing row_id_index for FTS search-after",
                     )

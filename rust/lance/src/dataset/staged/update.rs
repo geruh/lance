@@ -3,32 +3,24 @@
 
 //! Update execution and Transaction V2 lowering for [`StagedTransaction`].
 
-use std::sync::Arc;
-
 use datafusion::prelude::Expr;
 use lance_core::Result;
 use lance_file::version::LanceFileVersion;
 
 use super::StagedTransaction;
-use crate::Dataset;
 use crate::dataset::UpdateBuilder;
 
 /// Builder for executing an update step inside a [`StagedTransaction`].
 pub struct StagedUpdateBuilder<'a> {
     tx: &'a mut StagedTransaction,
-    target: Arc<Dataset>,
     builder: UpdateBuilder,
 }
 
 impl<'a> StagedUpdateBuilder<'a> {
     pub(super) fn try_new(tx: &'a mut StagedTransaction) -> Result<Self> {
-        let target = tx.staged_dataset()?;
-        let builder = UpdateBuilder::new(target.clone());
-        Ok(Self {
-            tx,
-            target,
-            builder,
-        })
+        let target = tx.mutation_read_state()?;
+        let builder = UpdateBuilder::from_read_state(target);
+        Ok(Self { tx, builder })
     }
 
     /// Filter rows to update with a SQL predicate string.
@@ -60,6 +52,15 @@ impl<'a> StagedUpdateBuilder<'a> {
     /// Returns the number of rows matched and updated.
     pub async fn execute(self) -> Result<u64> {
         let deletion_options = self.tx.deletion_write_options();
+        let read_field_ids: Vec<i32> = self
+            .builder
+            .snapshot()
+            .schema()
+            .fields
+            .iter()
+            .filter(|field| field.children.is_empty() || field.is_packed_struct())
+            .map(|field| field.id)
+            .collect();
         let uncommitted = self
             .builder
             .build()?
@@ -70,19 +71,6 @@ impl<'a> StagedUpdateBuilder<'a> {
         if uncommitted.is_noop() {
             return Ok(uncommitted.rows_updated);
         }
-
-        // Row-rewrite updates read predicates, SET expressions, and copy all unmodified
-        // columns from each touched fragment into new fragments; fence every assertable
-        // column on touched committed fragments against concurrent column rewrites.
-        // Row relocation itself still emits Forbid::RelocationFrom over touched fragments.
-        let read_field_ids: Vec<i32> = self
-            .target
-            .schema()
-            .fields
-            .iter()
-            .filter(|field| field.children.is_empty() || field.is_packed_struct())
-            .map(|field| field.id)
-            .collect();
 
         let artifacts = uncommitted.commit_artifacts();
         let rows_updated = uncommitted.rows_updated;

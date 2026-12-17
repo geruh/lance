@@ -2,14 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::dataset::index::DatasetIndexRemapperOptions;
-use crate::dataset::optimize::{
-    CompactionOptions, commit_compaction, compact_files, plan_compaction,
-};
 use crate::dataset::write::WriteProgressFn;
-use crate::dataset::{DeleteBuilder, MergeInsertBuilder, WhenMatched, WhenNotMatched};
+use crate::dataset::{InsertBuilder, MergeInsertBuilder, WhenMatched, WhenNotMatched};
 use crate::index::DatasetIndexExt;
-use crate::io::exec::filtered_read::FilteredReadExec;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{ArrayRef, Int32Array, record_batch};
@@ -28,15 +23,23 @@ fn id_batch(ids: impl IntoIterator<Item = i32>) -> RecordBatch {
 }
 
 async fn ids(dataset: &Dataset) -> Vec<i32> {
-    let batch = dataset.scan().try_into_batch().await.unwrap();
+    snapshot_ids(&dataset.read_state()).await
+}
+
+async fn snapshot_ids(snapshot: &ReadState) -> Vec<i32> {
+    let batch = snapshot.scan().try_into_batch().await.unwrap();
     let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
     ids.sort_unstable();
     ids
 }
 
 fn fragment_ids(dataset: &Dataset) -> Vec<u64> {
-    dataset
-        .manifest
+    snapshot_fragment_ids(&dataset.read_state())
+}
+
+fn snapshot_fragment_ids(snapshot: &ReadState) -> Vec<u64> {
+    snapshot
+        .manifest()
         .fragments
         .iter()
         .map(|fragment| fragment.id)
@@ -57,27 +60,10 @@ async fn table_with_staged_append(uri: &str) -> (Dataset, StagedTransaction) {
     (dataset, tx)
 }
 
-async fn snapshot_from_scan_plan(tx: &mut StagedTransaction) -> Arc<Dataset> {
-    let mut plans = vec![tx.scan().unwrap().create_plan().await.unwrap()];
-    loop {
-        let plan = plans.pop().expect("scan must contain a FilteredReadExec");
-        if let Some(read) = plan.downcast_ref::<FilteredReadExec>() {
-            return read.dataset().clone();
-        }
-        plans.extend(plan.children().into_iter().cloned());
-    }
-}
-
-fn merge_small_fragments() -> CompactionOptions {
-    CompactionOptions {
-        target_rows_per_fragment: 100,
-        ..Default::default()
-    }
-}
-
 mod append;
 mod correctness_audit;
 mod delete_update;
 mod mem_wal;
 mod merge_insert;
+mod read_state;
 mod validation_internals;

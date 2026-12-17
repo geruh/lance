@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 use lance_core::datatypes::Schema;
 
-use crate::dataset::Dataset;
+use crate::dataset::ReadState;
 use crate::dataset::fragment::FragmentOpenCache;
 use lance_core::datatypes::Projection;
 
@@ -24,7 +24,7 @@ pub(super) struct FragmentReadSchemas {
 
 impl FragmentReadSchemas {
     pub(super) fn new(
-        dataset: &Arc<Dataset>,
+        snapshot: &ReadState,
         read_projection: &Projection,
         output_schema: SchemaRef,
         materialize_blob_v2_binary: bool,
@@ -42,7 +42,7 @@ impl FragmentReadSchemas {
             output_schema,
             output_read_schema,
             open_cache: Arc::new(FragmentOpenCache::new(
-                dataset.manifest.clone(),
+                snapshot.manifest_arc().clone(),
                 read_schema.clone(),
             )),
             read_schema,

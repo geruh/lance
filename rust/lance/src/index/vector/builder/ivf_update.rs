@@ -68,7 +68,7 @@ impl IvfUpdate {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn update_ivf(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     distance_type: DistanceType,
     ivf: &IvfModel,
@@ -299,7 +299,7 @@ pub(super) async fn update_ivf(
 }
 
 pub(super) async fn validate_reference(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     model: &IvfModel,
 ) -> Result<()> {
@@ -400,7 +400,7 @@ async fn partition_row_ids(sources: &[ExistingIndex], partition: usize) -> Resul
 /// Spill the sampled new rows once. Each partition gets a range selection into
 /// the same spill, so training does not rescan all unindexed vectors per split.
 async fn sample_new_vectors(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     input: &RawVectorSource,
     samples: &[RoaringTreemap],
 ) -> Result<Vec<RawReplay>> {
@@ -677,7 +677,7 @@ impl BoundedVectorReservoir {
 }
 
 async fn sample_vectors(
-    dataset: &Dataset,
+    dataset: &crate::dataset::ReadState,
     column: &str,
     mut ids: RoaringTreemap,
     new_sample: RawReplay,
@@ -871,14 +871,15 @@ mod tests {
             FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0., 100., 200.]), 1)?,
             None,
         );
+        let snapshot = Arc::new(dataset).read_state_arc();
         let raw = RawVectorSource::Dataset {
-            dataset: Arc::new(dataset.clone()),
+            snapshot: snapshot.clone(),
             column: "vec".into(),
             fragments: None,
             replay: Default::default(),
         };
         let (updated, result) =
-            update_ivf(&dataset, "vec", DistanceType::L2, &model, &[], &raw, 4).await?;
+            update_ivf(&snapshot, "vec", DistanceType::L2, &model, &[], &raw, 4).await?;
         if duplicates {
             assert!(matches!(result, IvfUpdate::Join(_)));
             assert_eq!(updated.num_partitions(), 2);
@@ -963,15 +964,16 @@ mod tests {
         )
         .await?;
         let model = IvfModel::new(make_vectors(centers)?, None);
-        validate_reference(&dataset, "vec", &model).await?;
+        let snapshot = Arc::new(dataset).read_state_arc();
+        validate_reference(&snapshot, "vec", &model).await?;
         let raw = RawVectorSource::Dataset {
-            dataset: Arc::new(dataset.clone()),
+            snapshot: snapshot.clone(),
             column: "vec".into(),
             fragments: None,
             replay: Default::default(),
         };
         let (updated, result) = update_ivf(
-            &dataset,
+            &snapshot,
             "vec",
             metric,
             &model,
@@ -1039,7 +1041,7 @@ mod tests {
             updated.centroids_array().unwrap().value_type(),
             element_type
         );
-        validate_reference(&dataset, "vec", &updated).await?;
+        validate_reference(&snapshot, "vec", &updated).await?;
         Ok(())
     }
 
@@ -1070,9 +1072,10 @@ mod tests {
             FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0]), 1)?,
             None,
         );
-        validate_reference(&dataset, "vec", &model).await?;
+        let snapshot = dataset.read_state();
+        validate_reference(&snapshot, "vec", &model).await?;
         let (updated, result) = update_ivf(
-            &dataset,
+            &snapshot,
             "vec",
             DistanceType::L2,
             &model,
@@ -1118,10 +1121,11 @@ mod tests {
             .finish(dataset.session().spill_store())
             .await?;
 
-        let bounded_a = sample_vectors(&dataset, "vec", all_ids.clone(), replay.clone(), Some(4))
+        let snapshot = dataset.read_state();
+        let bounded_a = sample_vectors(&snapshot, "vec", all_ids.clone(), replay.clone(), Some(4))
             .await?
             .expect("expected bounded sample");
-        let bounded_b = sample_vectors(&dataset, "vec", all_ids, replay, Some(4))
+        let bounded_b = sample_vectors(&snapshot, "vec", all_ids, replay, Some(4))
             .await?
             .expect("expected bounded sample");
         assert_eq!(bounded_a.len(), 4);
@@ -1179,7 +1183,7 @@ mod tests {
             .finish(dataset.session().spill_store())
             .await?;
 
-        let sample = sample_vectors(&dataset, "vec", all_ids, replay, Some(16))
+        let sample = sample_vectors(&dataset.read_state(), "vec", all_ids, replay, Some(16))
             .await?
             .expect("expected bounded reservoir sample");
         assert_eq!(sample.len(), 16);

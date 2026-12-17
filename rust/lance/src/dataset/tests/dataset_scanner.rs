@@ -903,7 +903,7 @@ async fn test_fts_list_postfilter_vector_search(#[case] is_large_list: bool) {
                     rebuilt_filters += 1;
                     let filter = FlatMatchFilterExec::try_new(
                         filter.children()[0].clone(),
-                        filter.dataset().clone(),
+                        filter.snapshot().clone(),
                         filter.query().clone(),
                         filter.params().clone(),
                         filter.document_binding(),

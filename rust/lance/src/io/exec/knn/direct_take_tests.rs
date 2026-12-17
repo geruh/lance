@@ -1227,7 +1227,8 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     }
     let mask_4 = lance_select::RowAddrMask::from_allowed(tree_4);
     assert!(super::direct_take::mask_has_bounded_fragments(&mask_4));
-    let est_4 = super::direct_take::estimate_take_io(cold_ds.as_ref(), &mask_4, 4, dim * 4);
+    let cold_snapshot = cold_ds.read_state();
+    let est_4 = super::direct_take::estimate_take_io(&cold_snapshot, &mask_4, 4, dim * 4);
     assert!(
         est_4.is_some_and(|e| e.distinct_fragments == 4),
         "4-fragment mask must remain eligible for cost evaluation"
@@ -1240,7 +1241,7 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     let mask_5 = lance_select::RowAddrMask::from_allowed(tree_5);
     assert!(!super::direct_take::mask_has_bounded_fragments(&mask_5));
     assert!(
-        super::direct_take::estimate_take_io(cold_ds.as_ref(), &mask_5, 5, dim * 4).is_none(),
+        super::direct_take::estimate_take_io(&cold_snapshot, &mask_5, 5, dim * 4).is_none(),
         "5-fragment scattered mask must early-exit immediately with None"
     );
 
@@ -1249,7 +1250,7 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     let mask_full = lance_select::RowAddrMask::from_allowed(tree_full);
     assert!(!super::direct_take::mask_has_bounded_fragments(&mask_full));
     assert!(
-        super::direct_take::estimate_take_io(cold_ds.as_ref(), &mask_full, 10, dim * 4).is_none(),
+        super::direct_take::estimate_take_io(&cold_snapshot, &mask_full, 10, dim * 4).is_none(),
         "Full fragment selection must reject without panicking on iter_runs"
     );
 }

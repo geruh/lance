@@ -2653,9 +2653,9 @@ async fn test_batch_knn_indexed_exposes_plan_inputs(#[case] filter: Option<&str>
         "query count must divide the key into the column's vectors"
     );
 
-    assert_eq!(batch_exec.dataset().uri(), dataset.uri());
+    assert_eq!(batch_exec.snapshot().uri(), dataset.uri());
     assert_eq!(
-        batch_exec.dataset().version().version,
+        batch_exec.snapshot().base_version(),
         dataset.version().version
     );
 

@@ -67,18 +67,24 @@ pub async fn inverted_supports_batch_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<bool> {
-    if let Some(cached) = dataset
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    inverted_supports_batch_remapping_with_context(&read_ctx, &caches, index).await
+}
+
+pub async fn inverted_supports_batch_remapping_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    caches: &crate::index::loading::IndexCaches,
+    index: &IndexMetadata,
+) -> Result<bool> {
+    if let Some(cached) = caches
         .index_cache
         .get_with_key(&InvertedFormatKey(index.uuid))
         .await
     {
         return Ok(*cached);
     }
-    use crate::dataset::index::LanceIndexStoreExt;
-    let store = lance_index::scalar::lance_format::LanceIndexStore::from_dataset_for_existing(
-        dataset, index,
-    )
-    .await?;
+    let store = crate::dataset::index::open_index_store_with_context(read_ctx, index, None).await?;
     let supported = match lance_index::scalar::IndexStore::open_index_file(
         &store,
         lance_index::scalar::inverted::METADATA_FILE,
@@ -89,7 +95,7 @@ pub async fn inverted_supports_batch_remapping(
         Err(e) if e.is_not_found() => false,
         Err(e) => return Err(e),
     };
-    dataset
+    caches
         .index_cache
         .insert_with_key(&InvertedFormatKey(index.uuid), Arc::new(supported))
         .await;
@@ -101,14 +107,24 @@ pub async fn vector_supports_batch_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<bool> {
-    let supported = dataset
+    let read_ctx = dataset.read_context();
+    let caches = dataset.index_caches();
+    vector_supports_batch_remapping_with_context(&read_ctx, &caches, index).await
+}
+
+pub async fn vector_supports_batch_remapping_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    caches: &crate::index::loading::IndexCaches,
+    index: &IndexMetadata,
+) -> Result<bool> {
+    let supported = caches
         .index_cache
         .get_or_insert_with_key(VectorFormatKey(index.uuid), || async {
-            let path = dataset
+            let path = read_ctx
                 .indice_files_dir(index)?
                 .join(index.uuid.to_string())
                 .join(INDEX_FILE_NAME);
-            let store = dataset.object_store_for_index(index).await?;
+            let store = read_ctx.object_store_for_index(index).await?;
             let reader = super::vector::open_index_file(
                 store.as_ref(),
                 &path,

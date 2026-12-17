@@ -32,9 +32,11 @@ use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
+use crate::dataset::ReadState;
 use crate::index::append::SeedHarvester;
 use crate::index::scalar::{
     SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
+    scan_training_data_on_snapshot,
 };
 use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
 
@@ -257,7 +259,14 @@ pub(in crate::index) async fn open_and_merge_segments(
     };
 
     assemble_segment(
-        dataset, column, builder, fragments, harvester, criteria, store, progress,
+        &dataset.read_state(),
+        column,
+        builder,
+        fragments,
+        harvester,
+        criteria,
+        store,
+        progress,
     )
     .await
 }
@@ -303,11 +312,11 @@ tokio::task_local! {
 /// [`FileFragment::physical_rows`], which serves the manifest's count
 /// without I/O only when the manifest's writer version makes it
 /// trustworthy and otherwise reads a data file's footer.
-async fn physical_rows(dataset: &Dataset, fragment: &Fragment) -> Result<u64> {
-    let file_fragment = dataset.get_fragment(fragment.id as usize).ok_or_else(|| {
+async fn physical_rows(snapshot: &ReadState, fragment: &Fragment) -> Result<u64> {
+    let fragment = snapshot.find_fragment(fragment.id).ok_or_else(|| {
         Error::invalid_input(format!("fragment {} is not in the dataset", fragment.id))
     })?;
-    Ok(file_fragment.physical_rows().await? as u64)
+    Ok(snapshot.read_context().physical_rows(fragment).await? as u64)
 }
 
 /// Most seed footers read at once by [`assemble_segment`]. The store's
@@ -315,10 +324,14 @@ async fn physical_rows(dataset: &Dataset, fragment: &Fragment) -> Result<u64> {
 /// buffers small on stores that report hundreds of parallel slots.
 const ZONEMAP_HARVEST_CONCURRENCY_CAP: usize = 16;
 
+#[cfg(test)]
 pub fn harvest_concurrency(dataset: &Dataset) -> usize {
-    dataset
-        .table_state
-        .object_store
+    harvest_concurrency_on_snapshot(&dataset.read_state())
+}
+
+fn harvest_concurrency_on_snapshot(snapshot: &ReadState) -> usize {
+    snapshot
+        .object_store()
         .io_parallelism()
         .clamp(1, ZONEMAP_HARVEST_CONCURRENCY_CAP)
 }
@@ -367,8 +380,8 @@ const ZONEMAP_SCAN_BATCH_FRAGMENTS: usize = 16;
 /// parallelism; a second one in flight only covers the gap between batches.
 const ZONEMAP_SCAN_CONCURRENCY_CAP: usize = 2;
 
-fn scan_concurrency(dataset: &Dataset) -> usize {
-    (dataset.table_state.object_store.io_parallelism() / 16).clamp(1, ZONEMAP_SCAN_CONCURRENCY_CAP)
+fn scan_concurrency(snapshot: &ReadState) -> usize {
+    (snapshot.object_store().io_parallelism() / 16).clamp(1, ZONEMAP_SCAN_CONCURRENCY_CAP)
 }
 
 /// How a fragment's rows are read once its seed is decided.
@@ -404,7 +417,7 @@ struct BatchResult<'a> {
 /// raw seed buffer is released before the plan is returned.
 #[allow(clippy::too_many_arguments)]
 fn plan_fragment<'a>(
-    dataset: &'a Dataset,
+    snapshot: &'a ReadState,
     harvester: Option<&'a SeedHarvester<'a>>,
     fragment: &'a Fragment,
     counters: &'a HarvestCounters,
@@ -415,7 +428,7 @@ fn plan_fragment<'a>(
 ) -> BoxFuture<'a, Result<FragmentPlan<'a>>> {
     async move {
         let _in_flight = counters.enter();
-        let physical_rows = physical_rows(dataset, fragment).await?;
+        let physical_rows = physical_rows(snapshot, fragment).await?;
         let mut reused = ReusedZones::new(keep_positions);
         let mut seed_bytes = 0;
         let seed = match harvester {
@@ -472,7 +485,7 @@ fn plan_fragment<'a>(
 /// fragments share the scan through one physical mask; a batch with
 /// nothing to scan reads nothing.
 fn scan_batch<'a>(
-    dataset: &'a Dataset,
+    snapshot: &'a ReadState,
     column: &'a str,
     criteria: &'a TrainingCriteria,
     data_type: &'a DataType,
@@ -513,8 +526,8 @@ fn scan_batch<'a>(
         // fragments are read as such, which V1 storage also accepts. The
         // batch's own row count is the progress total: nothing counts the
         // dataset per batch.
-        let scan = scan_training_data(
-            dataset,
+        let scan = scan_training_data_on_snapshot(
+            snapshot,
             column,
             criteria,
             Some(TrainingRows::Fragments(fragments)),
@@ -551,7 +564,7 @@ fn scan_batch<'a>(
 /// buffer is held only until its fragment is decided.
 #[allow(clippy::too_many_arguments)]
 async fn assemble_segment(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     column: &str,
     builder: ZoneMapIndexBuilder,
     fragments: &[Fragment],
@@ -563,19 +576,19 @@ async fn assemble_segment(
     let rows_per_zone = builder.rows_per_zone();
     let keep_positions = builder.keeps_null_positions();
     let data_type = builder.value_type();
-    let legacy_storage = dataset.manifest.data_storage_format.lance_file_format()
+    let legacy_storage = snapshot.manifest().data_storage_format.lance_file_format()
         == lance_file::version::ConcreteFileVersion::V1;
     let counters = HarvestCounters::default();
     let harvester = harvester.as_ref();
-    let concurrency = harvest_concurrency(dataset);
-    let scans = scan_concurrency(dataset);
+    let concurrency = harvest_concurrency_on_snapshot(snapshot);
+    let scans = scan_concurrency(snapshot);
     // Type-erased so the enclosing future's `Send` bound does not depend
     // on the stages' borrowed lifetimes.
     let mut results: BoxStream<'_, Result<BatchResult<'_>>> =
         futures::stream::iter(fragments.iter())
             .map(|fragment| {
                 plan_fragment(
-                    dataset,
+                    snapshot,
                     harvester,
                     fragment,
                     &counters,
@@ -589,7 +602,7 @@ async fn assemble_segment(
             .try_chunks(ZONEMAP_SCAN_BATCH_FRAGMENTS)
             .map(|plans| {
                 scan_batch(
-                    dataset,
+                    snapshot,
                     column,
                     criteria,
                     data_type,
@@ -666,12 +679,12 @@ async fn assemble_segment(
 }
 
 /// The fragments with these ids, in id order, erroring on an unknown id.
-fn fragments_by_id(dataset: &Dataset, ids: Vec<u32>) -> Result<Vec<Fragment>> {
+fn fragments_by_id(snapshot: &ReadState, ids: Vec<u32>) -> Result<Vec<Fragment>> {
     let ids: Vec<u32> = ids.into_iter().sorted().dedup().collect();
     ids.iter()
-        .zip(dataset.get_frags_from_ordered_ids(&ids))
+        .zip(snapshot.fragments_from_ordered_ids(&ids))
         .map(|(id, fragment)| {
-            fragment.map(|f| f.metadata().clone()).ok_or_else(|| {
+            fragment.cloned().ok_or_else(|| {
                 Error::invalid_input_source(format!("No fragment with id {}", id).into())
             })
         })
@@ -682,8 +695,8 @@ fn fragments_by_id(dataset: &Dataset, ids: Vec<u32>) -> Result<Vec<Fragment>> {
 /// `None`), reusing the write seeds those fragments already carry and
 /// scanning only the rows they do not cover.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::index) async fn build_segment_with_seeds(
-    dataset: &Dataset,
+pub(in crate::index) async fn build_segment_with_seeds_on_snapshot(
+    snapshot: &ReadState,
     column: &str,
     params: ZoneMapIndexBuilderParams,
     data_type: &DataType,
@@ -694,17 +707,17 @@ pub(in crate::index) async fn build_segment_with_seeds(
 ) -> Result<CreatedIndex> {
     progress.stage_start("load_data", None, "rows").await?;
     let fragments = match fragment_ids {
-        Some(ids) => fragments_by_id(dataset, ids)?,
-        None => dataset.fragments().as_ref().clone(),
+        Some(ids) => fragments_by_id(snapshot, ids)?,
+        None => snapshot.fragments().as_ref().clone(),
     };
     // An index that does not request seeds reads none, as on update.
     let harvester = params
         .use_seeds_for(data_type)
-        .then(|| SeedHarvester::for_column(dataset, column))
+        .then(|| SeedHarvester::for_column_on_snapshot(snapshot, column))
         .flatten();
     progress.stage_complete("load_data").await?;
     assemble_segment(
-        dataset,
+        snapshot,
         column,
         ZoneMapSegmentBase::New(params).into_builder(data_type, &[])?,
         &fragments,
@@ -777,7 +790,7 @@ pub(in crate::index) async fn update_segment(
     let builder =
         ZoneMapSegmentBase::Update(zone_map).into_builder(zone_map.value_type(), &refreshed)?;
     assemble_segment(
-        dataset,
+        &dataset.read_state(),
         column,
         builder,
         unindexed,
@@ -795,7 +808,14 @@ pub(in crate::index) async fn stored_merge_parameters(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<(u64, bool)> {
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
+    stored_merge_parameters_on_read_state(&dataset.read_state(), index).await
+}
+
+pub async fn stored_merge_parameters_on_read_state(
+    read_state: &crate::dataset::ReadState,
+    index: &IndexMetadata,
+) -> Result<(u64, bool)> {
+    let store = crate::dataset::index::open_index_store_on_snapshot(read_state, index, None).await?;
     ZoneMapIndex::load_merge_parameters(&store).await
 }
 
@@ -804,7 +824,15 @@ pub(in crate::index) async fn stored_merge_parameters(
 /// metadata cache afterwards). `true` unless the index was created with
 /// `store_null_bitmap: false`; an index without the key (legacy or default)
 /// keeps the default.
+#[cfg(test)]
 pub async fn stored_null_bitmap_policy(dataset: &Dataset, index: &IndexMetadata) -> Result<bool> {
-    let (_, store_null_bitmap) = stored_merge_parameters(dataset, index).await?;
+    stored_null_bitmap_policy_on_read_state(&dataset.read_state(), index).await
+}
+
+pub async fn stored_null_bitmap_policy_on_read_state(
+    read_state: &crate::dataset::ReadState,
+    index: &IndexMetadata,
+) -> Result<bool> {
+    let (_, store_null_bitmap) = stored_merge_parameters_on_read_state(read_state, index).await?;
     Ok(store_null_bitmap)
 }

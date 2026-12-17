@@ -32,7 +32,6 @@ use super::{
     capped_cpu_pool_size, check_segment_contract, delta_segment_efs, knn_empty_result_schema,
     normalize_query_for_index, quantized_top_k, restrict_to_segment, segment_ownership_mask,
 };
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::{
     VectorQueryContract,
@@ -183,15 +182,15 @@ impl QuantizedBatchSearch {
         quantized_metrics: QuantizedMetrics,
     ) -> DataFusionResult<Self> {
         let query = exec.query();
-        let dataset = exec.dataset();
+        let snapshot = exec.snapshot();
         let indices = exec.indices();
         let mut segments = Vec::with_capacity(indices.len());
         let mut contract = None;
-        let segment_efs = delta_segment_efs(dataset, indices, query)?;
+        let segment_efs = delta_segment_efs(snapshot, indices, query)?;
         for metadata in indices {
             let index = {
                 let _timer = IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                dataset
+                snapshot
                     .open_vector_index(&query.column, &metadata.uuid, &metrics.index_metrics)
                     .await?
             };
@@ -201,7 +200,7 @@ impl QuantizedBatchSearch {
                 VectorQueryContract::of_index(index.as_ref()),
             )?;
             quantized_metrics.ownership_checks.add(1);
-            let restriction = segment_ownership_mask(dataset, metadata).await?;
+            let restriction = segment_ownership_mask(snapshot, metadata).await?;
             let segment_filter: Arc<dyn PreFilter> = match &restriction {
                 Some(mask) => Arc::new(SegmentPreFilter::new(pre_filter.clone(), mask.clone())),
                 None => pre_filter.clone(),
@@ -218,10 +217,17 @@ impl QuantizedBatchSearch {
                 metrics.segments_skipped.add(1);
                 continue;
             }
-            let cache = if let Some(cache) = options.cache {
-                QuantizedRefinementCache::segment_identity(dataset, metadata, cache).await?
-            } else {
-                None
+            let cache = match options.cache {
+                Some(cache) => {
+                    QuantizedRefinementCache::segment_identity_with_context(
+                        snapshot.read_context(),
+                        snapshot.index_caches(),
+                        metadata,
+                        cache,
+                    )
+                    .await?
+                }
+                None => None,
             };
             let segment_filter: Arc<dyn PreFilter> = if restriction.is_some() {
                 Arc::new(PreparedSegmentMask(segment_filter.mask()))

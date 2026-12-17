@@ -55,8 +55,8 @@ fn encode_union(union: &PrefilterUnionExec) -> Result<Vec<u8>> {
     let mut coverage = Vec::new();
     union.fragments_covered().serialize_into(&mut coverage)?;
     Ok(UnionMetadata {
-        uri: union.dataset().uri().to_owned(),
-        version: union.dataset().version_id(),
+        uri: union.snapshot().uri().to_owned(),
+        version: union.snapshot().base_version(),
         scope,
         coverage,
         format: match union.result_format() {
@@ -223,7 +223,8 @@ async fn prefilter_union_metadata_roundtrip(
     ));
     let child = decoded.children()[0].clone();
     let union = child.downcast_ref::<PrefilterUnionExec>().unwrap();
-    assert!(Arc::ptr_eq(union.dataset(), &receiver));
+    assert_eq!(union.snapshot().uri(), receiver.uri());
+    assert_eq!(union.snapshot().base_version(), receiver.version_id());
     assert_eq!(union.fragment_scope(), &scope);
     assert_eq!(union.fragments_covered(), &coverage);
     assert_eq!(union.result_format(), format);

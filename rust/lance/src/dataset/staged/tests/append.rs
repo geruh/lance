@@ -68,17 +68,17 @@ async fn test_append_params_preserve_layout_and_format(
         tx.append_with_params(vec![batch], &params).await.unwrap();
     }
     let first = tx.scan().unwrap();
-    let snapshot = tx.staged_dataset().unwrap();
+    let snapshot = tx.mutation_read_state().unwrap();
     assert_eq!(
         snapshot
-            .manifest
+            .manifest()
             .fragments
             .iter()
             .map(|fragment| fragment.physical_rows.unwrap())
             .collect::<Vec<_>>(),
         vec![1, 2, 2, 1]
     );
-    for fragment in snapshot.manifest.fragments.iter().skip(1) {
+    for fragment in snapshot.manifest().fragments.iter().skip(1) {
         assert_eq!(
             fragment.files[0].file_version().unwrap(),
             ConcreteFileVersion::V2_1
@@ -171,7 +171,7 @@ async fn test_unsupported_append_params_do_not_write(
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
         .unwrap();
-    let previous = tx.staged_dataset().unwrap();
+    let previous = tx.mutation_read_state().unwrap();
     let mut params = WriteParams {
         mode: WriteMode::Append,
         enable_stable_row_ids: stable,
@@ -214,7 +214,7 @@ async fn test_unsupported_append_params_do_not_write(
         field
     }));
     assert_eq!(std::fs::read_dir(&data_dir).unwrap().count(), files_before);
-    assert!(Arc::ptr_eq(&previous, &tx.staged_dataset().unwrap()));
+    assert!(Arc::ptr_eq(&previous, &tx.mutation_read_state().unwrap()));
     tx.append(vec![record_batch!(("id", Int32, [2])).unwrap()])
         .await
         .unwrap();
@@ -234,7 +234,7 @@ async fn test_append_params_use_writer_validation(#[case] streaming: bool) {
         .await
         .unwrap();
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
-    let previous = tx.staged_dataset().unwrap();
+    let previous = tx.mutation_read_state().unwrap();
     let params = WriteParams {
         mode: WriteMode::Append,
         file_writer_options: Some(lance_file::writer::FileWriterOptions {
@@ -259,7 +259,7 @@ async fn test_append_params_use_writer_validation(#[case] streaming: bool) {
             .to_string()
             .contains("max_page_bytes must be greater than 0")
     );
-    assert!(Arc::ptr_eq(&previous, &tx.staged_dataset().unwrap()));
+    assert!(Arc::ptr_eq(&previous, &tx.mutation_read_state().unwrap()));
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
         .unwrap();
@@ -406,8 +406,8 @@ async fn test_concurrent_append_obeys_the_read_contract(
         .append(vec![record_batch!(("id", Int32, [2])).unwrap()])
         .await
         .unwrap();
-    let staged = second.staged_dataset().unwrap();
-    assert_eq!(fragment_ids(&staged), [0, 1]);
+    let staged = second.mutation_read_state().unwrap();
+    assert_eq!(snapshot_fragment_ids(&staged), [0, 1]);
     if stable {
         assert_eq!(
             staged
@@ -601,8 +601,8 @@ async fn test_rejected_append_keeps_the_previous_snapshot(
         .unwrap();
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![id_batch([1])]).await.unwrap();
-    let before = tx.staged_dataset().unwrap();
-    let mut written = InsertBuilder::new(before.clone())
+    let before = tx.mutation_read_state().unwrap();
+    let mut written = InsertBuilder::new(Arc::new(dataset.clone()))
         .with_params(&append_params())
         .write_uncommitted_fragments(vec![id_batch([2])])
         .await
@@ -611,14 +611,14 @@ async fn test_rejected_append_keeps_the_previous_snapshot(
     let error = tx.stage_append(written).await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains(rejection), "{error}");
-    assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
+    assert!(Arc::ptr_eq(&tx.mutation_read_state().unwrap(), &before));
     assert_eq!(tx.state.changes.steps().len(), 1);
     tx.append(vec![id_batch([3])]).await.unwrap();
-    let after = tx.staged_dataset().unwrap();
-    assert_eq!(fragment_ids(&after), [0, 1, 2]);
+    let after = tx.mutation_read_state().unwrap();
+    assert_eq!(snapshot_fragment_ids(&after), [0, 1, 2]);
     let committed = tx.commit().await.unwrap();
     assert_eq!(ids(&committed).await, [0, 1, 3]);
-    assert_eq!(ids(&before).await, [0, 1]);
+    assert_eq!(snapshot_ids(&before).await, [0, 1]);
 }
 
 #[rstest]
@@ -643,9 +643,9 @@ async fn test_two_appends_allocate_distinct_local_fragment_ids_and_commit_togeth
         .unwrap();
     assert_eq!(tx.state.changes.steps().len(), 2);
     assert_eq!(tx.state.changes.next_local_fragment_id(), 2);
-    let staged = tx.staged_dataset().unwrap();
-    assert_eq!(fragment_ids(&staged), [0, 1, 2]);
-    assert_eq!(ids(&staged).await, [0, 1, 2]);
+    let staged = tx.mutation_read_state().unwrap();
+    assert_eq!(snapshot_fragment_ids(&staged), [0, 1, 2]);
+    assert_eq!(snapshot_ids(&staged).await, [0, 1, 2]);
     let committed = tx.commit().await.unwrap();
     assert_eq!(fragment_ids(&committed), [0, 1, 2]);
     assert_eq!(ids(&committed).await, [0, 1, 2]);
@@ -763,12 +763,12 @@ async fn test_a_cancelled_append_and_an_open_scan_survive_abort() {
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     let batch = record_batch!(("id", Int32, [1])).unwrap();
     tx.append(vec![batch.clone()]).await.unwrap();
-    let previous = tx.staged_dataset().unwrap();
+    let previous = tx.mutation_read_state().unwrap();
     let source = RecordBatchStreamAdapter::new(batch.schema(), futures::stream::pending());
     let mut pending = Box::pin(tx.append_stream(Box::pin(source) as SendableRecordBatchStream));
     assert!(futures::poll!(&mut pending).is_pending());
     drop(pending);
-    assert!(Arc::ptr_eq(&previous, &tx.staged_dataset().unwrap()));
+    assert!(Arc::ptr_eq(&previous, &tx.mutation_read_state().unwrap()));
     tx.append(vec![batch]).await.unwrap();
     let stream = tx.scan().unwrap().try_into_stream().await.unwrap();
     tx.abort();
@@ -798,9 +798,9 @@ async fn test_an_open_reader_does_not_keep_aged_staged_files() {
         .unwrap();
     let reader = tx.scan().unwrap();
     let staged_path = tx
-        .staged_dataset()
+        .mutation_read_state()
         .unwrap()
-        .manifest
+        .manifest()
         .fragments
         .last()
         .unwrap()
@@ -833,389 +833,6 @@ async fn test_an_open_reader_does_not_keep_aged_staged_files() {
     assert!(error.to_string().contains(staged_path.as_str()), "{error}");
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Statement {
-    Append,
-    DetachedCommit,
-    Delete,
-    MergeInsert,
-    Compaction,
-    CreateIndex,
-}
-
-#[rstest]
-#[case::append(Statement::Append)]
-#[case::detached_commit(Statement::DetachedCommit)]
-#[case::delete(Statement::Delete)]
-#[case::merge_insert(Statement::MergeInsert)]
-#[case::compaction(Statement::Compaction)]
-#[case::create_index(Statement::CreateIndex)]
-#[tokio::test]
-async fn test_a_staged_snapshot_cannot_publish_a_statement(#[case] statement: Statement) {
-    let dir = TempStrDir::default();
-    let (dataset, mut tx) = table_with_staged_append(dir.as_str()).await;
-    let staged = snapshot_from_scan_plan(&mut tx).await;
-    let mut handle = staged.as_ref().clone();
-
-    let outcome = match statement {
-        Statement::Append => InsertBuilder::new(staged)
-            .with_params(&append_params())
-            .execute(vec![id_batch([60])])
-            .await
-            .map(drop),
-        Statement::DetachedCommit => {
-            let on_committed = InsertBuilder::new(Arc::new(dataset.clone()))
-                .with_params(&append_params())
-                .execute_uncommitted(vec![id_batch([60])])
-                .await
-                .unwrap();
-            CommitBuilder::new(staged)
-                .with_detached(true)
-                .execute(on_committed)
-                .await
-                .map(drop)
-        }
-        Statement::Delete => handle.delete("id = 10").await.map(drop),
-        Statement::MergeInsert => MergeInsertBuilder::try_new(staged, vec!["id".into()])
-            .unwrap()
-            .when_matched(WhenMatched::UpdateAll)
-            .when_not_matched(WhenNotMatched::InsertAll)
-            .try_build()
-            .unwrap()
-            .execute_batches(vec![id_batch([10, 60])])
-            .await
-            .map(drop),
-        Statement::Compaction => compact_files(&mut handle, merge_small_fragments(), None)
-            .await
-            .map(drop),
-        Statement::CreateIndex => handle
-            .create_index(
-                &["id"],
-                lance_index::IndexType::BTree,
-                None,
-                &lance_index::scalar::ScalarIndexParams::default(),
-                false,
-            )
-            .await
-            .map(drop),
-    };
-    let error = outcome.unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(
-        error.to_string().contains("uncommitted staged dataset"),
-        "{error}"
-    );
-
-    let reopened = Dataset::open(dir.as_str()).await.unwrap();
-    assert_eq!(reopened.version_id(), dataset.version_id());
-    assert_eq!(ids(&reopened).await, vec![0, 1, 2, 3]);
-    assert!(reopened.load_indices().await.unwrap().is_empty());
-    let committed = tx.commit().await.unwrap();
-    assert_eq!(ids(&committed).await, vec![0, 1, 2, 3, 10, 11]);
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Prepared {
-    Append,
-    AppendInBatch,
-    Delete,
-    DetachedDelete,
-    MergeInsert,
-    Compaction,
-    IndexSegment,
-}
-
-#[rstest]
-#[case::append(Prepared::Append)]
-#[case::append_in_batch(Prepared::AppendInBatch)]
-#[case::delete(Prepared::Delete)]
-#[case::detached_delete(Prepared::DetachedDelete)]
-#[case::merge_insert(Prepared::MergeInsert)]
-#[case::compaction(Prepared::Compaction)]
-#[case::index_segment(Prepared::IndexSegment)]
-#[tokio::test]
-async fn test_work_prepared_on_a_staged_snapshot_cannot_be_committed(#[case] prepared: Prepared) {
-    let dir = TempStrDir::default();
-    let (dataset, mut tx) = table_with_staged_append(dir.as_str()).await;
-    let staged = snapshot_from_scan_plan(&mut tx).await;
-    let racer = Arc::new(
-        InsertBuilder::new(Arc::new(dataset))
-            .with_params(&append_params())
-            .execute(vec![id_batch([50])])
-            .await
-            .unwrap(),
-    );
-    let mut committed_handle = racer.as_ref().clone();
-
-    let outcome = match prepared {
-        Prepared::Append | Prepared::AppendInBatch => {
-            let on_staged = InsertBuilder::new(staged)
-                .with_params(&append_params())
-                .execute_uncommitted(vec![id_batch([60])])
-                .await
-                .unwrap();
-            let builder = CommitBuilder::new(racer.clone());
-            if matches!(prepared, Prepared::Append) {
-                builder.execute(on_staged).await.map(drop)
-            } else {
-                let on_committed = InsertBuilder::new(racer.clone())
-                    .with_params(&append_params())
-                    .execute_uncommitted(vec![id_batch([61])])
-                    .await
-                    .unwrap();
-                builder
-                    .execute_batch(vec![on_committed, on_staged])
-                    .await
-                    .map(drop)
-            }
-        }
-        Prepared::Delete | Prepared::DetachedDelete => {
-            let delete = DeleteBuilder::new(staged, "id = 10")
-                .execute_uncommitted()
-                .await
-                .unwrap();
-            CommitBuilder::new(racer.clone())
-                .with_detached(matches!(prepared, Prepared::DetachedDelete))
-                .execute(delete.transaction)
-                .await
-                .map(drop)
-        }
-        Prepared::MergeInsert => {
-            let upsert = MergeInsertBuilder::try_new(staged, vec!["id".into()])
-                .unwrap()
-                .when_matched(WhenMatched::UpdateAll)
-                .when_not_matched(WhenNotMatched::InsertAll)
-                .try_build()
-                .unwrap()
-                .execute_uncommitted_batches(vec![id_batch([10, 60])])
-                .await
-                .unwrap();
-            CommitBuilder::new(racer.clone())
-                .execute(upsert.transaction)
-                .await
-                .map(drop)
-        }
-        Prepared::Compaction => {
-            let options = merge_small_fragments();
-            let plan = plan_compaction(&staged, &options).await.unwrap();
-            let mut rewrites = Vec::new();
-            for task in plan.compaction_tasks() {
-                rewrites.push(task.execute(&staged).await.unwrap());
-            }
-            assert!(!rewrites.is_empty());
-            commit_compaction(
-                &mut committed_handle,
-                rewrites,
-                Arc::new(DatasetIndexRemapperOptions::default()),
-                &options,
-            )
-            .await
-            .map(drop)
-        }
-        Prepared::IndexSegment => {
-            let mut handle = staged.as_ref().clone();
-            let segment = handle
-                .create_index_builder(
-                    &["id"],
-                    lance_index::IndexType::BTree,
-                    &lance_index::scalar::ScalarIndexParams::default(),
-                )
-                .execute_uncommitted()
-                .await
-                .unwrap();
-            committed_handle
-                .commit_existing_index_segments("id_idx", "id", vec![segment])
-                .await
-        }
-    };
-    let refusal = match prepared {
-        Prepared::Compaction => format!("d{STAGED_VERSION}.manifest"),
-        Prepared::IndexSegment => format!("future dataset version {STAGED_VERSION}"),
-        Prepared::Append
-        | Prepared::AppendInBatch
-        | Prepared::Delete
-        | Prepared::DetachedDelete
-        | Prepared::MergeInsert => "prepared on an uncommitted staged dataset".to_owned(),
-    };
-    let error = outcome.unwrap_err();
-    assert!(error.to_string().contains(&refusal), "{error}");
-
-    let reopened = Dataset::open(dir.as_str()).await.unwrap();
-    assert_eq!(reopened.version_id(), racer.version_id());
-    assert_eq!(ids(&reopened).await, vec![0, 1, 2, 3, 50]);
-    assert!(reopened.load_indices().await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn test_a_handle_rebuilt_from_a_staged_manifest_stays_staged() {
-    use prost::Message;
-
-    let dir = TempStrDir::default();
-    let (dataset, mut tx) = table_with_staged_append(dir.as_str()).await;
-    let staged = snapshot_from_scan_plan(&mut tx).await;
-    let serialized = lance_table::format::pb::Manifest::from(staged.manifest()).encode_to_vec();
-    let rebuilt = Arc::new(
-        crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
-            .with_serialized_manifest(&serialized)
-            .unwrap()
-            .load()
-            .await
-            .unwrap(),
-    );
-    let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
-        .before_timestamp(crate::utils::temporal::utc_now() + chrono::TimeDelta::days(1))
-        .build();
-    let prepared_on_rebuilt = InsertBuilder::new(rebuilt.clone())
-        .with_params(&append_params())
-        .execute_uncommitted(vec![id_batch([61])])
-        .await
-        .unwrap();
-    for error in [
-        rebuilt.cleanup_with_policy(policy).await.unwrap_err(),
-        InsertBuilder::new(rebuilt.clone())
-            .with_params(&append_params())
-            .execute(vec![id_batch([60])])
-            .await
-            .unwrap_err(),
-        CommitBuilder::new(Arc::new(dataset.clone()))
-            .execute(prepared_on_rebuilt)
-            .await
-            .unwrap_err(),
-    ] {
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(
-            error.to_string().contains("uncommitted staged dataset"),
-            "{error}"
-        );
-    }
-
-    let reopened = Dataset::open(dir.as_str()).await.unwrap();
-    assert_eq!(reopened.version_id(), dataset.version_id());
-    assert_eq!(ids(&reopened).await, vec![0, 1, 2, 3]);
-}
-
-#[tokio::test]
-async fn test_checkout_latest_replaces_staged_index_metadata() {
-    let dir = TempStrDir::default();
-    let mut dataset = InsertBuilder::new(dir.as_str())
-        .execute(vec![record_batch!(("id", Int32, [0, 1])).unwrap()])
-        .await
-        .unwrap();
-    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
-    tx.append(vec![record_batch!(("id", Int32, [2, 3])).unwrap()])
-        .await
-        .unwrap();
-    let old_reader = tx.scan().unwrap();
-    let mut refreshed = tx.staged_dataset().unwrap().as_ref().clone();
-    let index = dataset
-        .create_index(
-            &["id"],
-            lance_index::IndexType::BTree,
-            None,
-            &lance_index::scalar::ScalarIndexParams::default(),
-            false,
-        )
-        .await
-        .unwrap();
-    refreshed.checkout_latest().await.unwrap();
-    let indices = refreshed.load_indices().await.unwrap();
-    assert_eq!(
-        indices.iter().map(|index| index.uuid).collect::<Vec<_>>(),
-        vec![index.uuid]
-    );
-    refreshed.ensure_published().unwrap();
-    assert_eq!(refreshed.count_rows(None).await.unwrap(), 2);
-    assert_eq!(old_reader.try_into_batch().await.unwrap().num_rows(), 4);
-    let error = tx.staged_dataset().unwrap().ensure_published().unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }));
-    assert!(error.to_string().contains("staged"));
-}
-
-#[tokio::test]
-async fn test_a_staged_snapshot_rejects_history_questions() {
-    let dir = TempStrDir::default();
-    let (dataset, mut tx) = table_with_staged_append(dir.as_str()).await;
-    let base_version = dataset.version_id();
-    let reader = tx.scan().unwrap();
-    let staged = snapshot_from_scan_plan(&mut tx).await;
-    let committed = InsertBuilder::new(Arc::new(dataset))
-        .with_params(&append_params())
-        .execute(vec![id_batch([50])])
-        .await
-        .unwrap();
-
-    let now = crate::utils::temporal::utc_now();
-    let deltas = [
-        staged.delta().compared_against_version(base_version),
-        staged
-            .delta()
-            .with_begin_version(base_version)
-            .with_end_version(committed.version_id()),
-        staged.delta().with_begin_date(now).with_end_date(now),
-        staged.delta().with_begin_date(now),
-    ];
-    let mut errors = vec![
-        staged.read_transaction().await.unwrap_err(),
-        staged.is_stale().await.unwrap_err(),
-        staged.has_successor_version().await.unwrap_err(),
-    ];
-    errors.extend(deltas.map(|delta| delta.build().err().unwrap()));
-    for error in errors {
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(
-            error.to_string().contains("uncommitted staged dataset"),
-            "{error}"
-        );
-    }
-
-    let rows = reader.try_into_batch().await.unwrap();
-    assert_eq!(
-        rows["id"].as_primitive::<Int32Type>().values(),
-        &[0, 1, 2, 3, 10, 11]
-    );
-}
-
-#[tokio::test]
-async fn test_cleanup_rejects_a_staged_snapshot() {
-    let dir = TempStrDir::default();
-    let dataset = InsertBuilder::new(dir.as_str())
-        .execute(vec![record_batch!(("id", Int32, [0, 1])).unwrap()])
-        .await
-        .unwrap();
-    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
-    tx.append(vec![record_batch!(("id", Int32, [2])).unwrap()])
-        .await
-        .unwrap();
-    let staged = tx.staged_dataset().unwrap();
-    let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
-        .before_timestamp(crate::utils::temporal::utc_now() + chrono::TimeDelta::days(1))
-        .build();
-    let operation = staged.cleanup(policy.clone());
-    for error in [
-        operation.explain().await.unwrap_err(),
-        operation.execute().await.unwrap_err(),
-        staged.cleanup_with_policy(policy).await.unwrap_err(),
-        staged
-            .cleanup_old_versions(chrono::TimeDelta::zero(), None, None)
-            .await
-            .unwrap_err(),
-    ] {
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(
-            error.to_string().contains("uncommitted staged dataset"),
-            "{error}"
-        );
-    }
-
-    let reopened = Dataset::open(dir.as_str()).await.unwrap();
-    assert_eq!(reopened.version_id(), dataset.version_id());
-    let committed = tx.commit().await.unwrap();
-    assert_eq!(
-        committed.scan().try_into_batch().await.unwrap(),
-        record_batch!(("id", Int32, [0, 1, 2])).unwrap()
-    );
-}
-
 #[tokio::test]
 async fn test_blind_appends_build_no_snapshot_until_a_read() {
     let dir = TempStrDir::default();
@@ -1228,7 +845,7 @@ async fn test_blind_appends_build_no_snapshot_until_a_read() {
         .await
         .unwrap();
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
-    assert!(tx.state.staged_dataset.is_none());
+    assert!(tx.state.cached_read_state.is_none());
 
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
@@ -1236,18 +853,18 @@ async fn test_blind_appends_build_no_snapshot_until_a_read() {
     tx.append(vec![record_batch!(("id", Int32, [2])).unwrap()])
         .await
         .unwrap();
-    assert!(tx.state.staged_dataset.is_none());
+    assert!(tx.state.cached_read_state.is_none());
 
     let _ = tx.scan().unwrap();
-    let first_snapshot = tx.state.staged_dataset.clone().unwrap();
+    let first_snapshot = tx.state.cached_read_state.clone().unwrap();
     let _ = tx.scan().unwrap();
-    let second_snapshot = tx.state.staged_dataset.clone().unwrap();
+    let second_snapshot = tx.state.cached_read_state.clone().unwrap();
     assert!(Arc::ptr_eq(&first_snapshot, &second_snapshot));
 
     tx.append(vec![record_batch!(("id", Int32, [3])).unwrap()])
         .await
         .unwrap();
-    assert!(tx.state.staged_dataset.is_none());
+    assert!(tx.state.cached_read_state.is_none());
 
     let committed = tx.commit().await.unwrap();
     committed.validate().await.unwrap();
@@ -1277,7 +894,7 @@ async fn test_blind_append_preserves_base_indices_across_concurrent_append() {
 
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     assert_eq!(tx.base_version(), base_version);
-    assert!(tx.state.staged_dataset.is_none());
+    assert!(tx.state.cached_read_state.is_none());
     assert!(!tx.state.changes.requires_original_version());
 
     tx.append(vec![
@@ -1286,7 +903,7 @@ async fn test_blind_append_preserves_base_indices_across_concurrent_append() {
     .await
     .unwrap();
     assert_eq!(tx.base_version(), base_version);
-    assert!(tx.state.staged_dataset.is_none());
+    assert!(tx.state.cached_read_state.is_none());
     assert!(!tx.state.changes.requires_original_version());
 
     let mut racer = dataset.begin_experimental_transaction().await.unwrap();
@@ -1313,104 +930,29 @@ async fn test_blind_append_preserves_base_indices_across_concurrent_append() {
 }
 
 #[tokio::test]
-async fn test_merge_insert_prepared_on_a_staged_snapshot_is_refused() {
+async fn test_begin_experimental_transaction_requires_a_mainline_snapshot() {
     let dir = TempStrDir::default();
-    let dataset = InsertBuilder::new(dir.as_str())
-        .with_params(&WriteParams {
-            enable_stable_row_ids: true,
-            ..Default::default()
-        })
-        .execute(vec![
-            record_batch!(("id", Int32, [1, 2]), ("b", Int32, [10, 20])).unwrap(),
-        ])
+    let (dataset, _tx) = table_with_staged_append(dir.as_str()).await;
+    let base = Arc::new(dataset);
+    let written = InsertBuilder::new(base.clone())
+        .with_params(&append_params())
+        .execute_uncommitted(vec![id_batch([60])])
         .await
         .unwrap();
-    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
-    tx.append(vec![
-        record_batch!(("id", Int32, [3]), ("b", Int32, [30])).unwrap(),
-    ])
-    .await
-    .unwrap();
-    let leaked = tx.staged_dataset().unwrap();
-    let patch = record_batch!(("id", Int32, [1]), ("b", Int32, [99])).unwrap();
-    let mut builder = MergeInsertBuilder::try_new(leaked, vec!["id".into()]).unwrap();
-    builder
-        .when_matched(WhenMatched::UpdateAll)
-        .when_not_matched(WhenNotMatched::DoNothing);
-    let uncommitted = builder
-        .try_build()
+    let error = CommitBuilder::new(base)
+        .with_detached(true)
+        .execute(written)
+        .await
         .unwrap()
-        .execute_uncommitted_batches(vec![patch])
+        .begin_experimental_transaction()
         .await
+        .err()
         .unwrap();
-    let error = CommitBuilder::new(Arc::new(dataset))
-        .execute(uncommitted.transaction)
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
     assert!(
-        error
-            .to_string()
-            .contains("prepared on an uncommitted staged dataset")
+        error.to_string().contains("mainline dataset version"),
+        "{error}"
     );
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Uncommitted {
-    StagedSnapshot,
-    DetachedVersion,
-}
-
-#[rstest]
-#[case::staged_snapshot(Uncommitted::StagedSnapshot)]
-#[case::detached_version(Uncommitted::DetachedVersion)]
-#[tokio::test]
-async fn test_begin_experimental_transaction_requires_a_committed_mainline_snapshot(
-    #[case] uncommitted: Uncommitted,
-) {
-    let dir = TempStrDir::default();
-    let (dataset, mut tx) = table_with_staged_append(dir.as_str()).await;
-    let error = match uncommitted {
-        Uncommitted::StagedSnapshot => snapshot_from_scan_plan(&mut tx)
-            .await
-            .begin_experimental_transaction()
-            .await
-            .err()
-            .unwrap(),
-        Uncommitted::DetachedVersion => {
-            let base = Arc::new(dataset);
-            let written = InsertBuilder::new(base.clone())
-                .with_params(&append_params())
-                .execute_uncommitted(vec![id_batch([60])])
-                .await
-                .unwrap();
-            CommitBuilder::new(base)
-                .with_detached(true)
-                .execute(written)
-                .await
-                .unwrap()
-                .begin_experimental_transaction()
-                .await
-                .err()
-                .unwrap()
-        }
-    };
-    match uncommitted {
-        Uncommitted::StagedSnapshot => {
-            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-            assert!(
-                error.to_string().contains("uncommitted staged dataset"),
-                "{error}"
-            );
-        }
-        Uncommitted::DetachedVersion => {
-            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-            assert!(
-                error.to_string().contains("mainline dataset version"),
-                "{error}"
-            );
-        }
-    }
 }
 
 #[rstest]
@@ -1463,8 +1005,8 @@ async fn test_append_refuses_a_fragment_its_actions_cannot_express(
         .unwrap();
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![id_batch([1])]).await.unwrap();
-    let before = tx.staged_dataset().unwrap();
-    let mut written = InsertBuilder::new(before.clone())
+    let before = tx.mutation_read_state().unwrap();
+    let mut written = InsertBuilder::new(Arc::new(dataset.clone()))
         .with_params(&append_params())
         .write_uncommitted_fragments(vec![id_batch([2])])
         .await
@@ -1473,7 +1015,7 @@ async fn test_append_refuses_a_fragment_its_actions_cannot_express(
     let error = tx.stage_append(written).await.unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
     assert!(error.to_string().contains(carried_part), "{error}");
-    assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
+    assert!(Arc::ptr_eq(&tx.mutation_read_state().unwrap(), &before));
     assert_eq!(tx.state.changes.steps().len(), 1);
     tx.append(vec![id_batch([3])]).await.unwrap();
     let committed = tx.commit().await.unwrap();
@@ -1492,8 +1034,8 @@ async fn test_unreserved_row_ids_leave_the_previous_snapshot() {
         .unwrap();
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![id_batch([1])]).await.unwrap();
-    let before = tx.staged_dataset().unwrap();
-    let mut written = InsertBuilder::new(before.clone())
+    let before = tx.mutation_read_state().unwrap();
+    let mut written = InsertBuilder::new(Arc::new(dataset.clone()))
         .with_params(&append_params())
         .write_uncommitted_fragments(vec![id_batch([2])])
         .await
@@ -1504,7 +1046,7 @@ async fn test_unreserved_row_ids_leave_the_previous_snapshot() {
     let error = tx.stage_append(written).await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("reserved"), "{error}");
-    assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
+    assert!(Arc::ptr_eq(&tx.mutation_read_state().unwrap(), &before));
     assert!(!tx.state.changes.requires_original_version());
     tx.append(vec![id_batch([3])]).await.unwrap();
     let committed = tx.commit().await.unwrap();
@@ -1543,9 +1085,9 @@ async fn test_append_routes_files_to_a_committed_base() {
     )
     .await
     .unwrap();
-    let staged = tx.staged_dataset().unwrap();
-    assert_eq!(staged.manifest.fragments[1].files[0].base_id, Some(1));
-    assert_eq!(ids(&staged).await, [0, 1, 2]);
+    let staged = tx.mutation_read_state().unwrap();
+    assert_eq!(staged.manifest().fragments[1].files[0].base_id, Some(1));
+    assert_eq!(snapshot_ids(&staged).await, [0, 1, 2]);
 
     tx.commit().await.unwrap();
     let reopened = crate::DatasetBuilder::from_uri(primary_uri.as_str())
@@ -1576,23 +1118,18 @@ async fn test_repeated_appends_without_legacy_blob_never_rebuild_snapshot(
         .await
         .unwrap();
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
-    assert!(!tx.state.changes.write_schema_dirty());
     tx.append(vec![id_batch([1])]).await.unwrap();
-    assert!(!tx.state.changes.write_schema_dirty());
-    assert!(tx.state.staged_dataset.is_none());
-    assert!(Arc::ptr_eq(&tx.state.append_base, &tx.base));
+    assert!(tx.state.cached_read_state.is_none());
 
     tx.append(vec![id_batch([2])]).await.unwrap();
-    assert!(!tx.state.changes.write_schema_dirty());
-    assert!(tx.state.staged_dataset.is_none());
-    assert!(Arc::ptr_eq(&tx.state.append_base, &tx.base));
+    assert!(tx.state.cached_read_state.is_none());
 
     let committed = tx.commit().await.unwrap();
     assert_eq!(ids(&committed).await, [0, 1, 2]);
 }
 
 #[tokio::test]
-async fn test_legacy_blob_promotion_rebuilds_append_schema_once() {
+async fn test_legacy_blob_promotion_blind_appends_never_rebuild_snapshot() {
     use arrow_array::LargeBinaryArray;
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_arrow::BLOB_META_KEY;
@@ -1631,35 +1168,30 @@ async fn test_legacy_blob_promotion_rebuilds_append_schema_once() {
     tx.append_with_params(vec![batch(1, b"first-v22")], &v22_params)
         .await
         .unwrap();
-    assert!(tx.state.changes.write_schema_dirty());
-    assert!(tx.state.staged_dataset.is_none());
-
-    // The second 2.2 append rebuilds the snapshot once so the writer sees
-    // the promoted blob v2 schema, and does not leave the context dirty
-    // because the schema no longer has an unpromoted legacy blob field.
-    tx.append_with_params(vec![batch(2, b"second-v22")], &v22_params)
-        .await
-        .unwrap();
-    assert!(!tx.state.changes.write_schema_dirty());
-    assert!(tx.state.staged_dataset.is_none());
+    assert!(tx.state.cached_read_state.is_none());
     assert!(
         tx.state
-            .append_base
-            .schema()
+            .changes
+            .working_manifest()
+            .effective_write_schema()
+            .unwrap()
             .field("blob")
             .unwrap()
             .is_blob_v2()
     );
-    let promoted_base = tx.state.append_base.clone();
 
-    // A third 2.2 append reuses the promoted append_base without building
-    // another snapshot.
+    // Subsequent 2.2 appends read the promoted schema directly from
+    // WorkingManifest::effective_write_schema without ever materializing a
+    // full manifest or ReadState.
+    tx.append_with_params(vec![batch(2, b"second-v22")], &v22_params)
+        .await
+        .unwrap();
+    assert!(tx.state.cached_read_state.is_none());
+
     tx.append_with_params(vec![batch(3, b"third-v22")], &v22_params)
         .await
         .unwrap();
-    assert!(!tx.state.changes.write_schema_dirty());
-    assert!(tx.state.staged_dataset.is_none());
-    assert!(Arc::ptr_eq(&tx.state.append_base, &promoted_base));
+    assert!(tx.state.cached_read_state.is_none());
 
     let committed = tx.commit().await.unwrap();
     assert!(committed.schema().field("blob").unwrap().is_blob_v2());
@@ -1978,8 +1510,7 @@ async fn test_staged_append_failed_step_reclaims_target_base_and_blob_artifacts_
     assert_eq!(files_after_step1.len(), 1);
     assert_eq!(blobs_after_step1.len(), 1);
 
-    let target = tx.append_dataset().unwrap();
-    let mut written = InsertBuilder::new(target)
+    let mut written = InsertBuilder::new(Arc::new(dataset.clone()))
         .with_params(&target_params)
         .write_uncommitted_fragments(vec![legacy_blob_batch_v22(2, FAILED_STEP_PAYLOAD)])
         .await

@@ -43,8 +43,7 @@ use lance_index::scalar::inverted::{
 use lance_index::vector::graph::OrderedFloat;
 
 use crate::dataset::SnapshotIdentity;
-use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::scalar::inverted::{load_segment_details, resolve_fts_field};
+use crate::index::scalar::inverted::{load_segment_details_on_snapshot, resolve_fts_field};
 use crate::io::exec::fts::SharedFtsScorer;
 use crate::io::exec::fts::search_after::{
     FtsCursorHeap, IndexedFtsLeaf, IndexedFtsSearch, execute_indexed_fts_search_after,
@@ -390,7 +389,8 @@ impl Scanner {
         }
 
         if is_phrase {
-            let details = load_segment_details(&self.dataset, column, &segments).await?;
+            let details =
+                load_segment_details_on_snapshot(&self.dataset, column, &segments).await?;
             if !details.with_position {
                 return Err(Error::invalid_input(
                     "position is not found but required for phrase queries, try recreating the index with position"
@@ -690,6 +690,7 @@ mod tests {
     };
     use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
+    use crate::index::loading::DatasetIndexInternalExt;
 
     mod memory;
 

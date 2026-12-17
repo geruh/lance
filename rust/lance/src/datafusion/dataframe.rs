@@ -19,6 +19,7 @@ use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
 use lance_derive::async_trait;
 
 use crate::Dataset;
+use crate::dataset::ReadState;
 use crate::dataset::scanner::Scanner;
 use crate::io::exec::{arrow_descriptor_fields, with_field_metadata};
 
@@ -37,7 +38,8 @@ use crate::io::exec::{arrow_descriptor_fields, with_field_metadata};
 /// if you are working in LanceDB.
 #[derive(Debug)]
 pub struct LanceTableProvider {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
+    committed_dataset: Option<Arc<Dataset>>,
     full_schema: Arc<Schema>,
     row_id_idx: Option<usize>,
     row_addr_idx: Option<usize>,
@@ -60,6 +62,22 @@ impl LanceTableProvider {
         with_row_addr: bool,
         ordered: bool,
     ) -> Self {
+        let mut provider = Self::from_snapshot_with_ordering(
+            dataset.read_state_arc(),
+            with_row_id,
+            with_row_addr,
+            ordered,
+        );
+        provider.committed_dataset = Some(dataset);
+        provider
+    }
+
+    pub(crate) fn from_snapshot_with_ordering(
+        snapshot: Arc<ReadState>,
+        with_row_id: bool,
+        with_row_addr: bool,
+        ordered: bool,
+    ) -> Self {
         // A default scan returns Blob v2 descriptors. DataFusion plans aggregates
         // against this schema before it asks the scanner for its physical plan.
         fn prepare_sql_field(field: &mut Field) -> bool {
@@ -75,7 +93,7 @@ impl LanceTableProvider {
             }
             has_blob
         }
-        let mut scan_schema = dataset.schema().clone();
+        let mut scan_schema = snapshot.schema().clone();
         let mut has_blob_v2 = false;
         for field in &mut scan_schema.fields {
             has_blob_v2 |= prepare_sql_field(field);
@@ -92,7 +110,8 @@ impl LanceTableProvider {
             row_addr_idx = Some(full_schema.fields.len() - 1);
         }
         Self {
-            dataset,
+            snapshot,
+            committed_dataset: None,
             full_schema: Arc::new(full_schema),
             row_id_idx,
             row_addr_idx,
@@ -164,12 +183,19 @@ impl LanceTableProvider {
     }
 
     pub fn dataset(&self) -> Arc<Dataset> {
-        self.dataset.clone()
+        self.committed_dataset
+            .as_ref()
+            .expect("LanceTableProvider::dataset requires a provider constructed from a committed Dataset")
+            .clone()
+    }
+
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     pub(crate) fn dataset_projection(&self) -> Projection {
         let mut projection = self
-            .dataset
+            .snapshot
             .full_projection()
             .with_blob_handling(self.blob_handling.clone().unwrap_or_default());
         projection.with_row_id = self.row_id_idx.is_some();
@@ -179,7 +205,7 @@ impl LanceTableProvider {
     }
 
     pub(crate) fn dataset_scanner(&self) -> Scanner {
-        let mut scan = self.dataset.scan();
+        let mut scan = self.snapshot.scan();
         if let Some(batch_size) = self.batch_size {
             scan.batch_size(batch_size);
         }
@@ -290,14 +316,6 @@ impl TableProvider for LanceTableProvider {
 }
 
 pub trait SessionContextExt {
-    /// Creates a DataFrame for reading a Lance dataset
-    fn read_lance(
-        &self,
-        dataset: Arc<Dataset>,
-        with_row_id: bool,
-        with_row_addr: bool,
-    ) -> datafusion::common::Result<DataFrame>;
-
     /// Creates a DataFrame for reading a stream of data
     ///
     /// This dataframe may only be queried once, future queries will fail
@@ -344,19 +362,6 @@ impl PartitionStream for OneShotPartitionStream {
 }
 
 impl SessionContextExt for SessionContext {
-    fn read_lance(
-        &self,
-        dataset: Arc<Dataset>,
-        with_row_id: bool,
-        with_row_addr: bool,
-    ) -> datafusion::common::Result<DataFrame> {
-        self.read_table(Arc::new(LanceTableProvider::new(
-            dataset,
-            with_row_id,
-            with_row_addr,
-        )))
-    }
-
     fn read_one_shot(
         &self,
         data: SendableRecordBatchStream,

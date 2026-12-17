@@ -21,16 +21,16 @@ use lance_arrow::RecordBatchExt;
 use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
-use lance_table_runtime::{
-    MissingRowPolicy, TableView, TakeOptions, TakeProjection, TakeSelection,
+use lance_table_runtime::take::{
+    TakeSelection, row_offsets_to_row_addresses_with_context, take_physical_with_context,
 };
+use lance_table_runtime::{MissingRowPolicy, TakeOptions, TakeProjection};
 use tracing::Span;
 
-use super::{
-    Dataset, ProjectionRequest, fragment::FileFragment, scanner::DatasetRecordBatchStream,
-};
+use super::{Dataset, ProjectionRequest, ReadState, scanner::DatasetRecordBatchStream};
 use crate::{Error, Result};
 
 #[derive(Debug, Default)]
@@ -246,15 +246,21 @@ impl Drop for TakeTraceGuard {
     }
 }
 
-pub async fn row_offsets_to_row_addresses(
-    fragments: &[FileFragment],
-    row_indices: &[u64],
-) -> Result<Vec<u64>> {
-    lance_table_runtime::take::row_offsets_to_row_addresses(
-        fragments.iter().map(FileFragment::as_runtime),
-        row_indices,
-    )
-    .await
+pub async fn take_on_snapshot(
+    snapshot: &ReadState,
+    offsets: &[u64],
+    projection: ProjectionRequest,
+    io_parallelism: Option<u32>,
+    span: Option<Span>,
+) -> Result<RecordBatch> {
+    let mut trace = span.map(TakeTraceGuard::new);
+    let io_stats = trace.as_ref().map(TakeTraceGuard::stats);
+    let result =
+        execute_take_on_snapshot(snapshot, offsets, projection, io_parallelism, io_stats).await;
+    if let Some(trace) = trace.as_mut() {
+        trace.finish(&result);
+    }
+    result
 }
 
 pub async fn take(
@@ -273,17 +279,18 @@ pub async fn take_with_io_parallelism(
     io_parallelism: Option<u32>,
     span: Option<Span>,
 ) -> Result<RecordBatch> {
-    let mut trace = span.map(TakeTraceGuard::new);
-    let io_stats = trace.as_ref().map(TakeTraceGuard::stats);
-    let result = execute_take(dataset, offsets, projection, io_parallelism, io_stats).await;
-    if let Some(trace) = trace.as_mut() {
-        trace.finish(&result);
-    }
-    result
+    take_on_snapshot(
+        &dataset.read_state(),
+        offsets,
+        projection,
+        io_parallelism,
+        span,
+    )
+    .await
 }
 
-async fn execute_take(
-    dataset: &Dataset,
+async fn execute_take_on_snapshot(
+    snapshot: &ReadState,
     offsets: &[u64],
     projection: ProjectionRequest,
     io_parallelism: Option<u32>,
@@ -296,27 +303,46 @@ async fn execute_take(
             })
         })
         .transpose()?;
-    let view = dataset.table_view();
+    let read_ctx = snapshot.read_context();
+    let row_addrs = if offsets.is_empty() {
+        Vec::new()
+    } else {
+        let addrs = row_offsets_to_row_addresses_with_context(read_ctx, offsets).await?;
+        if let Some(position) = addrs
+            .iter()
+            .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
+        {
+            return Err(Error::invalid_input(format!(
+                "take index {} is out of bounds for a table with {} rows",
+                offsets[position],
+                read_ctx.count_rows().await?
+            )));
+        }
+        addrs
+    };
     let io_stats = io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>);
     match projection {
         ProjectionRequest::Schema(schema) => {
-            let projection = TakeProjection::try_new(dataset.manifest.clone(), &schema)?;
-            view.take_with_options_with_io_stats(
-                TakeSelection::Indices(offsets),
-                &projection,
-                TakeOptions {
-                    io_parallelism,
-                    ..Default::default()
-                },
-                io_stats,
-            )
-            .await
+            let projection = TakeProjection::try_new(snapshot.manifest_arc().clone(), &schema)?;
+            projection
+                .take_with_context(
+                    read_ctx,
+                    snapshot.index_cache(),
+                    TakeSelection::RowAddresses(&row_addrs),
+                    TakeOptions {
+                        io_parallelism,
+                        ..Default::default()
+                    },
+                    io_stats,
+                )
+                .await
         }
         projection @ ProjectionRequest::Sql(_) => {
-            let projection = projection.into_projection_plan_for(dataset.manifest.clone())?;
-            take_expressions(
-                &view,
-                TakeSelection::Indices(offsets),
+            let projection =
+                projection.into_projection_plan_for(snapshot.manifest_arc().clone())?;
+            take_expressions_on_snapshot(
+                snapshot,
+                &row_addrs,
                 Arc::new(projection),
                 TakeOptions {
                     io_parallelism,
@@ -329,14 +355,14 @@ async fn execute_take(
     }
 }
 
-pub async fn take_rows(
-    dataset: &Dataset,
+pub async fn take_rows_on_snapshot(
+    snapshot: &ReadState,
     row_ids: &[u64],
     projection: ProjectionRequest,
 ) -> Result<RecordBatch> {
-    let output = build_take_output(dataset.manifest.clone(), projection)?;
-    execute_rows_take(
-        dataset,
+    let output = build_take_output(snapshot.manifest_arc().clone(), projection)?;
+    execute_rows_take_on_snapshot(
+        snapshot,
         TakeRowsRef::Ids(row_ids),
         output,
         TakeOptions::default(),
@@ -346,22 +372,31 @@ pub async fn take_rows(
     .await
 }
 
-async fn take_expressions(
-    view: &TableView<'_>,
-    selection: TakeSelection<'_>,
+pub async fn take_rows(
+    dataset: &Dataset,
+    row_ids: &[u64],
+    projection: ProjectionRequest,
+) -> Result<RecordBatch> {
+    take_rows_on_snapshot(&dataset.read_state(), row_ids, projection).await
+}
+
+async fn take_expressions_on_snapshot(
+    snapshot: &ReadState,
+    row_addrs: &[u64],
     mut projection: Arc<ProjectionPlan>,
     options: TakeOptions,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<RecordBatch> {
-    let batch = view
-        .take_physical_with_io_stats(
-            selection,
-            &projection.physical_projection,
-            projection.must_add_row_offset,
-            options,
-            io_stats,
-        )
-        .await?;
+    let batch = take_physical_with_context(
+        snapshot.read_context(),
+        snapshot.index_cache(),
+        TakeSelection::RowAddresses(row_addrs),
+        &projection.physical_projection,
+        projection.must_add_row_offset,
+        options,
+        io_stats,
+    )
+    .await?;
     let Some(batch) = batch else {
         let mut batch = RecordBatch::new_empty(Arc::new(projection.output_schema()?));
         if options.with_row_address && batch.column_by_name(ROW_ADDR).is_none() {
@@ -402,6 +437,15 @@ pub fn take_scan(
     projection: Arc<Schema>,
     batch_readahead: usize,
 ) -> DatasetRecordBatchStream {
+    take_scan_on_snapshot(&dataset.read_state(), row_ranges, projection, batch_readahead)
+}
+
+pub fn take_scan_on_snapshot(
+    snapshot: &ReadState,
+    row_ranges: Pin<Box<dyn Stream<Item = Result<Range<u64>>> + Send>>,
+    projection: Arc<Schema>,
+    batch_readahead: usize,
+) -> DatasetRecordBatchStream {
     let arrow_schema = Arc::new(projection.as_ref().into());
     if batch_readahead == 0 {
         let error = DataFusionError::from(Error::invalid_input(
@@ -412,15 +456,15 @@ pub fn take_scan(
             futures::stream::once(std::future::ready(Err(error))),
         )));
     }
-    let dataset = Arc::new(dataset.clone());
+    let snapshot = Arc::new(snapshot.clone());
     let batch_stream = row_ranges
         .map(move |res| {
-            let dataset = dataset.clone();
+            let snapshot = snapshot.clone();
             let projection = projection.clone();
             let fut = async move {
                 let range = res.map_err(|err| DataFusionError::External(Box::new(err)))?;
                 let row_pos: Vec<u64> = (range.start..range.end).collect();
-                dataset
+                snapshot
                     .take(&row_pos, ProjectionRequest::Schema(projection.clone()))
                     .await
                     .map_err(|err| DataFusionError::External(Box::new(err)))
@@ -475,8 +519,8 @@ fn build_take_output(
     }
 }
 
-async fn execute_rows_take(
-    dataset: &Dataset,
+async fn execute_rows_take_on_snapshot(
+    snapshot: &ReadState,
     rows: TakeRowsRef<'_>,
     output: TakeOutput,
     options: TakeOptions,
@@ -485,11 +529,11 @@ async fn execute_rows_take(
 ) -> Result<RecordBatch> {
     let strict = missing_row_policy == MissingRowPolicy::Error;
     let resolved_addrs: Vec<u64>;
-    let selection = match rows {
-        TakeRowsRef::Ids([]) => TakeSelection::RowAddresses(&[]),
+    let row_addrs: &[u64] = match rows {
+        TakeRowsRef::Ids([]) => &[],
         TakeRowsRef::Ids(ids) => {
-            if let Some(resolved) = crate::dataset::rowids::resolve_take_row_ids(
-                dataset,
+            if let Some(resolved) = crate::dataset::rowids::resolve_take_row_ids_on_snapshot(
+                snapshot,
                 ids,
                 !options.ignore_deletions,
             )
@@ -512,24 +556,31 @@ async fn execute_rows_take(
                     }
                 }
                 resolved_addrs = resolved.into_iter().flatten().map(u64::from).collect();
-                TakeSelection::RowAddresses(&resolved_addrs)
+                &resolved_addrs
             } else {
-                TakeSelection::RowAddresses(ids)
+                ids
             }
         }
-        TakeRowsRef::Addresses(addrs) => TakeSelection::RowAddresses(addrs),
+        TakeRowsRef::Addresses(addrs) => addrs,
     };
     let requested = match rows {
         TakeRowsRef::Ids(rows) | TakeRowsRef::Addresses(rows) => rows.len(),
     };
-    let view = dataset.table_view();
+    let read_ctx = snapshot.read_context();
     let batch = match output {
         TakeOutput::Schema(projection) => {
-            view.take_with_options_with_io_stats(selection, &projection, options, io_stats)
+            projection
+                .take_with_context(
+                    read_ctx,
+                    snapshot.index_cache(),
+                    TakeSelection::RowAddresses(row_addrs),
+                    options,
+                    io_stats,
+                )
                 .await?
         }
         TakeOutput::Expressions(projection) => {
-            take_expressions(&view, selection, projection, options, io_stats).await?
+            take_expressions_on_snapshot(snapshot, row_addrs, projection, options, io_stats).await?
         }
     };
     // A physical-address take omits deleted rows without naming them.
@@ -545,7 +596,7 @@ async fn execute_rows_take(
 /// Builder for the `take` operation.
 #[derive(Clone, Debug)]
 pub struct TakeBuilder {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     rows: TakeRows,
     output: TakeOutput,
     with_row_address: bool,
@@ -555,17 +606,43 @@ pub struct TakeBuilder {
 }
 
 impl TakeBuilder {
+    /// Create a new `TakeBuilder` reading a [`ReadState`] by row id.
+    pub(crate) fn try_new_from_snapshot_ids(
+        snapshot: Arc<ReadState>,
+        row_ids: Vec<u64>,
+        projection: ProjectionRequest,
+    ) -> Result<Self> {
+        let output = build_take_output(snapshot.manifest_arc().clone(), projection)?;
+        Ok(Self {
+            snapshot,
+            rows: TakeRows::Ids(row_ids),
+            output,
+            with_row_address: false,
+            ignore_deletions: false,
+            missing_row_policy: MissingRowPolicy::Ignore,
+            io_parallelism: None,
+        })
+    }
+
     /// Create a new `TakeBuilder` for taking by id
     pub fn try_new_from_ids(
         dataset: Arc<Dataset>,
         row_ids: Vec<u64>,
         projection: ProjectionRequest,
     ) -> Result<Self> {
-        let output = build_take_output(dataset.manifest.clone(), projection)?;
+        Self::try_new_from_snapshot_ids(dataset.read_state_arc(), row_ids, projection)
+    }
+
+    /// Create a new `TakeBuilder` reading a [`ReadState`] by row address.
+    pub(crate) fn try_new_from_snapshot_addresses(
+        snapshot: Arc<ReadState>,
+        addresses: Vec<u64>,
+        projection: Arc<ProjectionPlan>,
+    ) -> Result<Self> {
         Ok(Self {
-            dataset,
-            rows: TakeRows::Ids(row_ids),
-            output,
+            snapshot,
+            rows: TakeRows::Addresses(addresses),
+            output: TakeOutput::Expressions(projection),
             with_row_address: false,
             ignore_deletions: false,
             missing_row_policy: MissingRowPolicy::Ignore,
@@ -579,15 +656,7 @@ impl TakeBuilder {
         addresses: Vec<u64>,
         projection: Arc<ProjectionPlan>,
     ) -> Result<Self> {
-        Ok(Self {
-            dataset,
-            rows: TakeRows::Addresses(addresses),
-            output: TakeOutput::Expressions(projection),
-            with_row_address: false,
-            ignore_deletions: false,
-            missing_row_policy: MissingRowPolicy::Ignore,
-            io_parallelism: None,
-        })
+        Self::try_new_from_snapshot_addresses(dataset.read_state_arc(), addresses, projection)
     }
 
     /// Adds row addresses to the output
@@ -715,8 +784,8 @@ impl TakeBuilder {
             io_parallelism,
             ..Default::default()
         };
-        execute_rows_take(
-            &self.dataset,
+        execute_rows_take_on_snapshot(
+            &self.snapshot,
             self.rows.as_ref(),
             self.output,
             options,

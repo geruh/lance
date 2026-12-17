@@ -14,6 +14,7 @@ use arrow_schema::{Field as ArrowField, Fields, Schema as ArrowSchema, SchemaRef
 use lance_core::datatypes::{Projection, Schema};
 use lance_table::format::Manifest;
 
+#[cfg(test)]
 use crate::Dataset;
 use crate::Result;
 
@@ -55,14 +56,14 @@ impl TableFilterSchema {
     }
 }
 
-impl Dataset {
+impl crate::dataset::ReadState {
     /// The schema a filter resolves against: the table and system columns
     /// plus `extra_columns`.
     pub(crate) fn filterable_schema(
         self: &Arc<Self>,
         extra_columns: &[ArrowField],
     ) -> Result<SchemaRef> {
-        let table = self.filter_schema.get_or_build(&self.manifest, || {
+        let table = self.filter_schema.get_or_build(self.manifest_arc(), || {
             Arc::new(ArrowSchema::from(
                 &Projection::full(self.clone())
                     .with_row_id()
@@ -91,5 +92,17 @@ impl Dataset {
             fields,
             table.metadata().clone(),
         )))
+    }
+}
+
+#[cfg(test)]
+impl Dataset {
+    /// The schema a filter resolves against: the table and system columns
+    /// plus `extra_columns`.
+    pub(crate) fn filterable_schema(
+        self: &Arc<Self>,
+        extra_columns: &[ArrowField],
+    ) -> Result<SchemaRef> {
+        self.read_state_arc().filterable_schema(extra_columns)
     }
 }

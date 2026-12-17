@@ -21,7 +21,7 @@ use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
-use crate::Dataset;
+use crate::dataset::{IntoReadState, ReadState};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
@@ -68,17 +68,17 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// }
 /// let mut rebuilt = if let Some(segments) = exec.preset_segments() {
 ///     MatchQueryExec::new_with_segments_and_document_granularity(
-///         exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///         exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///         exec.prefilter_source().clone(), segments.to_vec(), exec.document_granularity(),
 ///     )
 /// } else if let Some(uuids) = exec.explicit_segment_uuids() {
 ///     MatchQueryExec::new_with_segment_uuids_and_document_granularity(
-///         exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///         exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///         exec.prefilter_source().clone(), uuids, exec.document_granularity(),
 ///     )
 /// } else {
 ///     MatchQueryExec::new_with_document_granularity(
-///         exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
+///         exec.snapshot().clone(), exec.query().clone(), exec.params().clone(),
 ///         exec.prefilter_source().clone(), exec.document_granularity(),
 ///     )
 /// }.with_external_mask(exec.external_mask().cloned());
@@ -105,7 +105,7 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// ```
 #[derive(Debug, Clone)]
 pub struct MatchQueryExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     query: MatchQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
@@ -231,7 +231,7 @@ impl MatchQueryExec {
     }
 
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: MatchQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -249,7 +249,7 @@ impl MatchQueryExec {
     }
 
     pub fn new_with_document_granularity(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: MatchQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -264,7 +264,7 @@ impl MatchQueryExec {
         ));
         let params = Self::effective_params(&query, params);
         Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             unordered_results: false,
@@ -295,7 +295,7 @@ impl MatchQueryExec {
     /// only search its own assigned subset of the dataset's committed
     /// segments.
     pub fn new_with_segments(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: MatchQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -315,7 +315,7 @@ impl MatchQueryExec {
     }
 
     pub fn new_with_segments_and_document_granularity(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: MatchQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -331,7 +331,7 @@ impl MatchQueryExec {
         ));
         let params = Self::effective_params(&query, params);
         Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             unordered_results: false,
@@ -361,7 +361,7 @@ impl MatchQueryExec {
     /// belong to one committed FTS index with compatible query column, document
     /// granularity, and index settings. It never falls back to another index.
     pub fn new_with_segment_uuids(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: MatchQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -387,7 +387,7 @@ impl MatchQueryExec {
     /// unset. UUID resolution remains deferred until execution, with the same
     /// validation as [`Self::new_with_segment_uuids`]. See [`Self`] for an example.
     pub fn new_with_segment_uuids_and_document_granularity(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         query: MatchQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
@@ -403,7 +403,7 @@ impl MatchQueryExec {
         ));
         let params = Self::effective_params(&query, params);
         Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             unordered_results: false,
@@ -484,7 +484,7 @@ impl MatchQueryExec {
         scorer: Arc<SharedFtsScorer>,
     ) -> Arc<dyn ExecutionPlan> {
         Arc::new(Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             unordered_results: self.unordered_results,
@@ -529,8 +529,8 @@ impl MatchQueryExec {
         &self.params
     }
 
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     pub fn prefilter_source(&self) -> &PreFilterSource {
@@ -587,7 +587,7 @@ impl MatchQueryExec {
     /// # }
     /// ```
     pub fn with_stable_row_id_tiebreak(mut self) -> Self {
-        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self.stable_row_id_tiebreak = self.snapshot.manifest().uses_stable_row_ids();
         self
     }
 
@@ -608,7 +608,7 @@ impl MatchQueryExec {
         let mut params = self.params.clone();
         params.limit = limit;
         Self {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             unordered_results,
@@ -666,7 +666,7 @@ impl ExecutionPlan for MatchQueryExec {
                 }
 
                 Self {
-                    dataset: self.dataset.clone(),
+                    snapshot: self.snapshot.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
                     unordered_results: self.unordered_results,
@@ -690,7 +690,7 @@ impl ExecutionPlan for MatchQueryExec {
                 let prefilter_source = self.prefilter_source.with_execution_plan(src)?;
 
                 Self {
-                    dataset: self.dataset.clone(),
+                    snapshot: self.snapshot.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
                     unordered_results: self.unordered_results,
@@ -729,7 +729,7 @@ impl ExecutionPlan for MatchQueryExec {
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
-        let ds = self.dataset.clone();
+        let ds = self.snapshot.clone();
         let prefilter_source = self.prefilter_source.clone();
         let external_mask = self.external_mask.clone();
         let preset_base_scorer = self.base_scorer.clone();
@@ -742,7 +742,7 @@ impl ExecutionPlan for MatchQueryExec {
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
         let column = query.column.ok_or(DataFusionError::Execution(format!(
             "column not set for MatchQuery {}",
@@ -1041,6 +1041,7 @@ mod tests {
     use rstest::rstest;
     use uuid::Uuid;
 
+    use crate::Dataset;
     use crate::dataset::WriteParams;
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
@@ -1254,7 +1255,7 @@ mod tests {
         let resolved = rewritten
             .segment_selection
             .resolve(
-                &dataset,
+                &dataset.read_state(),
                 "text",
                 DocumentGranularity::Row,
                 &resolver_metrics.segment_bind_duration,

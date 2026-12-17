@@ -7,8 +7,6 @@ use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_linalg::distance::MetricType;
 
-use crate::dataset::Dataset;
-
 use super::super::{
     FixedIvfTrainingRanges, FixedIvfTrainingSampler, HAMMING_METRIC_POLICY, KMeansProgressCallback,
     StreamingKMeansMetricPolicy, refine_streaming_hamming_kmodes_with_resampling,
@@ -114,7 +112,7 @@ impl StreamingCoresetAlgorithm for HammingCoresetAlgorithm {
 
     async fn refine_with_resampling(
         &self,
-        dataset: &Dataset,
+        snapshot: &crate::dataset::ReadState,
         column: &str,
         total_sample_rate: usize,
         streaming_sample_rate: usize,
@@ -125,7 +123,7 @@ impl StreamingCoresetAlgorithm for HammingCoresetAlgorithm {
         on_progress: KMeansProgressCallback,
     ) -> Result<FixedSizeListArray> {
         refine_streaming_hamming_kmodes_with_resampling(
-            dataset,
+            snapshot,
             column,
             total_sample_rate,
             streaming_sample_rate,

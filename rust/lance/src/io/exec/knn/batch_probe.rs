@@ -48,7 +48,7 @@ use super::{
     AnnIndexMetrics, LateSearchBudget, restrict_to_segment, retain_rows_with_vectors,
     segment_owns_rows,
 };
-use crate::dataset::Dataset;
+use crate::dataset::ReadState;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::search_memory::{SegmentSearchMemory, with_search_memory};
 
@@ -436,7 +436,7 @@ pub(super) async fn late_search(
     pre_filter: Arc<DatasetPreFilter>,
     candidates: &mut [TopHits],
     metrics: &AnnIndexMetrics,
-    vector_column: Option<(&Dataset, &str)>,
+    vector_column: Option<(&ReadState, &str)>,
 ) -> DataFusionResult<()> {
     let query_count = candidates.len();
     let needs_late: Vec<bool> = (0..query_count)

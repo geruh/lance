@@ -5,19 +5,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter};
+use crate::dataset::IntoReadState;
 use crate::{
     Dataset,
     dataset::{
-        fragment::FileFragment,
+        ReadState,
         rowids::{
-            load_row_id_sequences, translate_addr_treemap_to_row_ids,
-            translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
+            load_row_id_sequences_on_snapshot, translate_addr_treemap_to_row_ids_on_snapshot,
+            translate_row_id_mask_to_row_addrs_on_snapshot,
+            translate_row_id_plain_mask_to_row_addrs_on_snapshot,
         },
     },
     index::{
         prefilter::DatasetPreFilter,
         scalar_logical::{
-            open_named_scalar_index, open_scalar_index_segments, scalar_index_fragment_bitmap,
+            open_named_scalar_index_on_snapshot, open_scalar_index_segments_on_snapshot,
+            scalar_index_fragment_bitmap_on_snapshot,
         },
     },
 };
@@ -73,14 +76,14 @@ use roaring::RoaringBitmap;
 use tracing::{debug_span, instrument};
 
 #[async_trait]
-impl ScalarIndexLoader for Dataset {
+impl ScalarIndexLoader for ReadState {
     async fn load_index(
         &self,
         column: &str,
         index_name: &str,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        open_named_scalar_index(self, column, index_name, metrics).await
+        open_named_scalar_index_on_snapshot(self, column, index_name, metrics).await
     }
 
     async fn row_id_result_to_row_addrs(
@@ -89,14 +92,39 @@ impl ScalarIndexLoader for Dataset {
     ) -> Result<NullableIndexExprResult> {
         // Addresses and row ids only diverge under stable row ids; otherwise the
         // id is the address and there is nothing to translate.
-        if !self.manifest.uses_stable_row_ids() {
+        if !self.manifest().uses_stable_row_ids() {
             return Ok(result.with_domain(MaskDomain::RowAddress));
         }
 
         result
-            .try_map(|mask| translate_row_id_mask_to_row_addrs(self, mask))
+            .try_map(|mask| translate_row_id_mask_to_row_addrs_on_snapshot(self, mask))
             .await
             .map(|r| r.with_domain(MaskDomain::RowAddress))
+    }
+}
+
+#[async_trait]
+impl ScalarIndexLoader for Dataset {
+    async fn load_index(
+        &self,
+        column: &str,
+        index_name: &str,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        <ReadState as ScalarIndexLoader>::load_index(
+            &self.read_state(),
+            column,
+            index_name,
+            metrics,
+        )
+        .await
+    }
+
+    async fn row_id_result_to_row_addrs(
+        &self,
+        result: NullableIndexExprResult,
+    ) -> Result<NullableIndexExprResult> {
+        self.read_state().row_id_result_to_row_addrs(result).await
     }
 }
 
@@ -229,7 +257,7 @@ impl ScalarIndex for FragmentScopedScalarIndex {
 }
 
 pub(crate) struct ScopedScalarIndexLoader<'a> {
-    dataset: &'a Dataset,
+    snapshot: &'a ReadState,
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     leaf_fragments: Option<&'a RoaringBitmap>,
@@ -238,15 +266,15 @@ pub(crate) struct ScopedScalarIndexLoader<'a> {
 impl<'a> ScopedScalarIndexLoader<'a> {
     pub(crate) fn for_expr(
         expr: &ScalarIndexExpr,
-        dataset: &'a Dataset,
+        snapshot: &'a ReadState,
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     ) -> Self {
         let leaf_fragments = fragments.filter(|scope| {
-            *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
+            *scope != snapshot.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
         });
         Self {
-            dataset,
+            snapshot,
             fragments,
             segment_uuids,
             leaf_fragments,
@@ -279,8 +307,8 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         index_name: &str,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index = open_scalar_index_segments(
-            self.dataset,
+        let index = open_scalar_index_segments_on_snapshot(
+            self.snapshot,
             column,
             index_name,
             self.fragments,
@@ -290,7 +318,7 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         .await?;
         // Without stable row IDs, native row IDs can be scoped as addresses.
         if let Some(fragments) = self.leaf_fragments
-            && (index.results_are_row_addresses() || !self.dataset.manifest.uses_stable_row_ids())
+            && (index.results_are_row_addresses() || !self.snapshot.manifest().uses_stable_row_ids())
         {
             return Ok(Arc::new(FragmentScopedScalarIndex {
                 inner: index,
@@ -304,7 +332,7 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         &self,
         result: NullableIndexExprResult,
     ) -> Result<NullableIndexExprResult> {
-        self.dataset.row_id_result_to_row_addrs(result).await
+        self.snapshot.row_id_result_to_row_addrs(result).await
     }
 }
 
@@ -315,14 +343,14 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
 /// `Or` combination — see `ScalarIndexExpr::evaluate_with_options`). A no-op
 /// when already row-address domain, which is the common case.
 pub(crate) async fn finalize_to_row_addrs(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     result: IndexExprResult,
 ) -> Result<IndexExprResult> {
     if result.domain == MaskDomain::RowAddress {
         return Ok(result);
     }
     result
-        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs(dataset, mask))
+        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs_on_snapshot(snapshot, mask))
         .await
         .map(|r| r.with_domain(MaskDomain::RowAddress))
 }
@@ -338,29 +366,29 @@ pub(crate) async fn finalize_to_row_addrs(
 /// pinned to row-id domain (see that module); the fast path to
 /// [`super::filtered_read::FilteredReadExec`] never calls this.
 pub(crate) async fn finalize_to_row_ids(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     result: IndexExprResult,
 ) -> Result<IndexExprResult> {
-    if result.domain == MaskDomain::RowId || !dataset.manifest.uses_stable_row_ids() {
+    if result.domain == MaskDomain::RowId || !snapshot.manifest().uses_stable_row_ids() {
         return Ok(result.with_domain(MaskDomain::RowId));
     }
     result
-        .try_map(|mask| translate_physical_mask_to_row_ids(dataset, mask))
+        .try_map(|mask| translate_physical_mask_to_row_ids(snapshot, mask))
         .await
         .map(|r| r.with_domain(MaskDomain::RowId))
 }
 
 // Translate only the named rows and preserve the polarity of the mask.
 async fn translate_physical_mask_to_row_ids(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     mask: RowAddrMask,
 ) -> Result<RowAddrMask> {
     match mask {
         RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
-            translate_addr_treemap_to_row_ids(dataset, &set).await?,
+            translate_addr_treemap_to_row_ids_on_snapshot(snapshot, &set).await?,
         )),
         RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
-            translate_addr_treemap_to_row_ids(dataset, &set).await?,
+            translate_addr_treemap_to_row_ids_on_snapshot(snapshot, &set).await?,
         )),
     }
 }
@@ -370,15 +398,15 @@ async fn translate_physical_mask_to_row_ids(
 /// drop those allow-list entries before opening their row-id or deletion files.
 /// Keep all exclusions: removing a block-list entry would admit that row.
 pub(crate) async fn prefilter_upper_to_row_ids(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     mut upper: RowAddrMask,
     fragments_covered: &RoaringBitmap,
 ) -> Result<RowAddrMask> {
     if let RowAddrMask::AllowList(set) = &mut upper {
         set.retain_fragments(fragments_covered.iter());
     }
-    if dataset.manifest.uses_stable_row_ids() {
-        translate_physical_mask_to_row_ids(dataset, upper).await
+    if snapshot.manifest().uses_stable_row_ids() {
+        translate_physical_mask_to_row_ids(snapshot, upper).await
     } else {
         Ok(upper)
     }
@@ -394,7 +422,7 @@ pub(crate) async fn prefilter_upper_to_row_ids(
 /// If the actual IDs are needed then use MaterializeIndexExec instead
 #[derive(Debug)]
 pub struct ScalarIndexExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     expr: ScalarIndexExpr,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -430,10 +458,11 @@ impl DisplayAs for ScalarIndexExec {
 
 impl ScalarIndexExec {
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         expr: ScalarIndexExpr,
         result_format: IndexExprResultWireFormat,
     ) -> Self {
+        let snapshot = dataset.into_read_state();
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(result_format.schema().clone()),
             Partitioning::RoundRobinBatch(1),
@@ -441,7 +470,7 @@ impl ScalarIndexExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            snapshot,
             expr: expr.optimize(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -509,8 +538,8 @@ impl ScalarIndexExec {
         self
     }
 
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     /// The parsed scalar-index expression this node will evaluate.
@@ -587,12 +616,12 @@ impl ScalarIndexExec {
         context: &Arc<datafusion::execution::TaskContext>,
     ) -> BoxFuture<'static, Result<(RowAddrMask, bool)>> {
         let expr = self.expr.clone();
-        let dataset = self.dataset.clone();
+        let snapshot = self.snapshot.clone();
         let plan_metrics = self.metrics.clone();
         let fragment_scope = self.fragment_scope.clone();
         let segment_uuids = self.segment_uuids.clone();
         let metrics =
-            IndexMetrics::new(&plan_metrics, 0).with_read_budget(&dataset.session, context);
+            IndexMetrics::new(&plan_metrics, 0).with_read_budget(&snapshot.session(), context);
         async move {
             let (mask, domain, is_exact) = {
                 let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
@@ -602,13 +631,13 @@ impl ScalarIndexExec {
                         (RowAddrMask::allow_nothing(), MaskDomain::RowAddress, true)
                     }
                     (None, None) => {
-                        expr.evaluate_prefilter_with_exactness(dataset.as_ref(), &metrics)
+                        expr.evaluate_prefilter_with_exactness(snapshot.as_ref(), &metrics)
                             .await?
                     }
                     (fragments, segment_uuids) => {
                         let loader = ScopedScalarIndexLoader::for_expr(
                             &expr,
-                            dataset.as_ref(),
+                            snapshot.as_ref(),
                             fragments,
                             segment_uuids,
                         );
@@ -620,7 +649,8 @@ impl ScalarIndexExec {
             // Match ScalarIndexExec's wire contract even if the leaf index uses
             // stable row IDs: the coverage bitmap is in physical fragments.
             let mask = if domain == MaskDomain::RowId {
-                translate_row_id_plain_mask_to_row_addrs(dataset.as_ref(), mask).await?
+                translate_row_id_plain_mask_to_row_addrs_on_snapshot(snapshot.as_ref(), mask)
+                    .await?
             } else {
                 mask
             };
@@ -633,8 +663,8 @@ impl ScalarIndexExec {
                 &plan_metrics,
             );
             let covered =
-                Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
-            let mask = prefilter_upper_to_row_ids(dataset.as_ref(), mask, &covered).await?;
+                Self::result_coverage(&expr, snapshot.as_ref(), fragment_scope.as_deref()).await?;
+            let mask = prefilter_upper_to_row_ids(snapshot.as_ref(), mask, &covered).await?;
             Ok((mask, is_exact))
         }
         .boxed()
@@ -644,10 +674,17 @@ impl ScalarIndexExec {
         index_expr: &ScalarIndexExpr,
         dataset: &Dataset,
     ) -> Result<RoaringBitmap> {
+        Self::fragments_covered_by_index_query_on_snapshot(index_expr, &dataset.read_state()).await
+    }
+
+    pub(crate) async fn fragments_covered_by_index_query_on_snapshot(
+        index_expr: &ScalarIndexExpr,
+        snapshot: &ReadState,
+    ) -> Result<RoaringBitmap> {
         let indices = Self::unique_index_keys(index_expr);
         let mut covered: Option<RoaringBitmap> = None;
         for (column, index_name) in indices {
-            let bitmap = scalar_index_fragment_bitmap(dataset, column, index_name)
+            let bitmap = scalar_index_fragment_bitmap_on_snapshot(snapshot, column, index_name)
                 .await?
                 .ok_or_else(|| {
                     Error::internal(format!(
@@ -666,10 +703,10 @@ impl ScalarIndexExec {
 
     async fn result_coverage(
         expr: &ScalarIndexExpr,
-        dataset: &Dataset,
+        snapshot: &ReadState,
         fragment_scope: Option<&RoaringBitmap>,
     ) -> Result<RoaringBitmap> {
-        let mut covered = Self::fragments_covered_by_index_query(expr, dataset).await?;
+        let mut covered = Self::fragments_covered_by_index_query_on_snapshot(expr, snapshot).await?;
         if let Some(fragment_scope) = fragment_scope {
             covered &= fragment_scope;
         }
@@ -678,7 +715,7 @@ impl ScalarIndexExec {
 
     async fn do_execute(
         expr: ScalarIndexExpr,
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         plan_metrics: ExecutionPlanMetricsSet,
         metrics: IndexMetrics,
         result_format: IndexExprResultWireFormat,
@@ -692,11 +729,11 @@ impl ScalarIndexExec {
                 (Some(fragments), _) if fragments.is_empty() => {
                     IndexExprResult::exact(RowAddrMask::allow_nothing())
                 }
-                (None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
+                (None, None) => expr.evaluate(snapshot.as_ref(), &metrics).await?,
                 (fragments, segment_uuids) => {
                     let loader = ScopedScalarIndexLoader::for_expr(
                         &expr,
-                        dataset.as_ref(),
+                        snapshot.as_ref(),
                         fragments,
                         segment_uuids,
                     );
@@ -706,10 +743,10 @@ impl ScalarIndexExec {
         };
         // Finalize once at the plan boundary so address-only subtrees
         // never need a row ID lookup.
-        let query_result = finalize_to_row_addrs(dataset.as_ref(), query_result).await?;
+        let query_result = finalize_to_row_addrs(snapshot.as_ref(), query_result).await?;
         Self::record_match_bounds(&query_result, &plan_metrics);
         let fragments_covered_by_result =
-            Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
+            Self::result_coverage(&expr, snapshot.as_ref(), fragment_scope.as_deref()).await?;
         {
             let ser_time = plan_metrics.new_time(SCALAR_INDEX_SER_TIME_METRIC, 0);
             let _timer = ser_time.timer();
@@ -786,9 +823,9 @@ impl ExecutionPlan for ScalarIndexExec {
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
         let batch_fut = Self::do_execute(
             self.expr.clone(),
-            self.dataset.clone(),
+            self.snapshot.clone(),
             self.metrics.clone(),
-            IndexMetrics::new(&self.metrics, 0).with_read_budget(&self.dataset.session, &context),
+            IndexMetrics::new(&self.metrics, 0).with_read_budget(&self.snapshot.session(), &context),
             self.result_format,
             self.fragment_scope.clone(),
             self.segment_uuids.clone(),
@@ -953,7 +990,7 @@ type FragmentFilterEntry = (u64, Option<Arc<DeletionVector>>);
 
 #[derive(Debug)]
 struct AddressFilterState {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     fragment_bitmap: RoaringBitmap,
     /// Live manifest fragments keyed by fragment_id (last descriptor wins).
     live_fragments: HashMap<u32, Fragment>,
@@ -965,17 +1002,17 @@ struct AddressFilterState {
 
 impl AddressFilterState {
     fn new(
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         fragment_bitmap: RoaringBitmap,
         overlay_block: Option<RowAddrMask>,
     ) -> Self {
-        let live_fragments = dataset
+        let live_fragments = snapshot
             .fragments()
             .iter()
             .map(|frag| (frag.id as u32, frag.clone()))
             .collect();
         Self {
-            dataset,
+            snapshot,
             fragment_bitmap,
             live_fragments,
             fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
@@ -1002,23 +1039,15 @@ impl AddressFilterState {
         if missing.is_empty() {
             return Ok(resolved);
         }
-        let has_writer_version = self.dataset.manifest.writer_version.is_some();
-        let io_parallelism = self.dataset.table_state.object_store.io_parallelism();
+        let read_ctx = self.snapshot.read_context_arc().clone();
+        let io_parallelism = self.snapshot.object_store().io_parallelism();
         let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(missing)
             .map(|frag_id| {
-                let dataset = self.dataset.clone();
+                let read_ctx = read_ctx.clone();
                 let frag = self.live_fragments[&frag_id].clone();
                 async move {
-                    let file_fragment = FileFragment::new(dataset, frag.clone());
-                    let physical_rows = match (has_writer_version, frag.physical_rows) {
-                        (true, Some(n)) => n as u64,
-                        _ => file_fragment.physical_rows().await? as u64,
-                    };
-                    let deletion_vector = if frag.deletion_file.is_some() {
-                        file_fragment.get_deletion_vector().await?
-                    } else {
-                        None
-                    };
+                    let physical_rows = read_ctx.physical_rows(&frag).await? as u64;
+                    let deletion_vector = read_ctx.get_deletion_vector(&frag).await?;
                     Ok::<_, Error>((frag_id, physical_rows, deletion_vector))
                 }
             })
@@ -1233,7 +1262,7 @@ enum MapIndexFilterState {
 /// address reached by more than one input batch is emitted only once.
 #[derive(Debug)]
 pub struct MapIndexExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     lookups: Vec<IndexLookup>,
     input: Arc<dyn ExecutionPlan>,
     output_domain: MaskDomain,
@@ -1267,7 +1296,7 @@ impl DisplayAs for MapIndexExec {
 impl MapIndexExec {
     /// Convenience constructor for the common single-column case.
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         column_name: String,
         index_name: String,
         input: Arc<dyn ExecutionPlan>,
@@ -1291,10 +1320,11 @@ impl MapIndexExec {
     /// type docs). `lookups` must be non-empty and `input` must produce one
     /// column per lookup, in the same order.
     pub fn new_multi(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         lookups: Vec<IndexLookup>,
         input: Arc<dyn ExecutionPlan>,
     ) -> Self {
+        let snapshot = dataset.into_read_state();
         debug_assert!(
             !lookups.is_empty(),
             "MapIndexExec requires at least one index lookup"
@@ -1307,7 +1337,7 @@ impl MapIndexExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            snapshot,
             lookups,
             input,
             output_domain,
@@ -1315,6 +1345,10 @@ impl MapIndexExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     /// Emit physical `_rowaddr` values directly instead of translating to
@@ -1340,7 +1374,7 @@ impl MapIndexExec {
     async fn build_stream(
         input: datafusion::physical_plan::SendableRecordBatchStream,
         partition: usize,
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         lookups: Vec<IndexLookup>,
         output_domain: MaskDomain,
         overlay_block: Option<RowAddrMask>,
@@ -1363,14 +1397,18 @@ impl MapIndexExec {
         // default `SourceDedupeBehavior::Fail` reports as an error.
         let mut fragment_bitmap: Option<RoaringBitmap> = None;
         for lookup in &lookups {
-            let bm = scalar_index_fragment_bitmap(&dataset, &lookup.column, &lookup.index_name)
-                .await?
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Internal(format!(
-                        "IndexedLookupExec: index '{}' on column '{}' disappeared after planning",
-                        lookup.index_name, lookup.column,
-                    ))
-                })?;
+            let bm = scalar_index_fragment_bitmap_on_snapshot(
+                &snapshot,
+                &lookup.column,
+                &lookup.index_name,
+            )
+            .await?
+            .ok_or_else(|| {
+                datafusion::error::DataFusionError::Internal(format!(
+                    "IndexedLookupExec: index '{}' on column '{}' disappeared after planning",
+                    lookup.index_name, lookup.column,
+                ))
+            })?;
             fragment_bitmap = Some(match fragment_bitmap {
                 None => bm,
                 Some(acc) => acc & bm,
@@ -1380,8 +1418,8 @@ impl MapIndexExec {
         let output_schema = Self::output_schema(output_domain);
         let filter_state = match output_domain {
             MaskDomain::RowId => {
-                let deletion_mask_fut = DatasetPreFilter::create_restricted_deletion_mask(
-                    dataset.clone(),
+                let deletion_mask_fut = DatasetPreFilter::create_restricted_deletion_mask_on_snapshot(
+                    snapshot.clone(),
                     fragment_bitmap,
                 );
                 let deletion_mask = if let Some(fut) = deletion_mask_fut {
@@ -1395,7 +1433,7 @@ impl MapIndexExec {
                 }
             }
             MaskDomain::RowAddress => MapIndexFilterState::RowAddress(Arc::new(
-                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block),
+                AddressFilterState::new(snapshot.clone(), fragment_bitmap, overlay_block),
             )),
         };
 
@@ -1404,7 +1442,7 @@ impl MapIndexExec {
         let map_output_schema = output_schema.clone();
         let stream = input.then(move |batch_result| {
             let lookups = lookups.clone();
-            let dataset = dataset.clone();
+            let snapshot = snapshot.clone();
             let filter_state = filter_state.clone();
             let output_schema = map_output_schema.clone();
             let metrics = index_metrics.clone();
@@ -1417,7 +1455,7 @@ impl MapIndexExec {
                 let _t = elapsed_compute.timer();
                 Self::map_batch(
                     lookups,
-                    dataset,
+                    snapshot,
                     output_domain,
                     filter_state,
                     output_schema,
@@ -1528,7 +1566,7 @@ impl MapIndexExec {
 
     async fn map_batch(
         lookups: Vec<IndexLookup>,
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         output_domain: MaskDomain,
         filter_state: MapIndexFilterState,
         output_schema: SchemaRef,
@@ -1610,13 +1648,13 @@ impl MapIndexExec {
                 break;
             }
             let query = Self::build_key_query(lookup, values);
-            let query_result = query.evaluate(dataset.as_ref(), metrics.as_ref()).await?;
+            let query_result = query.evaluate(snapshot.as_ref(), metrics.as_ref()).await?;
             // Finalize to this node's output domain: `_rowaddr` stays in the
             // index's native physical domain (zero-cost for BTree v1+), while
             // legacy `_rowid` mode converts for `TakeExec`.
             let query_result = match output_domain {
-                MaskDomain::RowId => finalize_to_row_ids(&dataset, query_result).await?,
-                MaskDomain::RowAddress => finalize_to_row_addrs(&dataset, query_result).await?,
+                MaskDomain::RowId => finalize_to_row_ids(&snapshot, query_result).await?,
+                MaskDomain::RowAddress => finalize_to_row_addrs(&snapshot, query_result).await?,
             };
             if !query_result.is_exact() {
                 todo!("Support for non-exact query results as input for merge_insert")
@@ -1704,7 +1742,7 @@ impl ExecutionPlan for MapIndexExec {
             ))
         } else {
             let mut exec = Self::new_multi(
-                self.dataset.clone(),
+                self.snapshot.clone(),
                 self.lookups.clone(),
                 children.into_iter().next().unwrap(),
             );
@@ -1728,7 +1766,7 @@ impl ExecutionPlan for MapIndexExec {
         let candidate_reservation = MemoryConsumer::new(MAP_INDEX_CANDIDATES_MEMORY_CONSUMER)
             .register(context.memory_pool());
         let mut metrics = IndexMetrics::new(&self.metrics, partition)
-            .with_read_budget(&self.dataset.session, &context);
+            .with_read_budget(&self.snapshot.session(), &context);
         if let Some(scope) = context
             .session_config()
             .get_extension::<crate::dataset::write::merge_insert::analysis::AnalysisScope>(
@@ -1740,7 +1778,7 @@ impl ExecutionPlan for MapIndexExec {
         let stream_fut = Self::build_stream(
             input,
             partition,
-            self.dataset.clone(),
+            self.snapshot.clone(),
             self.lookups.clone(),
             self.output_domain,
             self.overlay_block.clone(),
@@ -1778,7 +1816,7 @@ pub static MATERIALIZE_INDEX_SCHEMA: LazyLock<SchemaRef> =
 /// the mask.  The output of this node is a list of row ids suitable for use in a take operation.
 #[derive(Debug)]
 pub struct MaterializeIndexExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     expr: ScalarIndexExpr,
     fragments: Arc<Vec<Fragment>>,
     /// Physical segments to open. `None` loads the whole logical index.
@@ -1845,10 +1883,11 @@ impl Iterator for FragIdIter<'_> {
 
 impl MaterializeIndexExec {
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         expr: ScalarIndexExpr,
         fragments: Arc<Vec<Fragment>>,
     ) -> Self {
+        let snapshot = dataset.into_read_state();
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(MATERIALIZE_INDEX_SCHEMA.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -1856,7 +1895,7 @@ impl MaterializeIndexExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            snapshot,
             expr,
             fragments,
             segment_uuids: None,
@@ -1864,6 +1903,10 @@ impl MaterializeIndexExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     /// Restrict index loading to these physical scalar index segments.
@@ -1881,7 +1924,7 @@ impl MaterializeIndexExec {
     #[instrument(name = "materialize_scalar_index", skip_all, level = "debug")]
     async fn do_execute(
         expr: ScalarIndexExpr,
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         fragments: Arc<Vec<Fragment>>,
         segment_uuids: Option<Arc<HashSet<uuid::Uuid>>>,
         overlay_block: Option<RowAddrMask>,
@@ -1891,21 +1934,21 @@ impl MaterializeIndexExec {
         // time; evaluating against the dataset opens every segment of the logical index.
         let loader = ScopedScalarIndexLoader::for_expr(
             &expr,
-            dataset.as_ref(),
+            snapshot.as_ref(),
             None,
             segment_uuids.as_deref(),
         );
         let needs_recheck = expr.needs_recheck();
         // This node's contract is a list of row ids (`row_ids_for_mask` below
         // treats the combined mask's values as such), matching `prefilter`'s
-        // domain (`DatasetPreFilter::create_deletion_mask` already produces a
+        // domain (`DatasetPreFilter::create_deletion_mask_on_snapshot` already produces a
         // row-id-domain mask for a stable-row-id dataset). Finalize here,
         // before combining, rather than inside `evaluate` — a subtree that's
         // already row-id domain (e.g. built on legacy/FTS leaves only) never
         // pays a conversion.
         let expr_result = async {
             let result = expr.evaluate(&loader, metrics.as_ref()).await?;
-            finalize_to_row_ids(&dataset, result).await
+            finalize_to_row_ids(&snapshot, result).await
         };
         let span = debug_span!("create_prefilter");
         let prefilter = span.in_scope(|| {
@@ -1914,7 +1957,7 @@ impl MaterializeIndexExec {
             // The user-requested `fragments` is guaranteed to be stricter than the index's fragment
             // bitmap.  This node only runs on indexed fragments and any fragments that were deleted
             // when the index was trained will still be deleted when the index is queried.
-            DatasetPreFilter::create_deletion_mask(dataset.clone(), fragment_bitmap)
+            DatasetPreFilter::create_deletion_mask_on_snapshot(snapshot.clone(), fragment_bitmap)
         });
         // MaterializeIndexExec emits a deterministic set of row ids. The
         // `upper` mask of the interval is the candidate set (the answer is
@@ -1941,7 +1984,7 @@ impl MaterializeIndexExec {
         if let Some(block) = overlay_block {
             mask = mask & block;
         }
-        let ids = row_ids_for_mask(mask, &dataset, &fragments).await?;
+        let ids = row_ids_for_mask(mask, &snapshot, &fragments).await?;
         let ids = UInt64Array::from(ids);
         Ok(RecordBatch::try_new(
             MATERIALIZE_INDEX_SCHEMA.clone(),
@@ -1950,17 +1993,17 @@ impl MaterializeIndexExec {
     }
 }
 
-#[instrument(name = "make_row_ids", skip(mask, dataset, fragments))]
+#[instrument(name = "make_row_ids", skip(mask, snapshot, fragments))]
 async fn row_ids_for_mask(
     mask: RowAddrMask,
-    dataset: &Dataset,
+    snapshot: &ReadState,
     fragments: &[Fragment],
 ) -> Result<Vec<u64>> {
     match mask {
         RowAddrMask::BlockList(block_list) if block_list.is_empty() => {
             // Matches all row ids in the given fragments.
-            if dataset.manifest.uses_stable_row_ids() {
-                let sequences = load_row_id_sequences(dataset, fragments)
+            if snapshot.manifest().uses_stable_row_ids() {
+                let sequences = load_row_id_sequences_on_snapshot(snapshot, fragments)
                     .map_ok(|(_frag_id, sequence)| sequence)
                     .try_collect::<Vec<_>>()
                     .await?;
@@ -1976,21 +2019,21 @@ async fn row_ids_for_mask(
             }
         }
         RowAddrMask::AllowList(mut allow_list) => {
-            retain_fragments(&mut allow_list, fragments, dataset).await?;
+            retain_fragments(&mut allow_list, fragments, snapshot).await?;
 
             if let Some(allow_list_iter) = allow_list.row_addrs() {
                 Ok(allow_list_iter.map(u64::from).collect::<Vec<_>>())
             } else {
                 // We shouldn't hit this branch if the row ids are stable.
-                debug_assert!(!dataset.manifest.uses_stable_row_ids());
+                debug_assert!(!snapshot.manifest().uses_stable_row_ids());
                 Ok(FragIdIter::new(fragments)
                     .filter(|row_id| allow_list.contains(*row_id))
                     .collect())
             }
         }
         RowAddrMask::BlockList(block_list) => {
-            if dataset.manifest.uses_stable_row_ids() {
-                let sequences = load_row_id_sequences(dataset, fragments)
+            if snapshot.manifest().uses_stable_row_ids() {
+                let sequences = load_row_id_sequences_on_snapshot(snapshot, fragments)
                     .map_ok(|(_frag_id, sequence)| sequence)
                     .try_collect::<Vec<_>>()
                     .await?;
@@ -2021,10 +2064,10 @@ async fn row_ids_for_mask(
 async fn retain_fragments(
     allow_list: &mut RowAddrTreeMap,
     fragments: &[Fragment],
-    dataset: &Dataset,
+    snapshot: &ReadState,
 ) -> Result<()> {
-    if dataset.manifest.uses_stable_row_ids() {
-        let fragment_ids = load_row_id_sequences(dataset, fragments)
+    if snapshot.manifest().uses_stable_row_ids() {
+        let fragment_ids = load_row_id_sequences_on_snapshot(snapshot, fragments)
             .map_ok(|(_frag_id, sequence)| RowAddrTreeMap::from(sequence.as_ref()))
             .try_fold(RowAddrTreeMap::new(), |mut acc, tree| async {
                 acc |= tree;
@@ -2079,11 +2122,11 @@ impl ExecutionPlan for MaterializeIndexExec {
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
         let metrics = Arc::new(
             IndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.dataset.session, &context),
+                .with_read_budget(&self.snapshot.session(), &context),
         );
         let batch_fut = Self::do_execute(
             self.expr.clone(),
-            self.dataset.clone(),
+            self.snapshot.clone(),
             self.fragments.clone(),
             self.segment_uuids.clone(),
             self.overlay_block.clone(),
@@ -2407,7 +2450,7 @@ mod tests {
 
         let mut full_fragment = RowAddrTreeMap::new();
         full_fragment.insert_fragment(fragment_id);
-        let translated = super::translate_addr_treemap_to_row_ids(&dataset, &full_fragment)
+        let translated = crate::dataset::rowids::translate_addr_treemap_to_row_ids(&dataset, &full_fragment)
             .await
             .unwrap();
         let row_ids = translated
@@ -2420,7 +2463,7 @@ mod tests {
         let mut partial_fragment = RowAddrTreeMap::new();
         partial_fragment.insert(RowAddress::new_from_parts(fragment_id, 1).into());
         partial_fragment.insert(RowAddress::new_from_parts(fragment_id, 3).into());
-        let translated = super::translate_addr_treemap_to_row_ids(&dataset, &partial_fragment)
+        let translated = crate::dataset::rowids::translate_addr_treemap_to_row_ids(&dataset, &partial_fragment)
             .await
             .unwrap();
         let row_ids = translated
@@ -2489,8 +2532,9 @@ mod tests {
         // fragment pre-scoping, since a row id has no reliable fragment
         // component and resolution must find its current fragment.
         let scope = [0].into_iter().collect();
+        let snapshot = dataset.read_state();
         let loader = ScopedScalarIndexLoader {
-            dataset: &dataset,
+            snapshot: &snapshot,
             fragments: Some(&scope),
             segment_uuids: None,
             leaf_fragments: Some(&scope),
@@ -2513,7 +2557,7 @@ mod tests {
             .map(|offset| u64::from(RowAddress::new_from_parts(fragment_id, offset)))
             .collect::<RowAddrTreeMap>();
         for selection in [&full_fragment, &all_offsets] {
-            let live_ids = super::translate_addr_treemap_to_row_ids(&dataset, selection)
+            let live_ids = crate::dataset::rowids::translate_addr_treemap_to_row_ids(&dataset, selection)
                 .await
                 .unwrap();
             assert_eq!(live_ids, [5, 6, 8, 9].into_iter().collect());
@@ -2787,7 +2831,7 @@ mod tests {
             assert_eq!(batches[0].schema(), schema);
             let (decoded, fragments) = IndexExprResult::deserialize(&batches[0]).unwrap();
             let streamed =
-                super::prefilter_upper_to_row_ids(&plan.dataset, decoded.upper, &fragments)
+                super::prefilter_upper_to_row_ids(&plan.snapshot, decoded.upper, &fragments)
                     .await
                     .unwrap();
             assert_eq!(typed, streamed);
@@ -3262,9 +3306,10 @@ mod tests {
                 fragment_bitmap: None,
             })
         };
+        let snapshot = dataset.read_state();
         let full_scope_loader = ScopedScalarIndexLoader::for_expr(
             &zm_eq(20),
-            &dataset,
+            &snapshot,
             Some(dataset.fragment_bitmap().as_ref()),
             None,
         );
@@ -3280,7 +3325,7 @@ mod tests {
         );
 
         // Exercise a loader configured to clip leaf masks to the target fragment.
-        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None);
+        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &snapshot, Some(&scope), None);
         let scoped_loaded = loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -3705,7 +3750,7 @@ mod tests {
         let mut overlay = RowAddrTreeMap::new();
         overlay.insert(u64::from(RowAddress::new_from_parts(0, 2)));
         let state = super::AddressFilterState::new(
-            dataset.clone(),
+            dataset.read_state_arc(),
             fragment_bitmap,
             Some(RowAddrMask::from_block(overlay)),
         );

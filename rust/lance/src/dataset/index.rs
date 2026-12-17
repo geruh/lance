@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::Dataset;
+use crate::dataset::ReadState;
 use crate::dataset::optimize::RemappedIndex;
 use crate::dataset::optimize::remapping::RemapResult;
 use crate::index::DatasetIndexExt;
@@ -395,6 +396,11 @@ pub trait LanceIndexStoreExt {
         Self: Sized;
 }
 
+/// Select the exact file version used for index files in this snapshot.
+pub(crate) fn snapshot_format_version(snapshot: &ReadState) -> ConcreteFileVersion {
+    versions::index_file_version(snapshot.manifest().data_storage_format.lance_file_format())
+}
+
 /// Select the exact file version used for index files in this dataset version.
 ///
 /// Index files should never use the legacy format. If the dataset uses legacy
@@ -403,21 +409,25 @@ pub(crate) fn dataset_format_version(dataset: &Dataset) -> ConcreteFileVersion {
     versions::index_file_version(dataset.manifest.data_storage_format.lance_file_format())
 }
 
+pub(crate) fn new_index_store_on_snapshot(
+    snapshot: &ReadState,
+    uuid: &Uuid,
+) -> Result<LanceIndexStore> {
+    let index_dir = snapshot.indices_dir().join(uuid.to_string());
+    let cache = snapshot.metadata_cache().file_metadata_cache(&index_dir);
+    let format_version = snapshot_format_version(snapshot);
+    Ok(LanceIndexStore::with_format_version(
+        snapshot.storage().object_store.clone(),
+        index_dir,
+        Arc::new(cache),
+        format_version,
+    ))
+}
+
 #[async_trait]
 impl LanceIndexStoreExt for LanceIndexStore {
     fn from_dataset_for_new(dataset: &Dataset, uuid: &Uuid) -> Result<Self> {
-        let index_dir = dataset.indices_dir().join(uuid.to_string());
-        let cache = dataset
-            .table_state
-            .metadata_cache
-            .file_metadata_cache(&index_dir);
-        let format_version = dataset_format_version(dataset);
-        Ok(Self::with_format_version(
-            dataset.table_state.object_store.clone(),
-            index_dir,
-            Arc::new(cache),
-            format_version,
-        ))
+        new_index_store_on_snapshot(&dataset.read_state(), uuid)
     }
 
     async fn from_dataset_for_existing(dataset: &Dataset, index: &IndexMetadata) -> Result<Self> {
@@ -431,25 +441,23 @@ pub(crate) struct IndexReadSchedulers {
     stores: Mutex<Vec<(Arc<ObjectStore>, LanceIndexStore)>>,
 }
 
-pub(crate) async fn open_index_store(
-    dataset: &Dataset,
+pub(crate) async fn open_index_store_with_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
     index: &IndexMetadata,
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<LanceIndexStore> {
-    let index_dir = dataset
+    let index_dir = read_ctx
         .indice_files_dir(index)?
         .join(index.uuid.to_string());
     let cache = Arc::new(
-        dataset
-            .table_state
+        read_ctx
+            .storage()
             .metadata_cache
             .file_metadata_cache(&index_dir),
     );
-    let format_version = dataset_format_version(dataset);
-    let object_store = dataset.object_store_for_index(index).await?;
+    let format_version = versions::index_file_version(read_ctx.data_storage_format());
+    let object_store = read_ctx.object_store_for_index(index).await?;
     let store = if let Some(shared) = shared {
-        // Base IDs can resolve to the same store. Compare the resolved bindings so
-        // separately configured stores each keep their own I/O settings.
         let mut stores = shared.stores.lock().await;
         if let Some((_, index_store)) = stores
             .iter()
@@ -472,6 +480,22 @@ pub(crate) async fn open_index_store(
     Ok(store
         .with_file_sizes(index.file_size_map())
         .with_file_metadata_sizes(index.file_metadata_size_map()))
+}
+
+pub(crate) async fn open_index_store_on_snapshot(
+    snapshot: &ReadState,
+    index: &IndexMetadata,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    open_index_store_with_context(snapshot.read_context(), index, shared).await
+}
+
+pub(crate) async fn open_index_store(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    open_index_store_on_snapshot(&dataset.read_state(), index, shared).await
 }
 
 #[cfg(test)]

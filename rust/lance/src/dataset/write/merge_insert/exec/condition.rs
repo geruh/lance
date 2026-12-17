@@ -29,8 +29,7 @@ use futures::StreamExt;
 use lance_core::ROW_ADDR;
 use lance_datafusion::projection::ProjectionPlan;
 
-use crate::Dataset;
-use crate::dataset::TakeBuilder;
+use crate::dataset::{ReadState, TakeBuilder};
 use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::{
     MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, target_blob_handling,
@@ -52,7 +51,7 @@ pub struct MergeConditionExec {
 
 #[derive(Debug)]
 struct Evaluator {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     /// Gates `UpdateAll` on the matched rows.
     update_if: Option<Arc<dyn PhysicalExpr>>,
     /// Gates `Delete` on the target-only rows.
@@ -72,7 +71,7 @@ impl MergeConditionExec {
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         input_schema: &DFSchema,
-        dataset: Arc<Dataset>,
+        snapshot: Arc<ReadState>,
         update_if: Option<Expr>,
         delete_if: Option<Expr>,
         session: &dyn Session,
@@ -103,15 +102,15 @@ impl MergeConditionExec {
         let mut to_take = HashSet::new();
         let update_if = update_if
             .map(|condition| {
-                resolve_target_columns(condition, input_schema, &dataset, &mut to_take)
+                resolve_target_columns(condition, input_schema, &snapshot, &mut to_take)
             })
             .transpose()?;
         let delete_if = delete_if
             .map(|condition| {
-                resolve_target_columns(condition, input_schema, &dataset, &mut to_take)
+                resolve_target_columns(condition, input_schema, &snapshot, &mut to_take)
             })
             .transpose()?;
-        let columns = dataset
+        let columns = snapshot
             .schema()
             .fields
             .iter()
@@ -124,13 +123,13 @@ impl MergeConditionExec {
             true => None,
             false => {
                 let mut take = ProjectionPlan::from_schema(
-                    dataset.clone(),
-                    &dataset.schema().project(&columns)?,
+                    snapshot.clone(),
+                    &snapshot.schema().project(&columns)?,
                 )?;
                 take.physical_projection = take
                     .physical_projection
                     .clone()
-                    .with_blob_handling(target_blob_handling(&dataset));
+                    .with_blob_handling(target_blob_handling(&snapshot));
                 Some(Arc::new(take))
             }
         };
@@ -194,7 +193,7 @@ impl MergeConditionExec {
         Ok(Self {
             properties: input.properties().clone(),
             evaluator: Arc::new(Evaluator {
-                dataset,
+                snapshot,
                 update_if,
                 delete_if,
                 eval_schema,
@@ -220,11 +219,11 @@ impl MergeConditionExec {
 fn resolve_target_columns(
     condition: Expr,
     input_schema: &DFSchema,
-    dataset: &Dataset,
+    snapshot: &ReadState,
     to_take: &mut HashSet<String>,
 ) -> DFResult<Expr> {
     let target = TableReference::bare("target");
-    let dataset_schema = dataset.schema();
+    let dataset_schema = snapshot.schema();
     condition
         .transform(|expr| {
             let Expr::Column(column) = &expr else {
@@ -323,10 +322,13 @@ impl Evaluator {
             .map(|&i| take(batch.column(i), &indices, None))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(take) = &self.take {
-            let taken =
-                TakeBuilder::try_new_from_addresses(self.dataset.clone(), addrs, take.clone())?
-                    .execute()
-                    .await?;
+            let taken = TakeBuilder::try_new_from_snapshot_addresses(
+                self.snapshot.clone(),
+                addrs,
+                take.clone(),
+            )?
+            .execute()
+            .await?;
             if taken.num_rows() != candidates.len() {
                 return Err(DataFusionError::Internal(format!(
                     "Took {} of {} rows for the merge insert conditions",
@@ -500,7 +502,7 @@ mod tests {
 
     use crate::datafusion::dataframe::LanceTableProvider;
     use crate::dataset::WriteParams;
-    use crate::{BlobArrayBuilder, blob_field};
+    use crate::{BlobArrayBuilder, Dataset, blob_field};
 
     /// The taken columns must carry the types the target scan presents, or a
     /// condition that resolves against the scan fails against the take.
@@ -529,8 +531,14 @@ mod tests {
             .await
             .unwrap(),
         );
-        let scan = LanceTableProvider::new_with_ordering(ds.clone(), true, true, false)
-            .with_blob_handling(target_blob_handling(&ds));
+        let snapshot = ds.read_state_arc();
+        let scan = LanceTableProvider::from_snapshot_with_ordering(
+            snapshot.clone(),
+            true,
+            true,
+            false,
+        )
+        .with_blob_handling(target_blob_handling(&snapshot));
         let scanned = scan.schema().field_with_name("payload").unwrap().clone();
 
         let input = record_batch!(
@@ -554,7 +562,7 @@ mod tests {
         let exec = MergeConditionExec::try_new(
             TestMemoryExec::try_new_exec(&[vec![input.clone()]], input.schema(), None).unwrap(),
             &input_schema,
-            ds,
+            snapshot,
             Some(col("target.payload").is_not_null()),
             None,
             &session.state(),
@@ -691,7 +699,7 @@ mod tests {
         let exec = MergeConditionExec::try_new(
             TestMemoryExec::try_new_exec(&[vec![input.clone()]], input.schema(), None).unwrap(),
             &input_schema,
-            Arc::new(ds),
+            Arc::new(ds).read_state_arc(),
             None,
             Some(col("target.payload").is_null()),
             &session.state(),

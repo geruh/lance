@@ -8,7 +8,7 @@ use futures::{FutureExt, future::BoxFuture};
 use lance_core::{Result, datatypes::Schema};
 use lance_table_runtime::blob as runtime;
 
-use crate::Dataset;
+use crate::dataset::ReadState;
 
 pub use runtime::{
     BlobMaterializationAdmission, BlobMaterializationContext, MaterializedBlobBatch,
@@ -16,17 +16,17 @@ pub use runtime::{
     split_batch_by_bytes,
 };
 
-pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
-    dataset: &'a Arc<Dataset>,
+pub fn materialize_blob_v2_binary_batch_with_admission_on_snapshot<'a>(
+    snapshot: &'a Arc<ReadState>,
     output_schema: &'a Schema,
     batch: RecordBatch,
     context: &'a Arc<BlobMaterializationContext>,
     admission: BlobMaterializationAdmission,
 ) -> BoxFuture<'a, Result<MaterializedBlobBatch>> {
     async move {
-        let table = dataset.table_view().to_table();
-        runtime::materialize_blob_v2_binary_batch_with_admission(
-            &table,
+        runtime::materialize_blob_v2_binary_batch_with_admission_on_storage(
+            snapshot.storage(),
+            snapshot.manifest(),
             output_schema,
             batch,
             context,

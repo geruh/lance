@@ -194,10 +194,10 @@ impl TopKLateMaterialization {
                 // payload bytes. Keep the outermost take's requested representation.
                 output_blob_handling
                     .get_or_insert_with(|| read.options().projection.blob_handling.clone());
-                dropped_takes.push(read.dataset().clone());
+                dropped_takes.push(read.snapshot().clone());
             } else if let Some(take) = current.downcast_ref::<TakeExec>() {
                 record_augmented_fields(&current, &mut augmented_fields);
-                dropped_takes.push(take.dataset().clone());
+                dropped_takes.push(take.snapshot().clone());
             } else {
                 self.check_pass_through(&current)?;
                 if let Some(projection) = current.downcast_ref::<ProjectionExec>() {
@@ -225,9 +225,10 @@ impl TopKLateMaterialization {
         let read = current
             .downcast_ref::<FilteredReadExec>()
             .ok_or("the loop exits on a FilteredReadExec")?;
-        let dataset = read.dataset().clone();
+        let snapshot = read.snapshot().clone();
         if dropped_takes.iter().any(|take| {
-            take.uri() != dataset.uri() || take.manifest.version != dataset.manifest.version
+            take.uri() != snapshot.uri()
+                || take.cache_version_and_etag() != snapshot.cache_version_and_etag()
         }) {
             return Err("a take in the chain reads a different dataset".into());
         }
@@ -288,12 +289,12 @@ impl TopKLateMaterialization {
                 .map(|(field, source)| field.as_ref().clone().with_name(source.clone()))
                 .collect::<Vec<_>>(),
         );
-        let wanted = dataset
+        let wanted = snapshot
             .empty_projection()
             .union_arrow_schema(&source_schema, OnMissing::Ignore)
             .map_err(|e| e.to_string())?
             .with_blob_handling(output_blob_handling.unwrap_or_else(|| full.blob_handling.clone()));
-        let mut narrow = dataset
+        let mut narrow = snapshot
             .empty_projection()
             .union_columns(read_columns, OnMissing::Ignore)
             .map_err(|e| e.to_string())?
@@ -337,7 +338,7 @@ impl TopKLateMaterialization {
                 .filter(|(name, source)| schema.index_of(name).is_ok() && seen.insert(*source));
             top = project(top, available)?;
         }
-        let take = TakeExec::try_new(dataset, top, wanted)
+        let take = TakeExec::try_new(snapshot, top, wanted)
             .map_err(|e| e.to_string())?
             .ok_or("the sort reads every output column")?;
         // Reapplied wrappers restore the schema's own metadata.
@@ -622,7 +623,7 @@ fn max_rows(read: &FilteredReadExec) -> Option<usize> {
         .fragments
         .as_deref()
         .map(Vec::as_slice)
-        .unwrap_or_else(|| read.dataset().fragments().as_slice())
+        .unwrap_or_else(|| read.snapshot().fragments().as_slice())
         .iter()
         .map(|fragment| fragment.num_rows().or(fragment.physical_rows))
         .sum()

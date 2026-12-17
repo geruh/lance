@@ -6,8 +6,6 @@ use lance_core::Result;
 use lance_derive::async_trait;
 use lance_linalg::distance::MetricType;
 
-use crate::dataset::Dataset;
-
 use super::super::{
     FixedIvfTrainingRanges, FixedIvfTrainingSampler, KMeansProgressCallback,
     StreamingFloatKMeansMetricPolicy, StreamingKMeansArrowType, StreamingKMeansMetricPolicy,
@@ -147,7 +145,7 @@ impl<T: StreamingKMeansArrowType> StreamingCoresetAlgorithm for FloatCoresetAlgo
 
     async fn refine_with_resampling(
         &self,
-        dataset: &Dataset,
+        snapshot: &crate::dataset::ReadState,
         column: &str,
         total_sample_rate: usize,
         streaming_sample_rate: usize,
@@ -158,7 +156,7 @@ impl<T: StreamingKMeansArrowType> StreamingCoresetAlgorithm for FloatCoresetAlgo
         on_progress: KMeansProgressCallback,
     ) -> Result<FixedSizeListArray> {
         refine_streaming_kmeans_with_resampling::<T>(
-            dataset,
+            snapshot,
             column,
             self.metric_policy.metric_type(),
             total_sample_rate,

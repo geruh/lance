@@ -39,7 +39,11 @@ use crate::session::index_caches::ProstAny;
 use crate::{
     Dataset,
     dataset::{
-        index::{IndexReadSchedulers, LanceIndexStoreExt, open_index_store},
+        ReadState,
+        index::{
+            IndexReadSchedulers, LanceIndexStoreExt, new_index_store_on_snapshot,
+            open_index_store_on_snapshot,
+        },
         scanner::{ColumnOrdering, RowAddrMask, RowAddrTreeMap},
     },
 };
@@ -95,64 +99,48 @@ use tracing::instrument;
 // Log an update every TRAINING_UPDATE_FREQ million rows processed
 const TRAINING_UPDATE_FREQ: usize = 1000000;
 
-pub(crate) struct TrainingRequest {
-    pub fragment_ids: Option<Vec<u32>>,
-}
+async fn create_empty_training_stream(
+    snapshot: &ReadState,
+    column: &str,
+    criteria: &TrainingCriteria,
+) -> Result<SendableRecordBatchStream> {
+    let column_field = snapshot
+        .schema()
+        .field(column)
+        .ok_or(Error::invalid_input_source(
+            format!("No column with name {}", column).into(),
+        ))?;
 
-impl TrainingRequest {
-    pub fn with_fragment_ids(
-        _dataset: Arc<Dataset>,
-        _column: String,
-        fragment_ids: Vec<u32>,
-    ) -> Self {
-        Self {
-            fragment_ids: Some(fragment_ids),
-        }
-    }
-
-    async fn create_empty_stream(
-        dataset: &Dataset,
-        column: &str,
-        criteria: &TrainingCriteria,
-    ) -> Result<SendableRecordBatchStream> {
-        let column_field = dataset
-            .schema()
-            .field(column)
-            .ok_or(Error::invalid_input_source(
-                format!("No column with name {}", column).into(),
-            ))?;
-
-        let mut fields = Vec::with_capacity(3);
+    let mut fields = Vec::with_capacity(3);
+    fields.push(arrow_schema::Field::new(
+        VALUE_COLUMN_NAME,
+        column_field.data_type(),
+        true,
+    ));
+    if criteria.needs_row_ids {
         fields.push(arrow_schema::Field::new(
-            VALUE_COLUMN_NAME,
-            column_field.data_type(),
-            true,
+            ROW_ID,
+            arrow_schema::DataType::UInt64,
+            false,
         ));
-        if criteria.needs_row_ids {
-            fields.push(arrow_schema::Field::new(
-                ROW_ID,
-                arrow_schema::DataType::UInt64,
-                false,
-            ));
-        }
-        if criteria.needs_row_addrs {
-            fields.push(arrow_schema::Field::new(
-                ROW_ADDR,
-                arrow_schema::DataType::UInt64,
-                false,
-            ));
-        }
-
-        // Create schema with the column and row_id field (matching scan_chunks behavior)
-        let schema = Arc::new(arrow_schema::Schema::new(fields));
-
-        // Create empty stream
-        let empty_stream = futures::stream::empty();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            empty_stream,
-        )))
     }
+    if criteria.needs_row_addrs {
+        fields.push(arrow_schema::Field::new(
+            ROW_ADDR,
+            arrow_schema::DataType::UInt64,
+            false,
+        ));
+    }
+
+    // Create schema with the column and row_id field (matching scan_chunks behavior)
+    let schema = Arc::new(arrow_schema::Schema::new(fields));
+
+    // Create empty stream
+    let empty_stream = futures::stream::empty();
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        empty_stream,
+    )))
 }
 
 #[cfg(test)]
@@ -302,9 +290,19 @@ pub(crate) async fn scan_training_data(
     selection: Option<TrainingRows>,
     options: TrainingScanOptions,
 ) -> Result<SendableRecordBatchStream> {
+    scan_training_data_on_snapshot(&dataset.read_state(), column, criteria, selection, options).await
+}
+
+pub(crate) async fn scan_training_data_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    criteria: &TrainingCriteria,
+    selection: Option<TrainingRows>,
+    options: TrainingScanOptions,
+) -> Result<SendableRecordBatchStream> {
     let num_rows = match options.expected_rows {
         Some(rows) => rows as usize,
-        None => dataset.count_all_rows().await?,
+        None => snapshot.count_all_rows().await?,
     };
 
     let mut exec_options = LanceExecutionOptions {
@@ -312,7 +310,7 @@ pub(crate) async fn scan_training_data(
         ..Default::default()
     };
 
-    let mut scan = dataset.scan();
+    let mut scan = snapshot.scan_ref();
     if let Some(batch_readahead) = options.batch_readahead {
         scan.batch_readahead(batch_readahead);
     }
@@ -335,10 +333,8 @@ pub(crate) async fn scan_training_data(
     let explicit_pool_override = std::env::var("LANCE_MEM_POOL_SIZE")
         .ok()
         .and_then(|s| s.parse::<u64>().ok());
-    let existing_batch_size_bytes = dataset
-        .table_state
-        .file_reader_options
-        .as_deref()
+    let existing_batch_size_bytes = snapshot
+        .file_reader_options()
         .and_then(|opts| opts.batch_size_bytes);
     let bounds = resolve_value_sorted_training_bounds(
         memory_limit,
@@ -475,26 +471,31 @@ pub(crate) async fn load_training_data(
     fragment_ids: Option<Vec<u32>>,
     options: TrainingScanOptions,
 ) -> Result<SendableRecordBatchStream> {
-    // Create training request with fragment_ids if provided
-    let training_request = Box::new(match fragment_ids.clone() {
-        Some(fragment_ids) => TrainingRequest::with_fragment_ids(
-            Arc::new(dataset.clone()),
-            column.to_string(),
-            fragment_ids,
-        ),
-        None => TrainingRequest { fragment_ids: None },
-    });
+    load_training_data_on_snapshot(
+        &dataset.read_state(),
+        column,
+        criteria,
+        fragments,
+        train,
+        fragment_ids,
+        options,
+    )
+    .await
+}
 
+pub(crate) async fn load_training_data_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    criteria: &TrainingCriteria,
+    fragments: Option<Vec<Fragment>>,
+    train: bool,
+    fragment_ids: Option<Vec<u32>>,
+    options: TrainingScanOptions,
+) -> Result<SendableRecordBatchStream> {
     if train {
-        // Use the training request to scan data with fragment filtering
-        if let Some(ref fragment_ids) = training_request.fragment_ids {
-            let fragment_ids = fragment_ids
-                .clone()
-                .into_iter()
-                .sorted()
-                .dedup()
-                .collect_vec();
-            let frags = dataset.get_frags_from_ordered_ids(&fragment_ids);
+        if let Some(fragment_ids) = fragment_ids {
+            let fragment_ids = fragment_ids.into_iter().sorted().dedup().collect_vec();
+            let frags = snapshot.fragments_from_ordered_ids(&fragment_ids);
             let frags: Result<Vec<_>> = fragment_ids
                 .iter()
                 .zip(frags)
@@ -504,17 +505,17 @@ pub(crate) async fn load_training_data(
                             format!("No fragment with id {}", id).into(),
                         ));
                     };
-                    Ok(frag.metadata().clone())
+                    Ok(frag.clone())
                 })
                 .collect();
             let selection = Some(TrainingRows::Fragments(frags?));
-            scan_training_data(dataset, column, criteria, selection, options).await
+            scan_training_data_on_snapshot(snapshot, column, criteria, selection, options).await
         } else {
             let selection = fragments.map(TrainingRows::Fragments);
-            scan_training_data(dataset, column, criteria, selection, options).await
+            scan_training_data_on_snapshot(snapshot, column, criteria, selection, options).await
         }
     } else {
-        TrainingRequest::create_empty_stream(dataset, column, criteria).await
+        create_empty_training_stream(snapshot, column, criteria).await
     }
 }
 
@@ -574,6 +575,27 @@ pub(crate) async fn load_fts_training_data(
     fragment_ids: Option<Vec<u32>>,
     params: &InvertedIndexParams,
 ) -> Result<SendableRecordBatchStream> {
+    load_fts_training_data_on_snapshot(
+        &dataset.read_state(),
+        resolved,
+        criteria,
+        fragments,
+        train,
+        fragment_ids,
+        params,
+    )
+    .await
+}
+
+pub(crate) async fn load_fts_training_data_on_snapshot(
+    snapshot: &ReadState,
+    resolved: &inverted::ResolvedFtsField,
+    criteria: &TrainingCriteria,
+    fragments: Option<Vec<Fragment>>,
+    train: bool,
+    fragment_ids: Option<Vec<u32>>,
+    params: &InvertedIndexParams,
+) -> Result<SendableRecordBatchStream> {
     let scan_config = resolve_fts_training_scan_config_for_limit(
         params,
         lance_core::memory::constrained_cgroup_limit_bytes(
@@ -583,23 +605,22 @@ pub(crate) async fn load_fts_training_data(
     );
     // Row-count batching alone can retain large decoded text buffers in the
     // scanner and indexing workers. Keep explicit reader settings, and apply
-    // a byte target only to this training scan, not to the caller's dataset.
-    let mut dataset = dataset.clone();
-    Arc::make_mut(
-        dataset
-            .table_state
-            .file_reader_options
-            .get_or_insert_with(Default::default),
-    )
-    .batch_size_bytes
-    .get_or_insert(scan_config.batch_size_bytes);
+    // a byte target only to this training scan, not to the caller's snapshot.
+    let mut reader_options = snapshot
+        .file_reader_options()
+        .map(|opts| opts.as_ref().clone())
+        .unwrap_or_default();
+    reader_options
+        .batch_size_bytes
+        .get_or_insert(scan_config.batch_size_bytes);
+    let snapshot = snapshot.with_file_reader_options(Some(Arc::new(reader_options)));
     let scan_column = if resolved.has_lists() {
         resolved.root_column.as_str()
     } else {
         resolved.canonical_path.as_str()
     };
-    let stream = load_training_data(
-        &dataset,
+    let stream = load_training_data_on_snapshot(
+        &snapshot,
         scan_column,
         criteria,
         fragments,
@@ -784,6 +805,32 @@ pub(super) async fn build_scalar_index(
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<BuiltScalarIndex> {
+    build_scalar_index_on_snapshot(
+        &dataset.read_state(),
+        column,
+        uuid,
+        params,
+        train,
+        fragment_ids,
+        preprocessed_data,
+        progress,
+    )
+    .await
+}
+
+/// Build a Scalar Index over a [`ReadState`].
+#[allow(clippy::too_many_arguments)]
+#[instrument(level = "debug", skip_all)]
+pub(super) async fn build_scalar_index_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    uuid: Uuid,
+    params: &ScalarIndexParams,
+    train: bool,
+    fragment_ids: Option<Vec<u32>>,
+    preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
+    progress: Arc<dyn IndexBuildProgress>,
+) -> Result<BuiltScalarIndex> {
     let inverted_params = (params.index_type.eq_ignore_ascii_case("inverted")
         || params.index_type.eq_ignore_ascii_case("fts"))
     .then(|| serde_json::from_str::<InvertedIndexParams>(params.params.as_deref().unwrap_or("{}")))
@@ -791,11 +838,15 @@ pub(super) async fn build_scalar_index(
     let resolved_fts_field = inverted_params
         .as_ref()
         .map(|params| {
-            inverted::resolve_fts_field(dataset.schema(), column, params.get_document_granularity())
+            inverted::resolve_fts_field(
+                snapshot.schema(),
+                column,
+                params.get_document_granularity(),
+            )
         })
         .transpose()?;
     let field = if let Some(resolved) = &resolved_fts_field {
-        let source = dataset
+        let source = snapshot
             .schema()
             .field_by_id(resolved.final_field_id)
             .ok_or_else(|| {
@@ -810,7 +861,7 @@ pub(super) async fn build_scalar_index(
             source.into()
         }
     } else {
-        let field = dataset
+        let field = snapshot
             .schema()
             .field(column)
             .ok_or(Error::invalid_input_source(
@@ -819,11 +870,11 @@ pub(super) async fn build_scalar_index(
         field.into()
     };
 
-    let index_store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let index_store = new_index_store_on_snapshot(snapshot, &uuid)?;
 
     let index_store = if let Some(params) = &inverted_params {
-        let ids = super::fts_covering::resolve(dataset, &params.covering_columns)?;
-        inverted::bind_document_columns(dataset, index_store, &ids).await?
+        let ids = super::fts_covering::resolve_on_snapshot(snapshot, &params.covering_columns)?;
+        inverted::bind_document_columns_on_snapshot(snapshot, index_store, &ids).await?
     } else {
         index_store
     };
@@ -840,7 +891,7 @@ pub(super) async fn build_scalar_index(
     // default is a no-op. FTS uses it to choose the `index_version` it trains
     // at, which in turn names its document identity column -- the relabeling
     // below covers the types whose version is a single fixed constant.
-    training_request.set_stable_row_ids(dataset.manifest.uses_stable_row_ids());
+    training_request.set_stable_row_ids(snapshot.manifest().uses_stable_row_ids());
 
     // A zone map trained from the table reuses the write seeds its fragments
     // already carry and scans only the fragments without one. A caller that
@@ -856,7 +907,7 @@ pub(super) async fn build_scalar_index(
         )?;
         // The zones hold what the scan yields: a blob column arrives as its
         // descriptor, not as the schema's binary type.
-        let value_type = dataset
+        let value_type = snapshot
             .schema()
             .field(column)
             .map(|field| {
@@ -865,8 +916,8 @@ pub(super) async fn build_scalar_index(
                     .data_type()
             })
             .unwrap_or_else(|| field.data_type().clone());
-        let created = zonemap::build_segment_with_seeds(
-            dataset,
+        let created = zonemap::build_segment_with_seeds_on_snapshot(
+            snapshot,
             column,
             zone_map_params,
             &value_type,
@@ -896,8 +947,8 @@ pub(super) async fn build_scalar_index(
             let fts_params = inverted_params.as_ref().ok_or_else(|| {
                 Error::internal("resolved FTS field is missing its training parameters")
             })?;
-            load_fts_training_data(
-                dataset,
+            load_fts_training_data_on_snapshot(
+                snapshot,
                 resolved,
                 training_request.criteria(),
                 None,
@@ -908,8 +959,8 @@ pub(super) async fn build_scalar_index(
             .await?
         }
         (None, None) => {
-            load_training_data(
-                dataset,
+            load_training_data_on_snapshot(
+                snapshot,
                 column,
                 training_request.criteria(),
                 None,
@@ -935,40 +986,19 @@ pub(super) async fn build_scalar_index(
     // A list-element index names its keys; record which fields they are, so
     // the index follows them through renames.
     if list_element::is_list_element(&created_index.index_details) {
-        let indexed_field = dataset
+        let indexed_field = snapshot
             .schema()
             .field(column)
             .ok_or_else(|| Error::invalid_input(format!("No column with name {column}")))?;
         list_element::record_key_field_ids(indexed_field, &mut created_index)?;
     }
 
-    // BTree, Bitmap, LabelList, NGram, and RTree always train on physical row
-    // addresses -- the plugins' TrainingCriteria has no per-dataset awareness
-    // to vary that -- but a row address and a row id are the same value on a
-    // dataset that does not use stable row ids, so the trained page data is
-    // identical either way there. Label it with the pre-migration version in
-    // that case: an old build already understands it, so a user who never
-    // turns on stable row ids sees no forward-compatibility impact from the
-    // address-domain migration (see BTREE_ROW_ID_DOMAIN_VERSION,
-    // BITMAP_ROW_ID_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION,
-    // NGRAM_ROW_ID_DOMAIN_VERSION, and RTREE_ROW_ID_DOMAIN_VERSION).
-    // Only a stable-row-id dataset -- where the two domains genuinely
-    // diverge -- needs the address-domain version these plugins actually
-    // trained.
-    if !dataset.manifest.uses_stable_row_ids() {
+    if !snapshot.manifest().uses_stable_row_ids() {
         if let Some(version) = row_id_domain_version(&params.index_type) {
             created_index.index_version = version;
         } else if params.index_type.eq_ignore_ascii_case("json") {
-            // A JSON index trains its target the same way the target's own
-            // plugin would, so the same relabeling applies to a wrapped BTree,
-            // Bitmap, or LabelList.
             lance_index::scalar::json::relabel_as_row_id_domain(&mut created_index)?;
         }
-        // Inverted needs nothing here: its pre-migration version varies with
-        // the chosen posting format and document granularity, so it is settled
-        // before training instead (`set_stable_row_ids` on its training
-        // request) -- which is also what makes it write that version's
-        // identity column.
     }
 
     Ok(BuiltScalarIndex::from_created(created_index, &index_store))
@@ -985,9 +1015,17 @@ pub async fn fetch_index_details(
     column: &str,
     index: &IndexMetadata,
 ) -> Result<Arc<prost_types::Any>> {
+    fetch_index_details_on_snapshot(&dataset.read_state(), column, index).await
+}
+
+pub(crate) async fn fetch_index_details_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    index: &IndexMetadata,
+) -> Result<Arc<prost_types::Any>> {
     let index_details = match index.index_details.as_ref() {
         Some(details) => details.clone(),
-        None => infer_scalar_index_details(dataset, column, index).await?,
+        None => infer_scalar_index_details_on_snapshot(snapshot, column, index).await?,
     };
 
     if is_inverted_details_type(&index_details.type_url) {
@@ -1091,12 +1129,12 @@ pub async fn load_scalar_segment_params(
 }
 
 async fn validate_label_list_index_compatibility(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     column: &str,
     index: &IndexMetadata,
     index_store: &dyn IndexStore,
 ) -> Result<()> {
-    let Some(field) = dataset.schema().field(column) else {
+    let Some(field) = snapshot.schema().field(column) else {
         return Ok(());
     };
 
@@ -1133,8 +1171,17 @@ pub async fn open_scalar_index(
     index: &IndexMetadata,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    open_scalar_index_with_plan(
-        dataset,
+    open_scalar_index_on_snapshot(&dataset.read_state(), column, index, metrics).await
+}
+
+pub(crate) async fn open_scalar_index_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    index: &IndexMetadata,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    open_scalar_index_with_plan_on_snapshot(
+        snapshot,
         column,
         index,
         None,
@@ -1151,13 +1198,13 @@ struct PreparedScalarOpen {
 }
 
 fn scalar_index_cache(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     index: &IndexMetadata,
     resolved: &Option<(Uuid, ResolvedRemapping)>,
 ) -> lance_core::cache::LanceCache {
     let cache_id = super::frag_reuse::fri_cache_id(resolved);
-    let index_cache =
-        super::frag_reuse::scoped_index_cache(dataset, resolved).for_index(&index.uuid, cache_id);
+    let index_cache = super::frag_reuse::scoped_index_cache_on_snapshot(snapshot, resolved)
+        .for_index(&index.uuid, cache_id);
     match super::local_fragment_aliases::alias_cache_namespace(index) {
         Some(namespace) => index_cache.with_key_prefix(&namespace),
         None => index_cache,
@@ -1165,12 +1212,12 @@ fn scalar_index_cache(
 }
 
 fn prepare_scalar_open_state(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     index: &IndexMetadata,
     resolved: &Option<(Uuid, ResolvedRemapping)>,
     plugin: &dyn ScalarIndexPlugin,
 ) -> Result<PreparedScalarOpen> {
-    let index_cache = scalar_index_cache(dataset, index, resolved);
+    let index_cache = scalar_index_cache(snapshot, index, resolved);
     let (frag_reuse_index, batch_remapping) =
         match resolved.as_ref().map(|(_, remapping)| remapping) {
             Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
@@ -1195,7 +1242,7 @@ fn prepare_scalar_open_state(
                 plugin.name()
             )));
         }
-        if dataset.manifest.uses_stable_row_ids() && !index.results_are_row_addrs() {
+        if snapshot.manifest().uses_stable_row_ids() && !index.results_are_row_addrs() {
             return Err(Error::not_supported(format!(
                 "Index segment {} stores logical row ids, and provisional fragment ids cannot retarget those",
                 index.uuid
@@ -1234,11 +1281,30 @@ pub(crate) async fn open_scalar_index_with_plan(
     purpose: super::frag_reuse::OpenPurpose,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
-        dataset, index, staged, purpose, metrics,
+    open_scalar_index_with_plan_on_snapshot(
+        &dataset.read_state(),
+        column,
+        index,
+        staged,
+        purpose,
+        metrics,
+    )
+    .await
+}
+
+pub(crate) async fn open_scalar_index_with_plan_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    index: &IndexMetadata,
+    staged: Option<&super::frag_reuse::SegmentRemappingPlan>,
+    purpose: super::frag_reuse::OpenPurpose,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let resolved = super::frag_reuse::open_row_id_remapping_with_plan_on_snapshot(
+        snapshot, index, staged, purpose, metrics,
     )
     .await?;
-    open_scalar_index_with_remapping(dataset, column, index, resolved, metrics).await
+    open_scalar_index_with_remapping_on_snapshot(snapshot, column, index, resolved, metrics).await
 }
 
 /// These pruning plugins open one file. A known size avoids the HEAD request
@@ -1263,16 +1329,16 @@ pub(crate) fn fragment_pruning_has_file_size(index: &IndexMetadata) -> bool {
     })
 }
 
-pub(crate) async fn open_scalar_index_for_pruning(
-    dataset: &Dataset,
+pub(crate) async fn open_scalar_index_for_pruning_on_snapshot(
+    snapshot: &ReadState,
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let metrics = &NoOpMetricsCollector;
-    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
-        dataset,
+    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata_on_snapshot(
+        snapshot,
         index,
         stored,
         None,
@@ -1280,23 +1346,23 @@ pub(crate) async fn open_scalar_index_for_pruning(
         metrics,
     )
     .await?;
-    let store = open_index_store(dataset, index, shared).await?;
-    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+    let store = open_index_store_on_snapshot(snapshot, index, shared).await?;
+    load_scalar_index(snapshot, column, index, resolved, metrics, store).await
 }
 
-pub(super) async fn open_scalar_index_with_remapping(
-    dataset: &Dataset,
+pub(super) async fn open_scalar_index_with_remapping_on_snapshot(
+    snapshot: &ReadState,
     column: &str,
     index: &IndexMetadata,
     resolved: Option<(Uuid, ResolvedRemapping)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
-    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+    let store = open_index_store_on_snapshot(snapshot, index, None).await?;
+    load_scalar_index(snapshot, column, index, resolved, metrics, store).await
 }
 
 async fn load_scalar_index(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     column: &str,
     index: &IndexMetadata,
     resolved: Option<(Uuid, ResolvedRemapping)>,
@@ -1306,9 +1372,9 @@ async fn load_scalar_index(
     let index_uuid = index.uuid;
     let index_store = Arc::new(store);
 
-    let mut index_details = fetch_index_details(dataset, column, index).await?;
+    let mut index_details = fetch_index_details_on_snapshot(snapshot, column, index).await?;
     if list_element::is_list_element(&index_details) {
-        index_details = list_element::details_for_open(dataset.schema(), index, index_details)?;
+        index_details = list_element::details_for_open(snapshot.schema(), index, index_details)?;
     }
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(index_details.as_ref())?;
 
@@ -1316,7 +1382,7 @@ async fn load_scalar_index(
         index_cache,
         frag_reuse_index,
         batch_remapping,
-    } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
+    } = prepare_scalar_open_state(snapshot, index, &resolved, plugin)?;
 
     // Runs only on a cold miss, and at most once even under concurrent opens
     // (the plugin coalesces). The compat check lives here because a warm hit was
@@ -1330,7 +1396,7 @@ async fn load_scalar_index(
         Box::pin(async move {
             if index_details.type_url.ends_with("LabelListIndexDetails") {
                 validate_label_list_index_compatibility(
-                    dataset,
+                    snapshot,
                     column,
                     index,
                     index_store.as_ref(),
@@ -1439,13 +1505,30 @@ pub async fn open_inverted_index_partitions(
     partition_ids: Option<&[u64]>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<InvertedIndex>> {
-    let index = dataset
+    open_inverted_index_partitions_on_snapshot(
+        &dataset.read_state(),
+        column,
+        uuid,
+        partition_ids,
+        metrics,
+    )
+    .await
+}
+
+pub(crate) async fn open_inverted_index_partitions_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    uuid: &Uuid,
+    partition_ids: Option<&[u64]>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<InvertedIndex>> {
+    let index = snapshot
         .load_index_with_purpose(uuid, super::frag_reuse::OpenPurpose::Query)
         .await?
         .ok_or_else(|| Error::index(format!("Index {uuid} not found")))?;
 
     let field = inverted::resolve_fts_field(
-        dataset.schema(),
+        snapshot.schema(),
         column,
         lance_index::scalar::inverted::DocumentGranularity::Row,
     )?;
@@ -1458,7 +1541,8 @@ pub async fn open_inverted_index_partitions(
         )));
     }
 
-    let index_details = fetch_index_details(dataset, &field.canonical_path, &index).await?;
+    let index_details =
+        fetch_index_details_on_snapshot(snapshot, &field.canonical_path, &index).await?;
     if !is_inverted_details_type(&index_details.type_url) {
         return Err(Error::invalid_input(format!(
             "Index for column {column} and segment {uuid} is not an inverted index (details type {})",
@@ -1467,7 +1551,7 @@ pub async fn open_inverted_index_partitions(
     }
 
     let Some(raw_ids) = partition_ids else {
-        let index = dataset
+        let index = snapshot
             .open_scalar_index(&field.canonical_path, uuid, metrics)
             .await?;
         let inverted = index
@@ -1492,8 +1576,8 @@ pub async fn open_inverted_index_partitions(
     sorted_ids.sort_unstable();
     sorted_ids.dedup();
 
-    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
-        dataset,
+    let resolved = super::frag_reuse::open_row_id_remapping_with_plan_on_snapshot(
+        snapshot,
         &index,
         None,
         super::frag_reuse::OpenPurpose::Query,
@@ -1501,13 +1585,13 @@ pub async fn open_inverted_index_partitions(
     )
     .await?;
 
-    let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, &index).await?);
+    let index_store = Arc::new(open_index_store_on_snapshot(snapshot, &index, None).await?);
     let PreparedScalarOpen {
         index_cache: segment_cache,
         frag_reuse_index,
         batch_remapping,
     } = prepare_scalar_open_state(
-        dataset,
+        snapshot,
         &index,
         &resolved,
         &lance_index::scalar::inverted::InvertedIndexPlugin,
@@ -1582,12 +1666,14 @@ pub(crate) async fn cached_scalar_index_container(
     dataset: &Dataset,
     uuid: &Uuid,
 ) -> Option<Arc<dyn ScalarIndex>> {
-    let metadata = dataset.load_indices().await.ok()?;
+    let snapshot = dataset.read_state();
+    let metadata = snapshot.load_indices().await.ok()?;
     let index = metadata.iter().find(|idx| idx.uuid == *uuid)?;
-    let resolved = super::frag_reuse::open_row_id_remapping(dataset, index, &NoOpMetricsCollector)
-        .await
-        .ok()?;
-    let index_cache = scalar_index_cache(dataset, index, &resolved);
+    let resolved =
+        super::frag_reuse::open_row_id_remapping_on_snapshot(&snapshot, index, &NoOpMetricsCollector)
+            .await
+            .ok()?;
+    let index_cache = scalar_index_cache(&snapshot, index, &resolved);
     index_cache
         .get_unsized_with_key(&ScalarIndexCacheKey)
         .await
@@ -1599,18 +1685,26 @@ pub(crate) async fn infer_scalar_index_details(
     column: &str,
     index: &IndexMetadata,
 ) -> Result<Arc<prost_types::Any>> {
+    infer_scalar_index_details_on_snapshot(&dataset.read_state(), column, index).await
+}
+
+pub(crate) async fn infer_scalar_index_details_on_snapshot(
+    snapshot: &ReadState,
+    column: &str,
+    index: &IndexMetadata,
+) -> Result<Arc<prost_types::Any>> {
     let type_key = crate::session::index_caches::ScalarIndexDetailsKey { uuid: &index.uuid };
-    if let Some(index_details) = dataset.index_cache.get_with_key(&type_key).await {
+    if let Some(index_details) = snapshot.index_cache().get_with_key(&type_key).await {
         return Ok(index_details.0.clone());
     }
 
-    let index_dir = dataset
+    let index_dir = snapshot
         .indice_files_dir(index)?
         .join(index.uuid.to_string());
     let col = index
         .keyed_field()
-        .and_then(|id| dataset.schema().field_by_id(id))
-        .or_else(|| dataset.schema().field(column))
+        .and_then(|id| snapshot.schema().field_by_id(id))
+        .or_else(|| snapshot.schema().field(column))
         .ok_or_else(|| {
             Error::internal(format!(
                 "Index refers to column {} which does not exist in dataset schema",
@@ -1618,7 +1712,7 @@ pub(crate) async fn infer_scalar_index_details(
             ))
         })?;
 
-    let object_store = dataset.object_store_for_index(index).await?;
+    let object_store = snapshot.object_store_for_index(index).await?;
     let has_index_file = |file_name: &'static str| {
         let index_dir = index_dir.clone();
         let object_store = &object_store;
@@ -1637,7 +1731,7 @@ pub(crate) async fn infer_scalar_index_details(
         // Fall back to defaults if anything goes wrong
         let default_details = prost_types::Any::from_msg(&InvertedIndexDetails::default()).unwrap();
         let parse_params = async || {
-            let index_store = LanceIndexStore::from_dataset_for_existing(dataset, index)
+            let index_store = open_index_store_on_snapshot(snapshot, index, None)
                 .await
                 .ok()?;
             let reader = index_store.open_index_file(METADATA_FILE).await.ok()?;
@@ -1689,8 +1783,8 @@ pub(crate) async fn infer_scalar_index_details(
     let index_details = Arc::new(index_details);
     let prost_any = Arc::new(ProstAny(index_details.clone()));
 
-    dataset
-        .index_cache
+    snapshot
+        .index_cache()
         .insert_with_key(&type_key, prost_any)
         .await;
     Ok(index_details)

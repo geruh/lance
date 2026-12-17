@@ -21,14 +21,13 @@ use lance_table::format::overlay::staleness::{overlaid_fragments, overlay_affect
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
-use super::Dataset;
+use super::{Dataset, ReadState};
 use super::index::IndexReadSchedulers;
 use super::scanner::{ExprFilter, TakeOperation};
-use crate::index::DatasetIndexExt;
-use crate::index::frag_reuse::resolve_query_segment_coverages_from_metadata;
-use crate::index::loading::{ScalarIndexInfo, load_all_indices};
+use crate::index::frag_reuse::resolve_query_segment_coverages_from_metadata_on_snapshot;
+use crate::index::loading::{ScalarIndexInfo, load_all_indices_on_snapshot};
 use crate::index::scalar::{
-    IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
+    IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning_on_snapshot,
 };
 
 impl Dataset {
@@ -59,7 +58,13 @@ impl Dataset {
     /// # }
     /// ```
     pub async fn candidate_fragment_ids(&self, filter: ExprFilter) -> Result<RoaringBitmap> {
-        let schema = self.scan().filterable_schema()?;
+        self.read_state().candidate_fragment_ids(filter).await
+    }
+}
+
+impl ReadState {
+    pub async fn candidate_fragment_ids(&self, filter: ExprFilter) -> Result<RoaringBitmap> {
+        let schema = self.scan_ref().filterable_schema()?;
         let expr = filter.to_datafusion_with_arrow(
             self.schema(),
             || Ok(schema.clone()),
@@ -73,7 +78,7 @@ impl Dataset {
         }
         let all_fragments = self.fragment_bitmap().as_ref();
         if all_fragments.is_empty()
-            || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
+            || self.manifest().data_storage_format.lance_file_format() == ConcreteFileVersion::V1
         {
             return Ok(all_fragments.clone());
         }
@@ -205,10 +210,11 @@ impl Dataset {
         let mut unknown = RoaringBitmap::new();
         // Segment remapping must reuse this listing because a manifest without
         // an ETag can require a storage read on every metadata lookup.
-        let stored = load_all_indices(self).await?;
+        let stored = load_all_indices_on_snapshot(self).await?;
         let stored = stored.as_slice();
         let coverages =
-            resolve_query_segment_coverages_from_metadata(self, &segments, stored).await?;
+            resolve_query_segment_coverages_from_metadata_on_snapshot(self, &segments, stored)
+                .await?;
         let mut fresh_segments = Vec::with_capacity(segments.len());
         for (segment_idx, (segment, coverage)) in segments.iter().zip(coverages).enumerate() {
             let mut fresh_coverage = coverage & all_fragments;
@@ -237,7 +243,6 @@ impl Dataset {
         // scheduler. The lite queue also has no request-count limit.
         let schedulers = IndexReadSchedulers::default();
         let scheduler_override = SchedulerConfig::new(0).use_lite_scheduler;
-        let table = self.table_view();
         let shared = (fresh_segments.len() > 1
             && !stored
                 .iter()
@@ -246,14 +251,17 @@ impl Dataset {
                 let segment = segments[*segment_idx];
                 fragment_pruning_has_file_size(segment)
                     // An unresolved base must be opened in traversal order.
-                    && table.resolved_object_store(segment.base_id).is_some_and(|store| {
-                        !scheduler_override.unwrap_or_else(|| store.prefers_lite_scheduler())
-                    })
+                    && self
+                        .storage()
+                        .resolved_object_store(segment.base_id, &self.manifest().base_paths)
+                        .is_some_and(|store| {
+                            !scheduler_override.unwrap_or_else(|| store.prefers_lite_scheduler())
+                        })
             }))
         .then_some(&schedulers);
         let segments = segments.as_slice();
         let probe = |(segment_idx, coverage)| async move {
-            let index = open_scalar_index_for_pruning(
+            let index = open_scalar_index_for_pruning_on_snapshot(
                 self,
                 &search.column,
                 segments[segment_idx],
@@ -326,7 +334,9 @@ mod tests {
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::index::DatasetIndexExt;
     use crate::index::frag_reuse_reader::tests::{install, persist_fixture, prepare_partition};
+    use crate::index::loading::load_all_indices;
     use crate::session::Session;
 
     #[derive(Debug, Default)]

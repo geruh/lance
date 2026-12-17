@@ -53,8 +53,8 @@ use tracing::Instrument;
 use super::prefilter_union::PrefilterUnionExec;
 use super::row_addr_mask::MaskAndLoader;
 use super::scalar_index::{ScalarIndexExec, prefilter_upper_to_row_ids};
-use crate::Dataset;
-use crate::dataset::rowids::row_ids_to_row_addrs;
+use crate::dataset::{IntoReadState, ReadState};
+use crate::dataset::rowids::get_row_id_index_on_snapshot;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::session::Session;
 
@@ -345,8 +345,9 @@ fn shared_prefilter_future(
     is_scalar_index_query: bool,
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
-    dataset: Arc<Dataset>,
+    dataset: impl IntoReadState,
 ) -> BoxFuture<'static, Result<(Arc<RowAddrMask>, bool)>> {
+    let snapshot = dataset.into_read_state();
     async move {
         let context_id = Arc::as_ptr(&context) as usize;
         let key = (context_id, partition);
@@ -384,7 +385,7 @@ fn shared_prefilter_future(
                                         &source,
                                         partition,
                                         context,
-                                        dataset,
+                                        snapshot,
                                         Some(exact_flag.clone()),
                                     )?
                                     .load()
@@ -442,7 +443,7 @@ fn prefilter_mask_future(
     prefilter_source: &PreFilterSource,
     external_mask: Option<Arc<RowAddrMask>>,
     metrics: &ExecutionPlanMetricsSet,
-    dataset: Arc<Dataset>,
+    dataset: impl IntoReadState,
 ) -> Result<PreFilterMaskFuture> {
     let (filter, _) = prefilter_mask_future_with_exactness(
         context,
@@ -450,7 +451,7 @@ fn prefilter_mask_future(
         prefilter_source,
         external_mask,
         metrics,
-        dataset,
+        dataset.into_read_state(),
     )?;
     Ok(filter)
 }
@@ -461,8 +462,9 @@ fn prefilter_mask_future_with_exactness(
     prefilter_source: &PreFilterSource,
     external_mask: Option<Arc<RowAddrMask>>,
     metrics: &ExecutionPlanMetricsSet,
-    dataset: Arc<Dataset>,
+    dataset: impl IntoReadState,
 ) -> Result<(PreFilterMaskFuture, Arc<std::sync::atomic::AtomicBool>)> {
+    let snapshot = dataset.into_read_state();
     let exact_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let has_external_mask = external_mask.is_some();
     let mut shared_filter = None;
@@ -475,7 +477,7 @@ fn prefilter_mask_future_with_exactness(
                     false,
                     context,
                     partition,
-                    dataset,
+                    snapshot,
                 ));
                 None
             } else {
@@ -498,7 +500,7 @@ fn prefilter_mask_future_with_exactness(
                     true,
                     context,
                     partition,
-                    dataset,
+                    snapshot,
                 ));
                 None
             } else {
@@ -507,7 +509,7 @@ fn prefilter_mask_future_with_exactness(
                     src_node,
                     partition,
                     context,
-                    dataset,
+                    snapshot,
                     target_flag,
                 )?)
             }
@@ -547,20 +549,21 @@ pub(crate) fn build_prefilter(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
     prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
+    ds: impl IntoReadState,
     index_meta: &[IndexMetadata],
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
 ) -> Result<Arc<DatasetPreFilter>> {
+    let snapshot = ds.into_read_state();
     let (filter, exact_flag) = prefilter_mask_future_with_exactness(
         context,
         partition,
         prefilter_source,
         masks.external_mask,
         metrics,
-        ds.clone(),
+        snapshot.clone(),
     )?;
-    let mut prefilter = DatasetPreFilter::new_with_filter_future(ds, index_meta, filter)
+    let mut prefilter = DatasetPreFilter::new_with_filter_future(snapshot, index_meta, filter)
         .with_exact_mask(exact_flag);
     if let Some(overlay_block) = masks.overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
@@ -580,7 +583,7 @@ pub(crate) fn build_prefilter(
 /// the translation of every `Partial` entry alongside it. It is reported
 /// instead.
 pub(crate) async fn translate_treemap_to_row_addr_domain(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     treemap: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
     let Some(row_ids) = treemap.row_addrs() else {
@@ -591,8 +594,18 @@ pub(crate) async fn translate_treemap_to_row_addr_domain(
         ));
     };
     let row_ids: Vec<u64> = row_ids.map(u64::from).collect();
-    let addrs = row_ids_to_row_addrs(dataset, &row_ids).await?;
-    Ok(addrs.into_iter().flatten().collect())
+    if row_ids.is_empty() {
+        return Ok(RowAddrTreeMap::new());
+    }
+    let Some(index) = get_row_id_index_on_snapshot(snapshot).await? else {
+        return Ok(row_ids.into_iter().collect());
+    };
+    Ok(index
+        .get_many(&row_ids)?
+        .into_iter()
+        .flatten()
+        .map(u64::from)
+        .collect())
 }
 
 /// Translates a row-id-domain mask into row-address domain. Every prefilter
@@ -611,10 +624,10 @@ pub(crate) async fn translate_treemap_to_row_addr_domain(
 /// prefilter source. Teaching that conversion to stop at the domain its
 /// consumer wants is a follow-up, not a correctness concern.
 pub(crate) async fn row_id_mask_to_row_addr_domain(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     mask: Arc<RowAddrMask>,
 ) -> Result<Arc<RowAddrMask>> {
-    if !dataset.manifest.uses_stable_row_ids() {
+    if !snapshot.manifest().uses_stable_row_ids() {
         // A row id and a row address are the same number here, so the mask is
         // already in the domain the caller wants. Returning it untouched also
         // keeps a legitimate whole-fragment entry intact -- those are only a
@@ -623,10 +636,10 @@ pub(crate) async fn row_id_mask_to_row_addr_domain(
     }
     let translated = match mask.as_ref() {
         RowAddrMask::AllowList(allow) => {
-            RowAddrMask::AllowList(translate_treemap_to_row_addr_domain(dataset, allow).await?)
+            RowAddrMask::AllowList(translate_treemap_to_row_addr_domain(snapshot, allow).await?)
         }
         RowAddrMask::BlockList(block) => {
-            RowAddrMask::BlockList(translate_treemap_to_row_addr_domain(dataset, block).await?)
+            RowAddrMask::BlockList(translate_treemap_to_row_addr_domain(snapshot, block).await?)
         }
     };
     Ok(Arc::new(translated))
@@ -636,7 +649,7 @@ pub(crate) async fn row_id_mask_to_row_addr_domain(
 /// (see [`row_id_mask_to_row_addr_domain`]) whenever `address_domain` is set.
 fn translate_filter_in_domain(
     filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
-    ds: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     address_domain: bool,
 ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
     if !address_domain {
@@ -645,7 +658,7 @@ fn translate_filter_in_domain(
     filter.map(|filter| {
         async move {
             let mask = filter.await?;
-            row_id_mask_to_row_addr_domain(&ds, mask).await
+            row_id_mask_to_row_addr_domain(&snapshot, mask).await
         }
         .boxed()
     })
@@ -659,7 +672,7 @@ fn translate_filter_in_domain(
 /// address-domain-forced deletion mask.
 async fn translate_overlay_block_in_domain(
     overlay_block: Option<RowAddrMask>,
-    ds: &Dataset,
+    snapshot: &ReadState,
     address_domain: bool,
 ) -> Result<Option<RowAddrMask>> {
     let Some(overlay_block) = overlay_block else {
@@ -668,7 +681,7 @@ async fn translate_overlay_block_in_domain(
     if !address_domain {
         return Ok(Some(overlay_block));
     }
-    let translated = row_id_mask_to_row_addr_domain(ds, Arc::new(overlay_block)).await?;
+    let translated = row_id_mask_to_row_addr_domain(snapshot, Arc::new(overlay_block)).await?;
     Ok(Some(translated.as_ref().clone()))
 }
 
@@ -688,25 +701,30 @@ pub(crate) async fn build_prefilter_in_domain(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
     prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
+    ds: impl IntoReadState,
     index_meta: &[IndexMetadata],
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
     address_domain: bool,
 ) -> Result<Arc<DatasetPreFilter>> {
+    let snapshot = ds.into_read_state();
     let filter = prefilter_mask_future(
         context,
         partition,
         prefilter_source,
         masks.external_mask,
         metrics,
-        ds.clone(),
+        snapshot.clone(),
     )?;
-    let filter = translate_filter_in_domain(filter, ds.clone(), address_domain);
+    let filter = translate_filter_in_domain(filter, snapshot.clone(), address_domain);
     let overlay_block =
-        translate_overlay_block_in_domain(masks.overlay_block, &ds, address_domain).await?;
-    let mut prefilter =
-        DatasetPreFilter::new_with_filter_future_in_domain(ds, index_meta, filter, address_domain);
+        translate_overlay_block_in_domain(masks.overlay_block, &snapshot, address_domain).await?;
+    let mut prefilter = DatasetPreFilter::new_with_filter_future_in_domain(
+        snapshot,
+        index_meta,
+        filter,
+        address_domain,
+    );
     if let Some(overlay_block) = overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
     }
@@ -722,25 +740,26 @@ pub(crate) async fn build_prefilter_restricted_to_fragments_in_domain(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
     prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
+    ds: impl IntoReadState,
     fragments: RoaringBitmap,
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
     address_domain: bool,
 ) -> Result<Arc<DatasetPreFilter>> {
+    let snapshot = ds.into_read_state();
     let filter = prefilter_mask_future(
         context,
         partition,
         prefilter_source,
         masks.external_mask,
         metrics,
-        ds.clone(),
+        snapshot.clone(),
     )?;
-    let filter = translate_filter_in_domain(filter, ds.clone(), address_domain);
+    let filter = translate_filter_in_domain(filter, snapshot.clone(), address_domain);
     let overlay_block =
-        translate_overlay_block_in_domain(masks.overlay_block, &ds, address_domain).await?;
+        translate_overlay_block_in_domain(masks.overlay_block, &snapshot, address_domain).await?;
     let mut prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
-        ds,
+        snapshot,
         fragments,
         filter,
         address_domain,
@@ -840,7 +859,7 @@ impl FilterLoader for FilteredRowIdsToPrefilter {
 // Utility to convert a serialized selection vector into a prefilter
 pub(crate) struct SelectionVectorToPrefilter {
     stream: SendableRecordBatchStream,
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     is_union: bool,
     exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -850,7 +869,7 @@ impl SelectionVectorToPrefilter {
         source: &Arc<dyn ExecutionPlan>,
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
     ) -> Result<Self> {
         Self::try_new_with_exactness(source, partition, context, dataset, None)
     }
@@ -859,12 +878,12 @@ impl SelectionVectorToPrefilter {
         source: &Arc<dyn ExecutionPlan>,
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Self> {
         Ok(Self {
             stream: source.execute(partition, context)?,
-            dataset,
+            snapshot: dataset.into_read_state(),
             is_union: is_prefilter_union(source),
             exact_flag,
         })
@@ -920,7 +939,7 @@ pub(crate) fn scalar_index_prefilter_loader(
     source: &Arc<dyn ExecutionPlan>,
     partition: usize,
     context: Arc<datafusion::execution::TaskContext>,
-    dataset: Arc<Dataset>,
+    dataset: impl IntoReadState,
 ) -> Result<Box<dyn FilterLoader>> {
     scalar_index_prefilter_loader_with_exactness(source, partition, context, dataset, None)
 }
@@ -929,7 +948,7 @@ pub(crate) fn scalar_index_prefilter_loader_with_exactness(
     source: &Arc<dyn ExecutionPlan>,
     partition: usize,
     context: Arc<datafusion::execution::TaskContext>,
-    dataset: Arc<Dataset>,
+    dataset: impl IntoReadState,
     exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Box<dyn FilterLoader>> {
     if let Some(scalar) = source.downcast_ref::<ScalarIndexExec>() {
@@ -966,16 +985,16 @@ impl FilterLoader for SelectionVectorToPrefilter {
         let is_exact = result.is_exact();
         let upper = match result.domain {
             MaskDomain::RowAddress => {
-                prefilter_upper_to_row_ids(&self.dataset, result.upper, &covered).await?
+                prefilter_upper_to_row_ids(&self.snapshot, result.upper, &covered).await?
             }
             // Match prefilter_upper_to_row_ids: restrict only allow lists.
             // Block lists keep all exclusions, even outside the covered fragments.
             MaskDomain::RowId
                 if !self.is_union
                     && result.upper.allow_list().is_some()
-                    && covered != *self.dataset.table_state.fragment_bitmap =>
+                    && covered != *self.snapshot.fragment_bitmap().as_ref() =>
             {
-                let selection = PrefilterUnionExec::selection(self.dataset, covered).await?;
+                let selection = PrefilterUnionExec::selection(self.snapshot, covered).await?;
                 result.upper.intersect_with(&selection)
             }
             MaskDomain::RowId => result.upper,
@@ -3473,6 +3492,7 @@ mod tests {
 #[cfg(test)]
 mod row_addr_domain_tests {
     use super::*;
+    use crate::Dataset;
     use crate::dataset::{UpdateBuilder, WriteParams};
     use arrow_array::{RecordBatchIterator, record_batch};
     use datafusion::execution::TaskContext;
@@ -3564,7 +3584,7 @@ mod row_addr_domain_tests {
         let dir = TempStrDir::default();
         let dataset = two_fragment_dataset(&dir).await;
 
-        let translated = translate_treemap_to_row_addr_domain(&dataset, &treemap(0..4))
+        let translated = translate_treemap_to_row_addr_domain(&dataset.read_state(), &treemap(0..4))
             .await
             .unwrap();
         let expected = treemap([addr(0, 0), addr(0, 1), addr(1, 0), addr(1, 1)]);
@@ -3585,7 +3605,7 @@ mod row_addr_domain_tests {
         let expected = treemap([addr(1, 0), addr(1, 1)]);
 
         let allow = row_id_mask_to_row_addr_domain(
-            &dataset,
+            &dataset.read_state(),
             Arc::new(RowAddrMask::from_allowed(rows.clone())),
         )
         .await
@@ -3593,10 +3613,12 @@ mod row_addr_domain_tests {
         assert_eq!(allow.allow_list(), Some(&expected));
         assert!(allow.block_list().is_none());
 
-        let block =
-            row_id_mask_to_row_addr_domain(&dataset, Arc::new(RowAddrMask::from_block(rows)))
-                .await
-                .unwrap();
+        let block = row_id_mask_to_row_addr_domain(
+            &dataset.read_state(),
+            Arc::new(RowAddrMask::from_block(rows)),
+        )
+        .await
+        .unwrap();
         assert_eq!(block.block_list(), Some(&expected));
         assert!(block.allow_list().is_none());
     }
@@ -3608,7 +3630,7 @@ mod row_addr_domain_tests {
     async fn follows_a_row_moved_by_an_update() {
         let dir = TempStrDir::default();
         let dataset = two_fragment_dataset(&dir).await;
-        let before = translate_treemap_to_row_addr_domain(&dataset, &treemap([0]))
+        let before = translate_treemap_to_row_addr_domain(&dataset.read_state(), &treemap([0]))
             .await
             .unwrap();
         assert_eq!(before, treemap([addr(0, 0)]));
@@ -3626,7 +3648,7 @@ mod row_addr_domain_tests {
             .new_dataset;
 
         // Row id 0 survives the update; its address does not.
-        let after = translate_treemap_to_row_addr_domain(&dataset, &treemap([0]))
+        let after = translate_treemap_to_row_addr_domain(&dataset.read_state(), &treemap([0]))
             .await
             .unwrap();
         assert_ne!(after, before, "the row moved, so its address must change");
@@ -3639,9 +3661,10 @@ mod row_addr_domain_tests {
     async fn drops_row_ids_that_no_longer_resolve() {
         let dir = TempStrDir::default();
         let dataset = two_fragment_dataset(&dir).await;
-        let translated = translate_treemap_to_row_addr_domain(&dataset, &treemap([0, 9_999]))
-            .await
-            .unwrap();
+        let translated =
+            translate_treemap_to_row_addr_domain(&dataset.read_state(), &treemap([0, 9_999]))
+                .await
+                .unwrap();
         assert_eq!(translated, treemap([addr(0, 0)]));
     }
 }

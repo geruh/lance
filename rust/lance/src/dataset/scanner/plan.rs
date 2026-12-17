@@ -67,7 +67,7 @@ use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_i
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
 };
-use crate::{Dataset, Error, Result};
+use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
 use super::sort_view::{bound_sort_input, sort_with_byte_views};
@@ -496,7 +496,7 @@ impl Scanner {
                 }
 
                 let byte_width = field.data_type().byte_width_opt();
-                let is_cloud = self.dataset.table_state.object_store.as_ref().is_cloud();
+                let is_cloud = self.dataset.object_store().is_cloud();
                 if is_cloud {
                     byte_width.is_some_and(|bw| bw < 1000)
                 } else {
@@ -1214,7 +1214,8 @@ impl Scanner {
         log::trace!("creating scanner plan");
         self.validate_options()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
-            crate::dataset::fragment_slice::validate_physical_rows(&self.dataset, rows).await?;
+            crate::dataset::fragment_slice::validate_physical_rows_on_snapshot(&self.dataset, rows)
+                .await?;
         }
 
         let full_text_query = match &self.full_text_query {
@@ -1644,10 +1645,11 @@ impl Scanner {
             Ok(TreeNodeRecursion::Continue)
         })
         .ok();
+        let (cache_version, cache_etag) = self.dataset.cache_version_and_etag();
         let measured = column_width::resolve(
-            &self.dataset.table_state.metadata_cache,
-            self.dataset.manifest().version,
-            self.dataset.table_state.manifest_location.e_tag.as_deref(),
+            self.dataset.metadata_cache(),
+            cache_version,
+            cache_etag.as_deref(),
             fields.iter().map(|field| field.as_ref()),
         )
         .await;
@@ -1656,18 +1658,19 @@ impl Scanner {
         }
 
         let original = plan.clone();
-        let widths_for = |dataset: &Dataset| {
+        let widths_for = |snapshot: &crate::dataset::ReadState| {
             self.decoded_column_widths
                 .as_ref()
                 .filter(|_| {
-                    dataset.uri() == self.dataset.uri()
-                        && dataset.manifest().version == self.dataset.manifest().version
+                    snapshot.uri() == self.dataset.uri()
+                        && snapshot.cache_version_and_etag()
+                            == self.dataset.cache_version_and_etag()
                 })
                 .cloned()
         };
         plan.transform_up(|node| {
             if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
-                let widths = widths_for(scan.dataset());
+                let widths = widths_for(scan.snapshot());
                 if measured.is_empty() && widths.is_none() {
                     return Ok(Transformed::no(node));
                 }
@@ -1679,7 +1682,7 @@ impl Scanner {
                 return Ok(Transformed::yes(Arc::new(rebuilt)));
             }
             if let Some(read) = node.downcast_ref::<FilteredReadExec>() {
-                let widths = widths_for(read.dataset());
+                let widths = widths_for(read.snapshot());
                 if measured.is_empty() && widths.is_none() {
                     return Ok(Transformed::no(node));
                 }
@@ -2180,7 +2183,7 @@ mod tests {
         let read = find_filtered_read(plan.as_ref()).expect("exported scalar read");
         let one_row = full[ROW_ADDR].as_primitive::<UInt64Type>().value(20);
         let precomputed = FilteredReadExec::try_new(
-            read.dataset().clone(),
+            read.snapshot().clone(),
             read.options().clone(),
             read.index_input().cloned(),
         )?

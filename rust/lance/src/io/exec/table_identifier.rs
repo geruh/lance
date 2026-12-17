@@ -5,13 +5,63 @@
 
 use std::sync::Arc;
 
-use lance_core::Result;
+use lance_core::{Error, Result};
 use lance_datafusion::pb;
 use lance_io::object_store::StorageOptions;
+use lance_table_runtime::fragment::FragmentReadContext;
 use prost::Message;
 
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
+
+/// Build a [`TableIdentifier`] from a committed [`FragmentReadContext`].
+pub async fn table_identifier_from_read_context(
+    read_ctx: &FragmentReadContext,
+) -> Result<pb::TableIdentifier> {
+    if !read_ctx.is_committed() {
+        return Err(Error::invalid_input(
+            "Cannot serialize TableIdentifier for an uncommitted staged dataset",
+        ));
+    }
+    let manifest = read_ctx.require_manifest()?;
+    Ok(pb::TableIdentifier {
+        uri: read_ctx.storage().uri.clone(),
+        version: manifest.version,
+        manifest_etag: read_ctx.committed_e_tag().map(str::to_string),
+        serialized_manifest: None,
+        storage_options: read_ctx
+            .storage()
+            .latest_storage_options()
+            .await?
+            .map(|StorageOptions(m)| m)
+            .unwrap_or_default(),
+    })
+}
+
+/// Build a [`TableIdentifier`] with serialized manifest bytes from a committed [`FragmentReadContext`].
+pub async fn table_identifier_from_read_context_with_manifest(
+    read_ctx: &FragmentReadContext,
+) -> Result<pb::TableIdentifier> {
+    if !read_ctx.is_committed() {
+        return Err(Error::invalid_input(
+            "Cannot serialize TableIdentifier for an uncommitted staged dataset",
+        ));
+    }
+    let manifest = read_ctx.require_manifest()?;
+    let manifest_proto = lance_table::format::pb::Manifest::from(manifest.as_ref());
+    Ok(pb::TableIdentifier {
+        uri: read_ctx.storage().uri.clone(),
+        version: manifest.version,
+        manifest_etag: read_ctx.committed_e_tag().map(str::to_string),
+        serialized_manifest: Some(manifest_proto.encode_to_vec()),
+        storage_options: read_ctx
+            .storage()
+            .latest_storage_options()
+            .await?
+            .map(|StorageOptions(m)| m)
+            .unwrap_or_default(),
+    })
+}
 
 /// Build a [`TableIdentifier`] from a [`Dataset`].
 ///
@@ -19,18 +69,7 @@ use crate::dataset::builder::DatasetBuilder;
 /// Includes the dataset's latest storage options (if any) so the remote executor
 /// can open or cache the dataset with the correct storage configuration.
 pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::TableIdentifier> {
-    dataset.ensure_published()?;
-    Ok(pb::TableIdentifier {
-        uri: dataset.uri().to_string(),
-        version: dataset.manifest.version,
-        manifest_etag: dataset.manifest_location().e_tag.clone(),
-        serialized_manifest: None,
-        storage_options: dataset
-            .latest_storage_options()
-            .await?
-            .map(|StorageOptions(m)| m)
-            .unwrap_or_default(),
-    })
+    table_identifier_from_read_context(&dataset.read_context()).await
 }
 
 /// Build a [`TableIdentifier`] with serialized manifest bytes included.
@@ -39,19 +78,7 @@ pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::Tabl
 pub async fn table_identifier_from_dataset_with_manifest(
     dataset: &Dataset,
 ) -> Result<pb::TableIdentifier> {
-    dataset.ensure_published()?;
-    let manifest_proto = lance_table::format::pb::Manifest::from(dataset.manifest.as_ref());
-    Ok(pb::TableIdentifier {
-        uri: dataset.uri().to_string(),
-        version: dataset.manifest.version,
-        manifest_etag: dataset.manifest_location().e_tag.clone(),
-        serialized_manifest: Some(manifest_proto.encode_to_vec()),
-        storage_options: dataset
-            .latest_storage_options()
-            .await?
-            .map(|StorageOptions(m)| m)
-            .unwrap_or_default(),
-    })
+    table_identifier_from_read_context_with_manifest(&dataset.read_context()).await
 }
 
 /// Open a dataset from a table identifier proto.
@@ -76,7 +103,6 @@ pub async fn resolve_dataset(
     dataset: Option<Arc<Dataset>>,
     table_id: Option<&pb::TableIdentifier>,
 ) -> Result<Arc<Dataset>> {
-    use lance_core::Error;
     match dataset {
         Some(ds) => Ok(ds),
         None => {
@@ -124,7 +150,8 @@ mod tests {
         (Arc::new(ds), dir)
     }
 
-    async fn staged_dataset_after_competing_append() -> (Arc<Dataset>, tempfile::TempDir) {
+    async fn staged_snapshot_after_competing_append()
+    -> (Arc<crate::dataset::ReadState>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let dataset = Arc::new(
             InsertBuilder::new(dir.path().to_str().unwrap())
@@ -139,10 +166,10 @@ mod tests {
             .unwrap();
         let scanner = transaction.scan().unwrap();
         let mut plans = vec![scanner.create_plan().await.unwrap()];
-        let staged_dataset = loop {
+        let staged_snapshot = loop {
             let plan = plans.pop().expect("scan must contain a FilteredReadExec");
             if let Some(read) = plan.downcast_ref::<FilteredReadExec>() {
-                break read.dataset().clone();
+                break read.snapshot().clone();
             }
             plans.extend(plan.children().into_iter().cloned());
         };
@@ -159,23 +186,7 @@ mod tests {
             staged_rows["x"].as_primitive::<UInt32Type>().values(),
             &[0, 1]
         );
-        (staged_dataset, dir)
-    }
-
-    #[rstest]
-    #[case::identifier(false)]
-    #[case::embedded_manifest(true)]
-    #[tokio::test]
-    async fn test_staged_dataset_serialization_is_rejected(#[case] include_manifest: bool) {
-        let (staged_dataset, _dir) = staged_dataset_after_competing_append().await;
-        let error = if include_manifest {
-            table_identifier_from_dataset_with_manifest(&staged_dataset).await
-        } else {
-            table_identifier_from_dataset(&staged_dataset).await
-        }
-        .unwrap_err();
-        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("staged"));
+        (staged_snapshot, dir)
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -192,14 +203,14 @@ mod tests {
     #[case::v2(ScanEncoder::V2)]
     #[case::v2_with_table(ScanEncoder::V2WithTable)]
     #[tokio::test]
-    async fn test_staged_dataset_scan_serialization_is_rejected(#[case] encoder: ScanEncoder) {
-        let (staged_dataset, _dir) = staged_dataset_after_competing_append().await;
-        let options = FilteredReadOptions::basic_full_read(&staged_dataset);
-        let exec = FilteredReadExec::try_new(staged_dataset.clone(), options, None).unwrap();
+    async fn test_staged_snapshot_scan_serialization_is_rejected(#[case] encoder: ScanEncoder) {
+        let (staged_snapshot, _dir) = staged_snapshot_after_competing_append().await;
+        let options = FilteredReadOptions::basic_full_read(&staged_snapshot);
+        let exec = FilteredReadExec::try_new(staged_snapshot.clone(), options, None).unwrap();
         let state = SessionContext::new().state();
         let prebuilt_identifier = pb::TableIdentifier {
-            uri: staged_dataset.uri().to_string(),
-            version: staged_dataset.version().version,
+            uri: staged_snapshot.uri().to_string(),
+            version: staged_snapshot.base_version(),
             ..Default::default()
         };
         let error = match encoder {
@@ -214,7 +225,7 @@ mod tests {
         }
         .unwrap();
         assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("uncommitted staged dataset"));
+        assert!(error.to_string().contains("committed dataset snapshot"));
     }
 
     #[test]

@@ -52,7 +52,7 @@ use lance_linalg::kernels::normalize_fsl_owned;
 use super::{VectorIndex, reject_hamming_metric};
 use crate::Dataset;
 use crate::index::prefilter::PreFilter;
-use crate::index::vector::utils::maybe_sample_training_data;
+use crate::index::vector::utils::maybe_sample_training_data_on_snapshot;
 use crate::io::exec::knn::KNN_INDEX_SCHEMA;
 use crate::{Error, Result};
 
@@ -641,6 +641,27 @@ pub async fn build_pq_model_in_fragments(
     ivf: Option<&IvfModel>,
     fragment_ids: Option<&[u32]>,
 ) -> Result<ProductQuantizer> {
+    build_pq_model_in_fragments_on_read_state(
+        &dataset.read_state(),
+        column,
+        dim,
+        metric_type,
+        params,
+        ivf,
+        fragment_ids,
+    )
+    .await
+}
+
+pub(crate) async fn build_pq_model_in_fragments_on_read_state(
+    dataset: &crate::dataset::ReadState,
+    column: &str,
+    dim: usize,
+    metric_type: MetricType,
+    params: &PQBuildParams,
+    ivf: Option<&IvfModel>,
+    fragment_ids: Option<&[u32]>,
+) -> Result<ProductQuantizer> {
     reject_hamming_metric("PQ", metric_type)?;
 
     if let Some(codebook) = &params.codebook {
@@ -698,7 +719,8 @@ pub async fn build_pq_model_in_fragments(
     );
     let start = std::time::Instant::now();
     let mut training_data =
-        maybe_sample_training_data(dataset, column, expected_sample_size, fragment_ids).await?;
+        maybe_sample_training_data_on_snapshot(dataset, column, expected_sample_size, fragment_ids)
+            .await?;
     info!(
         "Finished loading training data in {:02} seconds",
         start.elapsed().as_secs_f32()

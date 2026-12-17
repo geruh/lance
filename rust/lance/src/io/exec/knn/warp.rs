@@ -48,8 +48,7 @@ use uuid::Uuid;
 
 use super::adaptive_probe::interpolate_budget;
 use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, prefilter_for_segment};
-use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::dataset::{IntoReadState, ReadState};
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::IVFIndex;
 use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_holder};
@@ -168,7 +167,7 @@ impl WarpParams {
 /// loaded (and cached) when a segment is opened, so no partition data is
 /// fetched from storage.
 pub async fn warp_select(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     column: &str,
     segments: &[IndexMetadata],
     query_tokens: &dyn Array,
@@ -234,7 +233,7 @@ pub async fn warp_select(
     let indices = try_join_all(
         segments
             .iter()
-            .map(|segment| dataset.open_vector_index_for_query(column, &segment.uuid, metrics)),
+            .map(|segment| snapshot.open_vector_index_for_query(column, &segment.uuid, metrics)),
     )
     .await?;
     // Each segment's centroids, cast to f32 once, and their squared norms.
@@ -391,13 +390,13 @@ pub async fn warp_select(
 /// `pre_filter` removes deleted and filtered rows; rows a segment no longer
 /// owns are dropped per segment, as in ANN search.
 pub async fn warp_score(
-    dataset: &Arc<Dataset>,
+    snapshot: &Arc<ReadState>,
     selection: &WarpSelection,
     pre_filter: Arc<DatasetPreFilter>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Vec<Stride>>> {
     let segment_filters = try_join_all(selection.segments.iter().map(|segment| {
-        prefilter_for_segment(dataset.clone(), &segment.metadata, pre_filter.clone())
+        prefilter_for_segment(snapshot.clone(), &segment.metadata, pre_filter.clone())
     }))
     .await?;
     let conversions = selection
@@ -923,12 +922,12 @@ fn cosine_similarity_conversion(index: &dyn VectorIndex, uuid: Uuid) -> Result<f
 /// Whether WARP can search every one of `segments`, i.e. whether
 /// [`warp_score`] would not reject any of them as unsupported.
 pub async fn warp_supports_segments(
-    dataset: &Dataset,
+    snapshot: &ReadState,
     column: &str,
     segments: &[IndexMetadata],
 ) -> Result<bool> {
     for segment in segments {
-        let index = dataset
+        let index = snapshot
             .open_vector_index(column, &segment.uuid, &NoOpMetricsCollector)
             .await?;
         match cosine_similarity_conversion(index.as_ref(), segment.uuid) {
@@ -949,7 +948,7 @@ pub async fn warp_supports_segments(
 /// tokens minus its WARP score, as XTR reports it.
 #[derive(Debug)]
 pub struct WarpExec {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     indices: Vec<IndexMetadata>,
     /// The multivector query; `key` holds the query tokens concatenated.
     query: Query,
@@ -967,7 +966,7 @@ pub struct WarpExec {
 impl WarpExec {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         indices: Vec<IndexMetadata>,
         query: Query,
         dim: usize,
@@ -983,7 +982,7 @@ impl WarpExec {
             Boundedness::Bounded,
         ));
         Self {
-            dataset,
+            snapshot: dataset.into_read_state(),
             indices,
             query,
             dim,
@@ -1078,7 +1077,7 @@ impl ExecutionPlan for WarpExec {
             (source, _) => source.clone(),
         };
         Ok(Arc::new(Self::new(
-            self.dataset.clone(),
+            self.snapshot.clone(),
             self.indices.clone(),
             self.query.clone(),
             self.dim,
@@ -1098,7 +1097,7 @@ impl ExecutionPlan for WarpExec {
             context.clone(),
             partition,
             &self.prefilter_source,
-            self.dataset.clone(),
+            self.snapshot.clone(),
             &self.indices,
             PreFilterMasks {
                 overlay_block: self.overlay_block.clone(),
@@ -1106,19 +1105,19 @@ impl ExecutionPlan for WarpExec {
             },
             &self.metrics,
         )?;
-        let dataset = self.dataset.clone();
+        let snapshot = self.snapshot.clone();
         let indices = self.indices.clone();
         let query = self.query.clone();
         let dim = self.dim;
         let params = self.params;
         let metrics = AnnIndexMetrics::new(&self.metrics, partition)
-            .with_read_budget(&self.dataset.session, &context);
+            .with_read_budget(&self.snapshot.session(), &context);
         let reduction_metrics = WarpReductionMetrics::new(&self.metrics, partition);
 
         let search = async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
             let selection = warp_select(
-                &dataset,
+                &snapshot,
                 &query.column,
                 &indices,
                 query.key.as_ref(),
@@ -1128,7 +1127,7 @@ impl ExecutionPlan for WarpExec {
             )
             .await?;
             let strides =
-                warp_score(&dataset, &selection, pre_filter, &metrics.index_metrics).await?;
+                warp_score(&snapshot, &selection, pre_filter, &metrics.index_metrics).await?;
             metrics
                 .partitions_searched
                 .add(strides.iter().map(Vec::len).sum());
@@ -1207,7 +1206,7 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use rstest::rstest;
 
-    use crate::dataset::{WriteMode, WriteParams};
+    use crate::dataset::{Dataset, WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::index::vector::IndexFileVersion;
     use crate::index::vector::VectorIndexParams;
@@ -1522,8 +1521,9 @@ mod tests {
             (0..num_query_tokens * DIM).map(|_| rng.random_range(-1.0..1.0)),
         );
         let imputation_rank = 700;
+        let snapshot = dataset.read_state();
         let selection = warp_select(
-            &dataset,
+            &snapshot,
             "vector",
             &segments,
             &query,
@@ -1585,7 +1585,7 @@ mod tests {
         // The default t' scales with the tokens of every segment; this corpus
         // of 2,000 tokens is below its first step, so 0 is imputed.
         let selection = warp_select(
-            &dataset,
+            &snapshot,
             "vector",
             &segments,
             &query,
@@ -1617,7 +1617,7 @@ mod tests {
             .unwrap();
         let query = Float32Array::from(vec![0.5; query_len]);
         let err = warp_select(
-            &dataset,
+            &dataset.read_state(),
             "vector",
             &[],
             &query,
@@ -1666,8 +1666,9 @@ mod tests {
             Float32Array::from_iter_values((0..2 * DIM).map(|_| rng.random_range(-1.0..1.0)));
         // Probing every partition must reach every live row.
         let nprobe = 4;
+        let snapshot = dataset.read_state_arc();
         let selection = warp_select(
-            &dataset,
+            &snapshot,
             "vector",
             &segments,
             &query,
@@ -1678,7 +1679,7 @@ mod tests {
         .await
         .unwrap();
         let pre_filter = Arc::new(DatasetPreFilter::new(dataset.clone(), &segments, None));
-        let strides = warp_score(&dataset, &selection, pre_filter, &NoOpMetricsCollector)
+        let strides = warp_score(&snapshot, &selection, pre_filter, &NoOpMetricsCollector)
             .await
             .unwrap();
 
@@ -1789,8 +1790,9 @@ mod tests {
         let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let dataset = Arc::new(dataset);
         let query = Float32Array::from(vec![0.5; DIM]);
+        let snapshot = dataset.read_state_arc();
         let selection = warp_select(
-            &dataset,
+            &snapshot,
             "vector",
             &segments,
             &query,
@@ -1801,7 +1803,7 @@ mod tests {
         .await
         .unwrap();
         let pre_filter = Arc::new(DatasetPreFilter::new(dataset.clone(), &segments, None));
-        let err = warp_score(&dataset, &selection, pre_filter, &NoOpMetricsCollector)
+        let err = warp_score(&snapshot, &selection, pre_filter, &NoOpMetricsCollector)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "{err}");
@@ -1812,14 +1814,14 @@ mod tests {
     /// partition search over every row of the partition per (token, partition)
     /// probe, sorted by row id and reduced to each row's best token.
     async fn reference_strides(
-        dataset: &Arc<Dataset>,
+        snapshot: &Arc<ReadState>,
         selection: &WarpSelection,
         pre_filter: Arc<DatasetPreFilter>,
     ) -> Vec<Vec<Stride>> {
         let mut strides = vec![Vec::new(); selection.query_tokens.len()];
         for segment in &selection.segments {
             let pre_filter =
-                prefilter_for_segment(dataset.clone(), &segment.metadata, pre_filter.clone())
+                prefilter_for_segment(snapshot.clone(), &segment.metadata, pre_filter.clone())
                     .await
                     .unwrap();
             let to_similarity =
@@ -1941,8 +1943,9 @@ mod tests {
         let query =
             Float32Array::from_iter_values((0..3 * DIM).map(|_| rng.random_range(-1.0..1.0)));
         // Probing two of four partitions leaves rows unobserved by some tokens.
+        let snapshot = dataset.read_state_arc();
         let selection = warp_select(
-            &dataset,
+            &snapshot,
             "vector",
             &segments,
             &query,
@@ -1959,14 +1962,14 @@ mod tests {
         let k = 50;
 
         let strides = warp_score(
-            &dataset,
+            &snapshot,
             &selection,
             pre_filter.clone(),
             &NoOpMetricsCollector,
         )
         .await
         .unwrap();
-        let reference = reference_strides(&dataset, &selection, pre_filter.clone()).await;
+        let reference = reference_strides(&snapshot, &selection, pre_filter.clone()).await;
         for (token, (actual, expected)) in strides.iter().zip(&reference).enumerate() {
             assert_eq!(
                 merge_strides(actual).unwrap(),
@@ -1997,7 +2000,7 @@ mod tests {
         if approx_mode == ApproxMode::Fast {
             let mut normal = selection;
             normal.approx_mode = ApproxMode::Normal;
-            let normal_strides = warp_score(&dataset, &normal, pre_filter, &NoOpMetricsCollector)
+            let normal_strides = warp_score(&snapshot, &normal, pre_filter, &NoOpMetricsCollector)
                 .await
                 .unwrap();
             // Strides arrive in completion order, so compare them merged.
@@ -2175,8 +2178,9 @@ mod tests {
         let (dataset, segments) = two_segment_dataset(&params, &mut rng).await;
         let dataset = Arc::new(dataset);
         let query = Float32Array::from_iter_values((0..DIM).map(|_| rng.random_range(-1.0..1.0)));
+        let snapshot = dataset.read_state_arc();
         let selection = warp_select(
-            &dataset,
+            &snapshot,
             "vector",
             &segments,
             &query,
@@ -2187,7 +2191,7 @@ mod tests {
         .await
         .unwrap();
         let pre_filter = Arc::new(DatasetPreFilter::new(dataset.clone(), &segments, None));
-        warp_score(&dataset, &selection, pre_filter, &NoOpMetricsCollector)
+        warp_score(&snapshot, &selection, pre_filter, &NoOpMetricsCollector)
             .await
             .unwrap();
         for segment in &selection.segments {

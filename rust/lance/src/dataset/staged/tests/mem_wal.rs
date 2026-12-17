@@ -14,10 +14,7 @@ use lance_index::scalar::ScalarIndexParams;
 use lance_table::system_index::mem_wal::{
     CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, new_mem_wal_index_meta,
 };
-use lance_table::transaction::action::{
-    Action, AddIndexSegment, Ref, UpdateCompactedSsTables, UserStep,
-};
-use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
+use lance_table::transaction::{Operation, Transaction};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -390,55 +387,27 @@ async fn test_same_commit_index_catchup_via_index_segment_builder_and_composite_
         .await
         .unwrap();
 
-    // Stage an appended fragment and build an uncommitted scalar segment over it.
+    // Stage an appended fragment, build an uncommitted scalar segment over it, and advance
+    // MemWAL compacted SSTables all in one atomic transaction via the public StagedTransaction API.
     let mut tx = base.begin_experimental_transaction().await.unwrap();
     tx.append(vec![rte_batch(&[(2, Some("b"), Some(2))])])
         .await
         .unwrap();
-    let staged_ds = tx.staged_dataset().unwrap();
-    let local_frag_id = u32::try_from(staged_ds.get_fragments()[1].id()).unwrap();
-    let built_segment = staged_ds
-        .index_segment_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
-        .fragments(vec![local_frag_id])
-        .execute()
-        .await
+    let staged_snap = tx.read_state().unwrap();
+    let local_frag_id = u32::try_from(staged_snap.fragments()[1].id).unwrap();
+    tx.create_index(
+        &["id"],
+        IndexType::BTree,
+        Some("id_idx".into()),
+        &ScalarIndexParams::default(),
+        Some(vec![local_frag_id]),
+    )
+    .await
+    .unwrap();
+    tx.mark_sstables_as_compacted("dir-catchup", vec![CompactedSsTable::new(shard, 5)])
         .unwrap();
-    let mut add_seg_parts = built_segment
-        .into_add_index_segment_unchecked("id_idx")
-        .unwrap()
-        .into_parts();
-    add_seg_parts.covered_fragments = Some(vec![Ref::Local(0)]);
-    add_seg_parts.dataset_version = None;
 
-    // Compose the append, MemWAL generation advance, and new index segment in one commit.
-    let base_version = tx.base_version();
-    let tx_id = tx.id().to_string();
-    let append_txn = tx
-        .state
-        .changes
-        .into_transaction(tx_id, None, None)
-        .unwrap();
-    let Operation::CompositeOperation(mut composite) = append_txn.operation else {
-        unreachable!()
-    };
-    composite.steps.push(UserStep::new(
-        "memwal_and_index",
-        vec![
-            Action::UpdateCompactedSsTables(UpdateCompactedSsTables::try_new_for_mem_wal(
-                "dir-catchup",
-                vec![CompactedSsTable::new(shard, 5)],
-            )),
-            Action::AddIndexSegment(AddIndexSegment::try_new_unchecked(add_seg_parts).unwrap()),
-        ],
-    ));
-
-    let committed = CommitBuilder::new(Arc::new(base))
-        .with_experimental_composite_operations(true)
-        .execute(
-            TransactionBuilder::new(base_version, Operation::CompositeOperation(composite)).build(),
-        )
-        .await
-        .unwrap();
+    let committed = tx.commit().await.unwrap();
 
     let after_details = committed.mem_wal_index_details().await.unwrap().unwrap();
     assert_eq!(

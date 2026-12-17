@@ -36,7 +36,10 @@ use crate::rowids::resolve_take_row_ids_with_context;
 use crate::{FragReadConfig, FragmentReader, Table, TableView};
 
 #[doc(hidden)]
-pub use offsets::{row_offsets_to_row_addresses, row_offsets_to_row_addresses_with_context};
+pub use offsets::{
+    row_offsets_to_row_addresses, row_offsets_to_row_addresses_in_fragments_with_context,
+    row_offsets_to_row_addresses_with_context,
+};
 pub use projection::TakeProjection;
 
 /// Select rows within the checked-out snapshot.

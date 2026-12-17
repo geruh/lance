@@ -27,8 +27,8 @@ use lance_core::{
 };
 use lance_table::rowids::{FragmentRowOffset, RowIdIndex, compute_row_offset_array};
 
-use crate::Dataset;
-use crate::dataset::rowids::get_row_id_index;
+use crate::dataset::{IntoReadState, ReadState};
+use crate::dataset::rowids::get_row_id_index_on_snapshot;
 use crate::utils::future::SharedPrerequisite;
 
 /// Add a `_rowaddr` column to a stream of record batches that have a `_rowid`.
@@ -38,7 +38,7 @@ use crate::utils::future::SharedPrerequisite;
 #[derive(Clone)]
 pub struct AddRowAddrExec {
     input: Arc<dyn ExecutionPlan>,
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     /// Task to get the rowid index. Is not initialized until the first call to
     /// `execute`.
     row_id_index: OnceLock<Arc<SharedPrerequisite<Option<Arc<RowIdIndex>>>>>,
@@ -56,7 +56,7 @@ impl std::fmt::Debug for AddRowAddrExec {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("AddRowAddrExec")
             .field("input", &self.input)
-            .field("dataset", &self.dataset)
+            .field("snapshot", &self.snapshot)
             .field("rowid_pos", &self.rowid_pos)
             .field("rowaddr_pos", &self.rowaddr_pos)
             .field("output_schema", &self.output_schema)
@@ -81,9 +81,10 @@ impl AddRowAddrExec {
     /// * `rowaddr_pos` - The position in the output schema where to insert the row address.
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         rowaddr_pos: usize,
     ) -> Result<Self> {
+        let snapshot = dataset.into_read_state();
         // Need to know the physical position of the row id field, so we don't
         // have to do a schema lookup for every batch.
         let input_schema = input.schema();
@@ -116,7 +117,7 @@ impl AddRowAddrExec {
 
         Ok(Self {
             input,
-            dataset,
+            snapshot,
             row_id_index,
             rowid_pos,
             rowaddr_pos,
@@ -124,6 +125,10 @@ impl AddRowAddrExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     fn compute_row_addrs(
@@ -184,8 +189,8 @@ impl AddRowAddrExec {
         let index_prereq = self
             .row_id_index
             .get_or_init(|| {
-                let dataset = self.dataset.clone();
-                let fut = async move { get_row_id_index(dataset.as_ref()).await };
+                let snapshot = self.snapshot.clone();
+                let fut = async move { get_row_id_index_on_snapshot(snapshot.as_ref()).await };
                 SharedPrerequisite::spawn(fut)
             })
             .clone();
@@ -279,7 +284,7 @@ impl ExecutionPlan for AddRowAddrExec {
         } else {
             Ok(Arc::new(Self::try_new(
                 children.into_iter().next().unwrap(),
-                self.dataset.clone(),
+                self.snapshot.clone(),
                 self.rowaddr_pos,
             )?))
         }
@@ -408,24 +413,24 @@ impl AddRowOffsetExec {
 
     pub async fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
     ) -> LanceResult<Self> {
-        let offsets = dataset
-            .table_view()
-            .to_table()
-            .fragment_row_offsets()
+        let snapshot: Arc<ReadState> = dataset.into_read_state();
+        let offsets = snapshot
+            .read_context()
+            .fragment_row_offsets(snapshot.fragments())
             .await?;
         Self::internal_new(input, Arc::new(offsets))
     }
 
     pub async fn compute_row_offset_array(
         row_addr: &ArrayRef,
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
     ) -> Result<ArrayRef> {
-        let frag_id_to_offset = dataset
-            .table_view()
-            .to_table()
-            .fragment_row_offsets()
+        let snapshot: Arc<ReadState> = dataset.into_read_state();
+        let frag_id_to_offset = snapshot
+            .read_context()
+            .fragment_row_offsets(snapshot.fragments())
             .await?;
         Ok(Arc::new(compute_row_offset_array(
             row_addr.as_primitive::<UInt64Type>(),
@@ -559,6 +564,7 @@ mod test {
     use lance_table::io::deletion::DELETIONS_DIR;
     use rstest::rstest;
 
+    use crate::Dataset;
     use crate::dataset::WriteParams;
 
     use super::*;
@@ -967,7 +973,7 @@ mod test {
 #[derive(Clone)]
 pub struct AddRowIdExec {
     input: Arc<dyn ExecutionPlan>,
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     rowaddr_pos: usize,
     rowid_pos: usize,
     output_schema: SchemaRef,
@@ -992,7 +998,7 @@ impl FragmentScopedLookup {
     /// The lookup, extended if `fragment_ids` reaches past what it covers.
     async fn get(
         &mut self,
-        dataset: &Dataset,
+        snapshot: &ReadState,
         fragment_ids: impl IntoIterator<Item = u32>,
     ) -> LanceResult<&RowAddrToRowIdLookup> {
         let before = self.covered.len();
@@ -1000,7 +1006,8 @@ impl FragmentScopedLookup {
         if self.lookup.is_none() || self.covered.len() != before {
             let scope = self.covered.iter().copied().collect::<Vec<_>>();
             let lookup =
-                crate::dataset::rowids::live_row_addr_to_row_id_lookup(dataset, scope).await?;
+                crate::dataset::rowids::live_row_addr_to_row_id_lookup_on_snapshot(snapshot, scope)
+                    .await?;
             self.lookup = Some(Box::new(lookup) as RowAddrToRowIdLookup);
         }
         Ok(self
@@ -1018,9 +1025,10 @@ impl AddRowIdExec {
     /// If the input schema has no `_rowaddr` column.
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        dataset: Arc<Dataset>,
+        dataset: impl IntoReadState,
         rowid_pos: usize,
     ) -> Result<Self> {
+        let snapshot = dataset.into_read_state();
         let input_schema = input.schema();
         let rowaddr_pos = input_schema
             .fields()
@@ -1044,13 +1052,17 @@ impl AddRowIdExec {
         );
         Ok(Self {
             input,
-            dataset,
+            snapshot,
             rowaddr_pos,
             rowid_pos,
             output_schema,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    pub fn snapshot(&self) -> &Arc<ReadState> {
+        &self.snapshot
     }
 
     fn compute_row_ids(
@@ -1085,8 +1097,8 @@ impl AddRowIdExec {
         let rowaddr_pos = self.rowaddr_pos;
         let rowid_pos = self.rowid_pos;
         let output_schema = self.output_schema.clone();
-        let dataset = self.dataset.clone();
-        let translates = dataset.manifest.uses_stable_row_ids();
+        let snapshot = self.snapshot.clone();
+        let translates = snapshot.manifest().uses_stable_row_ids();
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let elapsed_compute = baseline.elapsed_compute().clone();
         // Per stream, not per node: the batches of one partition share it, and
@@ -1094,7 +1106,7 @@ impl AddRowIdExec {
         let lookup = Arc::new(tokio::sync::Mutex::new(FragmentScopedLookup::default()));
         let stream = input_stream.then(move |batch_result| {
             let output_schema = output_schema.clone();
-            let dataset = dataset.clone();
+            let snapshot = snapshot.clone();
             let lookup = lookup.clone();
             let elapsed_compute = elapsed_compute.clone();
             async move {
@@ -1110,7 +1122,7 @@ impl AddRowIdExec {
                         lance_core::utils::address::RowAddress::from(addr).fragment_id()
                     });
                     let mut lookup = lookup.lock().await;
-                    let lookup = lookup.get(&dataset, fragment_ids).await?;
+                    let lookup = lookup.get(&snapshot, fragment_ids).await?;
                     let _t = elapsed_compute.timer();
                     Self::compute_row_ids(&row_addrs, Some(lookup))?
                 } else {
@@ -1194,7 +1206,7 @@ impl ExecutionPlan for AddRowIdExec {
         }
         Ok(Arc::new(Self::try_new(
             children.into_iter().next().unwrap(),
-            self.dataset.clone(),
+            self.snapshot.clone(),
             self.rowid_pos,
         )?))
     }

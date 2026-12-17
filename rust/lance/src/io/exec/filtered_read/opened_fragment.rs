@@ -8,7 +8,8 @@ use super::*;
 /// What every fragment of one read is opened with.
 #[derive(Clone)]
 pub(super) struct FragmentOpener {
-    pub(super) dataset: Arc<Dataset>,
+    pub(super) snapshot: Arc<ReadState>,
+    pub(super) read_ctx: Arc<FragmentReadContext>,
     pub(super) global_metrics: Arc<FilteredReadGlobalMetrics>,
     /// Stop reading each fragment after this many rows.
     pub(super) soft_limit: Option<u64>,
@@ -33,15 +34,15 @@ impl FragmentOpener {
         if selected_offsets.is_some() {
             frag_read_config = frag_read_config.with_row_address(true);
         }
-        let mut reader = fragment_read_task
-            .fragment
-            .open_with_open_cache(
-                schemas.read_schema.as_ref(),
-                frag_read_config,
-                &schemas.open_cache,
-                self.global_metrics.scoped_io_stats.clone(),
-            )
-            .await?;
+        let mut reader = FragmentReader::open_with_open_cache_and_io_stats(
+            &self.read_ctx,
+            &fragment_read_task.fragment,
+            schemas.read_schema.as_ref(),
+            frag_read_config,
+            &schemas.open_cache,
+            self.global_metrics.scoped_io_stats.clone(),
+        )
+        .await?;
 
         if fragment_read_task.with_deleted_rows {
             reader.with_make_deletions_null();
@@ -55,7 +56,7 @@ impl FragmentOpener {
         }
 
         Ok(Arc::new(OpenedFragmentRead {
-            dataset: self.dataset.clone(),
+            snapshot: self.snapshot.clone(),
             reader,
             range_tracker: Arc::new(Mutex::new(RangeMetricsTracker::new(
                 fragment_read_task.ranges.clone(),
@@ -67,7 +68,7 @@ impl FragmentOpener {
             schemas,
             selected_offsets,
             drop_row_addr,
-            fragment_id: fragment_read_task.fragment.id(),
+            fragment_id: fragment_read_task.fragment.id as usize,
             fragment_id_column: fragment_read_task.fragment_id_column,
             materialization_context: self.materialization_context.clone(),
             global_metrics: self.global_metrics.clone(),
@@ -93,7 +94,7 @@ impl FragmentOpener {
 /// A fragment opened for reading. A scan reads its planned ranges either all at
 /// once or, under a read memory limit, a unit at a time.
 pub(super) struct OpenedFragmentRead {
-    dataset: Arc<Dataset>,
+    snapshot: Arc<ReadState>,
     reader: FragmentReader,
     /// The planned ranges, sorted.
     ranges: Vec<Range<u64>>,
@@ -161,7 +162,7 @@ impl OpenedFragmentRead {
         ranges: Vec<Range<u64>>,
         unit_reservation: Option<Arc<UnitReservation>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
-        let dataset = self.dataset.clone();
+        let snapshot = self.snapshot.clone();
         let global_metrics = self.global_metrics.clone();
         let fragment_counted = self.fragment_counted.clone();
         let range_tracker = self.range_tracker.clone();
@@ -228,7 +229,7 @@ impl OpenedFragmentRead {
                     batch_fut
                 };
                 if materialize_blob_v2_binary {
-                    let dataset = dataset.clone();
+                    let snapshot = snapshot.clone();
                     let output_read_schema = output_read_schema.clone();
                     let materialization_context = materialization_context.clone();
                     let admission = materialization_context
@@ -242,8 +243,8 @@ impl OpenedFragmentRead {
                                 unit_reservation.charge_output(batch.get_array_memory_size() as u64)
                             });
                             let materialized =
-                                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                                    &dataset,
+                                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission_on_snapshot(
+                                    &snapshot,
                                     output_read_schema.as_ref(),
                                     batch,
                                     &materialization_context,
