@@ -609,6 +609,7 @@ impl DatasetPreFilter {
             version: dataset.manifest().version,
             e_tag,
             restrict_hash,
+            domain: lance_table_runtime::caches::RowAddrMaskDomain::RowId,
         };
         cache.get_or_insert_with_key(key, load_mask).await
     }
@@ -751,11 +752,11 @@ impl DatasetPreFilter {
                         version: dataset.manifest().version,
                         e_tag,
                         // Bit 0 separates the restricted allow list from the unrestricted
-                        // block list over the same fragments. A version either uses stable
-                        // row ids or not, so these never meet the row-id path's entries.
+                        // block list over the same fragments.
                         restrict_hash: Some(
                             (fragment_set_hash(&fragments) << 1) | restrict_to_fragments as u64,
                         ),
+                        domain: lance_table_runtime::caches::RowAddrMaskDomain::RowAddr,
                     };
                     let loader_dataset = dataset.clone();
                     cache

@@ -12,13 +12,22 @@ use arrow_schema::Field;
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_table::format::Manifest;
 use object_store::path::Path;
 
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
-use crate::Table;
+use crate::TableStorage;
 use crate::blob::{BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange};
 use crate::optimize::budget::ActiveBatchReservation;
+
+pub(super) struct SidecarPrepareInput<'a> {
+    pub(super) field_id: u32,
+    pub(super) values: &'a StructArray,
+    pub(super) rows: &'a [u64],
+    pub(super) field: &'a Field,
+    pub(super) batch_reservation: Option<&'a ActiveBatchReservation>,
+}
 
 #[derive(Clone)]
 pub(super) struct Source {
@@ -56,21 +65,25 @@ impl SidecarRewrite {
         Ok(id)
     }
 
-    pub(super) async fn prepare(
+    pub(super) async fn prepare_on_storage(
         &self,
-        dataset: &Table,
-        field_id: u32,
-        values: &StructArray,
-        rows: &[u64],
-        field: &Field,
-        batch_reservation: Option<&ActiveBatchReservation>,
+        storage: &TableStorage,
+        manifest: &Manifest,
+        input: SidecarPrepareInput<'_>,
     ) -> Result<ArrayRef> {
+        let SidecarPrepareInput {
+            field_id,
+            values,
+            rows,
+            field,
+            batch_reservation,
+        } = input;
         if values.len() != rows.len() {
             return Err(Error::internal(
                 "Blob descriptor and source row counts differ",
             ));
         }
-        let mut locator = BlobLocator::new(dataset, field_id);
+        let mut locator = BlobLocator::from_storage(storage.clone(), manifest, field_id);
         let mut builder = BlobDescriptorArrayBuilder::new_with_metadata(
             field.name(),
             field.is_nullable(),

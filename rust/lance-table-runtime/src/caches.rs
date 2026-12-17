@@ -10,6 +10,7 @@
 //!     │    │
 //!     └────┴──► FileMetadataCache (prefixed by file path)
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{borrow::Cow, collections::HashMap, ops::Deref};
 
 use lance_core::deepsize::{Context, DeepSizeOf};
@@ -293,6 +294,38 @@ impl CacheKey for DeletionFileKey<'_> {
     }
 }
 
+static NEXT_UNCOMMITTED_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Cache isolation identity for a readable table state.
+///
+/// Committed snapshots key caches by `(version, e_tag)` (or a row-visibility
+/// fingerprint when no e-tag is available). Uncommitted working manifests get
+/// a monotonic in-process ID so their derived caches never collide with
+/// committed snapshots or with each other, without inventing a sentinel version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheScope {
+    Committed { version: u64, e_tag: Option<String> },
+    Uncommitted(u64),
+}
+
+impl CacheScope {
+    /// Allocate a fresh uncommitted cache scope unique within this process.
+    pub fn new_uncommitted() -> Self {
+        Self::Uncommitted(NEXT_UNCOMMITTED_SCOPE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed { .. })
+    }
+}
+
+/// Row-space domain of a cached [`RowAddrMask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowAddrMaskDomain {
+    RowId,
+    RowAddr,
+}
+
 #[derive(Debug)]
 pub struct RowAddrMaskKey<'a> {
     pub version: u64,
@@ -305,18 +338,30 @@ pub struct RowAddrMaskKey<'a> {
     /// when it covers all fragments in the dataset. Two consumers that ask
     /// for different subsets must not poison each other's cache entry.
     pub restrict_hash: Option<u64>,
+    /// Distinguishes stable-row-ID masks from physical-row-address masks on
+    /// the same snapshot version.
+    pub domain: RowAddrMaskDomain,
 }
 
 impl CacheKey for RowAddrMaskKey<'_> {
     type ValueType = RowAddrMask;
     fn key(&self) -> Cow<'_, str> {
+        let domain_tag = match self.domain {
+            RowAddrMaskDomain::RowId => "rowid",
+            RowAddrMaskDomain::RowAddr => "rowaddr",
+        };
         match (self.e_tag, self.restrict_hash) {
-            (None, None) => Cow::Owned(format!("row_addr_mask/{}", self.version)),
-            (None, Some(hash)) => Cow::Owned(format!("row_addr_mask/{}/{hash:x}", self.version)),
-            (Some(e_tag), None) => Cow::Owned(format!("row_addr_mask/{}/{e_tag}", self.version)),
-            (Some(e_tag), Some(hash)) => {
-                Cow::Owned(format!("row_addr_mask/{}/{e_tag}/{hash:x}", self.version))
+            (None, None) => Cow::Owned(format!("row_addr_mask/{domain_tag}/{}", self.version)),
+            (None, Some(hash)) => {
+                Cow::Owned(format!("row_addr_mask/{domain_tag}/{}/{hash:x}", self.version))
             }
+            (Some(e_tag), None) => {
+                Cow::Owned(format!("row_addr_mask/{domain_tag}/{}/{e_tag}", self.version))
+            }
+            (Some(e_tag), Some(hash)) => Cow::Owned(format!(
+                "row_addr_mask/{domain_tag}/{}/{e_tag}/{hash:x}",
+                self.version
+            )),
         }
     }
     fn type_name() -> &'static str {
@@ -324,10 +369,14 @@ impl CacheKey for RowAddrMaskKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-address-mask-key", 2)
+        CacheKeySchema::new("lance.dataset.row-address-mask-key", 3)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u8(match self.domain {
+            RowAddrMaskDomain::RowId => 0,
+            RowAddrMaskDomain::RowAddr => 1,
+        });
         builder.write_u64(self.version);
         if let Some(e_tag) = self.e_tag {
             builder.write_some();
@@ -460,6 +509,9 @@ pub struct RowVersionSequenceKey<'a> {
     /// The data file carrying the column, named freshly per rewrite, so its
     /// path identifies the contents the way an inline sequence's digest does.
     pub data_file: &'a DataFile,
+    /// Resolved external base path when `data_file.base_id` is set, so views
+    /// that rebind a `base_id` to a different URI cannot share cached bytes.
+    pub base: Option<&'a BasePath>,
 }
 
 impl CacheKey for RowVersionSequenceKey<'_> {
@@ -475,7 +527,7 @@ impl CacheKey for RowVersionSequenceKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-version-sequence-key", 1)
+        CacheKeySchema::new("lance.dataset.row-version-sequence-key", 2)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
@@ -483,6 +535,13 @@ impl CacheKey for RowVersionSequenceKey<'_> {
         builder.write_u64(self.field_id as u64);
         builder.write_str(&self.data_file.path);
         builder.write_u64(self.data_file.base_id.map_or(u64::MAX, u64::from));
+        if let Some(base) = self.base {
+            builder.write_some();
+            builder.write_str(&base.path);
+            builder.write_bool(base.is_dataset_root);
+        } else {
+            builder.write_none();
+        }
     }
 }
 

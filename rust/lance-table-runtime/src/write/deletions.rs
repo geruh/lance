@@ -2,18 +2,16 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
-use lance_table::format::{DeletionFile, Fragment};
+use lance_table::format::{DeletionFile, Fragment, Manifest};
 use lance_table::io::deletion::{relative_deletion_file_path, write_deletion_file};
 use roaring::RoaringTreemap;
 
-use crate::fragment::trusted_manifest_physical_rows;
 use crate::io::deletion::inline_deletions_max_bytes;
-use crate::{FileFragment, Table, TableView};
+use crate::{FragmentReadContext, TableStorage, TableView};
 
 /// Controls how external deletion file paths are recorded in [`DeletionFile`] metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -151,8 +149,12 @@ impl DeletionArtifacts {
     }
 
     /// Materialize legacy [`AppliedDeletions`] by cloning only the fragments in
-    /// `view` whose deletion files changed.
-    pub fn into_applied_deletions(self, view: TableView<'_>) -> Result<AppliedDeletions> {
+    /// `fragments` whose deletion files changed.
+    pub fn into_applied_deletions_for_fragments(
+        self,
+        fragments: &[Fragment],
+        version: Option<u64>,
+    ) -> Result<AppliedDeletions> {
         if self.updated.is_empty() {
             return Ok(AppliedDeletions {
                 updated_fragments: Vec::new(),
@@ -160,7 +162,6 @@ impl DeletionArtifacts {
             });
         }
 
-        let fragments = view.fragments();
         if self.updated_fragment_indices.len() == self.updated.len()
             && self
                 .updated
@@ -203,12 +204,15 @@ impl DeletionArtifacts {
             let fragment = by_id
                 .get_mut(&entry.fragment_id)
                 .and_then(VecDeque::pop_front)
-                .ok_or_else(|| {
-                    Error::internal(format!(
+                .ok_or_else(|| match version {
+                    Some(version) => Error::internal(format!(
                         "Deletion artifacts reference fragment {}, which is absent from table version {}",
-                        entry.fragment_id,
-                        view.version_id()
-                    ))
+                        entry.fragment_id, version
+                    )),
+                    None => Error::internal(format!(
+                        "Deletion artifacts reference fragment {}, which is absent from table fragments",
+                        entry.fragment_id
+                    )),
                 })?;
             let mut updated = fragment.clone();
             updated.deletion_file = entry.deletion_file;
@@ -219,6 +223,25 @@ impl DeletionArtifacts {
             removed_fragment_ids: self.removed_fragment_ids,
         })
     }
+
+    /// Materialize legacy [`AppliedDeletions`] by cloning only the fragments in
+    /// `view` whose deletion files changed.
+    pub fn into_applied_deletions(self, view: TableView<'_>) -> Result<AppliedDeletions> {
+        self.into_applied_deletions_for_fragments(view.fragments(), Some(view.version_id()))
+    }
+}
+
+async fn merge_fragment_deletions_on_context(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    new_deletions: impl IntoIterator<Item = u32>,
+) -> Result<DeletionVector> {
+    let mut deletion_vector = match ctx.get_deletion_vector(fragment).await? {
+        Some(deletion_vector) => deletion_vector.as_ref().clone(),
+        None => DeletionVector::default(),
+    };
+    deletion_vector.extend(new_deletions);
+    Ok(deletion_vector)
 }
 
 pub async fn merge_fragment_deletions(
@@ -238,24 +261,9 @@ pub async fn merge_fragment_deletions(
     Ok(deletion_vector)
 }
 
-pub async fn write_fragment_deletions(
-    view: TableView<'_>,
-    fragment_id: u64,
-    physical_rows: usize,
-    deletion_vector: &DeletionVector,
-) -> Result<FragmentDeletion> {
-    write_fragment_deletions_with_options(
-        view,
-        fragment_id,
-        physical_rows,
-        deletion_vector,
-        &DeletionWriteOptions::default(),
-    )
-    .await
-}
-
-pub async fn write_fragment_deletions_with_options(
-    view: TableView<'_>,
+async fn write_fragment_deletions_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
     fragment_id: u64,
     physical_rows: usize,
     deletion_vector: &DeletionVector,
@@ -281,19 +289,19 @@ pub async fn write_fragment_deletions_with_options(
         return Ok(FragmentDeletion::Removed);
     }
 
-    let read_version = options.read_version.unwrap_or_else(|| view.version_id());
+    let read_version = options.read_version.unwrap_or(manifest.version);
 
     let max_bytes = if options.inline_for_fragments.contains(&fragment_id) {
         usize::MAX
     } else {
-        inline_deletions_max_bytes(view.manifest)?
+        inline_deletions_max_bytes(manifest)?
     };
     let mut deletion_file = write_deletion_file(
-        &view.state.base,
+        &storage.base,
         fragment_id,
         read_version,
         deletion_vector,
-        view.state.object_store.as_ref(),
+        storage.object_store.as_ref(),
         max_bytes,
     )
     .await?;
@@ -306,22 +314,44 @@ pub async fn write_fragment_deletions_with_options(
     Ok(FragmentDeletion::Updated(deletion_file))
 }
 
-async fn fragment_physical_rows(
+pub async fn write_fragment_deletions(
     view: TableView<'_>,
-    fragment: &Fragment,
-    fallback_table: &OnceLock<Arc<Table>>,
-) -> Result<usize> {
-    if let Some(physical_rows) = trusted_manifest_physical_rows(view.manifest, fragment) {
-        return Ok(physical_rows);
-    }
-    let table = fallback_table.get_or_init(|| Arc::new(view.to_table()));
-    FileFragment::new(table.clone(), fragment.clone())
-        .physical_rows()
-        .await
+    fragment_id: u64,
+    physical_rows: usize,
+    deletion_vector: &DeletionVector,
+) -> Result<FragmentDeletion> {
+    write_fragment_deletions_with_options(
+        view,
+        fragment_id,
+        physical_rows,
+        deletion_vector,
+        &DeletionWriteOptions::default(),
+    )
+    .await
 }
 
-async fn write_deletions_raw(
+pub async fn write_fragment_deletions_with_options(
     view: TableView<'_>,
+    fragment_id: u64,
+    physical_rows: usize,
+    deletion_vector: &DeletionVector,
+    options: &DeletionWriteOptions,
+) -> Result<FragmentDeletion> {
+    let storage = view.storage();
+    write_fragment_deletions_on_storage(
+        &storage,
+        view.manifest,
+        fragment_id,
+        physical_rows,
+        deletion_vector,
+        options,
+    )
+    .await
+}
+
+async fn write_deletions_raw_on_context(
+    ctx: &FragmentReadContext,
+    manifest: &Manifest,
     row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<Vec<(usize, u64, FragmentDeletion)>> {
@@ -334,18 +364,19 @@ async fn write_deletions_raw(
         return Ok(Vec::new());
     }
 
-    let legacy_table = OnceLock::new();
-    let fragments = view.fragments();
+    let storage = ctx.storage();
+    let fragments = manifest.fragments.as_slice();
     // Index the slice so the async stream stays Send across DataFusion plans.
     let writes = (0..fragments.len()).filter_map(|index| {
         let fragment = &fragments[index];
         let offsets = *by_fragment.get(&fragment.id)?;
-        let legacy_table = &legacy_table;
+        let storage = storage.as_ref();
         Some(async move {
-            let deletion_vector = merge_fragment_deletions(view, fragment, offsets).await?;
-            let physical_rows = fragment_physical_rows(view, fragment, legacy_table).await?;
-            let outcome = write_fragment_deletions_with_options(
-                view,
+            let deletion_vector = merge_fragment_deletions_on_context(ctx, fragment, offsets).await?;
+            let physical_rows = ctx.physical_rows(fragment).await?;
+            let outcome = write_fragment_deletions_on_storage(
+                storage,
+                manifest,
                 fragment.id,
                 physical_rows,
                 &deletion_vector,
@@ -356,21 +387,22 @@ async fn write_deletions_raw(
         })
     });
     let mut outcomes: Vec<(usize, u64, FragmentDeletion)> = stream::iter(writes)
-        .buffer_unordered(view.state.object_store.io_parallelism())
+        .buffer_unordered(storage.object_store.io_parallelism())
         .try_collect()
         .await?;
     outcomes.sort_by_key(|(index, fragment_id, _)| (*fragment_id, *index));
     Ok(outcomes)
 }
 
-/// Write deletion artifacts for physical row addresses against `view` using `options`,
-/// returning per-fragment deletion metadata without cloning [`Fragment`]s.
-pub async fn write_deletions(
-    view: TableView<'_>,
-    row_addrs: &RoaringTreemap,
+/// Commit-free variant of [`write_deletions`] operating on a
+/// [`FragmentReadContext`] and [`Manifest`] directly.
+pub async fn write_deletions_on_context(
+    ctx: &FragmentReadContext,
+    manifest: &Manifest,
+    removed_row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<DeletionArtifacts> {
-    let outcomes = write_deletions_raw(view, row_addrs, options).await?;
+    let outcomes = write_deletions_raw_on_context(ctx, manifest, removed_row_addrs, options).await?;
     let mut artifacts = DeletionArtifacts::default();
     for (index, fragment_id, outcome) in outcomes {
         match outcome {
@@ -387,26 +419,25 @@ pub async fn write_deletions(
     Ok(artifacts)
 }
 
+/// Write deletion artifacts for physical row addresses against `view` using `options`,
+/// returning per-fragment deletion metadata without cloning [`Fragment`]s.
+pub async fn write_deletions(
+    view: TableView<'_>,
+    row_addrs: &RoaringTreemap,
+    options: &DeletionWriteOptions,
+) -> Result<DeletionArtifacts> {
+    write_deletions_on_context(&view.read_context(), view.manifest, row_addrs, options).await
+}
+
 /// Stage deletions by physical row address against `view` with explicit `options`.
 pub async fn apply_deletions_with_options(
     view: TableView<'_>,
     row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<AppliedDeletions> {
-    let outcomes = write_deletions_raw(view, row_addrs, options).await?;
-    let fragments = view.fragments();
-    let mut applied = AppliedDeletions::default();
-    for (index, fragment_id, outcome) in outcomes {
-        match outcome {
-            FragmentDeletion::Updated(deletion_file) => {
-                let mut updated = fragments[index].clone();
-                updated.deletion_file = deletion_file;
-                applied.updated_fragments.push(updated);
-            }
-            FragmentDeletion::Removed => applied.removed_fragment_ids.push(fragment_id),
-        }
-    }
-    Ok(applied)
+    write_deletions(view, row_addrs, options)
+        .await?
+        .into_applied_deletions(view)
 }
 
 /// Stage deletions by physical row address against `view`.
@@ -432,10 +463,12 @@ pub async fn apply_deletions(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::CommitBuilder;
     use crate::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
     use crate::test_util::test_commit_table;
+    use crate::{CommitBuilder, FileFragment};
     use lance_core::utils::address::RowAddress;
     use lance_table::transaction::{Operation, Transaction};
     use rstest::rstest;

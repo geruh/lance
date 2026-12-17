@@ -19,10 +19,10 @@ use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::ReadBatchTaskStream;
 
 use crate::write::{
-    GenericWriter, SchemaAdapter, SeedCollector, TargetBaseInfo, WriteSeedHook,
-    cleanup_data_fragments, open_update_writer_in_base_with_options, writes_blob_v2,
+    GenericWriter, SchemaAdapter, SeedCollector, TargetBaseInfo, UpdateWriterContext,
+    WriteSeedHook, cleanup_data_fragments, open_update_writer_in_base_on_context, writes_blob_v2,
 };
-use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
+use crate::{FileFragment, FragReadConfig, FragmentReadContext, FragmentReader, Table};
 
 mod blanks;
 use blanks::{
@@ -165,7 +165,11 @@ fn bounded_writer_data_cache_bytes(
 /// not specified, the updater will infer the write schema from the first batch
 /// of results and will append them to the current schema to get the final schema.
 pub struct Updater {
-    fragment: FileFragment,
+    read_context: FragmentReadContext,
+    fragment: Fragment,
+    max_field_id: i32,
+    has_managed_blobs: bool,
+    seed_table: Option<Arc<Table>>,
 
     /// The reader over the [`Fragment`]
     input_stream: ReadBatchTaskStream,
@@ -185,6 +189,7 @@ pub struct Updater {
     writer: Option<Box<dyn GenericWriter>>,
     /// Write seeds for the columns of the data file being written.
     seeds: SeedCollector,
+    preset_seeds: Option<SeedCollector>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
 
     /// The final schema of the fragment after the update.
@@ -218,6 +223,30 @@ pub struct Updater {
     batch_chunks_physical_rows: u32,
 }
 
+struct UpdaterInit {
+    read_context: FragmentReadContext,
+    fragment: Fragment,
+    max_field_id: i32,
+    has_managed_blobs: bool,
+    seed_table: Option<Arc<Table>>,
+}
+
+struct UpdaterBuildOptions {
+    schemas: Option<(Schema, Schema)>,
+    batch_size: Option<u32>,
+    write_version: ConcreteFileVersion,
+    v1_pool_budget: Option<u64>,
+}
+
+struct UpdaterOpenOptions {
+    schemas: Option<(Schema, Schema)>,
+    batch_size: Option<u32>,
+    blob_handling: Option<BlobHandling>,
+    write_version: ConcreteFileVersion,
+    read_config: FragReadConfig,
+    v1_pool_budget: Option<u64>,
+}
+
 impl Updater {
     /// Create a new updater with source reader, and destination writer.
     ///
@@ -226,22 +255,31 @@ impl Updater {
     ///
     /// If the schemas are not known, they can be None and will be inferred from
     /// the first batch of results.
-    #[allow(clippy::too_many_arguments)]
     async fn try_new(
-        fragment: FileFragment,
+        init: UpdaterInit,
         reader: FragmentReader,
         read_schema: &Schema,
         deletion_vector: DeletionVector,
-        schemas: Option<(Schema, Schema)>,
-        batch_size: Option<u32>,
-        write_version: ConcreteFileVersion,
+        options: UpdaterBuildOptions,
         default_batch_size: impl FnOnce() -> usize,
-        v1_pool_budget: Option<u64>,
     ) -> Result<Self> {
+        let UpdaterInit {
+            read_context,
+            fragment,
+            max_field_id,
+            has_managed_blobs,
+            seed_table,
+        } = init;
+        let UpdaterBuildOptions {
+            schemas,
+            batch_size,
+            write_version,
+            v1_pool_budget,
+        } = options;
         if batch_size == Some(0) {
             return Err(Error::invalid_input(format!(
                 "batch_size must be greater than zero, got 0 for fragment {}",
-                fragment.id()
+                fragment.id
             )));
         }
         let (write_schema, final_schema) = if let Some((write_schema, final_schema)) = schemas {
@@ -251,31 +289,24 @@ impl Updater {
         };
 
         let source_version = fragment
-            .metadata()
             .referenced_lance_files()
             .next()
             .map(|file| file.file_version())
             .transpose()?
-            .unwrap_or_else(|| {
-                fragment
-                    .table()
-                    .manifest()
-                    .data_storage_format
-                    .lance_file_format()
-            });
+            .unwrap_or_else(|| read_context.data_storage_format());
         let legacy_batch_size = if source_version == ConcreteFileVersion::V1 {
             let v1_proj = if read_schema.fields.is_empty() {
-                fragment.schema()
+                read_context.schema()
             } else {
                 read_schema
             };
-            let v1_reader = fragment
-                .open_v1_fragment_reader(v1_proj, &FragReadConfig::default())
+            let v1_reader = read_context
+                .open_v1_fragment_reader(&fragment, v1_proj, &FragReadConfig::default())
                 .await?;
             if let Some(pool_budget) = v1_pool_budget
                 && !read_schema.fields.is_empty()
             {
-                let frag_id = fragment.id();
+                let frag_id = fragment.id;
                 let v1_ref = &v1_reader;
                 futures::stream::iter((0..v1_reader.num_batches()).map(Result::Ok))
                     .try_for_each_concurrent(32, move |batch_id| async move {
@@ -334,7 +365,7 @@ impl Updater {
                     format!(
                         "the first row group of fragment {} reports zero rows, so the updater \
                          has no batch size to rewrite it with",
-                        fragment.id()
+                        fragment.id
                     ),
                 )
             } else {
@@ -345,13 +376,18 @@ impl Updater {
         let input_stream = reader.read_all_tasks(batch_size.get()).await?;
 
         Ok(Self {
+            read_context,
             fragment,
+            max_field_id,
+            has_managed_blobs,
+            seed_table,
             input_stream,
             last_input: None,
             current_batch_physical_rows: None,
             prefetched_input: None,
             writer: None,
             seeds: SeedCollector::disabled(),
+            preset_seeds: None,
             seed_hook: None,
             write_schema,
             final_schema,
@@ -378,19 +414,26 @@ impl Updater {
         self
     }
 
+    /// Attach a pre-resolved seed collector without requiring a [`Table`].
+    pub fn with_seed_collector(mut self, seeds: SeedCollector) -> Self {
+        self.preset_seeds = Some(seeds);
+        self
+    }
+
     /// Direct the newly written column data file into a registered target base.
     pub(crate) fn with_target_base(mut self, target_base: TargetBaseInfo) -> Self {
         self.target_base = Some(target_base);
         self
     }
 
-    /// The fragment being rewritten.
-    pub fn fragment(&self) -> &FileFragment {
+    /// Borrow the metadata of the fragment being rewritten.
+    pub fn fragment_metadata(&self) -> &Fragment {
         &self.fragment
     }
 
-    pub fn table(&self) -> &Table {
-        self.fragment.table()
+    /// Borrow the commit-free read context bound to this updater.
+    pub fn read_context(&self) -> &FragmentReadContext {
+        &self.read_context
     }
 
     /// Returns the next [`RecordBatch`] as input for updater.
@@ -434,7 +477,7 @@ impl Updater {
                         "Fragment Updater: the input stream for fragment {} ended while \
                          deleted rows were still unaccounted for, run compaction to \
                          materialize deletions first",
-                        self.fragment.id(),
+                        self.fragment.id,
                     )));
                 }
                 self.finished = true;
@@ -458,9 +501,16 @@ impl Updater {
     ///
     /// Internal use only.
     async fn new_writer(&mut self, schema: Schema) -> Result<Box<dyn GenericWriter>> {
-        open_update_writer_in_base_with_options(
+        let storage = self.read_context.storage();
+        open_update_writer_in_base_on_context(
             self.write_version,
-            self.table(),
+            UpdateWriterContext {
+                storage: storage.as_ref(),
+                schema: self.read_context.schema(),
+                base_paths: self.read_context.base_paths(),
+                max_field_id: self.max_field_id,
+                has_managed_blobs: self.has_managed_blobs,
+            },
             &schema,
             self.allow_external_blob_outside_bases,
             self.file_writer_options.clone(),
@@ -489,13 +539,18 @@ impl Updater {
                 .as_ref()
                 .ok_or_else(|| Error::internal("Fragment Updater: missing write schema"))?
                 .clone();
-            self.seeds = SeedCollector::for_write(
-                self.write_version,
-                Some(self.fragment.table()),
-                &write_schema,
-                self.seed_hook.as_deref(),
-            )
-            .await?;
+            self.seeds = match self.preset_seeds.take() {
+                Some(seeds) => seeds,
+                None => {
+                    SeedCollector::for_write(
+                        self.write_version,
+                        self.seed_table.as_deref(),
+                        &write_schema,
+                        self.seed_hook.as_deref(),
+                    )
+                    .await?
+                }
+            };
             self.writer = Some(self.new_writer(write_schema).await?);
         }
 
@@ -562,8 +617,8 @@ impl Updater {
             validate_output_layout(output_schema, write_schema, self.write_version)?;
         } else {
             // A leading deleted run may not produce any writable rows until a later batch.
-            let mut final_schema = self.fragment.schema().merge(output_schema)?;
-            final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
+            let mut final_schema = self.read_context.schema().merge(output_schema)?;
+            final_schema.try_set_field_id(Some(self.max_field_id))?;
             final_schema.validate()?;
             let write_schema = final_schema.project_by_schema(
                 output_schema,
@@ -1099,7 +1154,7 @@ impl Updater {
             return Err(Error::not_supported(format!(
                 "Fragment Updater: cannot finish fragment {} while deleted rows are still \
                  unaccounted for, run compaction to materialize deletions first",
-                self.fragment.id(),
+                self.fragment.id,
             )));
         }
 
@@ -1121,16 +1176,14 @@ impl Updater {
         // a wrong `physical_rows`, and the reader ignores it for exactly that reason, so
         // comparing against it would reject sound updates. Those fragments keep the
         // weaker checks above.
-        if self.table().manifest.writer_version.is_some()
-            && let Some(physical_rows) = self.fragment.metadata().physical_rows
-        {
+        if let Some(physical_rows) = self.read_context.trusted_physical_rows(&self.fragment) {
             let restored = self.deletion_restorer.current_row_id as usize;
             if restored != physical_rows {
                 return Err(Error::internal(format!(
                     "Fragment Updater: fragment {} has {physical_rows} physical rows but the \
                      update produced {restored}; the fragment's deletion vector may name rows \
                      it does not have",
-                    self.fragment.id(),
+                    self.fragment.id,
                 )));
             }
         }
@@ -1143,14 +1196,14 @@ impl Updater {
         if let Some(writer) = self.writer.as_mut() {
             self.seeds.flush(writer.as_mut()).await?;
             let (_, data_file) = writer.finish().await?;
-            self.fragment.metadata_mut().files.push(data_file);
+            self.fragment.files.push(data_file);
         }
         // A finished writer is no longer an unfinished resource to clean up, and
         // dropping it makes repeated `finish` calls idempotent instead of appending
         // the same data file twice.
         self.writer = None;
 
-        Ok(self.fragment.metadata().clone())
+        Ok(self.fragment.clone())
     }
 
     /// Clean up any data file and blob sidecars created by the current unfinished writer.
@@ -1166,7 +1219,7 @@ impl Updater {
             return;
         }
 
-        let mut fragment = Fragment::new(self.fragment.id() as u64);
+        let mut fragment = Fragment::new(self.fragment.id);
         // cleanup_data_fragments only needs path/base_id to remove the unfinished
         // data file and any blob sidecars. Build a minimal synthetic fragment so
         // we can reuse the shared cleanup path without fabricating full metadata.
@@ -1178,9 +1231,10 @@ impl Updater {
             None,
             base_id,
         ));
+        let storage = self.read_context.storage();
         cleanup_data_fragments(
-            &self.table().state.object_store,
-            &self.table().state.base,
+            &storage.object_store,
+            &storage.base,
             self.target_base.as_ref().map(std::slice::from_ref),
             &[fragment],
         )
@@ -1697,6 +1751,132 @@ impl DeletionRestorer {
     }
 }
 
+fn prepare_updater_read_schema<T: AsRef<str>>(
+    base_schema: &Schema,
+    columns: Option<&[T]>,
+    blob_handling: Option<BlobHandling>,
+) -> Result<(Schema, bool, bool)> {
+    let mut schema = base_schema.clone();
+
+    let mut with_row_addr = false;
+    let mut with_row_id = false;
+    if let Some(columns) = columns {
+        let mut projection = Vec::new();
+        for column in columns {
+            if column.as_ref() == ROW_ADDR {
+                with_row_addr = true;
+            } else if column.as_ref() == ROW_ID {
+                with_row_id = true;
+            } else {
+                projection.push(column.as_ref());
+            }
+        }
+        schema = schema.project(&projection)?;
+    }
+
+    if let Some(blob_handling) = blob_handling {
+        schema.fields = schema
+            .fields
+            .into_iter()
+            .map(|field| blob_handling.unload_if_needed(field))
+            .collect();
+    }
+
+    // If there is no projection, we at least need to read the row addresses
+    with_row_addr |= !with_row_id && schema.fields.is_empty();
+
+    Ok((schema, with_row_addr, with_row_id))
+}
+
+async fn open_updater_on_context<T: AsRef<str>>(
+    init: UpdaterInit,
+    columns: Option<&[T]>,
+    options: UpdaterOpenOptions,
+    default_batch_size: impl FnOnce() -> usize,
+) -> Result<Updater> {
+    let UpdaterOpenOptions {
+        schemas,
+        batch_size,
+        blob_handling,
+        write_version,
+        read_config,
+        v1_pool_budget,
+    } = options;
+    let (schema, with_row_addr, with_row_id) =
+        prepare_updater_read_schema(init.read_context.schema(), columns, blob_handling)?;
+
+    let (reader, deletion_vector) = {
+        let reader = FragmentReader::open(
+            &init.read_context,
+            &init.fragment,
+            &schema,
+            read_config
+                .with_row_address(with_row_addr)
+                .with_row_id(with_row_id),
+        );
+        let deletion_vector = init.read_context.get_deletion_vector(&init.fragment);
+        join!(reader, deletion_vector)
+    };
+    let reader = reader?;
+    let deletion_vector = deletion_vector?.unwrap_or_default().as_ref().clone();
+
+    Updater::try_new(
+        init,
+        reader,
+        &schema,
+        deletion_vector,
+        UpdaterBuildOptions {
+            schemas,
+            batch_size,
+            write_version,
+            v1_pool_budget,
+        },
+        default_batch_size,
+    )
+    .await
+}
+
+impl FragmentReadContext {
+    /// Open a commit-free [`Updater`] for `fragment` without constructing a
+    /// [`Table`] or [`FileFragment`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn updater_with_version<T: AsRef<str>>(
+        self,
+        fragment: Fragment,
+        max_field_id: i32,
+        has_managed_blobs: bool,
+        columns: Option<&[T]>,
+        schemas: Option<(Schema, Schema)>,
+        batch_size: Option<u32>,
+        blob_handling: Option<BlobHandling>,
+        write_version: ConcreteFileVersion,
+        default_batch_size: impl FnOnce() -> usize,
+        read_config: FragReadConfig,
+    ) -> Result<Updater> {
+        open_updater_on_context(
+            UpdaterInit {
+                read_context: self,
+                fragment,
+                max_field_id,
+                has_managed_blobs,
+                seed_table: None,
+            },
+            columns,
+            UpdaterOpenOptions {
+                schemas,
+                batch_size,
+                blob_handling,
+                write_version,
+                read_config,
+                v1_pool_budget: None,
+            },
+            default_batch_size,
+        )
+        .await
+    }
+}
+
 impl FileFragment {
     /// Reads the fragment with `read_config`, of which callers set only
     /// `scan_scheduler`, `base_schedulers`, `reader_priority` and
@@ -1745,34 +1925,32 @@ impl FileFragment {
         v1_pool_budget: Option<u64>,
         v20_codec_pool_budget: Option<u64>,
     ) -> Result<Updater> {
-        let mut schema = self.schema().clone();
-
-        let mut with_row_addr = false;
-        let mut with_row_id = false;
-        if let Some(columns) = columns {
-            let mut projection = Vec::new();
-            for column in columns {
-                if column.as_ref() == ROW_ADDR {
-                    with_row_addr = true;
-                } else if column.as_ref() == ROW_ID {
-                    with_row_id = true;
-                } else {
-                    projection.push(column.as_ref());
-                }
-            }
-            schema = schema.project(&projection)?;
+        let init = UpdaterInit {
+            read_context: self.read_context.clone(),
+            fragment: self.metadata.clone(),
+            max_field_id: self.table.manifest.max_field_id(),
+            has_managed_blobs: self.table.manifest.has_managed_blobs(),
+            seed_table: Some(self.table.clone()),
+        };
+        if v20_codec_pool_budget.is_none() {
+            return open_updater_on_context(
+                init,
+                columns,
+                UpdaterOpenOptions {
+                    schemas,
+                    batch_size,
+                    blob_handling,
+                    write_version,
+                    read_config,
+                    v1_pool_budget,
+                },
+                default_batch_size,
+            )
+            .await;
         }
 
-        if let Some(blob_handling) = blob_handling {
-            schema.fields = schema
-                .fields
-                .into_iter()
-                .map(|field| blob_handling.unload_if_needed(field))
-                .collect();
-        }
-
-        // If there is no projection, we at least need to read the row addresses
-        with_row_addr |= !with_row_id && schema.fields.is_empty();
+        let (schema, with_row_addr, with_row_id) =
+            prepare_updater_read_schema(self.schema(), columns, blob_handling)?;
 
         let reader = self.open_with_v20_codec_pool_budget(
             &schema,
@@ -1787,15 +1965,17 @@ impl FileFragment {
         let deletion_vector = deletion_vector?.unwrap_or_default().as_ref().clone();
 
         Updater::try_new(
-            self.clone(),
+            init,
             reader,
             &schema,
             deletion_vector,
-            schemas,
-            batch_size,
-            write_version,
+            UpdaterBuildOptions {
+                schemas,
+                batch_size,
+                write_version,
+                v1_pool_budget,
+            },
             default_batch_size,
-            v1_pool_budget,
         )
         .await
     }

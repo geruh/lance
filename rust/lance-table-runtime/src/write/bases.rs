@@ -12,7 +12,7 @@ use object_store::path::Path;
 
 use super::{WriteMode, WriteParams, WriteParamsWithSession};
 use crate::blob::{ExternalBaseCandidate, ExternalBaseResolver};
-use crate::{Table, TableSession, base::log_unregistered_base_scoped_options};
+use crate::{Table, TableSession, TableStorage, base::log_unregistered_base_scoped_options};
 
 /// Reserved base id that refers to the dataset's primary storage in
 /// [`WriteParams::target_bases`]. Real base ids are assigned starting from 1,
@@ -368,18 +368,39 @@ pub async fn blob_base_resolver(
     schema: &Schema,
     owner: Option<(&ObjectStore, &Path)>,
 ) -> Result<Option<Arc<ExternalBaseResolver>>> {
+    let storage = dataset.map(|table| table.state.to_storage());
+    blob_base_resolver_for_storage(
+        storage.as_ref(),
+        dataset.map(|table| &table.manifest.base_paths),
+        params,
+        schema,
+        owner,
+    )
+    .await
+}
+
+/// Commit-free variant of [`blob_base_resolver`] operating directly on
+/// [`TableStorage`] and registered `base_paths`.
+pub async fn blob_base_resolver_for_storage(
+    storage: Option<&TableStorage>,
+    base_paths: Option<&HashMap<u32, BasePath>>,
+    params: &WriteParams,
+    schema: &Schema,
+    owner: Option<(&ObjectStore, &Path)>,
+) -> Result<Option<Arc<ExternalBaseResolver>>> {
     if !schema.fields_pre_order().any(|field| field.is_blob_v2()) {
         return Ok(None);
     }
-    let store_registry = dataset
-        .map(|table| table.session().store_registry())
+    let store_registry = storage
+        .map(TableStorage::store_registry)
         .unwrap_or_else(|| params.store_registry());
-    let existing = dataset.into_iter().flat_map(|table| {
-        table
-            .manifest
-            .base_paths
-            .values()
-            .map(move |base| (base, table.store_params_for_base(Some(base))))
+    let existing = base_paths.into_iter().flat_map(|paths| {
+        paths.values().map(move |base| {
+            let store_params = storage
+                .map(|s| s.store_params_for_base(Some(base)))
+                .unwrap_or_else(|| write_store_params_for_base(params, base));
+            (base, store_params)
+        })
     });
     let initial = params
         .initial_bases
@@ -417,14 +438,18 @@ pub async fn blob_base_resolver(
     }
     let mut resolver = ExternalBaseResolver::new(candidates, store_registry);
     resolver.nested_managed_bases = nested;
-    resolver.unregistered_external_blob_policy = dataset
-        .map(|dataset| dataset.state.session.as_ref())
-        .or(params.session.as_deref())
-        .map(|session| session.unregistered_external_blob_policy())
+    resolver.unregistered_external_blob_policy = storage
+        .map(TableStorage::unregistered_external_blob_policy)
+        .or_else(|| {
+            params
+                .session
+                .as_deref()
+                .map(TableSession::unregistered_external_blob_policy)
+        })
         .unwrap_or_default();
-    resolver.registered_base_ids = dataset
+    resolver.registered_base_ids = base_paths
         .into_iter()
-        .flat_map(|dataset| dataset.manifest.base_paths.keys().copied())
+        .flat_map(|paths| paths.keys().copied())
         .chain(params.initial_bases.iter().flatten().map(|base| base.id))
         .collect();
     Ok(Some(Arc::new(resolver)))

@@ -47,6 +47,40 @@ impl SeedCollector {
         Self::default()
     }
 
+    /// Build a seed collector from pre-resolved seed writers, filtering out any
+    /// writer whose required feature flags are not active on the snapshot.
+    pub fn from_writers(
+        version: ConcreteFileVersion,
+        writers: Vec<Box<dyn IndexSeedWriter>>,
+        reader_feature_flags: u64,
+        writer_feature_flags: u64,
+    ) -> Self {
+        // Legacy files have no global buffers to hold a seed.
+        if version == ConcreteFileVersion::V1 {
+            return Self::disabled();
+        }
+        let writers = writers
+            .into_iter()
+            .filter(|writer| {
+                let required = writer.required_feature_flags();
+                let activated = reader_feature_flags & required == required
+                    && writer_feature_flags & required == required;
+                if !activated {
+                    // Never embed a seed whose required feature flags are not
+                    // already active on the snapshot.
+                    log::debug!(
+                        "skipping write seed for column {}: snapshot does not \
+                         carry feature flags {:#x}",
+                        writer.column_name(),
+                        required
+                    );
+                }
+                activated
+            })
+            .collect();
+        Self { writers }
+    }
+
     /// Build the seed writers for the top-level columns of `write_schema`.
     ///
     /// Seeds require a current-format file, an existing table, an active
@@ -66,29 +100,13 @@ impl SeedCollector {
         };
 
         let manifest = table.manifest();
-        let writers = hook
-            .seed_writers(table, version, write_schema)
-            .await?
-            .into_iter()
-            .filter(|writer| {
-                let required = writer.required_feature_flags();
-                let activated = manifest.reader_feature_flags & required == required
-                    && manifest.writer_feature_flags & required == required;
-                if !activated {
-                    // Never embed a seed whose required feature flags are not
-                    // already active on the snapshot.
-                    log::debug!(
-                        "skipping write seed for column {}: dataset version {} does not \
-                         carry feature flags {:#x}",
-                        writer.column_name(),
-                        manifest.version,
-                        required
-                    );
-                }
-                activated
-            })
-            .collect();
-        Ok(Self { writers })
+        let writers = hook.seed_writers(table, version, write_schema).await?;
+        Ok(Self::from_writers(
+            version,
+            writers,
+            manifest.reader_feature_flags,
+            manifest.writer_feature_flags,
+        ))
     }
 
     /// Number of columns that will receive a seed.

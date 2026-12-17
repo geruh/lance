@@ -10,11 +10,11 @@ use lance_core::datatypes::{NullabilityComparison, Schema};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
-use lance_file::version::ConcreteFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
-use lance_table::format::Fragment;
+use lance_table::format::{BasePath, DataStorageFormat, Fragment};
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
 use object_store::path::Path;
@@ -25,7 +25,7 @@ use crate::commit::{
     CommitArtifacts, CommitDestination, CommitIndexHook, CommitLifecycleHook,
     validate_commit_handler_override,
 };
-use crate::{CommitBuilder, Table, TableBuilder, TableSession};
+use crate::{CommitBuilder, Table, TableBuilder, TableSession, TableStorage};
 
 use super::schema::{
     check_write_schema_compatible, convert_stream_to_table_representation,
@@ -33,8 +33,8 @@ use super::schema::{
     validate_write_input_schema,
 };
 use super::{
-    FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook,
-    WriteStats,
+    FragmentWriteOptions, SeedCollector, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn,
+    WriteSeedHook, WriteStats,
 };
 use super::{validate_and_resolve_target_bases_with_primary, write_fragments};
 
@@ -95,6 +95,211 @@ impl WrittenFragments {
         }
         artifacts
     }
+}
+
+/// Commit-free metadata and storage bindings needed to write uncommitted
+/// append fragments without fabricating a [`Table`] or [`Manifest`].
+pub struct AppendTarget<'a> {
+    pub storage: &'a TableStorage,
+    pub schema: &'a Schema,
+    pub base_paths: &'a HashMap<u32, BasePath>,
+    pub data_storage_format: &'a DataStorageFormat,
+    pub uses_stable_row_ids: bool,
+    pub writer_feature_flags: u64,
+    /// Optional committed base table used only when resolving seeds via `seed_hook`.
+    pub seed_table: Option<&'a Table>,
+    pub seed_hook: Option<&'a dyn WriteSeedHook>,
+    /// Optional pre-resolved seed collector so callers can embed write seeds
+    /// without constructing a [`Table`].
+    pub seed_collector: Option<SeedCollector>,
+}
+
+struct AppendStreamOptions {
+    storage_version: ConcreteFileVersion,
+    preassigned_data_file_name: Option<Arc<String>>,
+    inherited_field_ids: bool,
+    disable_dictionary_split: bool,
+}
+
+async fn execute_append_stream_on_target(
+    target: AppendTarget<'_>,
+    stream: SendableRecordBatchStream,
+    input_schema: Schema,
+    mut params: WriteParams,
+    options: AppendStreamOptions,
+) -> Result<WrittenFragments> {
+    let AppendStreamOptions {
+        storage_version,
+        preassigned_data_file_name,
+        inherited_field_ids,
+        disable_dictionary_split,
+    } = options;
+    params.mode = WriteMode::Append;
+
+    info!(
+        target: TRACE_DATASET_EVENTS,
+        event=DATASET_WRITING_EVENT,
+        uri=target.storage.uri,
+        mode=?params.mode
+    );
+
+    let (stream, converted_schema) =
+        convert_stream_to_table_representation(stream, target.schema, storage_version)?;
+    let schema = converted_schema.unwrap_or(input_schema);
+
+    // If the dataset is already using (or not using) stable row ids, we need to match
+    // and ignore whatever the user provided as input
+    if params.enable_stable_row_ids != target.uses_stable_row_ids {
+        log::info!(
+            "Ignoring user provided stable row ids setting of {}, dataset already has it set to {}",
+            params.enable_stable_row_ids,
+            target.uses_stable_row_ids
+        );
+        params.enable_stable_row_ids = target.uses_stable_row_ids;
+    }
+
+    let table_version = target.data_storage_format.lance_file_format();
+    validate_v1_v2_append_compatibility(table_version, storage_version)?;
+    let mut schema_cmp_opts = schema_compare_options(table_version);
+    schema_cmp_opts.compare_nullability = NullabilityComparison::Ignore;
+    schema_cmp_opts.allow_missing_if_nullable = true;
+    schema_cmp_opts.ignore_field_order = true;
+
+    let normalized_data_schema = prepared_to_logical_blob_schema(&schema)?;
+    check_write_schema_compatible(
+        &normalized_data_schema,
+        target.schema,
+        storage_version,
+        &schema_cmp_opts,
+        false,
+    )?;
+    validate_write_input_schema(&schema, true)?;
+
+    if !can_write_dataset(target.writer_feature_flags) {
+        let message = format!(
+            "This dataset cannot be written by this version of Lance. \
+            Please upgrade Lance to write to this dataset.\n Flags: {}",
+            target.writer_feature_flags
+        );
+        return Err(Error::not_supported_source(message.into()));
+    }
+
+    let target_base_info = validate_and_resolve_target_bases_with_primary(
+        &mut params,
+        Some(target.base_paths),
+        &target.storage.object_store,
+        &target.storage.base,
+        &target.storage.uri,
+    )
+    .await?;
+
+    if preassigned_data_file_name.is_some() && target_base_info.is_some() {
+        return Err(Error::invalid_input(
+            "a fixed data file name cannot be combined with target bases",
+        ));
+    }
+
+    let created_blob_payloads = if preassigned_data_file_name.is_some() {
+        None
+    } else {
+        Some(BlobPayloadInventory::default())
+    };
+    let (written_fragments, written_schema) = Box::pin(write_fragments(
+        storage_version,
+        target.seed_table,
+        target.storage.object_store.clone(),
+        &target.storage.base,
+        schema,
+        stream,
+        params,
+        FragmentWriteOptions {
+            target_bases_info: target_base_info.clone(),
+            preassigned_data_file_name,
+            inherited_field_ids,
+            disable_dictionary_split,
+            created_blob_payloads: created_blob_payloads.clone(),
+            seed_hook: target.seed_hook,
+            seed_collector: target.seed_collector,
+            existing_schema: Some(target.schema),
+            existing_storage: Some((target.storage, target.base_paths)),
+            ..Default::default()
+        },
+    ))
+    .await?;
+
+    Ok(WrittenFragments {
+        fragments: written_fragments,
+        schema: written_schema,
+        storage_version,
+        mode: WriteMode::Append,
+        target_bases: target_base_info,
+        created_blob_payloads,
+    })
+}
+
+/// Write uncommitted append fragments for `data` against a commit-free [`AppendTarget`].
+pub async fn write_uncommitted_append_fragments(
+    target: AppendTarget<'_>,
+    data: Vec<RecordBatch>,
+    params: &WriteParams,
+) -> Result<WrittenFragments> {
+    let Some(schema) = data.first().map(RecordBatch::schema) else {
+        let storage_version = params
+            .data_storage_version
+            .map(LanceFileVersion::resolve)
+            .unwrap_or_else(|| target.data_storage_format.lance_file_format());
+        return Ok(WrittenFragments {
+            fragments: Vec::new(),
+            schema: target.schema.clone(),
+            storage_version,
+            mode: WriteMode::Append,
+            target_bases: None,
+            created_blob_payloads: None,
+        });
+    };
+    for batch in data.iter().skip(1) {
+        if batch.schema() != schema {
+            return Err(Error::invalid_input_source(
+                "All record batches must have the same schema".into(),
+            ));
+        }
+    }
+    let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
+    write_uncommitted_append_stream(target, reader, params).await
+}
+
+/// Write uncommitted append fragments from a stream against a commit-free [`AppendTarget`].
+pub async fn write_uncommitted_append_stream(
+    target: AppendTarget<'_>,
+    source: impl StreamingWriteSource,
+    params: &WriteParams,
+) -> Result<WrittenFragments> {
+    let scope = OperationScope::start(ObservedOperation::Write, || None)?;
+    let write_stage = scope.stages().start("write_fragments");
+    let (stream, input_schema) = source.into_stream_and_schema().await?;
+
+    let storage_version = params
+        .data_storage_version
+        .map(LanceFileVersion::resolve)
+        .unwrap_or_else(|| target.data_storage_format.lance_file_format());
+
+    let written = execute_append_stream_on_target(
+        target,
+        stream,
+        input_schema,
+        params.clone(),
+        AppendStreamOptions {
+            storage_version,
+            preassigned_data_file_name: None,
+            inherited_field_ids: false,
+            disable_dictionary_split: false,
+        },
+    )
+    .await?;
+
+    write_stage.complete();
+    scope.finish();
+    Ok(written)
 }
 
 /// Insert or create a new dataset.
@@ -235,9 +440,15 @@ impl<'a> InsertBuilder<'a> {
         let stages = scope.stages();
         let write_stage = stages.start("write_fragments");
         let (written, context) = self.write_uncommitted_fragments_impl(data, false).await?;
+        let artifacts = self
+            .preassigned_data_file_name
+            .is_none()
+            .then(|| written.commit_artifacts());
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
-        let table = self.do_commit(&context, transaction, &stages).await?;
+        let table = self
+            .do_commit(&context, transaction, artifacts, &stages)
+            .await?;
         scope.finish();
         Ok(table)
     }
@@ -255,9 +466,15 @@ impl<'a> InsertBuilder<'a> {
         let (written, context) = self
             .write_uncommitted_fragments_stream_impl(stream, schema, false)
             .await?;
+        let artifacts = self
+            .preassigned_data_file_name
+            .is_none()
+            .then(|| written.commit_artifacts());
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
-        let table = self.do_commit(&context, transaction, &stages).await?;
+        let table = self
+            .do_commit(&context, transaction, artifacts, &stages)
+            .await?;
         scope.finish();
         Ok(table)
     }
@@ -331,6 +548,7 @@ impl<'a> InsertBuilder<'a> {
         &self,
         context: &WriteContext<'_>,
         transaction: Transaction,
+        artifacts: Option<CommitArtifacts>,
         stages: &StageReporter,
     ) -> Result<Table> {
         let mut commit_builder = CommitBuilder::new(context.dest.clone())
@@ -377,17 +595,7 @@ impl<'a> InsertBuilder<'a> {
 
         // A MemWAL retry may promote or reuse the same fixed name. Either
         // attempt's manifest can reference that file and its blob payloads.
-        if self.preassigned_data_file_name.is_none() {
-            let fragments = match &transaction.operation {
-                Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => {
-                    fragments.clone()
-                }
-                _ => Vec::new(),
-            };
-            let artifacts = CommitArtifacts::new()
-                .with_data_fragments(fragments)
-                .with_target_bases(context.target_bases.clone())
-                .with_blob_payloads(context.created_blob_payloads.clone());
+        if let Some(artifacts) = artifacts {
             commit_builder = commit_builder.with_artifacts(artifacts);
         }
 
@@ -451,6 +659,39 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         let mut context = Box::pin(self.resolve_context()).await?;
 
+        if matches!(context.params.mode, WriteMode::Append)
+            && let CommitDestination::Table(table) = &context.dest
+        {
+            let storage = table.state.to_storage();
+            let uses_stable_row_ids = table.manifest.uses_stable_row_ids();
+            let target = AppendTarget {
+                storage: &storage,
+                schema: table.schema(),
+                base_paths: &table.manifest.base_paths,
+                data_storage_format: &table.manifest.data_storage_format,
+                uses_stable_row_ids,
+                writer_feature_flags: table.manifest.writer_feature_flags,
+                seed_table: Some(table.as_ref()),
+                seed_hook: self.seed_hook.as_deref(),
+                seed_collector: None,
+            };
+            let written = execute_append_stream_on_target(
+                target,
+                stream,
+                schema,
+                context.params.clone(),
+                AppendStreamOptions {
+                    storage_version: context.storage_version,
+                    preassigned_data_file_name: self.preassigned_data_file_name.clone(),
+                    inherited_field_ids: self.inherited_field_ids,
+                    disable_dictionary_split: self.disable_dictionary_split,
+                },
+            )
+            .await?;
+            context.params.enable_stable_row_ids = uses_stable_row_ids;
+            return Ok((written, context));
+        }
+
         info!(
             target: TRACE_DATASET_EVENTS,
             event=DATASET_WRITING_EVENT,
@@ -458,7 +699,6 @@ impl<'a> InsertBuilder<'a> {
             mode=?context.params.mode
         );
 
-        let (stream, schema) = Self::convert_to_table_representation(&context, stream, schema)?;
         self.validate_write(&mut context, &schema)?;
         if staged {
             // Before any data file is written.
@@ -513,12 +753,9 @@ impl<'a> InsertBuilder<'a> {
             schema: written_schema,
             storage_version: context.storage_version,
             mode: context.params.mode,
-            target_bases: target_base_info.clone(),
-            created_blob_payloads: created_blob_payloads.clone(),
+            target_bases: target_base_info,
+            created_blob_payloads,
         };
-
-        context.target_bases = target_base_info;
-        context.created_blob_payloads = created_blob_payloads;
 
         Ok((written, context))
     }
@@ -587,27 +824,6 @@ impl<'a> InsertBuilder<'a> {
         Ok(transaction)
     }
 
-    /// Convert string and binary columns appended to an existing table to the
-    /// representations the table stores, so the rest of the write sees the
-    /// table's types.
-    fn convert_to_table_representation(
-        context: &WriteContext,
-        stream: SendableRecordBatchStream,
-        schema: Schema,
-    ) -> Result<(SendableRecordBatchStream, Schema)> {
-        let (WriteMode::Append, CommitDestination::Table(table)) =
-            (&context.params.mode, &context.dest)
-        else {
-            return Ok((stream, schema));
-        };
-        let (stream, converted_schema) = convert_stream_to_table_representation(
-            stream,
-            table.schema(),
-            context.storage_version,
-        )?;
-        Ok((stream, converted_schema.unwrap_or(schema)))
-    }
-
     fn validate_write(&self, context: &mut WriteContext, data_schema: &Schema) -> Result<()> {
         // Write mode
         match (&context.params.mode, &context.dest) {
@@ -619,38 +835,6 @@ impl<'a> InsertBuilder<'a> {
                 context.params.mode = WriteMode::Create;
             }
             _ => {}
-        }
-
-        // Validate schema
-        if matches!(context.params.mode, WriteMode::Append)
-            && let CommitDestination::Table(dataset) = &context.dest
-        {
-            // If the dataset is already using (or not using) stable row ids, we need to match
-            // and ignore whatever the user provided as input
-            if context.params.enable_stable_row_ids != dataset.manifest.uses_stable_row_ids() {
-                log::info!(
-                    "Ignoring user provided stable row ids setting of {}, dataset already has it set to {}",
-                    context.params.enable_stable_row_ids,
-                    dataset.manifest.uses_stable_row_ids()
-                );
-                context.params.enable_stable_row_ids = dataset.manifest.uses_stable_row_ids();
-            }
-
-            let version = dataset.manifest.data_storage_format.lance_file_format();
-            validate_v1_v2_append_compatibility(version, context.storage_version)?;
-            let mut schema_cmp_opts = schema_compare_options(version);
-            schema_cmp_opts.compare_nullability = NullabilityComparison::Ignore;
-            schema_cmp_opts.allow_missing_if_nullable = true;
-            schema_cmp_opts.ignore_field_order = true;
-
-            let normalized_data_schema = prepared_to_logical_blob_schema(data_schema)?;
-            check_write_schema_compatible(
-                &normalized_data_schema,
-                dataset.schema(),
-                context.storage_version,
-                &schema_cmp_opts,
-                false,
-            )?;
         }
 
         validate_write_input_schema(data_schema, true)?;
@@ -752,8 +936,6 @@ impl<'a> InsertBuilder<'a> {
             base_path,
             commit_handler,
             storage_version,
-            target_bases: None,
-            created_blob_payloads: None,
         })
     }
 }
@@ -765,11 +947,6 @@ struct WriteContext<'a> {
     base_path: Path,
     commit_handler: Arc<dyn CommitHandler>,
     storage_version: ConcreteFileVersion,
-    /// The bases the fragments were written into, resolved before writing so a
-    /// failed commit can delete external-base files through their own stores.
-    target_bases: Option<Vec<TargetBaseInfo>>,
-    /// The `_blobs/` payloads this write created; no fragment lists them.
-    created_blob_payloads: Option<BlobPayloadInventory>,
 }
 
 /// A staged create returns a transaction, which cannot carry the

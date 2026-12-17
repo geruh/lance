@@ -14,10 +14,10 @@ use lance_table::rowids::{
     InlineRowIdSpan, inspect_inline_row_id_span, read_row_ids, segment::U64Segment,
 };
 
-use super::get_row_id_index_with_cache;
+use super::get_row_id_index_with_context;
 use crate::Table;
 use crate::caches::RowIdIndexKey;
-use crate::io::deletion::read_table_deletion_file;
+use crate::fragment::FragmentReadContext;
 
 /// Maximum number of span-overlapping candidate fragments handled by direct
 /// inline wire lookup in `Dataset` before falling back to the general index /
@@ -67,9 +67,11 @@ impl CacheKey for InlineRowIdRangesKey<'_> {
     }
 }
 
-fn inline_row_id_ranges(table: &Table) -> Result<Option<Vec<InlineRowIdRange>>> {
+fn inline_row_id_ranges_for_fragments(
+    fragments: &[lance_table::format::Fragment],
+) -> Result<Option<Vec<InlineRowIdRange>>> {
     let mut ranges = Vec::new();
-    for (slot, fragment) in table.iter_fragments().enumerate() {
+    for (slot, fragment) in fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             return Ok(None);
         };
@@ -85,7 +87,7 @@ fn inline_row_id_ranges(table: &Table) -> Result<Option<Vec<InlineRowIdRange>>> 
         // Leave legacy or unrepresentable physical addresses to the existing index.
         if u32::try_from(fragment.id).is_err()
             || range.end.saturating_sub(range.start) > u64::from(u32::MAX) + 1
-            || slot > 0 && table.manifest.fragments[slot - 1].id >= fragment.id
+            || slot > 0 && fragments[slot - 1].id >= fragment.id
         {
             return Ok(None);
         }
@@ -162,15 +164,17 @@ impl CacheKey for InlineRowIdSpansKey<'_> {
     }
 }
 
-fn inline_row_id_spans(table: &Table) -> Result<Option<Vec<InlineRowIdSpanEntry>>> {
+fn inline_row_id_spans_for_fragments(
+    fragments: &[lance_table::format::Fragment],
+) -> Result<Option<Vec<InlineRowIdSpanEntry>>> {
     let mut spans = Vec::new();
-    for (slot, fragment) in table.iter_fragments().enumerate() {
+    for (slot, fragment) in fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             return Ok(None);
         };
         // Leave legacy or unrepresentable fragment IDs to the existing index.
         if u32::try_from(fragment.id).is_err()
-            || slot > 0 && table.manifest.fragments[slot - 1].id >= fragment.id
+            || slot > 0 && fragments[slot - 1].id >= fragment.id
         {
             return Ok(None);
         }
@@ -205,6 +209,24 @@ fn inline_row_id_spans(table: &Table) -> Result<Option<Vec<InlineRowIdSpanEntry>
     Ok(Some(spans))
 }
 
+/// Load or compute the cached declared-bound spans using a commit-free [`FragmentReadContext`].
+#[doc(hidden)]
+pub async fn cached_inline_row_id_spans_with_context(
+    ctx: &FragmentReadContext,
+    cache: &LanceCache,
+) -> Result<Arc<Option<Vec<InlineRowIdSpanEntry>>>> {
+    let (cache, e_tag) = ctx.row_visibility_cache(cache);
+    let key = InlineRowIdSpansKey {
+        version: ctx.version(),
+        e_tag,
+    };
+    cache
+        .get_or_insert_with_key(key, || async {
+            inline_row_id_spans_for_fragments(ctx.fragments())
+        })
+        .await
+}
+
 /// Load or compute the cached declared-bound spans for a snapshot whose
 /// fragments are all eligible for bounded direct inline wire lookup.
 ///
@@ -214,32 +236,28 @@ pub async fn cached_inline_row_id_spans(
     table: &Table,
     cache: &LanceCache,
 ) -> Result<Arc<Option<Vec<InlineRowIdSpanEntry>>>> {
-    let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
-    let key = InlineRowIdSpansKey {
-        version: table.manifest.version,
-        e_tag,
-    };
-    cache
-        .get_or_insert_with_key(key, || async { inline_row_id_spans(table) })
-        .await
+    cached_inline_row_id_spans_with_context(&table.read_context(), cache).await
 }
 
 /// Resolve one stable ID using only a dense inline snapshot and its candidate
 /// deletion files. The outer None means the snapshot needs the general index;
 /// the inner None means the ID is missing or deleted.
-async fn lookup_inline_row_id(
-    table: &Table,
+async fn lookup_inline_row_id_with_context(
+    ctx: &FragmentReadContext,
     row_id: u64,
     with_deletions: bool,
     cache: &LanceCache,
 ) -> Result<Option<Option<RowAddress>>> {
-    let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
+    let fragments = ctx.fragments();
+    let (cache, e_tag) = ctx.row_visibility_cache(cache);
     let key = InlineRowIdRangesKey {
-        version: table.manifest.version,
+        version: ctx.version(),
         e_tag,
     };
     let ranges = cache
-        .get_or_insert_with_key(key, || async { inline_row_id_ranges(table) })
+        .get_or_insert_with_key(key, || async {
+            inline_row_id_ranges_for_fragments(fragments)
+        })
         .await?;
     let Some(ranges) = ranges.as_ref() else {
         return Ok(None);
@@ -252,7 +270,7 @@ async fn lookup_inline_row_id(
         if range.end <= row_id {
             continue;
         }
-        let fragment = &table.manifest.fragments[range.slot];
+        let fragment = &fragments[range.slot];
         let address = RowAddress::new_from_parts(fragment.id as u32, (row_id - range.start) as u32);
         // The general ignore-deletions index also applies tombstones to a
         // fragment whose span overlaps another, even for its unique IDs.
@@ -262,10 +280,8 @@ async fn lookup_inline_row_id(
                 .is_some_and(|next| next.start < range.end);
         lookups.push(async move {
             if (with_deletions || overlaps)
-                && let Some(file) = &fragment.deletion_file
-                && read_table_deletion_file(table, fragment.id, file)
-                    .await?
-                    .contains(address.row_offset())
+                && let Some(dv) = ctx.get_deletion_vector(fragment).await?
+                && dv.contains(address.row_offset())
             {
                 return Ok(None);
             }
@@ -273,8 +289,8 @@ async fn lookup_inline_row_id(
         });
     }
     let mut live = None;
-    let mut candidates =
-        futures::stream::iter(lookups).buffer_unordered(table.state.object_store.io_parallelism());
+    let mut candidates = futures::stream::iter(lookups)
+        .buffer_unordered(ctx.storage().object_store.io_parallelism());
     while let Some(candidate) = candidates.try_next().await? {
         if let Some(address) = candidate
             && live.replace(address).is_some()
@@ -288,6 +304,27 @@ async fn lookup_inline_row_id(
 }
 
 #[doc(hidden)]
+pub async fn try_resolve_point_take_row_id_with_context(
+    ctx: &FragmentReadContext,
+    row_id: u64,
+    with_deletions: bool,
+    cache: &LanceCache,
+) -> Result<Option<Option<RowAddress>>> {
+    let (scoped_cache, e_tag) = ctx.row_visibility_cache(cache);
+    if let Some(index) = scoped_cache
+        .get_with_key(&RowIdIndexKey {
+            version: ctx.version(),
+            with_deletions,
+            e_tag,
+        })
+        .await
+    {
+        return Ok(Some(index.get(row_id)?));
+    }
+    lookup_inline_row_id_with_context(ctx, row_id, with_deletions, cache).await
+}
+
+#[doc(hidden)]
 pub async fn try_resolve_point_take_row_id(
     table: &Table,
     row_id: u64,
@@ -298,48 +335,51 @@ pub async fn try_resolve_point_take_row_id(
         .session
         .index_cache()
         .with_key_prefix(table.uri());
-    let (scoped_cache, e_tag) = table.state.row_visibility_cache(&table.manifest, &cache);
-    if let Some(index) = scoped_cache
-        .get_with_key(&RowIdIndexKey {
-            version: table.manifest.version,
-            with_deletions,
-            e_tag,
-        })
+    try_resolve_point_take_row_id_with_context(&table.read_context(), row_id, with_deletions, &cache)
         .await
-    {
-        return Ok(Some(index.get(row_id)?));
-    }
-    lookup_inline_row_id(table, row_id, with_deletions, &cache).await
 }
 
-pub async fn resolve_take_row_ids(
-    table: &Table,
+#[doc(hidden)]
+pub async fn resolve_take_row_ids_with_context(
+    ctx: &FragmentReadContext,
     row_ids: &[u64],
     with_deletions: bool,
+    cache: &LanceCache,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    if !table.manifest.uses_stable_row_ids() {
+    if !ctx.uses_stable_row_ids() {
         return Ok(None);
     }
     if let [id] = row_ids
-        && let Some(address) = try_resolve_point_take_row_id(table, *id, with_deletions).await?
+        && let Some(address) =
+            try_resolve_point_take_row_id_with_context(ctx, *id, with_deletions, cache).await?
     {
         return Ok(Some(vec![address]));
     }
-    let cache = table
-        .state
-        .session
-        .index_cache()
-        .with_key_prefix(table.uri());
-    get_row_id_index_with_cache(table, with_deletions, &cache)
+    get_row_id_index_with_context(ctx, with_deletions, cache)
         .await?
         .map(|index| index.get_many(row_ids))
         .transpose()
 }
 
 #[cfg(test)]
+pub async fn resolve_take_row_ids(
+    table: &Table,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    let cache = table
+        .state
+        .session
+        .index_cache()
+        .with_key_prefix(table.uri());
+    resolve_take_row_ids_with_context(&table.read_context(), row_ids, with_deletions, &cache).await
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::TableBuilder;
+    use crate::rowids::get_row_id_index_with_cache;
     use crate::test_util::{publish_manifest, write_file};
     use arrow_array::record_batch;
     use lance_core::datatypes::Schema;

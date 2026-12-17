@@ -103,7 +103,7 @@ pub struct TableState {
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
-    row_visibility_fingerprint: Arc<OnceLock<String>>,
+    pub(crate) row_visibility_fingerprint: Arc<OnceLock<String>>,
     is_manifest_view: bool,
     pub(crate) session: Arc<TableSession>,
     pub(crate) index_cache: LanceCache,

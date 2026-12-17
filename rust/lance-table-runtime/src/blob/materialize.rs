@@ -23,9 +23,10 @@ use tokio::sync::Notify;
 
 use super::execution::{BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution};
 use super::locate::{BlobLocator, ExternalBlobSizes, StoredBlob, blob_version_from_descriptions};
-use crate::Table;
+use crate::{Table, TableStorage};
 use lance_core::datatypes::{BlobVersion, Field as LanceField, Schema};
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_table::format::Manifest;
 
 #[derive(Debug)]
 pub(super) struct BlobMaterializationBudget {
@@ -401,17 +402,33 @@ pub fn blob_v2_descriptor_schema(schema: &Schema) -> Schema {
 /// dedicated, inline, and external blob payload locations. `output_schema`
 /// defines the exact returned columns, including requested system columns, with
 /// blob v2 binary leaves exposed as plain `LargeBinary` fields.
+/// Commit-free variant of [`materialize_blob_v2_binary_batch`].
+pub async fn materialize_blob_v2_binary_batch_on_storage(
+    storage: &TableStorage,
+    manifest: &Manifest,
+    output_schema: &Schema,
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    let context = BlobMaterializationContext::new(None, None);
+    Ok(materialize_blob_v2_binary_batch_with_context_on_storage(
+        storage,
+        manifest,
+        output_schema,
+        batch,
+        &context,
+    )
+    .await?
+    .into_batch())
+}
+
 pub async fn materialize_blob_v2_binary_batch(
     dataset: &Table,
     output_schema: &Schema,
     batch: RecordBatch,
 ) -> Result<RecordBatch> {
-    let context = BlobMaterializationContext::new(None, None);
-    Ok(
-        materialize_blob_v2_binary_batch_with_context(dataset, output_schema, batch, &context)
-            .await?
-            .into_batch(),
-    )
+    let storage = dataset.state.to_storage();
+    materialize_blob_v2_binary_batch_on_storage(&storage, &dataset.manifest, output_schema, batch)
+        .await
 }
 
 fn collect_array_data_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize)>) {
@@ -575,6 +592,25 @@ where
     Ok(chunks)
 }
 
+/// Commit-free variant of [`materialize_blob_v2_binary_batch_with_context`].
+pub fn materialize_blob_v2_binary_batch_with_context_on_storage<'a>(
+    storage: &'a TableStorage,
+    manifest: &'a Manifest,
+    output_schema: &'a Schema,
+    batch: RecordBatch,
+    context: &'a Arc<BlobMaterializationContext>,
+) -> BoxFuture<'a, Result<MaterializedBlobBatch>> {
+    let admission = context.admission(None);
+    materialize_blob_v2_binary_batch_with_admission_on_storage(
+        storage,
+        manifest,
+        output_schema,
+        batch,
+        context,
+        admission,
+    )
+}
+
 pub fn materialize_blob_v2_binary_batch_with_context<'a>(
     dataset: &'a Table,
     output_schema: &'a Schema,
@@ -591,8 +627,10 @@ pub fn materialize_blob_v2_binary_batch_with_context<'a>(
     )
 }
 
-pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
-    dataset: &'a Table,
+/// Commit-free variant of [`materialize_blob_v2_binary_batch_with_admission`].
+pub fn materialize_blob_v2_binary_batch_with_admission_on_storage<'a>(
+    storage: &'a TableStorage,
+    manifest: &'a Manifest,
     output_schema: &'a Schema,
     batch: RecordBatch,
     context: &'a Arc<BlobMaterializationContext>,
@@ -603,7 +641,8 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
         // size; carry them into materialization so each object is asked once.
         let mut external_sizes = ExternalBlobSizes::new();
         let materialized_bytes = estimate_blob_v2_materialized_batch_bytes(
-            dataset,
+            storage,
+            manifest,
             output_schema,
             &batch,
             &mut external_sizes,
@@ -649,7 +688,8 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
                 })?
                 .clone();
             let materialized = materialize_blob_v2_binary_array(
-                dataset,
+                storage,
+                manifest,
                 field,
                 input,
                 row_addrs.clone(),
@@ -676,8 +716,31 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
     .boxed()
 }
 
+pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
+    dataset: &'a Table,
+    output_schema: &'a Schema,
+    batch: RecordBatch,
+    context: &'a Arc<BlobMaterializationContext>,
+    admission: BlobMaterializationAdmission,
+) -> BoxFuture<'a, Result<MaterializedBlobBatch>> {
+    async move {
+        let storage = dataset.state.to_storage();
+        materialize_blob_v2_binary_batch_with_admission_on_storage(
+            &storage,
+            &dataset.manifest,
+            output_schema,
+            batch,
+            context,
+            admission,
+        )
+        .await
+    }
+    .boxed()
+}
+
 async fn estimate_blob_v2_materialized_batch_bytes(
-    dataset: &Table,
+    storage: &TableStorage,
+    manifest: &Manifest,
     output_schema: &Schema,
     batch: &RecordBatch,
     external_sizes: &mut ExternalBlobSizes,
@@ -701,7 +764,8 @@ async fn estimate_blob_v2_materialized_batch_bytes(
         })?;
         bytes = bytes.saturating_add(
             estimate_blob_v2_materialized_array_bytes(
-                dataset,
+                storage,
+                manifest,
                 field,
                 input,
                 row_addrs.as_ref(),
@@ -714,7 +778,8 @@ async fn estimate_blob_v2_materialized_batch_bytes(
 }
 
 fn estimate_blob_v2_materialized_array_bytes<'a>(
-    dataset: &'a Table,
+    storage: &'a TableStorage,
+    manifest: &'a Manifest,
     field: &'a LanceField,
     array: &'a ArrayRef,
     row_addrs: &'a [u64],
@@ -739,8 +804,7 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                     row_addrs.len()
                 )));
             }
-            let table = dataset;
-            let mut locator = BlobLocator::new(table, field.id as u32)
+            let mut locator = BlobLocator::from_storage(storage.clone(), manifest, field.id as u32)
                 .with_external_sizes(std::mem::take(external_sizes));
             locator.prefetch_external_sizes(descriptions).await?;
             let mut payload_bytes = 0_u64;
@@ -766,7 +830,8 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 for (child, array) in field.children.iter().zip(array.columns()) {
                     total = total.saturating_add(
                         estimate_blob_v2_materialized_array_bytes(
-                            dataset,
+                            storage,
+                            manifest,
                             child,
                             array,
                             row_addrs,
@@ -789,7 +854,8 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                     list_child_row_addrs(array.value_offsets(), row_addrs)?;
                 let values = array.values().slice(values_start, child_row_addrs.len());
                 estimate_blob_v2_materialized_array_bytes(
-                    dataset,
+                    storage,
+                    manifest,
                     child,
                     &values,
                     &child_row_addrs,
@@ -809,7 +875,8 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                     list_child_row_addrs(array.value_offsets(), row_addrs)?;
                 let values = array.values().slice(values_start, child_row_addrs.len());
                 estimate_blob_v2_materialized_array_bytes(
-                    dataset,
+                    storage,
+                    manifest,
                     child,
                     &values,
                     &child_row_addrs,
@@ -850,7 +917,8 @@ fn list_child_row_addrs<O: OffsetSizeTrait>(
 }
 
 fn materialize_blob_v2_binary_array<'a>(
-    dataset: &'a Table,
+    storage: &'a TableStorage,
+    manifest: &'a Manifest,
     field: &'a LanceField,
     array: ArrayRef,
     row_addrs: Arc<[u64]>,
@@ -861,7 +929,8 @@ fn materialize_blob_v2_binary_array<'a>(
         if is_blob_v2_binary_view(field) {
             let descriptions = array.as_struct();
             return materialize_blob_v2_descriptors(
-                dataset,
+                storage,
+                manifest,
                 field.id as u32,
                 descriptions,
                 row_addrs.as_ref(),
@@ -880,7 +949,8 @@ fn materialize_blob_v2_binary_array<'a>(
                 {
                     children.push(
                         materialize_blob_v2_binary_array(
-                            dataset,
+                            storage,
+                            manifest,
                             child_field,
                             child_array.clone(),
                             row_addrs.clone(),
@@ -903,7 +973,8 @@ fn materialize_blob_v2_binary_array<'a>(
             ArrowDataType::List(_) => {
                 let list_array = array.as_list::<i32>();
                 materialize_blob_v2_list_array::<i32>(
-                    dataset,
+                    storage,
+                    manifest,
                     field,
                     list_array,
                     row_addrs,
@@ -915,7 +986,8 @@ fn materialize_blob_v2_binary_array<'a>(
             ArrowDataType::LargeList(_) => {
                 let list_array = array.as_list::<i64>();
                 materialize_blob_v2_list_array::<i64>(
-                    dataset,
+                    storage,
+                    manifest,
                     field,
                     list_array,
                     row_addrs,
@@ -931,7 +1003,8 @@ fn materialize_blob_v2_binary_array<'a>(
 }
 
 async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
-    dataset: &Table,
+    storage: &TableStorage,
+    manifest: &Manifest,
     field: &LanceField,
     list_array: &GenericListArray<O>,
     row_addrs: Arc<[u64]>,
@@ -983,7 +1056,8 @@ async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
     })?;
     let values = list_array.values().slice(values_start, values_len);
     let values = materialize_blob_v2_binary_array(
-        dataset,
+        storage,
+        manifest,
         child,
         values,
         child_row_addrs,
@@ -1002,7 +1076,8 @@ async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
 }
 
 async fn materialize_blob_v2_descriptors(
-    dataset: &Table,
+    storage: &TableStorage,
+    manifest: &Manifest,
     blob_field_id: u32,
     descriptions: &StructArray,
     row_addrs: &[u64],
@@ -1025,9 +1100,8 @@ async fn materialize_blob_v2_descriptors(
         BlobVersion::V2 => {}
     }
 
-    let table = dataset;
-    let mut locator =
-        BlobLocator::new(table, blob_field_id).with_external_sizes(std::mem::take(external_sizes));
+    let mut locator = BlobLocator::from_storage(storage.clone(), manifest, blob_field_id)
+        .with_external_sizes(std::mem::take(external_sizes));
     locator.prefetch_external_sizes(descriptions).await?;
     let mut entries = Vec::with_capacity(descriptions.len());
     let mut payloads = vec![None; descriptions.len()];
@@ -1056,7 +1130,7 @@ async fn materialize_blob_v2_descriptors(
 
     let blobs = execute_blob_entries_with_execution(
         entries,
-        dataset.state.object_store.io_parallelism(),
+        storage.object_store.io_parallelism(),
         context.execution.clone(),
     )
     .await?;

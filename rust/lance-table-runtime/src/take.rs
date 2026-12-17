@@ -20,6 +20,7 @@ use arrow_schema::{DataType, Field};
 use arrow_select::concat::concat_batches;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture};
 use lance_arrow::RecordBatchExt;
+use lance_core::cache::LanceCache;
 use lance_core::datatypes::{Projection, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::io_stats::IoStatsRecorder;
@@ -31,11 +32,11 @@ use lance_table::format::Fragment;
 use lance_table::rowids::compute_row_offset_array;
 
 use crate::fragment::FragmentReadContext;
-use crate::rowids::resolve_take_row_ids;
+use crate::rowids::resolve_take_row_ids_with_context;
 use crate::{FragReadConfig, FragmentReader, Table, TableView};
 
 #[doc(hidden)]
-pub use offsets::row_offsets_to_row_addresses;
+pub use offsets::{row_offsets_to_row_addresses, row_offsets_to_row_addresses_with_context};
 pub use projection::TakeProjection;
 
 /// Select rows within the checked-out snapshot.
@@ -264,285 +265,308 @@ impl<'a> TableView<'a> {
     where
         'a: 'b,
     {
-        // Keep fragment reader futures out of the layout of callers that
-        // compose takes with deeply nested scan and index operations.
         async move {
-            self.take_physical_impl(selection, projection, with_row_offset, options, io_stats)
-                .await
+            let ctx = self.read_context();
+            let cache = self
+                .state
+                .session
+                .index_cache()
+                .with_key_prefix(&self.state.uri);
+            take_physical_with_context(
+                &ctx,
+                &cache,
+                selection,
+                projection,
+                with_row_offset,
+                options,
+                io_stats,
+            )
+            .await
         }
         .boxed()
     }
+}
 
-    async fn take_physical_impl(
-        &self,
-        selection: TakeSelection<'_>,
-        projection: &Projection,
-        with_row_offset: bool,
-        options: TakeOptions,
-        io_stats: Option<Arc<dyn IoStatsRecorder>>,
-    ) -> Result<Option<RecordBatch>> {
-        if selection.is_empty() {
-            return Ok(None);
-        }
-        let row_addrs = match selection {
-            TakeSelection::Indices(indices) => {
-                let row_addrs = self.row_offsets_to_row_addresses(indices).await?;
-                if let Some(position) = row_addrs
-                    .iter()
-                    .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
-                {
-                    return Err(Error::invalid_input(format!(
-                        "take index {} is out of bounds for a table with {} rows",
-                        indices[position],
-                        self.count_rows().await?
-                    )));
-                }
-                Cow::Owned(row_addrs)
+/// Read physical inputs over a commit-free [`FragmentReadContext`].
+#[doc(hidden)]
+pub async fn take_physical_with_context(
+    ctx: &FragmentReadContext,
+    index_cache: &LanceCache,
+    selection: TakeSelection<'_>,
+    projection: &Projection,
+    with_row_offset: bool,
+    options: TakeOptions,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> Result<Option<RecordBatch>> {
+    if selection.is_empty() {
+        return Ok(None);
+    }
+    let row_addrs = match selection {
+        TakeSelection::Indices(indices) => {
+            let row_addrs = row_offsets_to_row_addresses_with_context(ctx, indices).await?;
+            if let Some(position) = row_addrs
+                .iter()
+                .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
+            {
+                return Err(Error::invalid_input(format!(
+                    "take index {} is out of bounds for a table with {} rows",
+                    indices[position],
+                    ctx.count_rows().await?
+                )));
             }
-            TakeSelection::RowIds(row_ids) => self.resolve_row_ids(row_ids, options).await?,
-            TakeSelection::RowAddresses(row_addrs) => Cow::Borrowed(row_addrs),
-        };
-        if row_addrs.is_empty() {
-            return Ok(None);
+            Cow::Owned(row_addrs)
         }
-
-        // Keep an internal address so empty and constant projections retain row counts.
-        let mut read_config = FragReadConfig::default()
-            .with_row_id(projection.with_row_id)
-            .with_row_address(projection.with_row_addr || projection.is_empty())
-            .with_row_created_at_version(projection.with_row_created_at_version)
-            .with_row_last_updated_at_version(projection.with_row_last_updated_at_version)
-            .with_ignore_deletions(options.ignore_deletions);
-        let store = &self.state.object_store;
-        let mut fragment_concurrency = store.io_parallelism();
-        if let Some(io_parallelism) = options.io_parallelism {
-            fragment_concurrency = fragment_concurrency.min(io_parallelism.get() as usize);
-            let config = SchedulerConfig::max_bandwidth(store);
-            read_config = read_config.with_scan_scheduler(ScanScheduler::new_with_io_parallelism(
-                store.clone(),
-                config,
-                io_parallelism,
-            ));
+        TakeSelection::RowIds(row_ids) => {
+            resolve_row_ids_with_context(ctx, index_cache, row_ids, options).await?
         }
+        TakeSelection::RowAddresses(row_addrs) => Cow::Borrowed(row_addrs),
+    };
+    if row_addrs.is_empty() {
+        return Ok(None);
+    }
 
-        let physical_schema = Arc::new(projection.to_bare_schema());
-        let mut batch = self
-            .take_addresses(
-                &row_addrs,
-                physical_schema,
-                read_config,
-                fragment_concurrency,
-                io_stats,
-            )
-            .await?;
+    // Keep an internal address so empty and constant projections retain row counts.
+    let mut read_config = FragReadConfig::default()
+        .with_row_id(projection.with_row_id)
+        .with_row_address(projection.with_row_addr || projection.is_empty())
+        .with_row_created_at_version(projection.with_row_created_at_version)
+        .with_row_last_updated_at_version(projection.with_row_last_updated_at_version)
+        .with_ignore_deletions(options.ignore_deletions);
+    let store = &ctx.storage().object_store;
+    let mut fragment_concurrency = store.io_parallelism();
+    if let Some(io_parallelism) = options.io_parallelism {
+        fragment_concurrency = fragment_concurrency.min(io_parallelism.get() as usize);
+        let config = SchedulerConfig::max_bandwidth(store);
+        read_config = read_config.with_scan_scheduler(ScanScheduler::new_with_io_parallelism(
+            store.clone(),
+            config,
+            io_parallelism,
+        ));
+    }
 
-        if options.with_row_address || with_row_offset {
-            if batch.num_rows() != row_addrs.len() {
-                return Err(Error::not_supported_source(format!(
+    let physical_schema = Arc::new(projection.to_bare_schema());
+    let mut batch = take_addresses_with_context(
+        ctx,
+        &row_addrs,
+        physical_schema,
+        read_config,
+        fragment_concurrency,
+        io_stats,
+    )
+    .await?;
+
+    if options.with_row_address || with_row_offset {
+        if batch.num_rows() != row_addrs.len() {
+            return Err(Error::not_supported_source(
+                format!(
                     "Expected {} rows, got {}.  A take operation that includes row addresses must not target deleted rows.",
                     row_addrs.len(),
                     batch.num_rows()
-                ).into()));
-            }
-
-            let row_addr_col = UInt64Array::from(row_addrs.into_owned());
-            if with_row_offset && batch.column_by_name(ROW_OFFSET).is_none() {
-                let offsets = self.fragment_row_offsets().await?;
-                let row_offset_col = compute_row_offset_array(&row_addr_col, &offsets)?;
-                batch = batch.try_with_column(
-                    Field::new(ROW_OFFSET, DataType::UInt64, false),
-                    Arc::new(row_offset_col),
-                )?;
-            }
-            if options.with_row_address && batch.column_by_name(ROW_ADDR).is_none() {
-                batch = batch.try_with_column(
-                    Field::new(ROW_ADDR, DataType::UInt64, false),
-                    Arc::new(row_addr_col),
-                )?;
-            }
+                )
+                .into(),
+            ));
         }
 
-        Ok(Some(batch))
+        let row_addr_col = UInt64Array::from(row_addrs.into_owned());
+        if with_row_offset && batch.column_by_name(ROW_OFFSET).is_none() {
+            let offsets = ctx.fragment_row_offsets(ctx.fragments()).await?;
+            let row_offset_col = compute_row_offset_array(&row_addr_col, &offsets)?;
+            batch = batch.try_with_column(
+                Field::new(ROW_OFFSET, DataType::UInt64, false),
+                Arc::new(row_offset_col),
+            )?;
+        }
+        if options.with_row_address && batch.column_by_name(ROW_ADDR).is_none() {
+            batch = batch.try_with_column(
+                Field::new(ROW_ADDR, DataType::UInt64, false),
+                Arc::new(row_addr_col),
+            )?;
+        }
     }
 
-    async fn resolve_row_ids<'b>(
-        &self,
-        row_ids: &'b [u64],
-        options: TakeOptions,
-    ) -> Result<Cow<'b, [u64]>> {
-        if !self.manifest.uses_stable_row_ids() {
-            return Ok(Cow::Borrowed(row_ids));
-        }
-        let table = self.to_table();
-        let Some(resolved) =
-            resolve_take_row_ids(&table, row_ids, !options.ignore_deletions).await?
-        else {
-            return Ok(Cow::Borrowed(row_ids));
-        };
-        if options.missing_row_policy == MissingRowPolicy::Error
-            && let Some(first_missing_index) = resolved.iter().position(Option::is_none)
-        {
-            let resolved_count = resolved.iter().filter(|address| address.is_some()).count();
-            return Err(Error::invalid_input(format!(
-                "Could not resolve all requested row IDs: requested {}, resolved {}; first missing row ID {} was deleted or not found",
-                row_ids.len(),
-                resolved_count,
-                row_ids[first_missing_index]
-            )));
-        }
-        Ok(Cow::Owned(
-            resolved.into_iter().flatten().map(u64::from).collect(),
-        ))
+    Ok(Some(batch))
+}
+
+async fn resolve_row_ids_with_context<'b>(
+    ctx: &FragmentReadContext,
+    index_cache: &LanceCache,
+    row_ids: &'b [u64],
+    options: TakeOptions,
+) -> Result<Cow<'b, [u64]>> {
+    if !ctx.uses_stable_row_ids() {
+        return Ok(Cow::Borrowed(row_ids));
     }
-
-    async fn take_addresses(
-        &self,
-        row_addrs: &[u64],
-        schema: Arc<Schema>,
-        config: FragReadConfig,
-        concurrency: usize,
-        io_stats: Option<Arc<dyn IoStatsRecorder>>,
-    ) -> Result<RecordBatch> {
-        let first = RowAddress::from(row_addrs[0]);
-        let last = RowAddress::from(row_addrs[row_addrs.len() - 1]);
-        let mut sorted = true;
-        let mut contiguous = first.fragment_id() == last.fragment_id();
-        for pair in row_addrs.windows(2) {
-            sorted &= pair[0] <= pair[1];
-            contiguous &= pair[0].checked_add(1) == Some(pair[1]);
-        }
-        if contiguous {
-            let fragment_id = first.fragment_id();
-            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
-                    row_addrs[0]
-                ))
-            })?;
-            if let Some(io_stats) = io_stats.as_ref() {
-                io_stats.record_fragments_selected(1);
-            }
-            let read_ctx = self.read_context();
-            let reader =
-                FragmentReader::open_with_io_stats(&read_ctx, metadata, &schema, config, io_stats)
-                    .await?;
-            let range = first.row_offset() as u64..last.row_offset() as u64 + 1;
-            let _charge = charge_read(self.state.session.read_budget(), &reader, || {
-                vec![range.clone()]
-            })
-            .await?;
-            return reader
-                .read_range_as_batch(range.start as usize..range.end as usize)
-                .await;
-        }
-
-        if sorted {
-            return self
-                .take_fragment_groups(row_addrs, schema, config, concurrency, false, io_stats)
-                .await;
-        }
-
-        let mut unique = row_addrs.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        let batch = self
-            .take_fragment_groups(
-                &unique,
-                schema,
-                config.with_row_address(true),
-                concurrency,
-                true,
-                io_stats,
-            )
-            .await?;
-
-        // Some rows may have been deleted. Reorder using returned addresses
-        // and restore duplicates from the original request.
-        let returned = batch
-            .column_by_name(ROW_ADDR)
-            .ok_or_else(|| Error::internal("_rowaddr column not found"))?
-            .as_primitive::<UInt64Type>()
-            .values();
-        let positions: HashMap<u64, u64> = returned
-            .iter()
-            .enumerate()
-            .map(|(index, &address)| (address, index as u64))
-            .collect();
-        let indices: UInt64Array = row_addrs
-            .iter()
-            .filter_map(|address| positions.get(address).copied())
-            .collect();
-        debug_assert!(indices.len() >= batch.num_rows());
-
-        // Arrow's take kernel does not handle empty structs.
-        let reordered = take_struct_array(&batch.into(), &indices)?;
-        Ok(reordered.into())
+    let Some(resolved) =
+        resolve_take_row_ids_with_context(ctx, row_ids, !options.ignore_deletions, index_cache)
+            .await?
+    else {
+        return Ok(Cow::Borrowed(row_ids));
+    };
+    if options.missing_row_policy == MissingRowPolicy::Error
+        && let Some(first_missing_index) = resolved.iter().position(Option::is_none)
+    {
+        let resolved_count = resolved.iter().filter(|address| address.is_some()).count();
+        return Err(Error::invalid_input(format!(
+            "Could not resolve all requested row IDs: requested {}, resolved {}; first missing row ID {} was deleted or not found",
+            row_ids.len(),
+            resolved_count,
+            row_ids[first_missing_index]
+        )));
     }
+    Ok(Cow::Owned(
+        resolved.into_iter().flatten().map(u64::from).collect(),
+    ))
+}
 
-    async fn take_fragment_groups(
-        &self,
-        sorted_addrs: &[u64],
-        schema: Arc<Schema>,
-        config: FragReadConfig,
-        concurrency: usize,
-        reorder: bool,
-        io_stats: Option<Arc<dyn IoStatsRecorder>>,
-    ) -> Result<RecordBatch> {
-        // Share a single commit-free read context across every fragment read.
-        let read_ctx = Arc::new(self.read_context());
-        let mut groups = Vec::new();
-        for addresses in sorted_addrs.chunk_by(|a, b| {
-            RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
-        }) {
-            let fragment_id = RowAddress::from(addresses[0]).fragment_id();
-            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
-                if reorder {
-                    Error::invalid_input(format!(
-                        "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"
-                    ))
-                } else {
-                    Error::invalid_input(format!(
-                        "rowaddr {} belongs to non-existent fragment: {fragment_id}", addresses[0]
-                    ))
-                }
-            })?;
-            let offsets = addresses
-                .iter()
-                .map(|&address| RowAddress::from(address).row_offset())
-                .collect();
-            groups.push((metadata.clone(), offsets));
-        }
+async fn take_addresses_with_context(
+    ctx: &FragmentReadContext,
+    row_addrs: &[u64],
+    schema: Arc<Schema>,
+    config: FragReadConfig,
+    concurrency: usize,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> Result<RecordBatch> {
+    let first = RowAddress::from(row_addrs[0]);
+    let last = RowAddress::from(row_addrs[row_addrs.len() - 1]);
+    let mut sorted = true;
+    let mut contiguous = first.fragment_id() == last.fragment_id();
+    for pair in row_addrs.windows(2) {
+        sorted &= pair[0] <= pair[1];
+        contiguous &= pair[0].checked_add(1) == Some(pair[1]);
+    }
+    if contiguous {
+        let fragment_id = first.fragment_id();
+        let metadata = ctx.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
+                row_addrs[0]
+            ))
+        })?;
         if let Some(io_stats) = io_stats.as_ref() {
-            io_stats.record_fragments_selected(groups.len());
+            io_stats.record_fragments_selected(1);
         }
-
-        let read_budget = self.state.session.read_budget().cloned();
-        let (batches, _charges): (Vec<RecordBatch>, Vec<Option<Reservation>>) =
-            futures::stream::iter(groups)
-                .map(|(fragment, offsets)| {
-                    read_fragment(
-                        read_ctx.clone(),
-                        fragment,
-                        offsets,
-                        schema.clone(),
-                        config.clone(),
-                        io_stats.clone(),
-                        read_budget.clone(),
-                    )
-                })
-                .buffered(concurrency)
-                .try_collect::<Vec<_>>()
-                .await?
-                .into_iter()
-                .unzip();
-        let first = batches
-            .first()
-            .ok_or_else(|| Error::internal("No fragments resolved for a nonempty take"))?;
-        if batches.len() == 1 {
-            return Ok(first.clone());
-        }
-        Ok(concat_batches(first.schema_ref(), &batches)?)
+        let reader =
+            FragmentReader::open_with_io_stats(ctx, metadata, &schema, config, io_stats).await?;
+        let range = first.row_offset() as u64..last.row_offset() as u64 + 1;
+        let _charge = charge_read(ctx.read_budget(), &reader, || vec![range.clone()]).await?;
+        return reader
+            .read_range_as_batch(range.start as usize..range.end as usize)
+            .await;
     }
+
+    if sorted {
+        return take_fragment_groups_with_context(
+            ctx,
+            row_addrs,
+            schema,
+            config,
+            concurrency,
+            false,
+            io_stats,
+        )
+        .await;
+    }
+
+    let mut unique = row_addrs.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let batch = take_fragment_groups_with_context(
+        ctx,
+        &unique,
+        schema,
+        config.with_row_address(true),
+        concurrency,
+        true,
+        io_stats,
+    )
+    .await?;
+
+    // Some rows may have been deleted. Reorder using returned addresses
+    // and restore duplicates from the original request.
+    let returned = batch
+        .column_by_name(ROW_ADDR)
+        .ok_or_else(|| Error::internal("_rowaddr column not found"))?
+        .as_primitive::<UInt64Type>()
+        .values();
+    let positions: HashMap<u64, u64> = returned
+        .iter()
+        .enumerate()
+        .map(|(index, &address)| (address, index as u64))
+        .collect();
+    let indices: UInt64Array = row_addrs
+        .iter()
+        .filter_map(|address| positions.get(address).copied())
+        .collect();
+    debug_assert!(indices.len() >= batch.num_rows());
+
+    // Arrow's take kernel does not handle empty structs.
+    let reordered = take_struct_array(&batch.into(), &indices)?;
+    Ok(reordered.into())
+}
+
+async fn take_fragment_groups_with_context(
+    ctx: &FragmentReadContext,
+    sorted_addrs: &[u64],
+    schema: Arc<Schema>,
+    config: FragReadConfig,
+    concurrency: usize,
+    reorder: bool,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> Result<RecordBatch> {
+    let read_ctx = Arc::new(ctx.clone());
+    let mut groups = Vec::new();
+    for addresses in sorted_addrs.chunk_by(|a, b| {
+        RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
+    }) {
+        let fragment_id = RowAddress::from(addresses[0]).fragment_id();
+        let metadata = ctx.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
+            if reorder {
+                Error::invalid_input(format!(
+                    "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"
+                ))
+            } else {
+                Error::invalid_input(format!(
+                    "rowaddr {} belongs to non-existent fragment: {fragment_id}",
+                    addresses[0]
+                ))
+            }
+        })?;
+        let offsets = addresses
+            .iter()
+            .map(|&address| RowAddress::from(address).row_offset())
+            .collect();
+        groups.push((metadata.clone(), offsets));
+    }
+    if let Some(io_stats) = io_stats.as_ref() {
+        io_stats.record_fragments_selected(groups.len());
+    }
+
+    let read_budget = ctx.read_budget().cloned();
+    let (batches, _charges): (Vec<RecordBatch>, Vec<Option<Reservation>>) =
+        futures::stream::iter(groups)
+            .map(|(fragment, offsets)| {
+                read_fragment(
+                    read_ctx.clone(),
+                    fragment,
+                    offsets,
+                    schema.clone(),
+                    config.clone(),
+                    io_stats.clone(),
+                    read_budget.clone(),
+                )
+            })
+            .buffered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .unzip();
+    let first = batches
+        .first()
+        .ok_or_else(|| Error::internal("No fragments resolved for a nonempty take"))?;
+    if batches.len() == 1 {
+        return Ok(first.clone());
+    }
+    Ok(concat_batches(first.schema_ref(), &batches)?)
 }
 
 /// Charges what reading `ranges` with `reader` loads to the session's read

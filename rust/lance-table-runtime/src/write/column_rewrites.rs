@@ -3,12 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
-use lance_table::format::{DataFile, Fragment};
+use lance_table::feature_flags::FLAG_SPILLED_ROW_LINEAGE;
+use lance_table::format::{DataFile, Fragment, Manifest, RowDatasetVersionMeta};
+use lance_table::rowids::version::SpilledRowLineage;
 use lance_table::transaction::{FragmentColumnRewrite, UpdatedFragmentOffsets};
 
-use crate::TableView;
-use crate::commit::load_last_updated_at_lineage_for_rewrites;
+use crate::rowids::{RowVersionKind, load_row_version_sequence_from_context};
+use crate::{FragmentReadContext, TableView};
 
 /// Collect all new data files written across the column-rewritten fragments.
 pub fn rewritten_column_files(rewrites: &[FragmentColumnRewrite]) -> Vec<DataFile> {
@@ -29,11 +32,57 @@ pub fn rewritten_column_offsets(rewrites: &[FragmentColumnRewrite]) -> UpdatedFr
     )
 }
 
-/// Materialize legacy V1 updated [`Fragment`]s by cloning only the rewritten fragments
-/// from `view`, applying field tombstones and added files, and refreshing row-version
-/// metadata under stable row IDs.
-pub async fn materialize_column_rewrites(
-    view: TableView<'_>,
+async fn load_spilled_last_updated_at_for_rewrites(
+    ctx: &FragmentReadContext,
+    manifest: &Manifest,
+    rewrites: &[FragmentColumnRewrite],
+) -> Result<SpilledRowLineage> {
+    if manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
+        || !manifest.uses_stable_row_ids()
+    {
+        return Ok(SpilledRowLineage::new());
+    }
+
+    let target_ids: HashSet<u64> = rewrites
+        .iter()
+        .filter(|rewrite| !rewrite.full_coverage && !rewrite.updated_row_offsets.is_empty())
+        .map(|rewrite| rewrite.fragment_id)
+        .collect();
+    if target_ids.is_empty() {
+        return Ok(SpilledRowLineage::new());
+    }
+
+    let mut loads = Vec::new();
+    for fragment in manifest.fragments.iter().filter(|f| {
+        target_ids.contains(&f.id)
+            && matches!(
+                f.last_updated_at_version_meta,
+                Some(RowDatasetVersionMeta::Column)
+            )
+    }) {
+        loads.push(async move {
+            Ok::<_, Error>((
+                fragment.id,
+                load_row_version_sequence_from_context(ctx, fragment, RowVersionKind::LastUpdatedAt)
+                    .await?,
+            ))
+        });
+    }
+
+    let mut spilled = SpilledRowLineage::new();
+    let mut loads =
+        stream::iter(loads).buffer_unordered(ctx.storage().object_store.io_parallelism());
+    while let Some((id, versions)) = loads.try_next().await? {
+        spilled.entry(id).or_default().last_updated_at = versions;
+    }
+    Ok(spilled)
+}
+
+/// Commit-free variant of [`materialize_column_rewrites`] operating on a
+/// [`FragmentReadContext`] and [`Manifest`] directly.
+pub async fn materialize_column_rewrites_on_context(
+    ctx: &FragmentReadContext,
+    manifest: &Manifest,
     rewrites: Vec<FragmentColumnRewrite>,
     current_version: u64,
 ) -> Result<Vec<Fragment>> {
@@ -42,17 +91,16 @@ pub async fn materialize_column_rewrites(
     }
 
     let needed_ids: HashSet<u64> = rewrites.iter().map(|r| r.fragment_id).collect();
-    let existing_fragments: HashMap<u64, &Fragment> = view
-        .manifest
+    let existing_fragments: HashMap<u64, &Fragment> = manifest
         .fragments
         .iter()
         .filter(|fragment| needed_ids.contains(&fragment.id))
         .map(|fragment| (fragment.id, fragment))
         .collect();
 
-    let stable_row_ids = view.manifest.uses_stable_row_ids();
+    let stable_row_ids = manifest.uses_stable_row_ids();
     let spilled_lineage = if stable_row_ids {
-        load_last_updated_at_lineage_for_rewrites(view, &rewrites, &HashSet::new()).await?
+        load_spilled_last_updated_at_for_rewrites(ctx, manifest, &rewrites).await?
     } else {
         Default::default()
     };
@@ -64,7 +112,7 @@ pub async fn materialize_column_rewrites(
             .ok_or_else(|| {
                 Error::internal(format!(
                     "Rewritten fragment {} not found in table manifest version {}",
-                    rewrite.fragment_id, view.manifest.version
+                    rewrite.fragment_id, manifest.version
                 ))
             })?;
         let mut fragment = (*original).clone();
@@ -78,6 +126,23 @@ pub async fn materialize_column_rewrites(
     }
 
     Ok(updated_fragments)
+}
+
+/// Materialize legacy V1 updated [`Fragment`]s by cloning only the rewritten fragments
+/// from `view`, applying field tombstones and added files, and refreshing row-version
+/// metadata under stable row IDs.
+pub async fn materialize_column_rewrites(
+    view: TableView<'_>,
+    rewrites: Vec<FragmentColumnRewrite>,
+    current_version: u64,
+) -> Result<Vec<Fragment>> {
+    materialize_column_rewrites_on_context(
+        &view.read_context(),
+        view.manifest,
+        rewrites,
+        current_version,
+    )
+    .await
 }
 
 #[cfg(test)]

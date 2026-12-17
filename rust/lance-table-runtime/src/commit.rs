@@ -7,6 +7,7 @@ mod artifacts;
 mod builder;
 mod create;
 mod detached;
+mod history;
 mod hooks;
 pub(crate) mod index;
 mod lineage;
@@ -29,6 +30,7 @@ pub use builder::{
 #[doc(hidden)]
 pub use builder::{can_retry_on_conflict, resolve_commit_handler, run_decision_loop};
 pub use create::{assign_new_table_field_ids, commit_new_dataset};
+pub use history::CommitHistory;
 pub use hooks::CommitIndexHook;
 #[doc(hidden)]
 pub use hooks::{CommitHooks, CommitLifecycleHook};
