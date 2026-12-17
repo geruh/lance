@@ -34,7 +34,8 @@ use crate::feature_flags::{
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
-    BasePath, DataFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig, RowIdMeta,
+    BasePath, DataFile, DataStorageFormat, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
+    RowIdMeta,
 };
 use crate::rowids::read_row_ids;
 use crate::rowids::version::{LoadedRowLineage, SpilledRowLineage, build_version_meta};
@@ -321,6 +322,8 @@ pub struct WorkingManifest {
     added_row_ids_without_counter: bool,
     /// Changes accumulated across unvalidated [`Self::apply_step`] calls.
     unvalidated: UnvalidatedScope,
+    /// Whether any applied action pinned publication to `read_version`.
+    pins_base_version: bool,
     /// Base paths minted by this operation. Kept apart from the manifest's own
     /// base paths, which the manifest assembly inherits from the version being
     /// committed on top of.
@@ -526,6 +529,7 @@ impl WorkingManifest {
             row_ids_need_dry_run: false,
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
+            pins_base_version: false,
             indices: Arc::new(indices),
             new_bases: Default::default(),
             existing_base_paths: Arc::new(manifest.base_paths.clone()),
@@ -762,6 +766,12 @@ impl WorkingManifest {
             .uses_stable_row_ids()
             .then_some(current_manifest.next_row_id);
         self.assign_row_ids_to_new_fragments(&mut next_row_id, new_version)?;
+        if self.pins_base_version && current_manifest.version != self.read_version {
+            return Err(ApplyError::rejected(format!(
+                "Composite operation pins read version {} and cannot be rebased onto version {}",
+                self.read_version, current_manifest.version
+            )));
+        }
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
         let mut fragments = self.build_fragments()?;
@@ -968,6 +978,47 @@ impl WorkingManifest {
         self.current_manifest.uses_stable_row_ids()
     }
 
+    /// Effective schema for writing new data files without assembling a full manifest.
+    pub fn effective_write_schema(&self) -> Result<Cow<'_, Schema>> {
+        if self.promoted_blob_fields.is_empty() {
+            return Ok(Cow::Borrowed(&self.schema));
+        }
+        let mut schema = self.schema.clone();
+        Transaction::promote_blobs_to_v2(
+            &mut schema,
+            self.promoted_blob_fields.as_ref().clone(),
+            Some(&self.current_manifest),
+        )?;
+        Ok(Cow::Owned(schema))
+    }
+
+    /// Effective registered base paths (committed bases plus any bases added in this state).
+    pub fn effective_base_paths(&self) -> Cow<'_, HashMap<u32, BasePath>> {
+        if self.new_bases.is_empty() {
+            return Cow::Borrowed(self.existing_base_paths.as_ref());
+        }
+        let mut merged = self.existing_base_paths.as_ref().clone();
+        for base in self.new_bases.iter() {
+            merged.insert(base.id, base.clone());
+        }
+        Cow::Owned(merged)
+    }
+
+    /// Table data storage format inherited by writes against this working state.
+    pub fn data_storage_format(&self) -> &DataStorageFormat {
+        &self.current_manifest.data_storage_format
+    }
+
+    /// Effective writer feature flags for compatibility validation.
+    pub fn writer_feature_flags(&self) -> u64 {
+        self.current_manifest.writer_feature_flags
+    }
+
+    /// Effective table configuration map.
+    pub fn config(&self) -> &HashMap<String, String> {
+        self.config.as_ref()
+    }
+
     /// The base version this working manifest started from.
     pub fn base_version(&self) -> u64 {
         self.read_version
@@ -980,6 +1031,7 @@ impl WorkingManifest {
     }
 
     pub(super) fn note_pins_base_version(&mut self) {
+        self.pins_base_version = true;
         self.unvalidated.pins_base_version = true;
     }
 
