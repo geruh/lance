@@ -322,6 +322,8 @@ pub struct WorkingManifest {
     added_row_ids_without_counter: bool,
     /// Changes accumulated across unvalidated [`Self::apply_step`] calls.
     unvalidated: UnvalidatedScope,
+    /// Whether any applied action pinned publication to `read_version`.
+    pins_base_version: bool,
     /// Base paths minted by this operation. Kept apart from the manifest's own
     /// base paths, which the manifest assembly inherits from the version being
     /// committed on top of.
@@ -527,6 +529,7 @@ impl WorkingManifest {
             row_ids_need_dry_run: false,
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
+            pins_base_version: false,
             indices: Arc::new(indices),
             new_bases: Default::default(),
             existing_base_paths: Arc::new(manifest.base_paths.clone()),
@@ -763,6 +766,12 @@ impl WorkingManifest {
             .uses_stable_row_ids()
             .then_some(current_manifest.next_row_id);
         self.assign_row_ids_to_new_fragments(&mut next_row_id, new_version)?;
+        if self.pins_base_version && current_manifest.version != self.read_version {
+            return Err(ApplyError::rejected(format!(
+                "Composite operation pins read version {} and cannot be rebased onto version {}",
+                self.read_version, current_manifest.version
+            )));
+        }
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
         let mut fragments = self.build_fragments()?;
@@ -1022,6 +1031,7 @@ impl WorkingManifest {
     }
 
     pub(super) fn note_pins_base_version(&mut self) {
+        self.pins_base_version = true;
         self.unvalidated.pins_base_version = true;
     }
 

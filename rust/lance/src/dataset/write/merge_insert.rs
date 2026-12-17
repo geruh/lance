@@ -107,7 +107,6 @@ mod adaptive;
 pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
-pub(in crate::dataset) use assign_action::{parse_delete_condition, parse_update_condition};
 mod builder;
 pub(in crate::dataset) mod exec;
 mod job;
@@ -512,7 +511,7 @@ pub(in crate::dataset) struct MergeInsertParams {
 }
 
 impl MergeInsertParams {
-    fn deletes_only_unmatched_targets(&self) -> bool {
+    pub(in crate::dataset) fn deletes_only_unmatched_targets(&self) -> bool {
         !self.insert_not_matched
             && matches!(self.when_matched, WhenMatched::DoNothing)
             && matches!(

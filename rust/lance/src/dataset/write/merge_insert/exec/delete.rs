@@ -376,6 +376,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
                     affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs)),
                 },
                 inserted_rows_filter,
+                condition_target_columns: Vec::new(),
                 target_bases_info: None,
                 created_blob_payloads: None,
                 stats,

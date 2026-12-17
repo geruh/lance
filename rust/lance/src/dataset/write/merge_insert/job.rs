@@ -162,6 +162,39 @@ fn check_complete_list_fields(
     Ok(())
 }
 
+/// Extract top-level target column names referenced by a parsed DataFusion merge condition.
+fn extract_target_condition_columns(
+    expr: &Expr,
+    schema: &lance_core::datatypes::Schema,
+) -> Vec<String> {
+    let mut columns = Vec::new();
+    for col in expr.column_refs() {
+        let top_level_name = match col.relation.as_ref() {
+            None => Some(col.name.as_str()),
+            Some(datafusion::common::TableReference::Bare { table })
+                if table.as_ref().eq_ignore_ascii_case("target") =>
+            {
+                Some(col.name.as_str())
+            }
+            Some(datafusion::common::TableReference::Partial { schema, table })
+                if schema.as_ref().eq_ignore_ascii_case("target") =>
+            {
+                Some(table.as_ref())
+            }
+            Some(datafusion::common::TableReference::Full {
+                catalog, schema, ..
+            }) if catalog.as_ref().eq_ignore_ascii_case("target") => Some(schema.as_ref()),
+            _ => None,
+        };
+        if let Some(name) = top_level_name
+            && schema.field(name).is_some()
+        {
+            columns.push(name.to_owned());
+        }
+    }
+    columns
+}
+
 struct MergeInsertAttemptData {
     uncommitted: UncommittedMergeInsert,
     artifacts: CommitArtifacts,
@@ -1552,6 +1585,20 @@ impl MergeInsertJob {
         } else {
             Arc::new(TaskContext::default())
         };
+        let target_schema = self.snapshot.schema().clone();
+        let arrow_schema: Schema = (&target_schema).into();
+        let mut condition_target_columns = Vec::new();
+        for condition in [
+            parse_update_condition(&self.params, &arrow_schema)?,
+            parse_delete_condition(&self.params)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            condition_target_columns
+                .extend(extract_target_condition_columns(&condition, &target_schema));
+        }
+
         let plan = self
             .create_plan_with_source(provider, source_mode, prepared_source)
             .await?;
@@ -1571,19 +1618,36 @@ impl MergeInsertJob {
         let mut stream = plan.execute(0, task_context)?;
 
         // Assert that the execution produces no output (this is a write operation)
-        if let Some(batch) = stream.next().await {
-            let batch = batch?;
-            if batch.num_rows() > 0 {
-                return Err(Error::invalid_input(format!(
-                    "Expected no output from write operation, got {} rows",
-                    batch.num_rows()
-                )));
+        let exec_result: Result<()> = async {
+            if let Some(batch) = stream.next().await {
+                let batch = batch?;
+                if batch.num_rows() > 0 {
+                    return Err(Error::invalid_input(format!(
+                        "Expected no output from write operation, got {} rows",
+                        batch.num_rows()
+                    )));
+                }
             }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = exec_result {
+            if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                payloads.delete_all().await;
+            }
+            return Err(err);
         }
 
-        take_exec_output(plan.as_ref()).ok_or_else(|| {
-            Error::internal("Merge output not available - execution may not have completed")
-        })
+        let Some(mut output) = take_exec_output(plan.as_ref()) else {
+            if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                payloads.delete_all().await;
+            }
+            return Err(Error::internal(
+                "Merge output not available - execution may not have completed",
+            ));
+        };
+        output.condition_target_columns = condition_target_columns;
+        Ok(output)
     }
 
     /// Check if the merge insert operation can use the fast path (create_plan).
@@ -1986,6 +2050,16 @@ impl MergeInsertJob {
         // Both joins must also take the target columns the condition reads.
         let update_condition =
             MergerCondition::try_new(&self.params, full_schema, source_schema.as_ref())?;
+        let mut condition_target_columns = update_condition
+            .as_ref()
+            .map(|condition| condition.target_columns.clone())
+            .unwrap_or_default();
+        if let Some(delete_condition) = parse_delete_condition(&self.params)? {
+            condition_target_columns.extend(extract_target_condition_columns(
+                &delete_condition,
+                full_schema,
+            ));
+        }
         let condition_columns = update_condition
             .as_ref()
             .map(|condition| condition.target_only_columns.clone())
@@ -2294,6 +2368,7 @@ impl MergeInsertJob {
             read_version: self.snapshot.base_version(),
             write_result,
             inserted_rows_filter,
+            condition_target_columns,
             target_bases_info: cleanup_bases,
             created_blob_payloads,
             stats,

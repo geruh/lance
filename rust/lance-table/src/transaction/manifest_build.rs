@@ -596,9 +596,7 @@ impl Transaction {
             let carried = unchanged
                 .then(|| catchup_before.iter().find(|e| e.index_name == *name))
                 .flatten();
-            let proven_final = read_manifest.is_some()
-                && !final_fragments_bitmap.is_empty()
-                && covers(&final_fragments_bitmap, after);
+            let proven_final = read_manifest.is_some() && covers(&final_fragments_bitmap, after);
             let proven_read = read_fragments
                 .as_ref()
                 .is_some_and(|required| covers(required, after));
@@ -7795,6 +7793,19 @@ mod tests {
             // Does not span the read version, so nothing lifts it off zero.
             apply(&mut after, &before, &[0, 1], &before).unwrap();
             assert_eq!(coverage_for(&after, "idx"), None);
+        }
+
+        #[test]
+        fn empty_final_table_credits_committed_compaction_generation() {
+            let shard = Uuid::new_v4();
+            let uuid = Uuid::new_v4();
+            let before = table(&[0], uuid, progress_with_catchup(shard, 5, 5));
+            let mut after = table(&[], uuid, progress_with_catchup(shard, 6, 5));
+            apply_with_final(&mut after, &before, &[0], &[], &before).unwrap();
+            assert_eq!(
+                coverage_for(&after, "idx"),
+                Some(vec![CompactedSsTable::new(shard, 6)])
+            );
         }
 
         /// Each shard carries its own position. Collapsing them to one value

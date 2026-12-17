@@ -530,6 +530,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 read_version: snapshot.base_version(),
                 write_result,
                 inserted_rows_filter: None,
+                condition_target_columns: Vec::new(),
                 target_bases_info,
                 created_blob_payloads: None,
                 stats,

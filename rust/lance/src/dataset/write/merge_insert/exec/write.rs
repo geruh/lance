@@ -757,6 +757,7 @@ impl FullSchemaMergeInsertExec {
                 &written_for_cleanup,
             )
             .await;
+            created_blob_payloads.delete_all().await;
             return Err(error);
         }
         Ok(groups)
@@ -1364,6 +1365,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     &all_fragments,
                 )
                 .await;
+                created_blob_payloads.delete_all().await;
                 return Err(error.into());
             }
 
@@ -1413,6 +1415,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         &all_fragments,
                     )
                     .await;
+                    created_blob_payloads.delete_all().await;
                     return Err(e.into());
                 }
             };
@@ -1454,6 +1457,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs_clone)),
                     },
                     inserted_rows_filter,
+                    condition_target_columns: Vec::new(),
                     target_bases_info: cleanup_bases,
                     created_blob_payloads: (!created_blob_payloads.is_empty())
                         .then_some(created_blob_payloads),

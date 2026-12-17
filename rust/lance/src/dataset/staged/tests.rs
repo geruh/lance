@@ -66,4 +66,5 @@ mod delete_update;
 mod mem_wal;
 mod merge_insert;
 mod read_state;
+mod regression_fixes;
 mod validation_internals;
