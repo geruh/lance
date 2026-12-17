@@ -490,7 +490,6 @@ impl<'a> CommitBuilder<'a> {
                 "execute_with_decision requires a Dataset destination",
             ));
         };
-        dataset.ensure_published()?;
         let table = self.inner.decision_table().await?;
         let mut current = dataset.as_ref().clone();
         (current.table_state, current.manifest, current.refs) = table.into_parts();
@@ -542,9 +541,6 @@ impl<'a> CommitBuilder<'a> {
         lock: Option<InitialHistoryLock>,
         source_snapshot: Option<&Table>,
     ) -> Result<Dataset> {
-        if let Some(dataset) = &self.dataset {
-            dataset.ensure_published()?;
-        }
         let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), lock);
         let table = if let Some(source) = source_snapshot {
             Box::pin(inner.execute_with_clone_source(transaction, hook.as_ref(), source)).await?
@@ -589,9 +585,6 @@ impl<'a> CommitBuilder<'a> {
     /// A replay with the same key reports the existing version through
     /// [`crate::Error::append_already_committed_version`].
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
-        if let Some(dataset) = &self.dataset {
-            dataset.ensure_published()?;
-        }
         let (inner, hook, session) = self.into_runtime(None, None);
         let result =
             Box::pin(inner.execute_batch_with_lifecycle(transactions, Some(hook.as_ref()))).await?;

@@ -387,7 +387,6 @@ pub(super) async fn commit_detached_transaction(
     options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
-    super::transaction::ensure_prepared_on_published(transaction)?;
     dataset.view().ensure_branch_exists().await?;
     let result = do_commit_detached_transaction(
         dataset,
@@ -403,12 +402,7 @@ pub(super) async fn commit_detached_transaction(
 }
 
 fn draw_detached_version(mut draw: impl FnMut() -> u64) -> u64 {
-    loop {
-        let version = draw() | DETACHED_VERSION_MASK;
-        if version != lance_table::format::STAGED_VERSION {
-            return version;
-        }
-    }
+    draw() | DETACHED_VERSION_MASK
 }
 
 #[cfg(test)]
@@ -416,10 +410,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_detached_commit_draws_again_on_the_staged_version() {
-        let mut draws = [u64::MAX, 42].into_iter();
+    fn test_detached_commit_sets_detached_bit() {
+        let mut draws = [42u64].into_iter();
         let version = draw_detached_version(|| draws.next().unwrap());
         assert_eq!(version, 42 | DETACHED_VERSION_MASK);
-        assert_ne!(version, lance_table::format::STAGED_VERSION);
+        assert!(lance_table::format::is_detached_version(version));
     }
 }

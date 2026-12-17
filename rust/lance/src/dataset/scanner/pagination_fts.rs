@@ -46,8 +46,7 @@ use crate::dataset::SnapshotIdentity;
 use crate::index::scalar::inverted::{load_segment_details_with_context, resolve_fts_field};
 use crate::io::exec::fts::SharedFtsScorer;
 use crate::io::exec::fts::search_after::{
-    FtsCursorHeap, IndexedFtsLeaf, IndexedFtsSearch,
-    execute_indexed_fts_search_after_with_context,
+    FtsCursorHeap, IndexedFtsLeaf, IndexedFtsSearch, execute_indexed_fts_search_after_with_context,
 };
 use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
@@ -390,13 +389,9 @@ impl Scanner {
         }
 
         if is_phrase {
-            let details = load_segment_details_with_context(
-                &self.read_ctx,
-                &self.caches,
-                column,
-                &segments,
-            )
-            .await?;
+            let details =
+                load_segment_details_with_context(&self.read_ctx, &self.caches, column, &segments)
+                    .await?;
             if !details.with_position {
                 return Err(Error::invalid_input(
                     "position is not found but required for phrase queries, try recreating the index with position"

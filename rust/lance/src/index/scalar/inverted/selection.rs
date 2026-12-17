@@ -260,28 +260,6 @@ pub(crate) fn withdrawn_fts_definitions(
 /// Read the selected analyzer without making withdrawn postings queryable.
 /// Tagged column replacement withdraws coverage but preserves the analyzer
 /// contract for flat searches over the replacement values.
-pub(crate) async fn load_fts_tokenizer_params(
-    dataset: &Dataset,
-    column: &str,
-    document_granularity: DocumentGranularity,
-    index_name: Option<&str>,
-) -> Result<Option<InvertedIndexParams>> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    let history = dataset.commit_history();
-    load_fts_tokenizer_params_with_context(
-        &read_ctx,
-        &catalog,
-        &caches,
-        Some(&history),
-        column,
-        document_granularity,
-        index_name,
-    )
-    .await
-}
-
 pub(crate) async fn load_fts_tokenizer_params_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,

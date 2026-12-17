@@ -29,7 +29,6 @@ pub struct StagedChanges {
     steps: Vec<UserStep>,
     next_local_fragment_id: u32,
     requires_original_version: bool,
-    write_schema_dirty: bool,
     cached_manifest: Option<(Manifest, Vec<IndexMetadata>)>,
 }
 
@@ -46,7 +45,6 @@ impl StagedChanges {
             steps: Vec::new(),
             next_local_fragment_id: 0,
             requires_original_version: false,
-            write_schema_dirty: false,
             cached_manifest: None,
         })
     }
@@ -85,15 +83,6 @@ impl StagedChanges {
         self.requires_original_version = true;
     }
 
-    /// Whether an earlier step changed the effective write schema (for example, legacy blob promotion).
-    pub fn write_schema_dirty(&self) -> bool {
-        self.write_schema_dirty
-    }
-
-    pub fn clear_write_schema_dirty(&mut self) {
-        self.write_schema_dirty = false;
-    }
-
     /// Build or return the cached uncommitted `(Manifest, Vec<IndexMetadata>)` for all staged steps.
     pub fn built_manifest(&mut self) -> Result<(Manifest, Vec<IndexMetadata>)> {
         if let Some(cached) = self.cached_manifest.as_ref() {
@@ -124,7 +113,6 @@ impl StagedChanges {
         self.steps.push(step);
         self.next_local_fragment_id = next_local_id;
         self.requires_original_version |= outcome.pins_base_version;
-        self.write_schema_dirty |= outcome.schema_changed;
         self.cached_manifest = outcome.built_manifest.clone();
         Ok(outcome)
     }
@@ -590,10 +578,10 @@ fn data_file_action(
 mod tests {
     use super::super::action::{AddBase, AddField, RefreshRowVersionMetadata, SelectedRows};
     use super::*;
-    use crate::transaction::ReadVersionState;
     use crate::feature_flags::FLAG_STABLE_ROW_IDS;
     use crate::format::{BasePath, DataStorageFormat, RowDatasetVersionSequence, RowIdMeta};
     use crate::rowids::{RowIdSequence, read_row_ids, write_row_ids};
+    use crate::transaction::ReadVersionState;
     use arrow_schema::{DataType, Field as ArrowField};
     use lance_arrow::BLOB_META_KEY;
     use lance_core::datatypes::Schema;
@@ -698,7 +686,6 @@ mod tests {
         assert_eq!(refs1, vec![Ref::Local(0)]);
         assert_eq!(changes.next_local_fragment_id(), 1);
         assert!(!changes.requires_original_version());
-        assert!(!changes.write_schema_dirty());
 
         let (built1, _) = changes.built_manifest().unwrap();
         assert_eq!(built1.fragments.len(), 2);
@@ -754,7 +741,14 @@ mod tests {
             vec![new_fragment("data/v20.lance", 1, ConcreteFileVersion::V2_0)],
         )
         .unwrap();
-        assert!(!changes.write_schema_dirty());
+        assert!(
+            !changes
+                .working_manifest()
+                .effective_write_schema()
+                .unwrap()
+                .fields[0]
+                .is_blob_v2()
+        );
         assert!(changes.cached_manifest.is_none());
 
         stage_append(
@@ -766,12 +760,18 @@ mod tests {
             )],
         )
         .unwrap();
-        assert!(changes.write_schema_dirty());
+        assert!(
+            changes
+                .working_manifest()
+                .effective_write_schema()
+                .unwrap()
+                .fields[0]
+                .is_blob_v2()
+        );
         assert!(changes.cached_manifest.is_some());
 
         let (built, _) = changes.built_manifest().unwrap();
         assert!(built.schema.fields[0].is_blob_v2());
-        changes.clear_write_schema_dirty();
 
         stage_append(
             &mut changes,
@@ -782,7 +782,14 @@ mod tests {
             )],
         )
         .unwrap();
-        assert!(!changes.write_schema_dirty());
+        assert!(
+            changes
+                .working_manifest()
+                .effective_write_schema()
+                .unwrap()
+                .fields[0]
+                .is_blob_v2()
+        );
     }
 
     #[test]
@@ -1402,7 +1409,12 @@ mod tests {
         step1
             .push_action(Action::AddBase(AddBase::new(
                 0,
-                BasePath::new(0, "file:///tmp/extra_base".into(), Some("extra".into()), true),
+                BasePath::new(
+                    0,
+                    "file:///tmp/extra_base".into(),
+                    Some("extra".into()),
+                    true,
+                ),
             )))
             .unwrap();
         step1

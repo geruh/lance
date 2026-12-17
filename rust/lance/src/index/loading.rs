@@ -74,9 +74,7 @@ pub(crate) use crate::index::lifecycle::{
     load_scalar_index_meta_with_context, verified_legacy_json_query_fragments_with_context,
 };
 use crate::index::mem_wal::open_mem_wal_index;
-use crate::index::scalar::{
-    self, IndexDetails, fetch_index_details_with_context, list_element,
-};
+use crate::index::scalar::{self, IndexDetails, fetch_index_details_with_context, list_element};
 use crate::index::segment::{
     index_has_supported_field_dependencies, index_is_usable, index_type_is_known,
     segment_has_vector_details, unsupported_index_version,
@@ -557,9 +555,6 @@ pub(crate) async fn load_all_indices_with_catalog(
 }
 
 pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
-    if let Some(staged) = &dataset.staged_indices {
-        return Ok(staged.metadata.clone());
-    }
     let hook = crate::io::commit::LanceCommitHook::new(dataset.session.clone());
     lance_table_runtime::commit::load_all_indices(&dataset.table_view().to_table(), Some(&hook))
         .await
@@ -1311,8 +1306,7 @@ async fn build_scalar_index_info_with_context(
             .map(|field| {
                 // Build the full field path for nested fields
                 let field_path = if let Some(ancestors) = schema.field_ancestry_by_id(field.id) {
-                    let field_refs: Vec<&str> =
-                        ancestors.iter().map(|f| f.name.as_str()).collect();
+                    let field_refs: Vec<&str> = ancestors.iter().map(|f| f.name.as_str()).collect();
                     lance_core::datatypes::format_field_path(&field_refs)
                 } else {
                     field.name.clone()
@@ -1670,50 +1664,6 @@ pub(crate) async fn open_generic_index_with_context(
     }
 }
 
-pub(crate) async fn open_logical_vector_index_with_context(
-    read_ctx: &FragmentReadContext,
-    catalog: &IndexCatalog,
-    caches: &IndexCaches,
-    history: Option<&CommitHistory>,
-    column: &str,
-    name: &str,
-) -> Result<LogicalVectorIndex> {
-    let metadatas =
-        load_indices_by_name_with_context(read_ctx, catalog, caches, history, name).await?;
-    if metadatas.is_empty() {
-        return Err(Error::index_not_found(format!("name={name}")));
-    }
-
-    let field_id = read_ctx.schema().field_id(column)?;
-    if let Some(invalid_metadata) = metadatas
-        .iter()
-        .find(|metadata| metadata.fields.first() != Some(&field_id))
-    {
-        return Err(Error::invalid_input(format!(
-            "Logical vector index '{}' contains segment {} that does not belong to column '{}'",
-            name, invalid_metadata.uuid, column
-        )));
-    }
-
-    let mut segments = Vec::with_capacity(metadatas.len());
-    for metadata in metadatas {
-        let index = open_vector_index_with_context(
-            read_ctx,
-            catalog,
-            caches,
-            history,
-            column,
-            &metadata.uuid,
-            &NoOpMetricsCollector,
-            frag_reuse::OpenPurpose::Query,
-        )
-        .await?;
-        segments.push((metadata, index));
-    }
-
-    LogicalVectorIndex::try_new(name.to_string(), column.to_string(), segments)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn open_vector_index_from_metadata_with_plan_inner_context(
     read_ctx: &FragmentReadContext,
@@ -1743,9 +1693,7 @@ async fn open_vector_index_from_metadata_with_plan_inner_context(
         uuid: *uuid,
         base_id: index_meta.base_id,
     };
-    if can_reuse_live
-        && let Some(manifest) = read_ctx.manifest()
-    {
+    if can_reuse_live && let Some(manifest) = read_ctx.manifest() {
         let env = OpenedVectorIndexEnvKey::current();
         let manifest_ptr = Arc::as_ptr(manifest) as usize;
         let manifest_version = manifest.version;
@@ -2133,7 +2081,9 @@ async fn open_vector_index_from_metadata_slow_context(
                     let has_tagged_history = load_all_indices_with_catalog(catalog, caches)
                         .await?
                         .iter()
-                        .any(|index| index.name == FRAG_REUSE_INDEX_NAME && index.index_version != 0);
+                        .any(|index| {
+                            index.name == FRAG_REUSE_INDEX_NAME && index.index_version != 0
+                        });
                     if has_tagged_history {
                         Ok(None)
                     } else {
@@ -2585,6 +2535,7 @@ impl Dataset {
 
     // Production passes `IndexDetails::get_plugin`. Tests can inject a lookup
     // while keeping the process-wide registry shared across tests.
+    #[cfg(test)]
     pub(crate) async fn scalar_index_info_with_plugins(
         &self,
         indices: &[IndexMetadata],
@@ -2738,6 +2689,7 @@ impl Dataset {
     /// Query-path open that reuses a live reconstructed `Arc<dyn VectorIndex>`
     /// handle cached on this [`Dataset`] snapshot, avoiding per-query
     /// `ScanScheduler` spawning and file reopening on warm searches.
+    #[cfg(test)]
     pub(crate) async fn open_vector_index_for_query(
         &self,
         column: &str,
@@ -2888,10 +2840,11 @@ pub(crate) async fn unindexed_fragments_with_context(
     history: Option<&CommitHistory>,
     name: &str,
 ) -> Result<Vec<Fragment>> {
-    let indices = crate::index::lifecycle::load_indices_with_verified_legacy_json_coverage_with_context(
-        read_ctx, catalog, caches, history, name,
-    )
-    .await?;
+    let indices =
+        crate::index::lifecycle::load_indices_with_verified_legacy_json_coverage_with_context(
+            read_ctx, catalog, caches, history, name,
+        )
+        .await?;
     let mut total_fragment_bitmap = RoaringBitmap::new();
     for idx in indices.iter() {
         total_fragment_bitmap |= idx.fragment_bitmap.as_ref().ok_or(Error::index(

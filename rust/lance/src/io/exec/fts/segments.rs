@@ -85,7 +85,7 @@ pub fn fts_segments_are_address_domain(
     fts_segments_are_address_domain_with_context(&dataset.read_context(), segments)
 }
 
-pub(crate) fn fts_segments_are_address_domain_with_context(
+pub fn fts_segments_are_address_domain_with_context(
     read_ctx: &FragmentReadContext,
     segments: &[IndexMetadata],
 ) -> Result<bool> {
@@ -471,7 +471,7 @@ pub fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
     dataset.manifest.uses_stable_row_ids()
 }
 
-pub(crate) fn fts_completes_cutoff_ties_with_context(read_ctx: &FragmentReadContext) -> bool {
+pub fn fts_completes_cutoff_ties_with_context(read_ctx: &FragmentReadContext) -> bool {
     read_ctx.uses_stable_row_ids()
 }
 
@@ -510,29 +510,7 @@ pub(super) async fn finalize_row_addrs_and_scores(
     Ok(ranked.into_iter().unzip())
 }
 
-pub async fn open_fts_segments_without_coverage(
-    dataset: &Dataset,
-    column: &str,
-    segments: &[IndexMetadata],
-    metrics: &dyn MetricsCollector,
-) -> Result<Vec<Arc<InvertedIndex>>> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    let history = dataset.commit_history();
-    open_fts_segments_without_coverage_with_context(
-        &read_ctx,
-        &catalog,
-        &caches,
-        Some(&history),
-        column,
-        segments,
-        metrics,
-    )
-    .await
-}
-
-pub(crate) async fn open_fts_segments_without_coverage_with_context(
+pub async fn open_fts_segments_without_coverage_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -574,7 +552,7 @@ pub async fn filter_segments_for_prefilter(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn filter_segments_for_prefilter_with_context(
+pub async fn filter_segments_for_prefilter_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,

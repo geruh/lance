@@ -643,11 +643,11 @@ pub async fn plan_optimize_indices(
     ))
     .await?
     .unwrap_or_else(|| OptimizeIndicesPlan {
-                plan_id: Uuid::new_v4(),
-                read_version: dataset.manifest.version,
-                tasks: Vec::new(),
-                merges: Vec::new(),
-            });
+        plan_id: Uuid::new_v4(),
+        read_version: dataset.manifest.version,
+        tasks: Vec::new(),
+        merges: Vec::new(),
+    });
     plan_stage.complete();
     scope.finish();
     Ok(plan)

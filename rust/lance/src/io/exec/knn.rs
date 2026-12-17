@@ -120,7 +120,7 @@ pub use topk::AnnTopK;
 pub mod warp;
 
 pub use batch::ANNIvfBatchExec;
-pub(crate) use batch::new_knn_batch_exec_with_context;
+pub use batch::new_knn_batch_exec_with_context;
 pub use batch_quantized::QuantizedBatchOptions;
 pub use refine::BatchRefineExec;
 
@@ -1327,6 +1327,7 @@ pub static KNN_PARTITION_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 /// entries may be stale due to a newer data overlay (see [`ANNIvfSubIndexExec::with_overlay_block`]).
 /// `external_mask`, when `Some`, additionally restricts the scan to a caller-supplied
 /// allow/block set (see [`ANNIvfSubIndexExec::with_external_mask`]).
+#[cfg(test)]
 pub fn new_knn_exec(
     dataset: Arc<Dataset>,
     indices: &[IndexMetadata],
@@ -1352,6 +1353,7 @@ type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>
 
 // Keep the public constructor's signature and conservative behavior for callers
 // that cannot prove the scanner-level eligibility conditions.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn new_knn_exec_with_refinement_cache(
     dataset: Arc<Dataset>,
@@ -1380,7 +1382,7 @@ pub fn new_knn_exec_with_refinement_cache(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn new_knn_exec_with_context(
+pub fn new_knn_exec_with_context(
     read_ctx: Arc<FragmentReadContext>,
     catalog: IndexCatalog,
     caches: IndexCaches,
@@ -2290,7 +2292,7 @@ pub async fn segment_ownership_mask(
     segment_ownership_mask_with_context(&read_ctx, &caches, index).await
 }
 
-pub(crate) async fn segment_ownership_mask_with_context(
+pub async fn segment_ownership_mask_with_context(
     read_ctx: &Arc<FragmentReadContext>,
     caches: &IndexCaches,
     index: &IndexMetadata,
@@ -3436,15 +3438,15 @@ impl ANNIvfSubIndexExec {
                                 not_found_addrs,
                             )
                             .await
-                                {
-                                    Ok(addrs) => addrs,
-                                    Err(err) => {
-                                        return stream::once(async move {
-                                            Err(DataFusionError::from(err))
-                                        })
-                                        .boxed();
-                                    }
-                                };
+                            {
+                                Ok(addrs) => addrs,
+                                Err(err) => {
+                                    return stream::once(
+                                        async move { Err(DataFusionError::from(err)) },
+                                    )
+                                    .boxed();
+                                }
+                            };
                         }
                         let not_found_addrs = UInt64Array::from(not_found_addrs);
                         let not_found_distance =

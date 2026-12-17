@@ -714,7 +714,7 @@ async fn prewarm_all_indexes(dataset: &Dataset) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn mem_wal_index_details_with_context(
+pub async fn mem_wal_index_details_with_context(
     catalog: &crate::index::loading::IndexCatalog,
     caches: &crate::index::loading::IndexCaches,
 ) -> Result<Option<MemWalIndexDetails>> {

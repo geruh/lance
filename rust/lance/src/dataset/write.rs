@@ -84,6 +84,24 @@ pub(super) async fn blob_v2_external_base_resolver(
     .await
 }
 
+pub(super) async fn blob_v2_external_base_resolver_on_context(
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    params: &WriteParams,
+    schema: &Schema,
+) -> Result<Option<Arc<ExternalBaseResolver>>> {
+    let storage = read_ctx.storage();
+    let owner = Some((storage.object_store.as_ref(), &storage.base));
+    let params = into_runtime_write_params(params.clone());
+    Box::pin(lance_table_runtime::write::blob_base_resolver_for_storage(
+        Some(storage),
+        Some(read_ctx.base_paths()),
+        &params,
+        schema,
+        owner,
+    ))
+    .await
+}
+
 /// Adapt the public Lance source without changing when it infers the schema.
 pub(crate) struct DataFusionWriteSource<S>(pub(crate) S);
 
@@ -462,6 +480,51 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
             created_blob_payloads,
             sidecar_rewrite,
             seed_hook: hook.as_ref().map(|hook| hook as &dyn WriteSeedHook),
+            ..Default::default()
+        },
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::dataset) async fn write_fragments_on_context_impl(
+    storage_version: ConcreteFileVersion,
+    read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
+    committed_dataset: Option<&Dataset>,
+    schema: Schema,
+    data: SendableRecordBatchStream,
+    params: WriteParams,
+    target_bases_info: Option<Vec<TargetBaseInfo>>,
+    file_row_counts: Option<Vec<usize>>,
+    preassigned_data_file_name: Option<Arc<String>>,
+    inherited_field_ids: bool,
+    disable_dictionary_split: bool,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+    sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+) -> Result<(Vec<Fragment>, Schema)> {
+    let storage = read_ctx.storage();
+    let hook =
+        committed_dataset.map(|dataset| seeds::LanceWriteSeedHook::new(dataset.session.clone()));
+    let table = committed_dataset.map(|dataset| dataset.table_view().to_table());
+    Box::pin(lance_table_runtime::write::write_fragments(
+        storage_version,
+        table.as_ref(),
+        storage.object_store.clone(),
+        &storage.base,
+        schema,
+        data,
+        into_runtime_write_params(params),
+        FragmentWriteOptions {
+            target_bases_info,
+            file_row_counts,
+            preassigned_data_file_name,
+            inherited_field_ids,
+            disable_dictionary_split,
+            created_blob_payloads,
+            sidecar_rewrite,
+            seed_hook: hook.as_ref().map(|hook| hook as &dyn WriteSeedHook),
+            existing_schema: Some(read_ctx.schema()),
+            existing_storage: Some((storage, read_ctx.base_paths())),
             ..Default::default()
         },
     ))

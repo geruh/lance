@@ -33,8 +33,8 @@ pub use storage::{
     build_tagged_frag_reuse_entry, decode_frag_reuse_ledger, decode_frag_reuse_ledger_from_content,
     encode_length_delimited_field, extract_raw_frag_reuse_content, frag_reuse_entry_appending,
     load_frag_reuse_index_details, load_frag_reuse_index_details_with_context,
-    load_frag_reuse_records, load_raw_frag_reuse_content,
-    preload_external_frag_reuse_history, spill_frag_reuse_history,
+    load_frag_reuse_records, load_raw_frag_reuse_content, preload_external_frag_reuse_history,
+    spill_frag_reuse_history,
 };
 pub use trim::{
     SUPERSEDED_PRUNE_PROPERTY, SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP,

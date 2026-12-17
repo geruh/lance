@@ -9,25 +9,36 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
-use lance_table::io::commit::{CommitHandler, ManifestLocation};
+use lance_table::format::is_detached_version;
+use lance_table::io::commit::CommitHandler;
 use lance_table::system_index::mem_wal::CompactedSsTable;
 use lance_table::transaction::action::{
     Action, RowSelection, SelectedRows, UpdateCompactedSsTables,
 };
 use lance_table::transaction::{StagedChanges, StagedStep};
-use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
+use lance_table_runtime::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
+use lance_table_runtime::write::{
+    AppendTarget, DeletionArtifacts, DeletionWriteOptions, write_uncommitted_append_fragments,
+    write_uncommitted_append_stream,
+};
 use uuid::Uuid;
 
-use super::write::{CommitArtifacts, DeleteBuilder, WrittenFragments};
-use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
-use crate::index::loading::load_all_indices;
+use super::scanner::ExprFilter;
+use super::write::delete::execute_delete_on_context;
+use super::write::seeds::LanceWriteSeedHook;
+use super::write::{
+    CommitArtifacts, DataFusionWriteSource, WrittenFragments, into_runtime_write_params,
+};
+use super::{CommitBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
+use crate::index::loading::{IndexCaches, IndexCatalog, load_all_indices};
+use crate::index::{IndexSegment, IndexSegmentBuilder};
 use crate::{Dataset, Error, Result};
+use lance_index::{IndexParams, IndexType};
 
 mod merge_insert;
 mod update;
 
-pub use lance_table::format::STAGED_VERSION;
 pub use merge_insert::StagedMergeInsertBuilder;
 pub use update::StagedUpdateBuilder;
 
@@ -148,70 +159,25 @@ impl StagedCommitBuilder {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct StagedReadState {
+    pub(super) read_ctx: Arc<FragmentReadContext>,
+    pub(super) catalog: IndexCatalog,
+    pub(super) caches: IndexCaches,
+    pub(super) history: Option<CommitHistory>,
+}
+
 struct StagedState {
     changes: StagedChanges,
-    staged_dataset: Option<Arc<Dataset>>,
-    /// Last staged view whose schema matches the working manifest. Starts at
-    /// `base` and advances when a staged step changes the effective write
-    /// schema (for example, legacy blob promotion).
-    append_base: Arc<Dataset>,
+    read_state: Option<StagedReadState>,
     artifacts: CommitArtifacts,
 }
 
-pub struct StagedIndices {
-    pub(crate) metadata: Arc<Vec<IndexMetadata>>,
-    // Appends preserve existing fragments. Verify their index claims against
-    // the committed history, never against the synthetic STAGED_VERSION.
-    pub(crate) base: Arc<Dataset>,
-}
-
 impl Dataset {
-    pub(crate) fn ensure_published(&self) -> Result<()> {
-        if self.manifest.version == STAGED_VERSION {
-            return Err(Error::invalid_input(
-                "Operation requires a committed dataset. Commit the uncommitted staged dataset's owning staged transaction first",
-            ));
-        }
-        Ok(())
-    }
-
-    fn with_staged_manifest(
-        self: &Arc<Self>,
-        mut manifest: Manifest,
-        indices: Vec<IndexMetadata>,
-    ) -> Self {
-        manifest.version = STAGED_VERSION;
-        // Not a committed manifest. A fresh location keeps the snapshot out of
-        // the committed manifest cache.
-        let identity = format!("private-{}", Uuid::new_v4());
-        let location = ManifestLocation {
-            version: manifest.version,
-            path: self
-                .table_state
-                .base
-                .clone()
-                .join("_staged")
-                .join(identity.as_str()),
-            size: None,
-            naming_scheme: self.manifest_location().naming_scheme,
-            e_tag: Some(identity.clone()),
-            identity: Some(identity),
-            last_modified: None,
-        };
-        let mut dataset = self.as_ref().clone();
-        dataset.set_manifest(Arc::new(manifest), location);
-        dataset.staged_indices = Some(Arc::new(StagedIndices {
-            metadata: Arc::new(indices),
-            base: self.clone(),
-        }));
-        dataset
-    }
-
     /// Begin an experimental append transaction from this committed version.
     ///
     /// See [`StagedTransaction`].
     pub async fn begin_experimental_transaction(&self) -> Result<StagedTransaction> {
-        self.ensure_published()?;
         if is_detached_version(self.manifest.version) {
             return Err(Error::not_supported(format!(
                 "Staged transactions require a mainline dataset version, got detached version {}",
@@ -229,8 +195,7 @@ impl Dataset {
             id: Uuid::new_v4().to_string(),
             state: StagedState {
                 changes,
-                staged_dataset: None,
-                append_base: base.clone(),
+                read_state: None,
                 artifacts: CommitArtifacts::new(),
             },
             base,
@@ -254,27 +219,32 @@ impl StagedTransaction {
         self.base.manifest.version
     }
 
-    fn staged_dataset(&mut self) -> Result<Arc<Dataset>> {
-        if let Some(cached) = self.state.staged_dataset.as_ref() {
+    pub(super) fn staged_read_state(&mut self) -> Result<StagedReadState> {
+        if let Some(cached) = self.state.read_state.as_ref() {
             return Ok(cached.clone());
         }
         let (manifest, indices) = self.state.changes.built_manifest()?;
-        self.state.changes.clear_write_schema_dirty();
-        let built = Arc::new(self.base.with_staged_manifest(manifest, indices));
-        self.state.staged_dataset = Some(built.clone());
-        self.state.append_base = built.clone();
-        Ok(built)
-    }
-
-    fn append_dataset(&mut self) -> Result<Arc<Dataset>> {
-        if !self.state.changes.write_schema_dirty() {
-            return Ok(self.state.append_base.clone());
-        }
-        let (manifest, indices) = self.state.changes.built_manifest()?;
-        self.state.changes.clear_write_schema_dirty();
-        let built = Arc::new(self.base.with_staged_manifest(manifest, indices));
-        self.state.append_base = built.clone();
-        Ok(built)
+        let storage = Arc::new(self.base.table_state.to_storage());
+        let read_budget = self.base.table_view().read_context().read_budget().cloned();
+        let read_ctx = Arc::new(FragmentReadContext::from_uncommitted(
+            storage,
+            Arc::new(manifest),
+            self.base.table_state.file_reader_options.clone(),
+            read_budget,
+        ));
+        let state = StagedReadState {
+            read_ctx,
+            catalog: IndexCatalog::InMemory(Arc::new(indices)),
+            caches: IndexCaches {
+                session: self.base.session.clone(),
+                index_cache: self.base.index_cache.clone(),
+                opened_vector_indices: Arc::default(),
+                fts_coverage_withdrawals: Arc::default(),
+            },
+            history: Some(self.base.commit_history()),
+        };
+        self.state.read_state = Some(state.clone());
+        Ok(state)
     }
 
     /// Scan the uncommitted snapshot.
@@ -282,9 +252,14 @@ impl StagedTransaction {
     /// Calling this method pins a non-empty commit to [`Self::base_version`],
     /// even if the returned scanner is never polled.
     pub fn scan(&mut self) -> Result<Scanner> {
-        let dataset = self.staged_dataset()?;
+        let state = self.staged_read_state()?;
         self.state.changes.pin_base_version();
-        Ok(dataset.scan())
+        Ok(Scanner::from_read_state(
+            state.read_ctx,
+            state.catalog,
+            state.caches,
+            state.history,
+        ))
     }
 
     /// Append batches.
@@ -313,11 +288,25 @@ impl StagedTransaction {
         params: &WriteParams,
     ) -> Result<()> {
         self.validate_append_params(params)?;
-        let target = self.append_dataset()?;
-        let written = InsertBuilder::new(target)
-            .with_params(params)
-            .write_uncommitted_fragments(batches)
-            .await?;
+        let runtime_params = into_runtime_write_params(params.clone());
+        let storage = self.base.table_state.to_storage();
+        let seed_table = self.base.table_view().to_table();
+        let seed_hook = LanceWriteSeedHook::new(self.base.session.clone());
+        let wm = self.state.changes.working_manifest();
+        let write_schema = wm.effective_write_schema()?;
+        let base_paths = wm.effective_base_paths();
+        let target = AppendTarget {
+            storage: &storage,
+            schema: write_schema.as_ref(),
+            base_paths: base_paths.as_ref(),
+            data_storage_format: wm.data_storage_format(),
+            uses_stable_row_ids: wm.uses_stable_row_ids(),
+            writer_feature_flags: wm.writer_feature_flags(),
+            seed_table: Some(&seed_table),
+            seed_hook: Some(&seed_hook),
+            seed_collector: None,
+        };
+        let written = write_uncommitted_append_fragments(target, batches, &runtime_params).await?;
         self.stage_append(written).await
     }
 
@@ -339,11 +328,27 @@ impl StagedTransaction {
         params: &WriteParams,
     ) -> Result<()> {
         self.validate_append_params(params)?;
-        let target = self.append_dataset()?;
-        let written = InsertBuilder::new(target)
-            .with_params(params)
-            .write_uncommitted_fragments_stream(source)
-            .await?;
+        let runtime_params = into_runtime_write_params(params.clone());
+        let storage = self.base.table_state.to_storage();
+        let seed_table = self.base.table_view().to_table();
+        let seed_hook = LanceWriteSeedHook::new(self.base.session.clone());
+        let wm = self.state.changes.working_manifest();
+        let write_schema = wm.effective_write_schema()?;
+        let base_paths = wm.effective_base_paths();
+        let target = AppendTarget {
+            storage: &storage,
+            schema: write_schema.as_ref(),
+            base_paths: base_paths.as_ref(),
+            data_storage_format: wm.data_storage_format(),
+            uses_stable_row_ids: wm.uses_stable_row_ids(),
+            writer_feature_flags: wm.writer_feature_flags(),
+            seed_table: Some(&seed_table),
+            seed_hook: Some(&seed_hook),
+            seed_collector: None,
+        };
+        let written =
+            write_uncommitted_append_stream(target, DataFusionWriteSource(source), &runtime_params)
+                .await?;
         self.stage_append(written).await
     }
 
@@ -352,8 +357,13 @@ impl StagedTransaction {
     /// Returns the number of rows deleted.
     pub async fn delete(&mut self, predicate: impl Into<String>) -> Result<u64> {
         let predicate = predicate.into();
-        let target = self.staged_dataset()?;
-        let mut filter_scanner = target.scan();
+        let read_state = self.staged_read_state()?;
+        let mut filter_scanner = Scanner::from_read_state(
+            read_state.read_ctx.clone(),
+            read_state.catalog.clone(),
+            read_state.caches.clone(),
+            read_state.history.clone(),
+        );
         filter_scanner.with_row_id();
         filter_scanner.filter(&predicate)?;
         let predicate_field_ids: Vec<i32> = filter_scanner
@@ -375,17 +385,22 @@ impl StagedTransaction {
                                 catalog.as_ref()
                             }
                         };
-                        resolve_top_level_field_id(target.schema(), name)
+                        resolve_top_level_field_id(read_state.read_ctx.schema(), name)
                     })
                     .collect::<Vec<_>>()
             })
             .collect();
 
         let deletion_options = self.deletion_write_options();
-        let (deletions, num_deleted_rows) = DeleteBuilder::new(target, predicate)
-            .with_deletion_options(deletion_options)
-            .execute_uncommitted_artifacts()
-            .await?;
+        let (deletions, _, num_deleted_rows) = execute_delete_on_context(
+            read_state.read_ctx,
+            read_state.catalog,
+            read_state.caches,
+            read_state.history,
+            &ExprFilter::Sql(predicate),
+            &deletion_options,
+        )
+        .await?;
         if deletions.is_empty() {
             return Ok(num_deleted_rows);
         }
@@ -405,6 +420,89 @@ impl StagedTransaction {
     /// Configure an update operation over the current staged table view.
     pub fn update(&mut self) -> Result<StagedUpdateBuilder<'_>> {
         StagedUpdateBuilder::try_new(self)
+    }
+
+    /// Build and stage an index segment over the current staged table view.
+    ///
+    /// When `fragments` is `Some`, indexes only those fragments (which may include
+    /// fragments appended earlier in this transaction); otherwise indexes all live
+    /// fragments in the current staged state.
+    pub async fn create_index(
+        &mut self,
+        columns: &[&str],
+        index_type: IndexType,
+        name: Option<String>,
+        params: &dyn IndexParams,
+        fragments: Option<Vec<u32>>,
+    ) -> Result<IndexSegment> {
+        let state = self.staged_read_state()?;
+        let index_name = match name {
+            Some(name) => name,
+            None => {
+                if columns.len() != 1 {
+                    return Err(Error::index(
+                        "Only support building index on 1 column at the moment".to_string(),
+                    ));
+                }
+                format!("{}_idx", columns[0])
+            }
+        };
+        let mut step_artifacts = CommitArtifacts::new();
+        let mut builder = IndexSegmentBuilder::from_read_state(
+            state.read_ctx,
+            state.catalog,
+            state.caches,
+            state.history,
+            columns,
+            index_type,
+            params,
+        )
+        .name_hint(index_name.clone());
+        if let Some(fragment_ids) = fragments {
+            builder = builder.fragments(fragment_ids);
+        }
+        let segment = match builder.execute_with_artifacts(&mut step_artifacts).await {
+            Ok(segment) => segment,
+            Err(err) => {
+                step_artifacts
+                    .reclaim(
+                        &self.base.table_state.object_store,
+                        &self.base.table_state.base,
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+        let staged = self.stage_index_segment_inner(&index_name, &segment);
+        self.finalize_step(step_artifacts, staged.map(|()| segment))
+            .await
+    }
+
+    /// Stage an already-built [`IndexSegment`] under `index_name` into this transaction.
+    ///
+    /// Provisional local fragment IDs covered by `segment` are automatically bound to
+    /// their [`Ref::Local`] actions within this transaction.
+    pub fn stage_index_segment(
+        &mut self,
+        index_name: impl Into<String>,
+        segment: &IndexSegment,
+    ) -> Result<()> {
+        let index_name = index_name.into();
+        self.stage_index_segment_inner(&index_name, segment)?;
+        self.record_committed_step(CommitArtifacts::new());
+        Ok(())
+    }
+
+    fn stage_index_segment_inner(
+        &mut self,
+        index_name: &str,
+        segment: &IndexSegment,
+    ) -> Result<()> {
+        let add = segment.to_add_index_segment_unchecked(index_name)?;
+        let mut step = self.state.changes.step("add_index_segment");
+        step.add_index_segment(add.parts().clone())?;
+        step.commit()?;
+        Ok(())
     }
 
     /// Configure a merge-insert operation over the current staged table view.
@@ -524,7 +622,7 @@ impl StagedTransaction {
 
     fn record_committed_step(&mut self, artifacts: CommitArtifacts) {
         self.state.artifacts.extend(artifacts);
-        self.state.staged_dataset = None;
+        self.state.read_state = None;
     }
 
     pub(super) async fn finalize_step<T>(

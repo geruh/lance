@@ -1040,7 +1040,8 @@ async fn write_fragments_direct_with_options(
                 )
                 .await?
             } else {
-                blob_base_resolver(dataset, &params, schema, Some((&object_store, base_dir))).await?
+                blob_base_resolver(dataset, &params, schema, Some((&object_store, base_dir)))
+                    .await?
             }
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,

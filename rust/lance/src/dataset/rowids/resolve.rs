@@ -24,11 +24,13 @@ use lance_table_runtime::rowids::{
 };
 use roaring::RoaringBitmap;
 
+#[cfg(test)]
+use crate::Dataset;
 use crate::index::loading::IndexCaches;
 use crate::session::index_caches::{
     PreparedRowIdFragmentKey, RowIdFragmentAliasKey, RowIdFragmentSpanKey, RowIdIndexKey,
 };
-use crate::{Dataset, Error, Result};
+use crate::{Error, Result};
 
 use super::cache::{
     deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
@@ -208,14 +210,9 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         // single-ID lookups use `Table`'s fast path, while bitmap/overlapping
         // snapshots delegate to `resolve_row_ids` -> `get_row_id_index_with`.
         return if let [row_id] = *row_ids {
-            try_resolve_point_take_row_id_with_context(
-                read_ctx,
-                row_id,
-                false,
-                &caches.index_cache,
-            )
-            .await
-            .map(|opt| opt.map(|addr| vec![addr]))
+            try_resolve_point_take_row_id_with_context(read_ctx, row_id, false, &caches.index_cache)
+                .await
+                .map(|opt| opt.map(|addr| vec![addr]))
         } else {
             Ok(None)
         };
@@ -316,9 +313,9 @@ pub(super) async fn try_resolve_inline_take_row_ids(
             let address = offset.map(|off| RowAddress::new_from_parts(fragment.id as u32, off));
             lookups.push(async move {
                 let deleted = match deletion {
-                    Some(identity) => {
-                        Some(load_deletions(read_ctx, &caches.index_cache, fragment, identity).await?)
-                    }
+                    Some(identity) => Some(
+                        load_deletions(read_ctx, &caches.index_cache, fragment, identity).await?,
+                    ),
                     None => None,
                 };
                 let Some(address) = address else {
@@ -462,6 +459,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
 /// the requested snapshot's deletions. Ignoring deletions uses the complete-index
 /// path instead. Fragment cache identities include the source content and do not
 /// require a manifest e-tag.
+#[cfg(test)]
 pub async fn resolve_row_ids(
     dataset: &Dataset,
     row_ids: &[u64],
@@ -472,7 +470,7 @@ pub async fn resolve_row_ids(
     resolve_row_ids_with_context(&read_ctx, &caches, row_ids, with_deletions).await
 }
 
-pub(crate) async fn resolve_row_ids_with_context(
+pub async fn resolve_row_ids_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
     row_ids: &[u64],
@@ -498,8 +496,7 @@ pub(crate) async fn resolve_row_ids_with_context(
             .map(|index| index.get_many(row_ids))
             .transpose();
     }
-    if let Some(addresses) =
-        super::group::try_resolve_with_group(read_ctx, caches, row_ids).await?
+    if let Some(addresses) = super::group::try_resolve_with_group(read_ctx, caches, row_ids).await?
     {
         return Ok(Some(addresses));
     }
@@ -635,9 +632,9 @@ pub(super) async fn resolve_fragments(
             let ids = unique_ids;
             range_queries.push(async move {
                 let deleted = match deletion {
-                    Some(identity) => {
-                        Some(load_deletions(read_ctx, &caches.index_cache, fragment, identity).await?)
-                    }
+                    Some(identity) => Some(
+                        load_deletions(read_ctx, &caches.index_cache, fragment, identity).await?,
+                    ),
                     None => None,
                 };
                 let addresses = ids[range.clone()]
@@ -822,8 +819,15 @@ async fn prepare_shared(
     let active = match reusable {
         Some(prepared) => prepared,
         None => Arc::new(
-            prepare_fragment(read_ctx, &caches.index_cache, fragment, key, row_ids, deletions)
-                .await?,
+            prepare_fragment(
+                read_ctx,
+                &caches.index_cache,
+                fragment,
+                key,
+                row_ids,
+                deletions,
+            )
+            .await?,
         ),
     };
     if active.lookup.is_some() {

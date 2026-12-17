@@ -53,15 +53,6 @@ impl CacheKey for LedgerKey {
     }
 }
 
-pub(super) async fn open_ledger(
-    dataset: &Dataset,
-    index: &IndexMetadata,
-) -> Result<Arc<FragReuseLedger>> {
-    let read_ctx = dataset.read_context();
-    let caches = dataset.index_caches();
-    open_ledger_with_context(&read_ctx, &caches, index).await
-}
-
 pub(super) async fn open_ledger_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
@@ -165,7 +156,7 @@ pub async fn open_mapping(
     open_mapping_with_context(&read_ctx, &caches, transition).await
 }
 
-pub(crate) async fn open_mapping_with_context(
+pub async fn open_mapping_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
     transition: &Transition,

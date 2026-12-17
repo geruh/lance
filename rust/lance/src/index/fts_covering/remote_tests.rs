@@ -188,7 +188,8 @@ async fn undeclared_column_withdraws_the_whole_document_file() -> Result<()> {
 async fn remap_preserves_covering_values_and_source_with_and_without_deletions(
     #[values(false, true)] stable_row_ids: bool,
 ) -> Result<()> {
-    let (dataset, payload, _, partition, _) = fixture_with_columns(3, &["id"], stable_row_ids).await?;
+    let (dataset, payload, _, partition, _) =
+        fixture_with_columns(3, &["id"], stable_row_ids).await?;
     let segment = &payload.files.indices[0];
     let source = LanceIndexStore::from_dataset_for_existing(&dataset, segment).await?;
     let path = format!("part_{partition}_docs.lance");

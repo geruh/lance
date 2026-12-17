@@ -29,6 +29,7 @@ use lance_table::format::IndexMetadata;
 use lance_table_runtime::commit::CommitHistory;
 use lance_table_runtime::fragment::FragmentReadContext;
 
+#[cfg(test)]
 use crate::Dataset;
 use crate::dataset::rowids::get_row_id_index_with_context;
 use crate::index::loading::{IndexCaches, IndexCatalog};
@@ -84,6 +85,7 @@ pub enum IndexedFtsLeaf<'a> {
 /// Returns `Ok(None)` if any target segment uses the frozen legacy inverted
 /// index format so the caller falls back to the scanner's shared general FTS
 /// pagination path without extending legacy readers.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_indexed_fts_search_after(
     dataset: Arc<Dataset>,
@@ -120,7 +122,7 @@ pub async fn execute_indexed_fts_search_after(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_indexed_fts_search_after_with_context(
+pub async fn execute_indexed_fts_search_after_with_context(
     read_ctx: Arc<FragmentReadContext>,
     catalog: IndexCatalog,
     caches: IndexCaches,
@@ -178,24 +180,6 @@ pub struct IndexedFtsSearch<'a> {
 }
 
 impl<'a> IndexedFtsSearch<'a> {
-    pub async fn open(
-        dataset: &'a Arc<Dataset>,
-        column: &'a str,
-        segments: &'a [IndexMetadata],
-        context: Arc<TaskContext>,
-    ) -> Result<Option<Self>> {
-        Self::open_with_context(
-            dataset.read_context(),
-            dataset.index_catalog(),
-            dataset.index_caches(),
-            Some(dataset.commit_history()),
-            column,
-            segments,
-            context,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_with_context(
         read_ctx: Arc<FragmentReadContext>,
@@ -377,22 +361,22 @@ impl<'a> IndexedFtsSearch<'a> {
         // row IDs instead of physical `_rowaddr`s. Translate to snapshot `_rowaddr`
         // inside `bm25_search_prepared_after` so every segment's local collector orders
         // and prunes in the canonical `(score DESC, _rowaddr ASC)` domain.
-        let row_id_to_addr: Option<RowIdToAddrFn> =
-            if !address_domain && read_ctx.uses_stable_row_ids() {
-                let row_id_index =
-                    get_row_id_index_with_context(&read_ctx, true, &caches.index_cache)
-                    .await?
-                    .ok_or_else(|| {
-                        Error::internal(
-                            "stable_row_ids dataset is missing row_id_index for FTS search-after",
-                        )
-                    })?;
-                Some(Arc::new(move |row_id: u64| {
-                    row_id_index.get(row_id).map(|addr| addr.map(u64::from))
-                }))
-            } else {
-                None
-            };
+        let row_id_to_addr: Option<RowIdToAddrFn> = if !address_domain
+            && read_ctx.uses_stable_row_ids()
+        {
+            let row_id_index = get_row_id_index_with_context(&read_ctx, true, &caches.index_cache)
+                .await?
+                .ok_or_else(|| {
+                    Error::internal(
+                        "stable_row_ids dataset is missing row_id_index for FTS search-after",
+                    )
+                })?;
+            Some(Arc::new(move |row_id: u64| {
+                row_id_index.get(row_id).map(|addr| addr.map(u64::from))
+            }))
+        } else {
+            None
+        };
 
         let hits = search_segments_after(
             surviving_indices,

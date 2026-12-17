@@ -100,7 +100,8 @@ pub(crate) fn covering_training_params(
 
 #[derive(Debug)]
 struct DatasetDocumentColumns {
-    dataset: Dataset,
+    read_ctx: Arc<lance_table_runtime::fragment::FragmentReadContext>,
+    index_cache: Arc<crate::session::index_caches::DSIndexCache>,
     projection: Schema,
     fields: Vec<(String, Arc<ArrowField>)>,
     field_ids: String,
@@ -112,13 +113,30 @@ pub(crate) async fn bind_document_columns(
     store: LanceIndexStore,
     ids: &[i32],
 ) -> Result<LanceIndexStore> {
+    bind_document_columns_with_context(
+        dataset.read_context(),
+        dataset.index_caches().index_cache,
+        Some(dataset),
+        store,
+        ids,
+    )
+    .await
+}
+
+pub(crate) async fn bind_document_columns_with_context(
+    read_ctx: Arc<lance_table_runtime::fragment::FragmentReadContext>,
+    index_cache: Arc<crate::session::index_caches::DSIndexCache>,
+    committed_dataset: Option<&Dataset>,
+    store: LanceIndexStore,
+    ids: &[i32],
+) -> Result<LanceIndexStore> {
     if ids.is_empty() {
         return Ok(store);
     }
+    let schema = read_ctx.schema();
     let mut fields = Vec::with_capacity(ids.len());
     for id in ids {
-        let field = dataset
-            .schema()
+        let field = schema
             .fields
             .iter()
             .find(|field| field.id == *id)
@@ -132,12 +150,7 @@ pub(crate) async fn bind_document_columns(
             name = format!("__covering_{id}");
             // Keep valid source names, even when one already uses our alias.
             // Distinct field IDs also make generated base aliases distinct.
-            while dataset
-                .schema()
-                .fields
-                .iter()
-                .any(|field| field.name == name)
-            {
+            while schema.fields.iter().any(|field| field.name == name) {
                 name.push('_');
             }
         }
@@ -145,13 +158,19 @@ pub(crate) async fn bind_document_columns(
             lance_index::scalar::lance_format::CoveringFile::stored_field(name, field.data_type());
         fields.push((field.name.clone(), Arc::new(stored)));
     }
+    let source = match committed_dataset {
+        Some(dataset) => crate::index::fts_covering::source_snapshot(dataset).await?,
+        None => None,
+    };
+    let projection = schema.project_by_ids(ids, true);
     Ok(
         store.with_fts_document_columns(Arc::new(DatasetDocumentColumns {
-            dataset: dataset.clone(),
+            read_ctx,
+            index_cache,
             fields,
-            source: crate::index::fts_covering::source_snapshot(dataset).await?,
+            source,
             field_ids: ids.iter().map(i32::to_string).collect::<Vec<_>>().join(","),
-            projection: dataset.schema().project_by_ids(ids, true),
+            projection,
         })),
     )
 }
@@ -197,10 +216,15 @@ impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentCo
         requested.fields.push(Field::try_from(
             documents.schema_ref().field_with_name(identity)?,
         )?);
-        let table = self.dataset.table_view().to_table();
-        let projection = TakeProjection::try_new(Arc::new(table.clone()), &requested)?;
-        let values = table
-            .take_with_options(selection, &projection, TakeOptions::default())
+        let projection = TakeProjection::try_new(self.read_ctx.clone(), &requested)?;
+        let values = projection
+            .take_with_context(
+                &self.read_ctx,
+                &self.index_cache,
+                selection,
+                TakeOptions::default(),
+                None,
+            )
             .await?;
         let positions = if values.num_rows() == ids.len() {
             None
@@ -853,6 +877,7 @@ pub(crate) async fn indexed_fts_index_params(
 /// over unindexed fragments. An explicit request selects between coexisting
 /// row and list-element indexes, but cannot contradict the only indexed
 /// granularity. With no index, the established row default is retained.
+#[cfg(test)]
 pub(crate) async fn resolve_query_document_granularity(
     dataset: &Dataset,
     column: &str,
@@ -931,16 +956,6 @@ pub(crate) async fn resolve_query_document_granularity_with_context(
 /// the flat sibling scan reaches such a leaf through
 /// [`flatten_fts_document_column`], which uses the same traversal a single-column
 /// match drives through [`FtsDocument`].
-pub(crate) async fn validate_combined_fields_target_column(
-    dataset: &Dataset,
-    column: &str,
-) -> Result<()> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    validate_combined_fields_target_column_with_context(&read_ctx, &catalog, &caches, column).await
-}
-
 pub(crate) async fn validate_combined_fields_target_column_with_context(
     read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
     catalog: &crate::index::loading::IndexCatalog,
@@ -1547,16 +1562,6 @@ impl Default for FtsDocumentProofBudget {
 
 /// Verify complete row-granularity membership using only document addresses.
 /// Candidates must have unchanged local physical addresses and no deletions.
-pub(in crate::index) async fn prove_fts_document_coverage(
-    dataset: &Dataset,
-    index: &IndexMetadata,
-    fragments: HashMap<u32, u32>,
-    budget: &mut FtsDocumentProofBudget,
-) -> Result<RoaringBitmap> {
-    let read_ctx = dataset.read_context();
-    prove_fts_document_coverage_with_context(&read_ctx, index, fragments, budget).await
-}
-
 pub(in crate::index) async fn prove_fts_document_coverage_with_context(
     read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
     index: &IndexMetadata,
@@ -2189,6 +2194,7 @@ pub(crate) async fn load_segments_with_context(
 /// Returns `None` when no FTS index is available or when any physical segment
 /// has unknown coverage. In either case, callers must not use the result for
 /// pruning.
+#[cfg(test)]
 pub(crate) async fn fts_index_fragment_bitmap(
     dataset: &Dataset,
     column: &str,

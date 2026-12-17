@@ -63,8 +63,12 @@ async fn load_spilled_last_updated_at_for_rewrites(
         loads.push(async move {
             Ok::<_, Error>((
                 fragment.id,
-                load_row_version_sequence_from_context(ctx, fragment, RowVersionKind::LastUpdatedAt)
-                    .await?,
+                load_row_version_sequence_from_context(
+                    ctx,
+                    fragment,
+                    RowVersionKind::LastUpdatedAt,
+                )
+                .await?,
             ))
         });
     }

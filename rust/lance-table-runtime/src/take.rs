@@ -515,9 +515,9 @@ async fn take_fragment_groups_with_context(
 ) -> Result<RecordBatch> {
     let read_ctx = Arc::new(ctx.clone());
     let mut groups = Vec::new();
-    for addresses in sorted_addrs.chunk_by(|a, b| {
-        RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
-    }) {
+    for addresses in sorted_addrs
+        .chunk_by(|a, b| RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id())
+    {
         let fragment_id = RowAddress::from(addresses[0]).fragment_id();
         let metadata = ctx.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
             if reorder {

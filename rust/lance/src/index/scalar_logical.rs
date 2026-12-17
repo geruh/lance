@@ -224,12 +224,11 @@ impl LogicalScalarIndex {
         }
 
         // Without stable row ids a row id is the row's address.
-        let row_domain =
-            if first.results_are_row_addresses() || !read_ctx.uses_stable_row_ids() {
-                SegmentRowDomain::RowAddress
-            } else {
-                SegmentRowDomain::RowId
-            };
+        let row_domain = if first.results_are_row_addresses() || !read_ctx.uses_stable_row_ids() {
+            SegmentRowDomain::RowAddress
+        } else {
+            SegmentRowDomain::RowId
+        };
         let metadata = segments
             .iter()
             .map(|(metadata, _)| metadata)
@@ -446,9 +445,10 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
 }
 
 fn index_intersects_context(index: &IndexMetadata, read_ctx: &FragmentReadContext) -> bool {
-    index.fragment_bitmap.as_ref().is_some_and(|index_bitmap| {
-        index_bitmap.intersection_len(read_ctx.fragment_bitmap()) > 0
-    })
+    index
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(|index_bitmap| index_bitmap.intersection_len(read_ctx.fragment_bitmap()) > 0)
 }
 
 /// List the committed, dataset-intersecting segments of a named scalar index.
@@ -478,7 +478,7 @@ pub async fn load_named_scalar_segments(
     .await
 }
 
-pub(crate) async fn load_named_scalar_segments_with_context(
+pub async fn load_named_scalar_segments_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -540,6 +540,7 @@ fn union_fragment_bitmaps(indices: &[IndexMetadata], index_name: &str) -> Result
 /// Only segments whose fragment bitmap intersects the dataset's current fragment set are
 /// considered. Returns `Ok(None)` when no such segment exists, `Ok(Some(bitmap))` otherwise.
 /// Errors if the segments disagree on their underlying index type.
+#[cfg(test)]
 pub async fn scalar_index_fragment_bitmap(
     dataset: &Dataset,
     column: &str,
@@ -560,7 +561,7 @@ pub async fn scalar_index_fragment_bitmap(
     .await
 }
 
-pub(crate) async fn scalar_index_fragment_bitmap_with_context(
+pub async fn scalar_index_fragment_bitmap_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -589,6 +590,7 @@ pub(crate) async fn scalar_index_fragment_bitmap_with_context(
 /// they are wrapped in a [`LogicalScalarIndex`] so the caller sees a single [`ScalarIndex`].
 /// Errors if no usable segment exists (the scanner planned a query against an index that is
 /// not present) or if the segments mix incompatible types.
+#[cfg(test)]
 pub async fn open_named_scalar_index(
     dataset: &Dataset,
     column: &str,
@@ -598,7 +600,7 @@ pub async fn open_named_scalar_index(
     open_scalar_index_segments(dataset, column, index_name, None, None, metrics).await
 }
 
-pub(crate) async fn open_named_scalar_index_with_context(
+pub async fn open_named_scalar_index_with_context(
     read_ctx: Arc<FragmentReadContext>,
     catalog: &IndexCatalog,
     caches: IndexCaches,
@@ -617,6 +619,7 @@ pub(crate) async fn open_named_scalar_index_with_context(
 ///
 /// A `None` scope preserves the unscoped behavior for that dimension. UUID selection happens
 /// before any segment is opened.
+#[cfg(test)]
 pub async fn open_scalar_index_segments(
     dataset: &Dataset,
     column: &str,
@@ -640,7 +643,7 @@ pub async fn open_scalar_index_segments(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_scalar_index_segments_with_context(
+pub async fn open_scalar_index_segments_with_context(
     read_ctx: Arc<FragmentReadContext>,
     catalog: &IndexCatalog,
     caches: IndexCaches,

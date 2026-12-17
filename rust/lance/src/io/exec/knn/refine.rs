@@ -37,7 +37,9 @@ use lance_index::vector::Query;
 use lance_io::scheduler::IoStats;
 use tracing::{Instrument, trace_span};
 
-use crate::dataset::{Dataset, ProjectionRequest};
+#[cfg(test)]
+use crate::dataset::Dataset;
+use crate::dataset::ProjectionRequest;
 use crate::dataset::TakeBuilder;
 use crate::index::loading::IndexCaches;
 use crate::index::vector::utils::get_vector_type;
@@ -262,6 +264,7 @@ pub struct BatchRefineExec {
 }
 
 impl BatchRefineExec {
+    #[cfg(test)]
     pub(crate) fn try_new(
         dataset: Arc<Dataset>,
         input: Arc<dyn ExecutionPlan>,

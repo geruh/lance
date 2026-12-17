@@ -25,6 +25,8 @@ use crate::dataset::write::merge_insert::exec::{
     MergeConditionExec,
 };
 use crate::dataset::{WhenMatched, WhenNotMatchedBySource, WriteParams};
+use crate::index::loading::IndexCaches;
+use lance_table_runtime::FragmentReadContext;
 
 use super::{MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams};
 
@@ -66,7 +68,9 @@ pub struct DeferredConditions {
 /// Output is empty.
 pub struct MergeInsertWriteNode {
     input: LogicalPlan,
-    pub(crate) dataset: Arc<Dataset>,
+    pub(crate) read_ctx: Arc<FragmentReadContext>,
+    pub(crate) caches: IndexCaches,
+    pub(crate) committed_dataset: Option<Arc<Dataset>>,
     pub(crate) params: MergeInsertParams,
     pub(crate) source_skipped_duplicates: Arc<AtomicU64>,
     pub(crate) write_sink: WriteSink,
@@ -82,7 +86,7 @@ impl std::fmt::Debug for MergeInsertWriteNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MergeInsertWriteNode")
             .field("input", &self.input)
-            .field("dataset", &self.dataset)
+            .field("uri", &self.read_ctx.storage().uri)
             .field("params", &self.params)
             .field("source_skipped_duplicates", &self.source_skipped_duplicates)
             .field("write_sink", &self.write_sink)
@@ -101,7 +105,7 @@ impl PartialEq for MergeInsertWriteNode {
             && self.source_blob_columns == other.source_blob_columns
             && self.deferred == other.deferred
             && self.input == other.input
-            && self.dataset.table_state.base == other.dataset.table_state.base
+            && self.read_ctx.storage().base == other.read_ctx.storage().base
     }
 }
 
@@ -114,7 +118,7 @@ impl std::hash::Hash for MergeInsertWriteNode {
         self.source_blob_columns.hash(state);
         self.deferred.hash(state);
         self.input.hash(state);
-        self.dataset.table_state.base.hash(state);
+        self.read_ctx.storage().base.hash(state);
     }
 }
 
@@ -143,7 +147,9 @@ impl MergeInsertWriteNode {
     )]
     pub fn new(
         input: LogicalPlan,
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        caches: IndexCaches,
+        committed_dataset: Option<Arc<Dataset>>,
         params: MergeInsertParams,
         source_skipped_duplicates: Arc<AtomicU64>,
         write_sink: WriteSink,
@@ -156,7 +162,9 @@ impl MergeInsertWriteNode {
         let schema = Arc::new(DFSchema::try_from(empty_schema).unwrap());
         Self {
             input,
-            dataset,
+            read_ctx,
+            caches,
+            committed_dataset,
             params,
             source_skipped_duplicates,
             write_sink,
@@ -235,7 +243,9 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
         }
         Ok(Self::new(
             inputs[0].clone(),
-            self.dataset.clone(),
+            self.read_ctx.clone(),
+            self.caches.clone(),
+            self.committed_dataset.clone(),
             self.params.clone(),
             self.source_skipped_duplicates.clone(),
             self.write_sink,
@@ -273,7 +283,7 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                         self.params.on.iter().any(|k| k == field.name())
                             || field.name() == MERGE_SOURCE_SENTINEL
                     } else {
-                        self.dataset
+                        self.read_ctx
                             .schema()
                             .fields
                             .iter()
@@ -308,7 +318,7 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                 // they must flow through to the write exec alongside
                 // `source.*`.
                 None if self
-                    .dataset
+                    .read_ctx
                     .schema()
                     .fields
                     .iter()
@@ -376,10 +386,11 @@ impl ExtensionPlanner for MergeInsertPlanner {
                 let mut input = physical_inputs[0].clone();
                 let update_if_deferred = write_node.deferred.update_if.is_some();
                 if write_node.deferred != DeferredConditions::default() {
-                    input = Arc::new(MergeConditionExec::try_new(
+                    input = Arc::new(MergeConditionExec::try_new_with_context(
                         input,
                         logical_inputs[0].schema(),
-                        write_node.dataset.clone(),
+                        write_node.read_ctx.clone(),
+                        write_node.caches.clone(),
                         write_node.deferred.update_if.clone(),
                         write_node.deferred.delete_if.clone(),
                         session,
@@ -389,7 +400,8 @@ impl ExtensionPlanner for MergeInsertPlanner {
                 let exec: Arc<dyn ExecutionPlan> = if Self::is_delete_only(&write_node.params) {
                     let mut exec = DeleteOnlyMergeInsertExec::try_new(
                         input,
-                        write_node.dataset.clone(),
+                        write_node.read_ctx.clone(),
+                        write_node.caches.clone(),
                         write_node.params.clone(),
                         write_node.source_skipped_duplicates.clone(),
                     )?;
@@ -400,7 +412,9 @@ impl ExtensionPlanner for MergeInsertPlanner {
                 } else if write_node.write_sink == WriteSink::RewriteColumns {
                     let exec = InPlaceMergeInsertExec::try_new(
                         input,
-                        write_node.dataset.clone(),
+                        write_node.read_ctx.clone(),
+                        write_node.caches.clone(),
+                        write_node.committed_dataset.clone(),
                         write_node.params.clone(),
                         write_node.source_skipped_duplicates.clone(),
                         write_node.spill_session_context.clone(),
@@ -414,7 +428,9 @@ impl ExtensionPlanner for MergeInsertPlanner {
                 } else {
                     let mut exec = FullSchemaMergeInsertExec::try_new(
                         input,
-                        write_node.dataset.clone(),
+                        write_node.read_ctx.clone(),
+                        write_node.caches.clone(),
+                        write_node.committed_dataset.clone(),
                         write_node.params.clone(),
                         write_node.source_skipped_duplicates.clone(),
                         write_node.source_blob_columns.clone(),

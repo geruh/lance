@@ -395,7 +395,10 @@ impl FragmentReadContext {
                     }
                     format!("row-visibility:{}", hash.finalize().to_hex())
                 });
-                (Cow::Owned(cache.with_key_prefix(fingerprint.as_str())), None)
+                (
+                    Cow::Owned(cache.with_key_prefix(fingerprint.as_str())),
+                    None,
+                )
             }
         }
     }
@@ -478,8 +481,13 @@ impl FragmentReadContext {
         fragment_id: u64,
         deletion_file: &DeletionFile,
     ) -> Result<Arc<DeletionVector>> {
-        read_deletion_file_from_storage(&self.storage, fragment_id, deletion_file, self.base_paths())
-            .await
+        read_deletion_file_from_storage(
+            &self.storage,
+            fragment_id,
+            deletion_file,
+            self.base_paths(),
+        )
+        .await
     }
 
     /// Read and cache the deletion vector for `fragment`, if any.
@@ -548,6 +556,63 @@ impl FragmentReadContext {
                 ),
             )
         })
+    }
+
+    /// Take physical row offsets from `fragment` under `projection` without a committed [`Table`].
+    pub async fn take_fragment_rows(
+        &self,
+        fragment: &Fragment,
+        row_offsets: &[u32],
+        projection: &Schema,
+        read_config: super::FragReadConfig,
+    ) -> Result<arrow_array::RecordBatch> {
+        super::FragmentReader::open(self, fragment, projection, read_config)
+            .await?
+            .take_rows(row_offsets)
+            .await
+    }
+
+    /// Per-field byte storage statistics for `fragment`, sorted by field ID.
+    pub async fn fragment_storage_stats(&self, fragment: &Fragment) -> Result<Vec<(u32, u64)>> {
+        let schema = self.schema();
+        if self.data_storage_format() == ConcreteFileVersion::V1 {
+            let mut totals: Vec<(u32, u64)> = schema
+                .field_ids()
+                .into_iter()
+                .map(|id| (id as u32, 0))
+                .collect();
+            totals.sort_unstable_by_key(|(field_id, _)| *field_id);
+            return Ok(totals);
+        }
+        let scan_scheduler = ScanScheduler::new(
+            self.storage.object_store.clone(),
+            SchedulerConfig::max_bandwidth(self.storage.object_store.as_ref()),
+        );
+        let read_config = super::FragReadConfig::default().with_scan_scheduler(scan_scheduler);
+        let mut stats = Vec::new();
+        for reader in self
+            .open_readers_with_full_metadata(fragment, schema, &read_config)
+            .await?
+        {
+            stats.extend(reader.storage_stats()?);
+        }
+        let overlay_readers = future::try_join_all(fragment.overlays.iter().map(|overlay| {
+            self.open_reader_with_full_metadata(&overlay.data_file, Some(schema), &read_config)
+        }))
+        .await?;
+        for reader in overlay_readers.into_iter().flatten() {
+            stats.extend(reader.storage_stats()?);
+        }
+        let mut totals =
+            HashMap::<u32, u64>::from_iter(schema.field_ids().into_iter().map(|id| (id as u32, 0)));
+        for (field_id, bytes) in stats {
+            if let Some(total) = totals.get_mut(&field_id) {
+                *total += bytes;
+            }
+        }
+        let mut totals: Vec<(u32, u64)> = totals.into_iter().collect();
+        totals.sort_unstable_by_key(|(field_id, _)| *field_id);
+        Ok(totals)
     }
 
     /// Compute starting logical offsets and deletion vectors across `fragments` in order.

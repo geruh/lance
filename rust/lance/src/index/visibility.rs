@@ -101,6 +101,7 @@ impl IndexVisibility {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn from_physical_rows(
         dataset: Arc<Dataset>,
         physical_rows: HashMap<u32, RoaringBitmap>,

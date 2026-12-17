@@ -223,7 +223,9 @@ pub(super) async fn load_deletions(
     deletion: InternalCacheKey,
 ) -> Result<Arc<DeletionVector>> {
     if fragment.deletion_file.is_none() {
-        return Err(Error::internal("row id deletion identity has no deletion file"));
+        return Err(Error::internal(
+            "row id deletion identity has no deletion file",
+        ));
     }
     // Fragment reads use the metadata cache. Share its allocation while keeping
     // the index-cache entry available when the metadata cache is disabled.

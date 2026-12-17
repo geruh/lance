@@ -17,9 +17,12 @@ use crate::{
             ensure_index_allowed_with_frag_reuse, ensure_index_kind_allowed_with_frag_reuse,
         },
         lifecycle::build_index_metadata_from_segments,
-        loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
+        loading::{
+            DatasetIndexInternalExt, IndexCaches, IndexCatalog, load_all_indices,
+            load_all_indices_by_name,
+        },
         memory_progress::{ObservedBuild, index_type_label},
-        scalar::build_scalar_index,
+        scalar::{build_scalar_index, build_scalar_index_with_context},
         vector::details::{vector_index_details, vector_index_details_default},
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
@@ -40,6 +43,8 @@ use lance_index::{
     },
 };
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
+use lance_table_runtime::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use std::{collections::HashMap, future::IntoFuture, sync::Arc};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
@@ -91,6 +96,22 @@ fn resolve_segment_target(
     params: &dyn IndexParams,
     is_copy_of_existing: bool,
 ) -> Result<ResolvedSegmentTarget> {
+    resolve_segment_target_for_schema(
+        dataset.schema(),
+        columns,
+        index_type,
+        params,
+        is_copy_of_existing,
+    )
+}
+
+fn resolve_segment_target_for_schema(
+    schema: &lance_core::datatypes::Schema,
+    columns: &[String],
+    index_type: IndexType,
+    params: &dyn IndexParams,
+    is_copy_of_existing: bool,
+) -> Result<ResolvedSegmentTarget> {
     if columns.len() != 1 {
         return Err(Error::index(
             "Only support building index on 1 column at the moment".to_string(),
@@ -132,7 +153,7 @@ fn resolve_segment_target(
     }
     let resolved_fts_field = if let Some(params) = &inverted_params {
         Some(crate::index::scalar::inverted::resolve_fts_field(
-            dataset.schema(),
+            schema,
             column_input,
             params.get_document_granularity(),
         )?)
@@ -145,21 +166,18 @@ fn resolve_segment_target(
         .unwrap_or(column_input);
     // Use case-insensitive lookup for both simple and nested paths.
     // resolve_case_insensitive tries exact match first, then falls back to case-insensitive.
-    let Some(field_path) = dataset.schema().resolve_case_insensitive(lookup_column) else {
+    let Some(field_path) = schema.resolve_case_insensitive(lookup_column) else {
         return Err(Error::index(format!(
             "CreateIndex: column '{column_input}' does not exist"
         )));
     };
     let field = if let Some(resolved) = &resolved_fts_field {
-        dataset
-            .schema()
-            .field_by_id(resolved.final_field_id)
-            .ok_or_else(|| {
-                Error::index(format!(
-                    "CreateIndex: FTS field path '{column_input}' resolved to missing field id {}",
-                    resolved.final_field_id
-                ))
-            })?
+        schema.field_by_id(resolved.final_field_id).ok_or_else(|| {
+            Error::index(format!(
+                "CreateIndex: FTS field path '{column_input}' resolved to missing field id {}",
+                resolved.final_field_id
+            ))
+        })?
     } else {
         *field_path.last().ok_or_else(|| {
             Error::index(format!(
@@ -215,7 +233,11 @@ fn observe_index_build(
 /// load manifest index metadata or check logical index name collisions, and does
 /// not open the fragment reuse index for scalar builds.
 pub struct IndexSegmentBuilder<'a> {
-    dataset: &'a Dataset,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    committed_dataset: Option<&'a Dataset>,
     columns: Vec<String>,
     index_type: IndexType,
     params: &'a dyn IndexParams,
@@ -237,9 +259,51 @@ impl<'a> IndexSegmentBuilder<'a> {
         index_type: IndexType,
         params: &'a dyn IndexParams,
     ) -> Self {
+        Self::from_read_state_inner(
+            dataset.read_context(),
+            dataset.index_catalog(),
+            dataset.index_caches(),
+            Some(dataset.commit_history()),
+            Some(dataset),
+            columns,
+            index_type,
+            params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_read_state(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        columns: &[&str],
+        index_type: IndexType,
+        params: &'a dyn IndexParams,
+    ) -> Self {
+        Self::from_read_state_inner(
+            read_ctx, catalog, caches, history, None, columns, index_type, params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_read_state_inner(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        committed_dataset: Option<&'a Dataset>,
+        columns: &[&str],
+        index_type: IndexType,
+        params: &'a dyn IndexParams,
+    ) -> Self {
         lance_index::registry::ensure_table_details_capabilities_registered();
         Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            committed_dataset,
             columns: columns.iter().map(|s| s.to_string()).collect(),
             index_type,
             params,
@@ -312,11 +376,13 @@ impl<'a> IndexSegmentBuilder<'a> {
     #[instrument(skip_all)]
     pub async fn execute(mut self) -> Result<IndexSegment> {
         let mut artifacts = CommitArtifacts::new();
-        let can_record_build = self.index_uuid.is_none() && self.preprocessed_data.is_none();
+        let can_record_build = self.index_uuid.is_none()
+            && self.preprocessed_data.is_none()
+            && self.committed_dataset.is_some();
         let result = async {
             let (segment, observed) = self.execute_segment_impl(&mut artifacts, None).await?;
-            if can_record_build {
-                super::provenance::record_built_segment_coverage(self.dataset, &segment).await?;
+            if can_record_build && let Some(dataset) = self.committed_dataset {
+                super::provenance::record_built_segment_coverage(dataset, &segment).await?;
             }
             Ok::<_, Error>((segment, observed))
         }
@@ -324,12 +390,23 @@ impl<'a> IndexSegmentBuilder<'a> {
         if result.is_err() {
             artifacts
                 .reclaim(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
+                    &self.read_ctx.storage().object_store,
+                    &self.read_ctx.storage().base,
                 )
                 .await;
         }
         let (segment, observed) = result?;
+        observed.finish();
+        Ok(segment)
+    }
+
+    /// Build an uncommitted [`IndexSegment`] while recording freshly minted
+    /// index directories into `artifacts` for caller-managed reclaim.
+    pub(crate) async fn execute_with_artifacts(
+        mut self,
+        artifacts: &mut CommitArtifacts,
+    ) -> Result<IndexSegment> {
+        let (segment, observed) = self.execute_segment_impl(artifacts, None).await?;
         observed.finish();
         Ok(segment)
     }
@@ -342,8 +419,8 @@ impl<'a> IndexSegmentBuilder<'a> {
         async move {
             let target = match pre_resolved {
                 Some(target) => target,
-                None => resolve_segment_target(
-                    self.dataset,
+                None => resolve_segment_target_for_schema(
+                    self.read_ctx.schema(),
                     &self.columns,
                     self.index_type,
                     self.params,
@@ -353,11 +430,16 @@ impl<'a> IndexSegmentBuilder<'a> {
             let column = target.column.as_str();
 
             // A fragment list naming the whole table is a whole-table build, not a
-            // subset: `effective_vector_fragments` normalizes it to `None` so a
-            // retrain gets the same row floor as a create.
+            // subset: `effective_vector_fragments_with_context` normalizes it to
+            // `None` so a retrain gets the same row floor as a create.
             let vector_fragments_for_validation =
                 is_builtin_vector_index(self.index_type, self.params)
-                    .then(|| effective_vector_fragments(self.dataset, self.fragments.as_deref()))
+                    .then(|| {
+                        effective_vector_fragments_with_context(
+                            &self.read_ctx,
+                            self.fragments.as_deref(),
+                        )
+                    })
                     .flatten();
             let vector_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>()
             {
@@ -367,8 +449,9 @@ impl<'a> IndexSegmentBuilder<'a> {
                 }
                 None => None,
             };
-            let train = should_train_index(
-                self.dataset,
+            let train = should_train_index_with_context(
+                &self.read_ctx,
+                self.committed_dataset,
                 self.train,
                 vector_fragments_for_validation.as_deref(),
                 vector_minimum_rows,
@@ -380,7 +463,7 @@ impl<'a> IndexSegmentBuilder<'a> {
             // silently train a different model later.
             if !train
                 && self.train
-                && !self.dataset.table_state.fragment_bitmap.is_empty()
+                && !self.read_ctx.fragment_bitmap().is_empty()
                 && let Some(params) = self.params.as_any().downcast_ref::<VectorIndexParams>()
                 && vector_params_have_precomputed_ivf(params)
             {
@@ -422,12 +505,12 @@ impl<'a> IndexSegmentBuilder<'a> {
             )?;
 
             let index_id = self.index_uuid.unwrap_or_else(Uuid::new_v4);
-            let index_dir = self.dataset.indices_dir().join(index_id.to_string());
+            let index_dir = self.read_ctx.indices_dir().join(index_id.to_string());
             if self.index_uuid.is_none() {
                 artifacts.push_minted_index_dir(index_dir);
             } else if self
-                .dataset
-                .table_state
+                .read_ctx
+                .storage()
                 .object_store
                 .exists(&index_dir.join(super::provenance::STAGED_COVERAGE_FILE))
                 .await?
@@ -446,9 +529,10 @@ impl<'a> IndexSegmentBuilder<'a> {
             )?;
             let progress = observed.progress();
             let covering_fields = match &target.inverted_params {
-                Some(params) => {
-                    crate::index::fts_covering::resolve(self.dataset, &params.covering_columns)?
-                }
+                Some(params) => crate::index::fts_covering::resolve_for_schema(
+                    self.read_ctx.schema(),
+                    &params.covering_columns,
+                )?,
                 None => vec![],
             };
             let created_index = match (self.index_type, self.params.index_name()) {
@@ -490,8 +574,12 @@ impl<'a> IndexSegmentBuilder<'a> {
                     }
 
                     let preprocessed_data = self.preprocessed_data.take();
-                    build_scalar_index(
-                        self.dataset,
+                    build_scalar_index_with_context(
+                        self.read_ctx.clone(),
+                        self.catalog.clone(),
+                        self.caches.clone(),
+                        self.history.clone(),
+                        self.committed_dataset,
                         column,
                         index_id,
                         &params,
@@ -519,8 +607,12 @@ impl<'a> IndexSegmentBuilder<'a> {
                     } else {
                         params
                     };
-                    build_scalar_index(
-                        self.dataset,
+                    build_scalar_index_with_context(
+                        self.read_ctx.clone(),
+                        self.catalog.clone(),
+                        self.caches.clone(),
+                        self.history.clone(),
+                        self.committed_dataset,
                         column,
                         index_id,
                         &params,
@@ -539,8 +631,12 @@ impl<'a> IndexSegmentBuilder<'a> {
                         .expect("IndexType::Inverted parameters were resolved above");
 
                     let params = scalar_params_from_inverted(inverted_params)?;
-                    build_scalar_index(
-                        self.dataset,
+                    build_scalar_index_with_context(
+                        self.read_ctx.clone(),
+                        self.catalog.clone(),
+                        self.caches.clone(),
+                        self.history.clone(),
+                        self.committed_dataset,
                         column,
                         index_id,
                         &params,
@@ -564,6 +660,12 @@ impl<'a> IndexSegmentBuilder<'a> {
                     | IndexType::IvfHnswRq,
                     LANCE_VECTOR_INDEX,
                 ) => {
+                    let dataset = self.committed_dataset.ok_or_else(|| {
+                        Error::not_supported(
+                            "Building vector index segments on an uncommitted staged transaction \
+                             is not yet supported; commit first or build a scalar/FTS index",
+                        )
+                    })?;
                     let vec_params = self
                         .params
                         .as_any()
@@ -576,19 +678,18 @@ impl<'a> IndexSegmentBuilder<'a> {
                     let index_version = vec_params.index_type().version() as u32;
                     let vector_label = self.name_hint.as_deref().unwrap_or(column);
 
-                    let effective_fragments =
-                        effective_vector_fragments(self.dataset, self.fragments.as_deref());
+                    let effective_fragments = effective_vector_fragments_with_context(
+                        &self.read_ctx,
+                        self.fragments.as_deref(),
+                    );
                     let (files, built_target) = if train {
                         // Only vector index builds consume the fragment reuse index during build.
-                        let fri = self
-                            .dataset
-                            .open_frag_reuse_index(&NoOpMetricsCollector)
-                            .await?;
+                        let fri = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
                         if let Some(fragments) = effective_fragments.as_deref() {
                             if vector_params_have_precomputed_ivf(vec_params) {
                                 let (segment_uuid, files) =
                                     Box::pin(build_distributed_vector_index(
-                                        self.dataset,
+                                        dataset,
                                         column,
                                         vector_label,
                                         index_id,
@@ -602,7 +703,7 @@ impl<'a> IndexSegmentBuilder<'a> {
                                 (files, None)
                             } else {
                                 let built = Box::pin(build_filtered_vector_index(
-                                    self.dataset,
+                                    dataset,
                                     column,
                                     vector_label,
                                     index_id,
@@ -616,7 +717,7 @@ impl<'a> IndexSegmentBuilder<'a> {
                             }
                         } else {
                             let built = Box::pin(build_vector_index(
-                                self.dataset,
+                                dataset,
                                 column,
                                 vector_label,
                                 index_id,
@@ -629,7 +730,7 @@ impl<'a> IndexSegmentBuilder<'a> {
                         }
                     } else {
                         let files = build_empty_vector_index(
-                            self.dataset,
+                            dataset,
                             column,
                             vector_label,
                             index_id,
@@ -646,13 +747,18 @@ impl<'a> IndexSegmentBuilder<'a> {
                 }
                 (IndexType::Vector, name)
                     if self
-                        .dataset
+                        .caches
                         .session
                         .index_extensions
                         .contains_key(&(IndexType::Vector, name.to_string())) =>
                 {
+                    let dataset = self.committed_dataset.ok_or_else(|| {
+                        Error::not_supported(
+                            "Vector index extension builds require a committed dataset",
+                        )
+                    })?;
                     let ext = self
-                        .dataset
+                        .caches
                         .session
                         .index_extensions
                         .get(&(IndexType::Vector, name.to_string()))
@@ -664,12 +770,12 @@ impl<'a> IndexSegmentBuilder<'a> {
                         ))?;
 
                     if train {
-                        ext.create_index(self.dataset, column, &index_id, self.params)
+                        ext.create_index(dataset, column, &index_id, self.params)
                             .await?;
                     }
-                    let index_dir = self.dataset.indices_dir().join(index_id.to_string());
+                    let index_dir = self.read_ctx.indices_dir().join(index_id.to_string());
                     let files = list_index_files_with_sizes(
-                        &self.dataset.table_state.object_store,
+                        &self.read_ctx.storage().object_store,
                         &index_dir,
                     )
                     .await?;
@@ -693,20 +799,14 @@ impl<'a> IndexSegmentBuilder<'a> {
 
             let (created_index_details, created_index_version, created_index_files) = created_index;
             let fields = fields_with_dependencies(
-                self.dataset.schema(),
+                self.read_ctx.schema(),
                 &[target.field_id],
                 &created_index_details,
             )?;
             let fragment_bitmap: Vec<u32> = if train {
                 match &self.fragments {
                     Some(fragment_ids) => fragment_ids.clone(),
-                    None => self
-                        .dataset
-                        .table_state
-                        .fragment_bitmap
-                        .as_ref()
-                        .iter()
-                        .collect(),
+                    None => self.read_ctx.fragment_bitmap().iter().collect(),
                 }
             } else {
                 Vec::new()
@@ -720,13 +820,18 @@ impl<'a> IndexSegmentBuilder<'a> {
                 fields,
                 details,
                 index_version,
-                self.dataset.manifest.version,
+                self.read_ctx.version(),
                 covering_fields,
             )
             .with_files(created_index_files)
             .with_created_at(Some(chrono::Utc::now()))
             .with_minor_version(minor_version);
-            crate::index::fts_covering::record_build_segment(&mut segment, self.dataset).await?;
+            crate::index::fts_covering::record_build_segment_with_context(
+                &mut segment,
+                &self.read_ctx,
+                self.committed_dataset,
+            )
+            .await?;
             Ok((segment, observed))
         }
         .boxed()
@@ -983,7 +1088,11 @@ impl<'a> CreateIndexBuilder<'a> {
             }
 
             let mut segment_builder = IndexSegmentBuilder {
-                dataset: self.dataset,
+                read_ctx: self.dataset.read_context(),
+                catalog: self.dataset.index_catalog(),
+                caches: self.dataset.index_caches(),
+                history: Some(self.dataset.commit_history()),
+                committed_dataset: Some(self.dataset),
                 columns: self.columns.clone(),
                 index_type: self.index_type,
                 params: self.params,
@@ -1013,7 +1122,6 @@ impl<'a> CreateIndexBuilder<'a> {
 
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
-        self.dataset.ensure_published()?;
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;
         if result.is_err() {
@@ -1441,8 +1549,9 @@ fn is_builtin_vector_index(index_type: IndexType, params: &dyn IndexParams) -> b
 ///
 /// A vector index is measured in non-null vectors, since a column of nulls
 /// trains nothing; every other type is satisfied by any row.
-async fn should_train_index(
-    dataset: &Dataset,
+async fn should_train_index_with_context(
+    read_ctx: &FragmentReadContext,
+    committed_dataset: Option<&Dataset>,
     train: bool,
     vector_fragments: Option<&[u32]>,
     minimum_rows: Option<usize>,
@@ -1452,7 +1561,7 @@ async fn should_train_index(
         return Ok(false);
     }
 
-    if dataset.table_state.fragment_bitmap.is_empty() {
+    if read_ctx.fragment_bitmap().is_empty() {
         return Ok(false);
     }
 
@@ -1460,14 +1569,27 @@ async fn should_train_index(
     // fragments, often supplies the IVF model, and owns the row math. Only
     // whole-table builds fall back to a definition-only index.
     if let Some(fragment_ids) = vector_fragments {
-        dataset.get_fragments_from_ids(fragment_ids)?;
+        for &id in fragment_ids {
+            if read_ctx.find_fragment(u64::from(id)).is_none() {
+                return Err(Error::invalid_input(format!(
+                    "Fragment {} does not exist",
+                    id
+                )));
+            }
+        }
         return Ok(true);
     }
 
     // A vector index counts vectors, since rows can hold none; every other
     // index type is satisfied by any row at all.
     let Some(minimum) = minimum_rows else {
-        return Ok(dataset.count_rows(None).await? > 0);
+        return Ok(read_ctx.count_rows().await? > 0);
+    };
+    let Some(dataset) = committed_dataset else {
+        return Err(Error::not_supported(
+            "Building vector index segments on an uncommitted staged transaction \
+             is not yet supported; commit first or build a scalar/FTS index",
+        ));
     };
     super::vector::has_vectors_to_train(dataset, column, minimum).await
 }
@@ -1479,10 +1601,13 @@ fn vector_params_have_precomputed_ivf(params: &VectorIndexParams) -> bool {
     )
 }
 
-fn effective_vector_fragments(dataset: &Dataset, fragments: Option<&[u32]>) -> Option<Vec<u32>> {
+fn effective_vector_fragments_with_context(
+    read_ctx: &FragmentReadContext,
+    fragments: Option<&[u32]>,
+) -> Option<Vec<u32>> {
     let fragments = Dataset::normalize_fragment_ids(fragments?);
     let fragment_bitmap: roaring::RoaringBitmap = fragments.iter().copied().collect();
-    (fragment_bitmap != *dataset.table_state.fragment_bitmap).then_some(fragments)
+    (fragment_bitmap != **read_ctx.fragment_bitmap()).then_some(fragments)
 }
 
 /// Validate that a user-supplied `index_uuid` is permitted for this build.

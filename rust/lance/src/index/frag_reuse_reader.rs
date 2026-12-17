@@ -5,14 +5,14 @@
 
 use super::lifecycle::DerivedIndexListing;
 use crate::Dataset;
-use crate::index::loading::IndexCaches;
-use lance_table_runtime::fragment::FragmentReadContext;
 use crate::index::frag_reuse::MissingCoverageReason;
+use crate::index::loading::IndexCaches;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_table::format::IndexMetadata;
 use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
+use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -39,6 +39,7 @@ fn check_reader_path() -> Result<()> {
 /// never be persisted back to a manifest: stored segment metadata keeps its
 /// original provenance.
 ///
+#[cfg(test)]
 pub(super) async fn load_indices(
     dataset: &Dataset,
     fri: &IndexMetadata,

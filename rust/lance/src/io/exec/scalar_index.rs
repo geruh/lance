@@ -393,15 +393,6 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
 /// segment, with no address-domain sibling to force conversion during `And`/
 /// `Or` combination — see `ScalarIndexExpr::evaluate_with_options`). A no-op
 /// when already row-address domain, which is the common case.
-pub(crate) async fn finalize_to_row_addrs(
-    dataset: &Dataset,
-    result: IndexExprResult,
-) -> Result<IndexExprResult> {
-    let read_ctx = dataset.table_view().read_context();
-    let caches = dataset.index_caches();
-    finalize_to_row_addrs_with_context(&read_ctx, &caches, result).await
-}
-
 pub(crate) async fn finalize_to_row_addrs_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
@@ -411,7 +402,9 @@ pub(crate) async fn finalize_to_row_addrs_with_context(
         return Ok(result);
     }
     result
-        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs_with_context(read_ctx, caches, mask))
+        .try_map(|mask| {
+            translate_row_id_plain_mask_to_row_addrs_with_context(read_ctx, caches, mask)
+        })
         .await
         .map(|r| r.with_domain(MaskDomain::RowAddress))
 }
@@ -426,14 +419,6 @@ pub(crate) async fn finalize_to_row_addrs_with_context(
 /// [`super::prefilter_union::PrefilterUnionExec`], whose `missing` branch is
 /// pinned to row-id domain (see that module); the fast path to
 /// [`super::filtered_read::FilteredReadExec`] never calls this.
-pub(crate) async fn finalize_to_row_ids(
-    dataset: &Dataset,
-    result: IndexExprResult,
-) -> Result<IndexExprResult> {
-    let read_ctx = dataset.table_view().read_context();
-    finalize_to_row_ids_with_context(&read_ctx, result).await
-}
-
 pub(crate) async fn finalize_to_row_ids_with_context(
     read_ctx: &FragmentReadContext,
     result: IndexExprResult,
@@ -466,15 +451,6 @@ async fn translate_physical_mask_to_row_ids(
 /// A shared scalar index segment can list addresses outside its query coverage;
 /// drop those allow-list entries before opening their row-id or deletion files.
 /// Keep all exclusions: removing a block-list entry would admit that row.
-pub(crate) async fn prefilter_upper_to_row_ids(
-    dataset: &Dataset,
-    upper: RowAddrMask,
-    fragments_covered: &RoaringBitmap,
-) -> Result<RowAddrMask> {
-    let read_ctx = dataset.table_view().read_context();
-    prefilter_upper_to_row_ids_with_context(&read_ctx, upper, fragments_covered).await
-}
-
 pub(crate) async fn prefilter_upper_to_row_ids_with_context(
     read_ctx: &FragmentReadContext,
     mut upper: RowAddrMask,
@@ -1860,7 +1836,9 @@ impl MapIndexExec {
             // index's native physical domain (zero-cost for BTree v1+), while
             // legacy `_rowid` mode converts for `TakeExec`.
             let query_result = match output_domain {
-                MaskDomain::RowId => finalize_to_row_ids_with_context(&read_ctx, query_result).await?,
+                MaskDomain::RowId => {
+                    finalize_to_row_ids_with_context(&read_ctx, query_result).await?
+                }
                 MaskDomain::RowAddress => {
                     finalize_to_row_addrs_with_context(&read_ctx, &caches, query_result).await?
                 }
@@ -3066,8 +3044,8 @@ mod tests {
                 decoded.upper,
                 &fragments,
             )
-                    .await
-                    .unwrap();
+            .await
+            .unwrap();
             assert_eq!(typed, streamed);
         };
 

@@ -106,6 +106,7 @@ pub(crate) struct QuantizedRefinementCache {
 }
 
 impl QuantizedRefinementCache {
+    #[cfg(test)]
     pub async fn for_segment(
         dataset: &crate::Dataset,
         index: &IndexMetadata,
@@ -124,19 +125,11 @@ impl QuantizedRefinementCache {
         original_query: &Query,
         options: QuantizedRefinementOptions,
     ) -> crate::Result<Option<Self>> {
-        Ok(Self::segment_identity_with_context(read_ctx, caches, index, options)
-            .await?
-            .and_then(|segment| segment.for_query(original_query)))
-    }
-
-    pub async fn segment_identity(
-        dataset: &crate::Dataset,
-        index: &IndexMetadata,
-        options: QuantizedRefinementOptions,
-    ) -> crate::Result<Option<Self>> {
-        let read_ctx = dataset.read_context();
-        let caches = dataset.index_caches();
-        Self::segment_identity_with_context(&read_ctx, &caches, index, options).await
+        Ok(
+            Self::segment_identity_with_context(read_ctx, caches, index, options)
+                .await?
+                .and_then(|segment| segment.for_query(original_query)),
+        )
     }
 
     pub async fn segment_identity_with_context(

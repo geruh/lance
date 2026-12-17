@@ -56,7 +56,7 @@ impl TableFilterSchema {
     }
 }
 
-pub(crate) fn filterable_schema_for_read_context(
+pub fn filterable_schema_for_read_context(
     read_ctx: &Arc<FragmentReadContext>,
     extra_columns: &[ArrowField],
 ) -> Result<SchemaRef> {

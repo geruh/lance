@@ -851,10 +851,6 @@ impl TakeExec {
     pub fn read_context(&self) -> &Arc<FragmentReadContext> {
         &self.read_ctx
     }
-
-    pub(crate) fn index_cache(&self) -> Option<&Arc<DSIndexCache>> {
-        self.index_cache.as_ref()
-    }
 }
 
 impl ExecutionPlan for TakeExec {
@@ -925,8 +921,8 @@ impl ExecutionPlan for TakeExec {
         partition: usize,
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let scan_budget =
-            super::utils::query_read_budget_for_context(&self.read_ctx, &context).map(|reader| {
+        let scan_budget = super::utils::query_read_budget_for_context(&self.read_ctx, &context)
+            .map(|reader| {
                 ScanBudget::new(
                     reader,
                     super::budget_wait_time(

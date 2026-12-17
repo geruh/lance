@@ -28,7 +28,8 @@ use crate::index::loading::{
 use crate::index::provenance::verify_fts_coverage_with_context;
 use crate::index::scalar::fetch_index_details_with_context;
 use crate::index::scalar::inverted::{
-    load_segment_details_with_context, load_segments_with_index_name_with_context, resolve_fts_field,
+    load_segment_details_with_context, load_segments_with_index_name_with_context,
+    resolve_fts_field,
 };
 use crate::io::exec::utils::IndexMetrics;
 use crate::session::Session;
@@ -158,14 +159,9 @@ impl FtsSegmentSelection {
         };
         // Exact selections can belong to a different logical index than the
         // unnamed query default. Only that selected index defines completeness.
-        let committed = load_indices_by_name_with_context(
-            read_ctx,
-            catalog,
-            caches,
-            history,
-            &first.name,
-        )
-        .await?;
+        let committed =
+            load_indices_by_name_with_context(read_ctx, catalog, caches, history, &first.name)
+                .await?;
         let selected = resolved
             .iter()
             .map(|segment| segment.uuid)
@@ -211,10 +207,9 @@ impl FtsSegmentSelection {
             .await?
             .map(Arc::from)
             .ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "No Inverted index found for column {}",
-                    column,
-                ))
+                DataFusionError::Execution(
+                    format!("No Inverted index found for column {}", column,),
+                )
             }),
             FtsSegmentSelectionMode::ExactResolved(segments) => {
                 if self.partition_scopes.is_some() {
@@ -250,8 +245,7 @@ impl FtsSegmentSelection {
             validate_index_name(index_name, Some(&segments))?;
         }
         let details =
-            load_segment_details_with_context(read_ctx, caches, column, &segments)
-                .await?;
+            load_segment_details_with_context(read_ctx, caches, column, &segments).await?;
         let indexed_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         if indexed_granularity != document_granularity {
             return Err(DataFusionError::Execution(format!(
@@ -317,13 +311,9 @@ async fn resolve_exact_uuids(
                 uuid, column, dataset_version
             ))
         })?;
-        let details = fetch_index_details_with_context(
-            read_ctx,
-            caches,
-            &field.canonical_path,
-            segment,
-        )
-        .await?;
+        let details =
+            fetch_index_details_with_context(read_ctx, caches, &field.canonical_path, segment)
+                .await?;
         if !is_inverted_details_type(&details.type_url) {
             return Err(DataFusionError::Execution(format!(
                 "Requested FTS segment UUID {uuid} from index {} for column {column} \

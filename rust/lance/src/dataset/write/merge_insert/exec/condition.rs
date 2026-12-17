@@ -35,6 +35,8 @@ use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::{
     MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, target_blob_handling,
 };
+use crate::index::loading::IndexCaches;
+use lance_table_runtime::FragmentReadContext;
 
 /// Evaluates merge conditions over target columns on the rows they gate.
 ///
@@ -52,7 +54,8 @@ pub struct MergeConditionExec {
 
 #[derive(Debug)]
 struct Evaluator {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    caches: IndexCaches,
     /// Gates `UpdateAll` on the matched rows.
     update_if: Option<Arc<dyn PhysicalExpr>>,
     /// Gates `Delete` on the target-only rows.
@@ -69,10 +72,31 @@ struct Evaluator {
 impl MergeConditionExec {
     /// `input_schema` is the logical schema of `input`, which carries the
     /// `source` / `target` qualifiers the conditions are resolved against.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         input_schema: &DFSchema,
         dataset: Arc<Dataset>,
+        update_if: Option<Expr>,
+        delete_if: Option<Expr>,
+        session: &dyn Session,
+    ) -> DFResult<Self> {
+        Self::try_new_with_context(
+            input,
+            input_schema,
+            dataset.read_context(),
+            dataset.index_caches(),
+            update_if,
+            delete_if,
+            session,
+        )
+    }
+
+    pub(crate) fn try_new_with_context(
+        input: Arc<dyn ExecutionPlan>,
+        input_schema: &DFSchema,
+        read_ctx: Arc<FragmentReadContext>,
+        caches: IndexCaches,
         update_if: Option<Expr>,
         delete_if: Option<Expr>,
         session: &dyn Session,
@@ -103,15 +127,15 @@ impl MergeConditionExec {
         let mut to_take = HashSet::new();
         let update_if = update_if
             .map(|condition| {
-                resolve_target_columns(condition, input_schema, &dataset, &mut to_take)
+                resolve_target_columns(condition, input_schema, read_ctx.schema(), &mut to_take)
             })
             .transpose()?;
         let delete_if = delete_if
             .map(|condition| {
-                resolve_target_columns(condition, input_schema, &dataset, &mut to_take)
+                resolve_target_columns(condition, input_schema, read_ctx.schema(), &mut to_take)
             })
             .transpose()?;
-        let columns = dataset
+        let columns = read_ctx
             .schema()
             .fields
             .iter()
@@ -124,13 +148,13 @@ impl MergeConditionExec {
             true => None,
             false => {
                 let mut take = ProjectionPlan::from_schema(
-                    dataset.clone(),
-                    &dataset.schema().project(&columns)?,
+                    read_ctx.clone(),
+                    &read_ctx.schema().project(&columns)?,
                 )?;
                 take.physical_projection = take
                     .physical_projection
                     .clone()
-                    .with_blob_handling(target_blob_handling(&dataset));
+                    .with_blob_handling(target_blob_handling(read_ctx.schema()));
                 Some(Arc::new(take))
             }
         };
@@ -194,7 +218,8 @@ impl MergeConditionExec {
         Ok(Self {
             properties: input.properties().clone(),
             evaluator: Arc::new(Evaluator {
-                dataset,
+                read_ctx,
+                caches,
                 update_if,
                 delete_if,
                 eval_schema,
@@ -220,11 +245,10 @@ impl MergeConditionExec {
 fn resolve_target_columns(
     condition: Expr,
     input_schema: &DFSchema,
-    dataset: &Dataset,
+    dataset_schema: &lance_core::datatypes::Schema,
     to_take: &mut HashSet<String>,
 ) -> DFResult<Expr> {
     let target = TableReference::bare("target");
-    let dataset_schema = dataset.schema();
     condition
         .transform(|expr| {
             let Expr::Column(column) = &expr else {
@@ -323,10 +347,14 @@ impl Evaluator {
             .map(|&i| take(batch.column(i), &indices, None))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(take) = &self.take {
-            let taken =
-                TakeBuilder::try_new_from_addresses(self.dataset.clone(), addrs, take.clone())?
-                    .execute()
-                    .await?;
+            let taken = TakeBuilder::try_new_from_addresses_with_context(
+                self.read_ctx.clone(),
+                self.caches.clone(),
+                addrs,
+                take.clone(),
+            )?
+            .execute()
+            .await?;
             if taken.num_rows() != candidates.len() {
                 return Err(DataFusionError::Internal(format!(
                     "Took {} of {} rows for the merge insert conditions",
@@ -530,7 +558,7 @@ mod tests {
             .unwrap(),
         );
         let scan = LanceTableProvider::new_with_ordering(ds.clone(), true, true, false)
-            .with_blob_handling(target_blob_handling(&ds));
+            .with_blob_handling(target_blob_handling(ds.schema()));
         let scanned = scan.schema().field_with_name("payload").unwrap().clone();
 
         let input = record_batch!(

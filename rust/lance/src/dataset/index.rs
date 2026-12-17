@@ -409,7 +409,18 @@ pub(crate) fn dataset_format_version(dataset: &Dataset) -> ConcreteFileVersion {
     versions::index_file_version(dataset.manifest.data_storage_format.lance_file_format())
 }
 
-pub(crate) fn open_new_index_store_with_context(
+#[async_trait]
+impl LanceIndexStoreExt for LanceIndexStore {
+    fn from_dataset_for_new(dataset: &Dataset, uuid: &Uuid) -> Result<Self> {
+        new_index_store_with_context(&dataset.read_context(), uuid)
+    }
+
+    async fn from_dataset_for_existing(dataset: &Dataset, index: &IndexMetadata) -> Result<Self> {
+        open_index_store(dataset, index, None).await
+    }
+}
+
+pub(crate) fn new_index_store_with_context(
     read_ctx: &lance_table_runtime::fragment::FragmentReadContext,
     uuid: &Uuid,
 ) -> Result<LanceIndexStore> {
@@ -425,28 +436,6 @@ pub(crate) fn open_new_index_store_with_context(
         Arc::new(cache),
         format_version,
     ))
-}
-
-#[async_trait]
-impl LanceIndexStoreExt for LanceIndexStore {
-    fn from_dataset_for_new(dataset: &Dataset, uuid: &Uuid) -> Result<Self> {
-        let index_dir = dataset.indices_dir().join(uuid.to_string());
-        let cache = dataset
-            .table_state
-            .metadata_cache
-            .file_metadata_cache(&index_dir);
-        let format_version = dataset_format_version(dataset);
-        Ok(Self::with_format_version(
-            dataset.table_state.object_store.clone(),
-            index_dir,
-            Arc::new(cache),
-            format_version,
-        ))
-    }
-
-    async fn from_dataset_for_existing(dataset: &Dataset, index: &IndexMetadata) -> Result<Self> {
-        open_index_store(dataset, index, None).await
-    }
 }
 
 /// The read schedulers shared by the segments of a single pruning predicate.

@@ -29,6 +29,7 @@ use lance_index::scalar::inverted::{
 
 use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank};
 use super::selection::FtsIndexMetrics;
+#[cfg(test)]
 use crate::Dataset;
 use crate::dataset::rowids::FragmentRowIdLookup;
 use lance_table_runtime::fragment::FragmentReadContext;
@@ -198,11 +199,14 @@ pub(super) async fn native_scored_documents_batch(
     stable_row_id_context: Option<&FragmentReadContext>,
 ) -> Result<RecordBatch> {
     if let Some(read_ctx) = stable_row_id_context {
-        let order =
-            stable_row_id_rank_order_with_context(read_ctx, &documents.rows, limit, memory, |doc| {
-                (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
-            })
-            .await?;
+        let order = stable_row_id_rank_order_with_context(
+            read_ctx,
+            &documents.rows,
+            limit,
+            memory,
+            |doc| (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index),
+        )
+        .await?;
         let selected = order.iter().map(|&(index, _)| &documents[index]);
         return match memory {
             Some(memory) => build_reserved_documents_batch(schema, selected, memory),
@@ -229,6 +233,7 @@ struct RetainedFragmentRowIds {
 }
 
 /// Only pin row-ID metadata for fragments that may produce candidates.
+#[cfg(test)]
 pub(super) async fn stable_row_id_lookup_for_fragments(
     dataset: &Dataset,
     fragments: roaring::RoaringBitmap,
@@ -297,14 +302,6 @@ pub(super) async fn stable_row_id_lookup_for_fragments_with_context(
     }))
 }
 
-pub(super) async fn stable_row_id_lookup(
-    dataset: &Dataset,
-    row_addrs: impl Iterator<Item = u64> + Send,
-    memory: Option<&FtsSearchMemory>,
-) -> Result<FtsStableRowIdFn> {
-    stable_row_id_lookup_with_context(&dataset.read_context(), row_addrs, memory).await
-}
-
 pub(super) async fn stable_row_id_lookup_with_context(
     read_ctx: &FragmentReadContext,
     row_addrs: impl Iterator<Item = u64> + Send,
@@ -318,16 +315,6 @@ pub(super) async fn stable_row_id_lookup_with_context(
 
 /// Rank the completed candidates without changing the addresses in the output.
 /// The legacy merge orders tied list elements of one row by coordinate.
-pub(super) async fn stable_row_id_rank_order<D: Sync>(
-    dataset: &Dataset,
-    hits: &[D],
-    limit: Option<usize>,
-    memory: Option<&FtsSearchMemory>,
-    key: impl Fn(&D) -> (u64, f32, &[u32]) + Send + Sync,
-) -> Result<FtsSearchResults<(usize, u64)>> {
-    stable_row_id_rank_order_with_context(&dataset.read_context(), hits, limit, memory, key).await
-}
-
 pub(super) async fn stable_row_id_rank_order_with_context<D: Sync>(
     read_ctx: &FragmentReadContext,
     hits: &[D],

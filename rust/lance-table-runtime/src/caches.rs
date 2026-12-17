@@ -352,12 +352,14 @@ impl CacheKey for RowAddrMaskKey<'_> {
         };
         match (self.e_tag, self.restrict_hash) {
             (None, None) => Cow::Owned(format!("row_addr_mask/{domain_tag}/{}", self.version)),
-            (None, Some(hash)) => {
-                Cow::Owned(format!("row_addr_mask/{domain_tag}/{}/{hash:x}", self.version))
-            }
-            (Some(e_tag), None) => {
-                Cow::Owned(format!("row_addr_mask/{domain_tag}/{}/{e_tag}", self.version))
-            }
+            (None, Some(hash)) => Cow::Owned(format!(
+                "row_addr_mask/{domain_tag}/{}/{hash:x}",
+                self.version
+            )),
+            (Some(e_tag), None) => Cow::Owned(format!(
+                "row_addr_mask/{domain_tag}/{}/{e_tag}",
+                self.version
+            )),
             (Some(e_tag), Some(hash)) => Cow::Owned(format!(
                 "row_addr_mask/{domain_tag}/{}/{e_tag}/{hash:x}",
                 self.version

@@ -75,7 +75,6 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
         return Ok(None);
     };
     if !dataset.manifest.uses_stable_row_ids()
-        || dataset.staged_indices.is_some()
         || segments
             .iter()
             .any(|index| index.name != reference.name || !is_plain_address_fts(index))
@@ -292,9 +291,7 @@ async fn prove_older_fts_merge(
             continue;
         };
         let version = run.version();
-        if version <= build_version
-            || version > read_ctx.version()
-            || versions.len() != rows as u64
+        if version <= build_version || version > read_ctx.version() || versions.len() != rows as u64
         {
             continue;
         }
@@ -377,14 +374,10 @@ pub(crate) async fn verify_fts_coverage_with_context(
 
 impl Dataset {
     pub(in crate::index) async fn fts_withdrawals(&self, name: &str) -> Result<Arc<Withdrawals>> {
-        let base = self
-            .staged_indices
-            .as_ref()
-            .map_or(self, |staged| staged.base.as_ref());
-        let read_ctx = base.read_context();
-        let catalog = base.index_catalog();
-        let caches = base.index_caches();
-        let history = base.commit_history();
+        let read_ctx = self.read_context();
+        let catalog = self.index_catalog();
+        let caches = self.index_caches();
+        let history = self.commit_history();
         fts_withdrawals_with_context(&read_ctx, &catalog, &caches, Some(&history), name).await
     }
 

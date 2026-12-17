@@ -1418,10 +1418,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     }
                     Some(segments) => {
                         let _details = load_segment_details_with_context(
-                            &read_ctx,
-                            &caches,
-                            &column,
-                            &segments,
+                            &read_ctx, &caches, &column, &segments,
                         )
                         .await?;
                         let indices = open_fts_segments_with_partitions(

@@ -77,18 +77,27 @@ pub fn create_scan_stream(
     }
 }
 
-pub async fn open_update_writer(
+pub async fn open_update_writer_on_context(
     version: ConcreteFileVersion,
-    dataset: &Dataset,
+    read_ctx: &lance_table_runtime::FragmentReadContext,
     schema: &Schema,
     allow_external_blob_outside_bases: bool,
 ) -> Result<Box<dyn GenericWriter>> {
-    let table = dataset.table_view().to_table();
-    Box::pin(lance_table_runtime::write::open_update_writer(
+    let manifest = read_ctx
+        .manifest()
+        .ok_or_else(|| Error::internal("open_update_writer_on_context requires a manifest"))?;
+    Box::pin(lance_table_runtime::write::open_update_writer_on_context(
         version,
-        &table,
+        lance_table_runtime::write::UpdateWriterContext {
+            storage: read_ctx.storage(),
+            schema: read_ctx.schema(),
+            base_paths: read_ctx.base_paths(),
+            max_field_id: manifest.max_field_id(),
+            has_managed_blobs: manifest.has_managed_blobs(),
+        },
         schema,
         allow_external_blob_outside_bases,
+        lance_file::writer::FileWriterOptions::default(),
     ))
     .await
 }
@@ -143,14 +152,15 @@ pub fn index_file_version(version: ConcreteFileVersion) -> ConcreteFileVersion {
     }
 }
 
-pub async fn row_group_size_for_rewrite(
+pub async fn row_group_size_for_rewrite_on_context(
     version: ConcreteFileVersion,
-    fragment: &FileFragment,
+    read_ctx: &lance_table_runtime::FragmentReadContext,
+    fragment: &Fragment,
 ) -> Result<Option<u32>> {
     match version {
         ConcreteFileVersion::V1 => {
-            let reader = fragment
-                .open_v1_fragment_reader(fragment.schema(), &Default::default())
+            let reader = read_ctx
+                .open_v1_fragment_reader(fragment, read_ctx.schema(), &Default::default())
                 .await?;
             Ok(reader.num_rows_in_batch(0))
         }
@@ -385,9 +395,10 @@ pub async fn collect_data_stats(
     }
 }
 
-pub fn merge_insert_indexed_take(
+pub fn merge_insert_indexed_take_with_context(
     version: ConcreteFileVersion,
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<lance_table_runtime::FragmentReadContext>,
+    index_cache: Arc<crate::session::index_caches::DSIndexCache>,
     mut index_mapper: Arc<dyn ExecutionPlan>,
     projection: Projection,
     add_row_addr: bool,
@@ -396,14 +407,22 @@ pub fn merge_insert_indexed_take(
         ConcreteFileVersion::V1 => {
             if add_row_addr {
                 let position = index_mapper.schema().fields().len();
-                index_mapper = Arc::new(AddRowAddrExec::try_new(
+                index_mapper = Arc::new(AddRowAddrExec::try_new_with_context(
                     index_mapper,
-                    dataset.clone(),
+                    read_ctx.clone(),
+                    index_cache.clone(),
                     position,
                 )?);
             }
             Ok(Arc::new(
-                TakeExec::try_new(dataset, index_mapper, projection)?.ok_or_else(|| {
+                TakeExec::try_new_with_context(
+                    read_ctx,
+                    Some(index_cache),
+                    index_mapper,
+                    projection,
+                    None,
+                )?
+                .ok_or_else(|| {
                     Error::internal("merge-insert legacy take unexpectedly needed no columns")
                 })?,
             ))
@@ -416,8 +435,8 @@ pub fn merge_insert_indexed_take(
             if add_row_addr {
                 projection = projection.with_row_addr();
             }
-            Ok(Arc::new(FilteredReadExec::try_new(
-                dataset,
+            Ok(Arc::new(FilteredReadExec::try_new_with_context(
+                read_ctx,
                 FilteredReadOptions::new(projection),
                 Some(index_mapper),
             )?))

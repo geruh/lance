@@ -54,6 +54,7 @@ use tracing::Instrument;
 use super::prefilter_union::PrefilterUnionExec;
 use super::row_addr_mask::MaskAndLoader;
 use super::scalar_index::ScalarIndexExec;
+#[cfg(test)]
 use crate::Dataset;
 use crate::dataset::rowids::row_ids_to_row_addrs_with_context;
 use crate::index::loading::IndexCaches;
@@ -382,15 +383,16 @@ fn shared_prefilter_future(
                                 if is_scalar_index_query {
                                     let exact_flag =
                                         Arc::new(std::sync::atomic::AtomicBool::new(false));
-                                    let mask = scalar_index_prefilter_loader_with_context_exactness(
-                                        &source,
-                                        partition,
-                                        context,
-                                        read_ctx,
-                                        Some(exact_flag.clone()),
-                                    )?
-                                    .load()
-                                    .await?;
+                                    let mask =
+                                        scalar_index_prefilter_loader_with_context_exactness(
+                                            &source,
+                                            partition,
+                                            context,
+                                            read_ctx,
+                                            Some(exact_flag.clone()),
+                                        )?
+                                        .load()
+                                        .await?;
                                     Ok((
                                         mask,
                                         exact_flag.load(std::sync::atomic::Ordering::Acquire),
@@ -545,26 +547,6 @@ fn prefilter_mask_future_with_exactness(
     ))
 }
 
-pub(crate) fn build_prefilter(
-    context: Arc<datafusion::execution::TaskContext>,
-    partition: usize,
-    prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
-    index_meta: &[IndexMetadata],
-    masks: PreFilterMasks,
-    metrics: &ExecutionPlanMetricsSet,
-) -> Result<Arc<DatasetPreFilter>> {
-    build_prefilter_with_context(
-        context,
-        partition,
-        prefilter_source,
-        ds.read_context(),
-        index_meta,
-        masks,
-        metrics,
-    )
-}
-
 pub(crate) fn build_prefilter_with_context(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
@@ -593,6 +575,7 @@ pub(crate) fn build_prefilter_with_context(
 
 /// Translates one treemap's entries from row-id domain to row-address
 /// domain.
+#[cfg(test)]
 pub(crate) async fn translate_treemap_to_row_addr_domain(
     dataset: &Dataset,
     treemap: &RowAddrTreeMap,
@@ -619,6 +602,7 @@ pub(crate) async fn translate_treemap_to_row_addr_domain_with_context(
     Ok(addrs.into_iter().flatten().collect())
 }
 
+#[cfg(test)]
 pub(crate) async fn row_id_mask_to_row_addr_domain(
     dataset: &Dataset,
     mask: Arc<RowAddrMask>,
@@ -684,31 +668,6 @@ async fn translate_overlay_block_in_domain_with_context(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_prefilter_in_domain(
-    context: Arc<datafusion::execution::TaskContext>,
-    partition: usize,
-    prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
-    index_meta: &[IndexMetadata],
-    masks: PreFilterMasks,
-    metrics: &ExecutionPlanMetricsSet,
-    address_domain: bool,
-) -> Result<Arc<DatasetPreFilter>> {
-    build_prefilter_in_domain_with_context(
-        context,
-        partition,
-        prefilter_source,
-        ds.read_context(),
-        ds.index_caches(),
-        index_meta,
-        masks,
-        metrics,
-        address_domain,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_prefilter_in_domain_with_context(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
@@ -741,41 +700,12 @@ pub(crate) async fn build_prefilter_in_domain_with_context(
         address_domain,
     )
     .await?;
-    let mut prefilter = DatasetPreFilter::new_with_context_in_domain(
-        read_ctx,
-        index_meta,
-        filter,
-        address_domain,
-    );
+    let mut prefilter =
+        DatasetPreFilter::new_with_context_in_domain(read_ctx, index_meta, filter, address_domain);
     if let Some(overlay_block) = overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
     }
     Ok(Arc::new(prefilter))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_prefilter_restricted_to_fragments_in_domain(
-    context: Arc<datafusion::execution::TaskContext>,
-    partition: usize,
-    prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
-    fragments: RoaringBitmap,
-    masks: PreFilterMasks,
-    metrics: &ExecutionPlanMetricsSet,
-    address_domain: bool,
-) -> Result<Arc<DatasetPreFilter>> {
-    build_prefilter_restricted_to_fragments_in_domain_with_context(
-        context,
-        partition,
-        prefilter_source,
-        ds.read_context(),
-        ds.index_caches(),
-        fragments,
-        masks,
-        metrics,
-        address_domain,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -918,21 +848,6 @@ pub(crate) struct SelectionVectorToPrefilter {
 }
 
 impl SelectionVectorToPrefilter {
-    pub(crate) fn try_new(
-        source: &Arc<dyn ExecutionPlan>,
-        partition: usize,
-        context: Arc<datafusion::execution::TaskContext>,
-        dataset: Arc<Dataset>,
-    ) -> Result<Self> {
-        Self::try_new_with_context_exactness(
-            source,
-            partition,
-            context,
-            dataset.read_context(),
-            None,
-        )
-    }
-
     pub(crate) fn try_new_with_context(
         source: &Arc<dyn ExecutionPlan>,
         partition: usize,
@@ -940,22 +855,6 @@ impl SelectionVectorToPrefilter {
         read_ctx: Arc<FragmentReadContext>,
     ) -> Result<Self> {
         Self::try_new_with_context_exactness(source, partition, context, read_ctx, None)
-    }
-
-    pub(crate) fn try_new_with_exactness(
-        source: &Arc<dyn ExecutionPlan>,
-        partition: usize,
-        context: Arc<datafusion::execution::TaskContext>,
-        dataset: Arc<Dataset>,
-        exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<Self> {
-        Self::try_new_with_context_exactness(
-            source,
-            partition,
-            context,
-            dataset.read_context(),
-            exact_flag,
-        )
     }
 
     pub(crate) fn try_new_with_context_exactness(
@@ -1039,6 +938,7 @@ pub(crate) fn scalar_index_prefilter_loader(
     scalar_index_prefilter_loader_with_exactness(source, partition, context, dataset, None)
 }
 
+#[cfg(test)]
 pub(crate) fn scalar_index_prefilter_loader_with_exactness(
     source: &Arc<dyn ExecutionPlan>,
     partition: usize,

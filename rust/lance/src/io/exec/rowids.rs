@@ -1027,9 +1027,10 @@ impl FragmentScopedLookup {
         self.covered.extend(fragment_ids);
         if self.lookup.is_none() || self.covered.len() != before {
             let scope = self.covered.iter().copied().collect::<Vec<_>>();
-            let lookup =
-                crate::dataset::rowids::live_row_addr_to_row_id_lookup_with_context(read_ctx, scope)
-                    .await?;
+            let lookup = crate::dataset::rowids::live_row_addr_to_row_id_lookup_with_context(
+                read_ctx, scope,
+            )
+            .await?;
             self.lookup = Some(Box::new(lookup) as RowAddrToRowIdLookup);
         }
         Ok(self

@@ -1115,12 +1115,9 @@ impl Scanner {
                     "ListElement FTS queries must explicitly specify a field path".to_string(),
                 ));
             }
-            let indexed_columns = fts_indexed_columns_with_context(
-                &self.read_ctx,
-                &self.catalog,
-                &self.caches,
-            )
-            .await?;
+            let indexed_columns =
+                fts_indexed_columns_with_context(&self.read_ctx, &self.catalog, &self.caches)
+                    .await?;
             resolved.query = fill_fts_query_column(&resolved.query, &indexed_columns, false)?;
             Self::set_missing_query_granularity(&mut resolved.query, DocumentGranularity::Row);
         }
@@ -1779,7 +1776,10 @@ impl Scanner {
                     .await?
                 {
                     FtsOverlayPlan::Unchanged(segments) => (
-                        IndexVisibility::from_physical_rows_with_context(self.read_ctx.clone(), HashMap::new()),
+                        IndexVisibility::from_physical_rows_with_context(
+                            self.read_ctx.clone(),
+                            HashMap::new(),
+                        ),
                         segments,
                     ),
                     FtsOverlayPlan::RowLevel {
@@ -1844,9 +1844,9 @@ impl Scanner {
                         query.clone(),
                         params.clone(),
                         prefilter_source.clone(),
-                    segments,
-                    document_granularity,
-                );
+                        segments,
+                        document_granularity,
+                    );
                 if let Some(index_name) = self.fts_index_name() {
                     phrase_exec = phrase_exec.with_index_name(index_name)?;
                 }
@@ -1885,7 +1885,10 @@ impl Scanner {
                 let flat_phrase_plan = self
                     .plan_flat_match_query(
                         target_fragments.to_vec(),
-                        IndexVisibility::from_physical_rows_with_context(self.read_ctx.clone(), HashMap::new()),
+                        IndexVisibility::from_physical_rows_with_context(
+                            self.read_ctx.clone(),
+                            HashMap::new(),
+                        ),
                         &flat_query,
                         &flat_params,
                         FlatMatchFilter::BeforeScoring(filter_plan),
@@ -2068,11 +2071,11 @@ impl Scanner {
                                 match_query.clone(),
                                 params.clone(),
                                 prefilter_source.clone(),
-                            segments,
-                            DocumentGranularity::Row,
-                        )
-                        .with_shared_scorer(shared_scorer.clone())
-                        .with_external_mask(self.external_row_mask.clone());
+                                segments,
+                                DocumentGranularity::Row,
+                            )
+                            .with_shared_scorer(shared_scorer.clone())
+                            .with_external_mask(self.external_row_mask.clone());
                         if let Some(index_name) = self.fts_index_name() {
                             exec = exec.with_index_name(index_name)?;
                         }
@@ -2088,7 +2091,10 @@ impl Scanner {
         let flat_plan = self
             .plan_flat_match_query(
                 corpus_fragments,
-                IndexVisibility::from_physical_rows_with_context(self.read_ctx.clone(), HashMap::new()),
+                IndexVisibility::from_physical_rows_with_context(
+                    self.read_ctx.clone(),
+                    HashMap::new(),
+                ),
                 &match_query,
                 &match_params,
                 FlatMatchFilter::AtEmission(candidate_filter),
@@ -2186,7 +2192,10 @@ impl Scanner {
                     .await?
                 {
                     FtsOverlayPlan::Unchanged(segments) => (
-                        IndexVisibility::from_physical_rows_with_context(self.read_ctx.clone(), HashMap::new()),
+                        IndexVisibility::from_physical_rows_with_context(
+                            self.read_ctx.clone(),
+                            HashMap::new(),
+                        ),
                         segments,
                     ),
                     FtsOverlayPlan::RowLevel {
@@ -2337,7 +2346,10 @@ impl Scanner {
                 let flat_match_plan = self
                     .plan_flat_match_query(
                         flat_frags,
-                        IndexVisibility::from_physical_rows_with_context(self.read_ctx.clone(), HashMap::new()),
+                        IndexVisibility::from_physical_rows_with_context(
+                            self.read_ctx.clone(),
+                            HashMap::new(),
+                        ),
                         query,
                         params,
                         flat_filter,
@@ -2488,7 +2500,9 @@ impl Scanner {
         // Without it a stable-row-id search would filter addresses against row
         // ids and drop allowed rows.
         if let Some(mask) = self.external_row_mask.clone() {
-            let mask = row_id_mask_to_row_addr_domain_with_context(&self.read_ctx, &self.caches, mask).await?;
+            let mask =
+                row_id_mask_to_row_addr_domain_with_context(&self.read_ctx, &self.caches, mask)
+                    .await?;
             return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
                 flat_match_plan,
                 mask,
@@ -2973,7 +2987,9 @@ impl Scanner {
         // what is emitted, not the corpus the scores are computed against, so
         // both children of a mixed plan keep scoring against the same statistics.
         if let Some(mask) = self.external_row_mask.clone() {
-            let mask = row_id_mask_to_row_addr_domain_with_context(&self.read_ctx, &self.caches, mask).await?;
+            let mask =
+                row_id_mask_to_row_addr_domain_with_context(&self.read_ctx, &self.caches, mask)
+                    .await?;
             return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
                 flat_plan, mask,
             )));
@@ -3147,8 +3163,7 @@ impl Scanner {
                         self.read_ctx.clone(),
                         self.caches.index_cache.clone(),
                         0,
-                    )?)
-                        as Arc<dyn ExecutionPlan>
+                    )?) as Arc<dyn ExecutionPlan>
                 } else {
                     input
                 };

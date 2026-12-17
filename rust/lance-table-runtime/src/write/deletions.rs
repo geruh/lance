@@ -41,9 +41,9 @@ impl DeletionPathMode {
 pub struct DeletionWriteOptions {
     /// Override the `read_version` stamped into deletion file names and metadata.
     ///
-    /// When `None`, defaults to `view.version_id()`. Staged operations pass the
-    /// committed base version here so deletion artifacts never carry
-    /// [`lance_table::format::STAGED_VERSION`].
+    /// When `None`, defaults to the read context's manifest version. Staged
+    /// operations pass the committed base version here so deletion artifacts
+    /// record the base version they read.
     pub read_version: Option<u64>,
     /// Controls whether external deletion files record an explicit relative `path`.
     path_mode: DeletionPathMode,
@@ -372,7 +372,8 @@ async fn write_deletions_raw_on_context(
         let offsets = *by_fragment.get(&fragment.id)?;
         let storage = storage.as_ref();
         Some(async move {
-            let deletion_vector = merge_fragment_deletions_on_context(ctx, fragment, offsets).await?;
+            let deletion_vector =
+                merge_fragment_deletions_on_context(ctx, fragment, offsets).await?;
             let physical_rows = ctx.physical_rows(fragment).await?;
             let outcome = write_fragment_deletions_on_storage(
                 storage,
@@ -402,7 +403,8 @@ pub async fn write_deletions_on_context(
     removed_row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<DeletionArtifacts> {
-    let outcomes = write_deletions_raw_on_context(ctx, manifest, removed_row_addrs, options).await?;
+    let outcomes =
+        write_deletions_raw_on_context(ctx, manifest, removed_row_addrs, options).await?;
     let mut artifacts = DeletionArtifacts::default();
     for (index, fragment_id, outcome) in outcomes {
         match outcome {
@@ -680,17 +682,19 @@ mod tests {
 
     #[tokio::test]
     async fn options_override_read_version_on_staged_view() {
-        use lance_table::format::STAGED_VERSION;
-
         let base_table = test_commit_table(6, 2).await;
         let base_version = base_table.version_id();
-        let mut staged_manifest = base_table.manifest().clone();
-        staged_manifest.version = STAGED_VERSION;
-        let staged_table = base_table.with_manifest_view(Arc::new(staged_manifest));
+        let staged_manifest = Arc::new(base_table.manifest().clone());
+        let staged_ctx = FragmentReadContext::from_uncommitted(
+            Arc::new(base_table.view().storage()),
+            staged_manifest.clone(),
+            None,
+            None,
+        );
 
         let rows = addresses(&[(0, 1)]);
         let options = DeletionWriteOptions::default().with_read_version(base_version);
-        let artifacts = write_deletions(staged_table.view(), &rows, &options)
+        let artifacts = write_deletions_on_context(&staged_ctx, &staged_manifest, &rows, &options)
             .await
             .unwrap();
         assert!(artifacts.removed_fragment_ids.is_empty());
@@ -713,10 +717,6 @@ mod tests {
         assert!(
             filename.starts_with(&format!("0-{base_version}-")),
             "expected base_version prefix in {filename}"
-        );
-        assert!(
-            !filename.contains(&STAGED_VERSION.to_string()),
-            "{filename}"
         );
     }
 

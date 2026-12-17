@@ -8,13 +8,11 @@ use super::{MergeInsertJob, exec::MergeInsertWriteResult};
 use crate::dataset::utils::SchemaAdapter;
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::seeds::collect_write_seeds;
-use crate::dataset::write::{
-    TargetBaseInfo, WriteParams, write_fragments_internal, write_fragments_internal_impl,
-};
+use crate::dataset::write::{TargetBaseInfo, WriteParams, write_fragments_on_context_impl};
 use crate::{
     Dataset,
     datafusion::dataframe::SessionContextExt,
-    dataset::{fragment::FileFragment, versions},
+    dataset::{fragment::FragReadConfig, versions},
 };
 use arrow_array::{RecordBatch, RecordBatchIterator, UInt64Array};
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -48,7 +46,9 @@ use lance_datafusion::{
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::Fragment;
+use lance_table_runtime::FragmentReadContext;
 use lance_table_runtime::write::FragmentColumnRewrite;
+use lance_table_runtime::write::SeedCollector;
 use roaring::RoaringBitmap;
 use std::{
     collections::HashSet,
@@ -135,7 +135,8 @@ impl MergeInsertJob {
         reason = "Partial updates carry operation-scoped spill resources and caller file-write parameters"
     )]
     pub(super) async fn update_fragments(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        committed_dataset: Option<Arc<Dataset>>,
         source: SendableRecordBatchStream,
         target_bases_info: Option<Vec<TargetBaseInfo>>,
         spill_session_context: &SessionContext,
@@ -230,9 +231,11 @@ impl MergeInsertJob {
         };
         let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
 
-        if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
+        if may_move_rows && adaptive::prefers_moving(&read_ctx, &source_schema, on, &counts).await?
+        {
             return adaptive::move_rows(
-                &dataset,
+                &read_ctx,
+                committed_dataset.as_deref(),
                 &source_schema,
                 on,
                 group_stream,
@@ -251,7 +254,7 @@ impl MergeInsertJob {
         let diagnostics = analysis::scope(spill_session_context);
         let new_fragments = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = JoinSet::new();
-        let task_limit = dataset.table_state.object_store.as_ref().io_parallelism();
+        let task_limit = read_ctx.storage().object_store.as_ref().io_parallelism();
         let reservation =
             MemoryConsumer::new("MergeInsert").register(session_ctx.task_ctx().memory_pool());
 
@@ -261,7 +264,7 @@ impl MergeInsertJob {
         // from completed tasks stay in primary storage where regular dataset
         // cleanup can reclaim them.
         async fn cleanup_on_failure(
-            dataset: &Dataset,
+            read_ctx: &FragmentReadContext,
             target_bases_info: &Option<Vec<TargetBaseInfo>>,
             new_fragments: &Mutex<Vec<Fragment>>,
             tasks: &mut JoinSet<Result<usize>>,
@@ -269,8 +272,8 @@ impl MergeInsertJob {
             tasks.shutdown().await;
             let written = new_fragments.lock().unwrap().clone();
             cleanup_data_fragments(
-                &dataset.table_state.object_store,
-                &dataset.table_state.base,
+                &read_ctx.storage().object_store,
+                &read_ctx.storage().base,
                 target_bases_info.as_deref(),
                 &written,
             )
@@ -282,28 +285,29 @@ impl MergeInsertJob {
                 Ok(Some(group)) => group,
                 Ok(None) => break,
                 Err(e) => {
-                    cleanup_on_failure(&dataset, &target_bases_info, &new_fragments, &mut tasks)
+                    cleanup_on_failure(&read_ctx, &target_bases_info, &new_fragments, &mut tasks)
                         .await;
                     return Err(e.into());
                 }
             };
+            #[allow(clippy::too_many_arguments)]
             async fn handle_fragment(
-                dataset: Arc<Dataset>,
-                fragment: FileFragment,
+                read_ctx: Arc<FragmentReadContext>,
+                committed_dataset: Option<Arc<Dataset>>,
+                metadata: Fragment,
                 mut batches: Vec<RecordBatch>,
                 rewritten: Arc<Mutex<Vec<FragmentColumnRewrite>>>,
                 reservation_size: usize,
                 write_version: ConcreteFileVersion,
                 diagnostics: Option<Arc<analysis::AnalysisScope>>,
             ) -> Result<usize> {
-                let metadata = fragment.metadata();
                 // batches still have _rowaddr
                 let write_schema = batches[0]
                     .schema()
                     .as_ref()
                     .without_column(ROW_ADDR)
                     .without_column(ROW_ID);
-                let write_schema = dataset.schema().project_by_schema(
+                let write_schema = read_ctx.schema().project_by_schema(
                     &write_schema,
                     OnMissing::Error,
                     OnTypeMismatch::Error,
@@ -341,7 +345,7 @@ impl MergeInsertJob {
                 // Record which offsets this fragment patched before the write
                 // paths below consume `_rowaddr`. Only stable row ids read the
                 // row-version metadata these drive, so skip the work otherwise.
-                let updated_row_offsets = if dataset.manifest.uses_stable_row_ids() {
+                let updated_row_offsets = if read_ctx.uses_stable_row_ids() {
                     get_row_addr_iter(&batches)
                         .map(|(row_addr, _)| RowAddress::from(row_addr).row_offset())
                         .collect()
@@ -374,11 +378,18 @@ impl MergeInsertJob {
                     // Exact, deletion-free coverage can be written directly because the
                     // batches are sorted by row address.
 
-                    let mut seeds =
-                        collect_write_seeds(write_version, &dataset, &write_schema).await?;
-                    let mut writer =
-                        versions::open_update_writer(write_version, &dataset, &write_schema, false)
-                            .await?;
+                    let mut seeds = if let Some(dataset) = committed_dataset.as_deref() {
+                        collect_write_seeds(write_version, dataset, &write_schema).await?
+                    } else {
+                        SeedCollector::disabled()
+                    };
+                    let mut writer = versions::open_update_writer_on_context(
+                        write_version,
+                        read_ctx.as_ref(),
+                        &write_schema,
+                        false,
+                    )
+                    .await?;
 
                     // We need to remove rowaddr before writing. The data file
                     // writer and the seed collector must then see the same
@@ -398,11 +409,13 @@ impl MergeInsertJob {
                         .next()
                         .map(|file| file.file_version())
                         .transpose()?
-                        .unwrap_or_else(|| {
-                            dataset.manifest.data_storage_format.lance_file_format()
-                        });
-                    if let Some(batch_size) =
-                        versions::row_group_size_for_rewrite(source_version, &fragment).await?
+                        .unwrap_or_else(|| read_ctx.data_storage_format());
+                    if let Some(batch_size) = versions::row_group_size_for_rewrite_on_context(
+                        source_version,
+                        read_ctx.as_ref(),
+                        &metadata,
+                    )
+                    .await?
                     {
                         // Need to match the existing batch size exactly, otherwise
                         // we'll get errors.
@@ -454,13 +467,22 @@ impl MergeInsertJob {
                         .map(|name| format_field_path_minimal(&[name]))
                         .collect::<Vec<_>>();
                     let existing_files_len = metadata.files.len();
-                    let mut updater = fragment
+                    let manifest = read_ctx.require_manifest()?;
+                    let _ = &committed_dataset;
+                    let mut updater = read_ctx
+                        .as_ref()
+                        .clone()
                         .updater_with_version(
+                            metadata.clone(),
+                            manifest.max_field_id(),
+                            manifest.has_managed_blobs(),
                             Some(&read_columns),
-                            Some((write_schema, dataset.schema().clone())),
+                            Some((write_schema, read_ctx.schema().clone())),
                             None,
                             None,
                             write_version,
+                            || crate::dataset::scanner::get_default_batch_size().unwrap_or(1024),
+                            FragReadConfig::default(),
                         )
                         .await?;
 
@@ -522,8 +544,10 @@ impl MergeInsertJob {
                 Ok(reservation_size)
             }
 
+            #[allow(clippy::too_many_arguments)]
             async fn handle_new_fragments(
-                dataset: Arc<Dataset>,
+                read_ctx: Arc<FragmentReadContext>,
+                committed_dataset: Option<Arc<Dataset>>,
                 batches: Vec<RecordBatch>,
                 new_fragments: Arc<Mutex<Vec<Fragment>>>,
                 reservation_size: usize,
@@ -549,7 +573,7 @@ impl MergeInsertJob {
                 let reader = RecordBatchIterator::new(batches, write_schema.clone());
                 let stream = reader_to_stream(Box::new(reader));
 
-                let write_schema = dataset
+                let write_schema = read_ctx
                     .schema()
                     .project_by_schema(
                         write_schema.as_ref(),
@@ -568,43 +592,29 @@ impl MergeInsertJob {
                         let (source, target) =
                             lance_table_runtime::write::blob_write_comparison_schemas(
                                 &source,
-                                dataset.schema(),
+                                read_ctx.schema(),
                                 write_version,
                             )?;
                         target.project_by_schema(&source, OnMissing::Error, OnTypeMismatch::Error)
                     })?;
 
-                let (fragments, _) = if let Some(scope) = diagnostics {
-                    write_fragments_internal_impl(
-                        write_version,
-                        Some(dataset.as_ref()),
-                        dataset.table_state.object_store.clone(),
-                        &dataset.table_state.base,
-                        write_schema,
-                        from_datafusion_stream(stream),
-                        write_params.as_ref().clone(),
-                        (*target_bases_info).clone(),
-                        None,
-                        None,
-                        false,
-                        false,
-                        Some(scope.blobs.clone()),
-                        None,
-                    )
-                    .await?
-                } else {
-                    write_fragments_internal(
-                        write_version,
-                        Some(dataset.as_ref()),
-                        dataset.table_state.object_store.clone(),
-                        &dataset.table_state.base,
-                        write_schema,
-                        stream,
-                        write_params.as_ref().clone(),
-                        (*target_bases_info).clone(),
-                    )
-                    .await?
-                };
+                let blob_inventory = diagnostics.as_ref().map(|scope| scope.blobs.clone());
+                let (fragments, _) = write_fragments_on_context_impl(
+                    write_version,
+                    read_ctx.as_ref(),
+                    committed_dataset.as_deref(),
+                    write_schema,
+                    from_datafusion_stream(stream),
+                    write_params.as_ref().clone(),
+                    (*target_bases_info).clone(),
+                    None,
+                    None,
+                    false,
+                    false,
+                    blob_inventory,
+                    None,
+                )
+                .await?;
 
                 new_fragments.lock().unwrap().extend(fragments);
                 Ok(reservation_size)
@@ -634,7 +644,7 @@ impl MergeInsertJob {
                         Ok(size) => reservation.shrink(size),
                         Err(e) => {
                             cleanup_on_failure(
-                                &dataset,
+                                &read_ctx,
                                 &target_bases_info,
                                 &new_fragments,
                                 &mut tasks,
@@ -649,17 +659,18 @@ impl MergeInsertJob {
             match frag_id.first() {
                 Some(ScalarValue::UInt64(Some(frag_id))) => {
                     let frag_id = *frag_id;
-                    let Some(fragment) = dataset.get_fragment(frag_id as usize) else {
+                    let Some(fragment) = read_ctx.find_fragment(frag_id).cloned() else {
+                        let branch = read_ctx.manifest().and_then(|m| m.branch.as_deref());
                         error!(
                             fragment_id = frag_id,
-                            dataset_uri = %dataset.uri(),
-                            manifest_version = dataset.manifest().version,
-                            manifest_path = %dataset.manifest_location().path,
-                            branch = ?dataset.manifest().branch,
+                            dataset_uri = %read_ctx.storage().uri,
+                            manifest_version = read_ctx.version(),
+                            manifest_path = %read_ctx.manifest_path(),
+                            branch = ?branch,
                             "Non-existent fragment id returned from merge result",
                         );
                         cleanup_on_failure(
-                            &dataset,
+                            &read_ctx,
                             &target_bases_info,
                             &new_fragments,
                             &mut tasks,
@@ -668,10 +679,10 @@ impl MergeInsertJob {
                         return Err(Error::internal(format!(
                             "Got non-existent fragment id from merge result: {} (uri={}, version={}, manifest={}, branch={})",
                             frag_id,
-                            dataset.uri(),
-                            dataset.manifest().version,
-                            dataset.manifest_location().path,
-                            dataset.manifest().branch.as_deref().unwrap_or("main"),
+                            read_ctx.storage().uri,
+                            read_ctx.version(),
+                            read_ctx.manifest_path(),
+                            branch.unwrap_or("main"),
                         )));
                     };
                     // Matched join columns are equal by definition. Retain
@@ -682,7 +693,8 @@ impl MergeInsertJob {
                         .collect::<std::result::Result<Vec<_>, _>>()?;
 
                     let fut = handle_fragment(
-                        dataset.clone(),
+                        read_ctx.clone(),
+                        committed_dataset.clone(),
                         fragment,
                         batches,
                         rewritten.clone(),
@@ -694,7 +706,8 @@ impl MergeInsertJob {
                 }
                 Some(ScalarValue::Null | ScalarValue::UInt64(None)) => {
                     let fut = handle_new_fragments(
-                        dataset.clone(),
+                        read_ctx.clone(),
+                        committed_dataset.clone(),
                         batches,
                         new_fragments.clone(),
                         memory_size,
@@ -706,7 +719,7 @@ impl MergeInsertJob {
                     tasks.spawn(fut);
                 }
                 _ => {
-                    cleanup_on_failure(&dataset, &target_bases_info, &new_fragments, &mut tasks)
+                    cleanup_on_failure(&read_ctx, &target_bases_info, &new_fragments, &mut tasks)
                         .await;
                     return Err(Error::internal(format!(
                         "Got non-fragment id from merge result: {:?}",
@@ -720,7 +733,7 @@ impl MergeInsertJob {
             match res.map_err(Error::from).and_then(|size| size) {
                 Ok(size) => reservation.shrink(size),
                 Err(e) => {
-                    cleanup_on_failure(&dataset, &target_bases_info, &new_fragments, &mut tasks)
+                    cleanup_on_failure(&read_ctx, &target_bases_info, &new_fragments, &mut tasks)
                         .await;
                     return Err(e);
                 }
@@ -743,9 +756,9 @@ impl MergeInsertJob {
                 continue;
             };
             all_fields_updated.extend(updated_fields.iter().map(|&f| f as u32));
-            if let Some(fragment) = dataset.get_fragment(rewrite.fragment_id as usize) {
+            if let Some(fragment) = read_ctx.find_fragment(rewrite.fragment_id) {
                 let mut tombstoned = HashSet::new();
-                for data_file in &fragment.metadata().files {
+                for data_file in &fragment.files {
                     for field in data_file.fields.iter() {
                         if updated_fields.contains(field) {
                             tombstoned.insert(*field);
@@ -763,7 +776,7 @@ impl MergeInsertJob {
         // coverage is pruned for the complete logical column that was rewritten.
         let directly_updated_fields = all_fields_updated.iter().copied().collect::<Vec<_>>();
         for field_id in directly_updated_fields {
-            if let Some(ancestry) = dataset.schema().field_ancestry_by_id(field_id as i32) {
+            if let Some(ancestry) = read_ctx.schema().field_ancestry_by_id(field_id as i32) {
                 all_fields_updated.extend(ancestry.into_iter().map(|field| field.id as u32));
             }
         }
@@ -847,7 +860,8 @@ mod tests {
         let spill_session_context = new_session_context(&spill_execution_options);
 
         let error = MergeInsertJob::update_fragments(
-            dataset.clone(),
+            dataset.read_context(),
+            Some(dataset.clone()),
             Box::pin(update_stream),
             None,
             &spill_session_context,

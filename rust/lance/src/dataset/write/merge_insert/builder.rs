@@ -9,6 +9,7 @@ use crate::dataset::write::merge_insert::job::merge_insert_execution_options;
 use crate::{
     Dataset,
     dataset::{ExternalBlobMode, WriteMode, WriteParams, versions},
+    index::loading::{IndexCaches, IndexCatalog},
 };
 use datafusion::execution::{memory_pool::MemoryLimit, runtime_env::RuntimeEnv};
 use itertools::Itertools;
@@ -16,6 +17,7 @@ use lance_core::{Error, Result};
 use lance_datafusion::exec::{new_session_context, new_session_context_with_runtime};
 use lance_file::version::LanceFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
+use lance_table_runtime::{CommitHistory, FragmentReadContext};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 impl MergeInsertBuilder {
@@ -31,9 +33,34 @@ impl MergeInsertBuilder {
     /// Join keys must identify top-level columns, including when inferred from
     /// the schema's unenforced primary key.
     pub fn try_new(dataset: Arc<Dataset>, on: Vec<String>) -> Result<Self> {
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = Some(dataset.commit_history());
+        Self::from_read_state_inner(read_ctx, catalog, caches, history, Some(dataset), on)
+    }
+
+    pub(in crate::dataset) fn from_read_state(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        on: Vec<String>,
+    ) -> Result<Self> {
+        Self::from_read_state_inner(read_ctx, catalog, caches, history, None, on)
+    }
+
+    fn from_read_state_inner(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        committed_dataset: Option<Arc<Dataset>>,
+        on: Vec<String>,
+    ) -> Result<Self> {
         // Determine the join keys to use. If `on` is empty, fall back to the
         // schema's unenforced primary key (if configured).
-        let schema = dataset.schema();
+        let schema = read_ctx.schema();
         let nested_key = |path: &str| {
             Error::invalid_input(format!(
                 "Merge insert key '{path}' must be a top-level column"
@@ -93,7 +120,11 @@ impl MergeInsertBuilder {
         };
 
         Ok(Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            committed_dataset,
             params: MergeInsertParams {
                 on: resolved_on,
                 when_matched: WhenMatched::DoNothing,
@@ -430,14 +461,8 @@ impl MergeInsertBuilder {
 
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
-        let write_version = self.params.write_version(&self.dataset);
-        versions::validate_write_version(
-            self.dataset
-                .manifest
-                .data_storage_format
-                .lance_file_format(),
-            write_version,
-        )?;
+        let write_version = self.params.write_version(&self.read_ctx);
+        versions::validate_write_version(self.read_ctx.data_storage_format(), write_version)?;
         if !self.params.insert_not_matched
             && self.params.when_matched == WhenMatched::DoNothing
             && self.params.delete_not_matched_by_source == WhenNotMatchedBySource::Keep
@@ -473,7 +498,11 @@ impl MergeInsertBuilder {
             new_session_context(&spill_execution_options)
         };
         Ok(MergeInsertJob {
-            dataset: self.dataset.clone(),
+            read_ctx: self.read_ctx.clone(),
+            catalog: self.catalog.clone(),
+            caches: self.caches.clone(),
+            history: self.history.clone(),
+            committed_dataset: self.committed_dataset.clone(),
             params,
             spill_session_context,
             spill_execution_options,

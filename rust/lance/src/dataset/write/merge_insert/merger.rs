@@ -635,7 +635,7 @@ pub(super) struct MergerCondition {
     /// The condition with each column reference bound to a struct field.
     expr: Expr,
     /// Top-level `target` fields the condition reads, in order of first reference.
-    target_columns: Vec<String>,
+    pub(super) target_columns: Vec<String>,
     /// Dataset columns among `target_columns` that the source does not carry,
     /// which the join must take from the target as well.
     pub(super) target_only_columns: Vec<String>,

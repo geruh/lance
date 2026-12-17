@@ -7,6 +7,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
 use lance_core::{Result, datatypes::Schema};
 use lance_table_runtime::blob::BlobV2BatchRewritePlan as RuntimeRewritePlan;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Dataset;
 
@@ -62,6 +63,21 @@ impl BlobV2BatchRewritePlan {
     ) -> Result<RecordBatch> {
         let table = dataset.table_view().to_table();
         Box::pin(self.0.transform_batch(&table, batch)).await
+    }
+
+    pub(crate) async fn transform_batch_on_context(
+        &self,
+        read_ctx: &FragmentReadContext,
+        batch: RecordBatch,
+    ) -> Result<RecordBatch> {
+        let manifest = read_ctx
+            .manifest()
+            .ok_or_else(|| lance_core::Error::internal("Blob rewrite requires a manifest"))?;
+        Box::pin(
+            self.0
+                .transform_batch_on_storage(read_ctx.storage(), manifest, batch),
+        )
+        .await
     }
 }
 

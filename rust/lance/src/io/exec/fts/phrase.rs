@@ -220,32 +220,6 @@ impl PhraseQueryExec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_context_and_document_granularity(
-        read_ctx: Arc<FragmentReadContext>,
-        catalog: IndexCatalog,
-        caches: IndexCaches,
-        history: Option<CommitHistory>,
-        committed_dataset: Option<Arc<Dataset>>,
-        query: PhraseQuery,
-        params: FtsSearchParams,
-        prefilter_source: PreFilterSource,
-        document_granularity: DocumentGranularity,
-    ) -> Self {
-        Self::new_with_context_and_selection(
-            read_ctx,
-            catalog,
-            caches,
-            history,
-            committed_dataset,
-            query,
-            params,
-            prefilter_source,
-            FtsSegmentSelection::all_committed(),
-            document_granularity,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_context_and_segments_and_document_granularity(
         read_ctx: Arc<FragmentReadContext>,
         catalog: IndexCatalog,

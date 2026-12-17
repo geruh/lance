@@ -43,13 +43,12 @@ use crate::{
     Dataset,
     dataset::{
         index::{
-            IndexReadSchedulers, LanceIndexStoreExt, open_index_store_with_context,
+            IndexReadSchedulers, LanceIndexStoreExt, new_index_store_with_context,
+            open_index_store_with_context,
         },
-        scanner::{ColumnOrdering, RowAddrMask, RowAddrTreeMap},
+        scanner::{ColumnOrdering, RowAddrMask, RowAddrTreeMap, Scanner},
     },
 };
-use lance_table_runtime::commit::CommitHistory;
-use lance_table_runtime::fragment::FragmentReadContext;
 use arrow_schema::DataType;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -95,6 +94,8 @@ use lance_index::scalar::{
 use lance_index::{Index, IndexCriteria, IndexType};
 use lance_io::scheduler::SchedulerConfig;
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 use log::info;
 use prost::Message;
 use tracing::instrument;
@@ -107,27 +108,14 @@ pub(crate) struct TrainingRequest {
 }
 
 impl TrainingRequest {
-    pub fn with_fragment_ids(
-        _dataset: Arc<Dataset>,
-        _column: String,
-        fragment_ids: Vec<u32>,
-    ) -> Self {
-        Self {
-            fragment_ids: Some(fragment_ids),
-        }
-    }
-
-    async fn create_empty_stream(
-        dataset: &Dataset,
+    async fn create_empty_stream_for_schema(
+        schema: &lance_core::datatypes::Schema,
         column: &str,
         criteria: &TrainingCriteria,
     ) -> Result<SendableRecordBatchStream> {
-        let column_field = dataset
-            .schema()
-            .field(column)
-            .ok_or(Error::invalid_input_source(
-                format!("No column with name {}", column).into(),
-            ))?;
+        let column_field = schema.field(column).ok_or(Error::invalid_input_source(
+            format!("No column with name {}", column).into(),
+        ))?;
 
         let mut fields = Vec::with_capacity(3);
         fields.push(arrow_schema::Field::new(
@@ -195,6 +183,8 @@ pub(crate) struct TrainingScanOptions {
     fragment_readahead: Option<usize>,
     /// I/O buffer budget in bytes for the training scan.
     io_buffer_size: Option<u64>,
+    /// Target decoded batch size in bytes when not overridden by reader options.
+    batch_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -309,9 +299,33 @@ pub(crate) async fn scan_training_data(
     selection: Option<TrainingRows>,
     options: TrainingScanOptions,
 ) -> Result<SendableRecordBatchStream> {
+    scan_training_data_with_context(
+        dataset.read_context(),
+        dataset.index_catalog(),
+        dataset.index_caches(),
+        Some(dataset.commit_history()),
+        column,
+        criteria,
+        selection,
+        options,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn scan_training_data_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    column: &str,
+    criteria: &TrainingCriteria,
+    selection: Option<TrainingRows>,
+    options: TrainingScanOptions,
+) -> Result<SendableRecordBatchStream> {
     let num_rows = match options.expected_rows {
         Some(rows) => rows as usize,
-        None => dataset.count_all_rows().await?,
+        None => read_ctx.count_rows().await?,
     };
 
     let mut exec_options = LanceExecutionOptions {
@@ -319,7 +333,7 @@ pub(crate) async fn scan_training_data(
         ..Default::default()
     };
 
-    let mut scan = dataset.scan();
+    let mut scan = Scanner::from_read_state(read_ctx.clone(), catalog, caches, history);
     if let Some(batch_readahead) = options.batch_readahead {
         scan.batch_readahead(batch_readahead);
     }
@@ -342,11 +356,10 @@ pub(crate) async fn scan_training_data(
     let explicit_pool_override = std::env::var("LANCE_MEM_POOL_SIZE")
         .ok()
         .and_then(|s| s.parse::<u64>().ok());
-    let existing_batch_size_bytes = dataset
-        .table_state
-        .file_reader_options
-        .as_deref()
-        .and_then(|opts| opts.batch_size_bytes);
+    let existing_batch_size_bytes = read_ctx
+        .file_reader_options()
+        .and_then(|opts| opts.batch_size_bytes)
+        .or(options.batch_size_bytes);
     let bounds = resolve_value_sorted_training_bounds(
         memory_limit,
         explicit_pool_override,
@@ -360,7 +373,7 @@ pub(crate) async fn scan_training_data(
     // Apply constrained-cgroup (< 2 GiB) scan readahead / IO bounds for all
     // scalar training scans (including TrainingOrdering::None such as
     // JsonIndexPlugin, which decodes wide JSONB upstream and sorts internally).
-    if let Some(batch_size_bytes) = bounds.batch_size_bytes {
+    if let Some(batch_size_bytes) = bounds.batch_size_bytes.or(options.batch_size_bytes) {
         scan.batch_size_bytes(batch_size_bytes);
     }
     if options.batch_readahead.is_none()
@@ -482,18 +495,37 @@ pub(crate) async fn load_training_data(
     fragment_ids: Option<Vec<u32>>,
     options: TrainingScanOptions,
 ) -> Result<SendableRecordBatchStream> {
-    // Create training request with fragment_ids if provided
-    let training_request = Box::new(match fragment_ids.clone() {
-        Some(fragment_ids) => TrainingRequest::with_fragment_ids(
-            Arc::new(dataset.clone()),
-            column.to_string(),
-            fragment_ids,
-        ),
-        None => TrainingRequest { fragment_ids: None },
-    });
+    load_training_data_with_context(
+        dataset.read_context(),
+        dataset.index_catalog(),
+        dataset.index_caches(),
+        Some(dataset.commit_history()),
+        column,
+        criteria,
+        fragments,
+        train,
+        fragment_ids,
+        options,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_training_data_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    column: &str,
+    criteria: &TrainingCriteria,
+    fragments: Option<Vec<Fragment>>,
+    train: bool,
+    fragment_ids: Option<Vec<u32>>,
+    options: TrainingScanOptions,
+) -> Result<SendableRecordBatchStream> {
+    let training_request = Box::new(TrainingRequest { fragment_ids });
 
     if train {
-        // Use the training request to scan data with fragment filtering
         if let Some(ref fragment_ids) = training_request.fragment_ids {
             let fragment_ids = fragment_ids
                 .clone()
@@ -501,27 +533,33 @@ pub(crate) async fn load_training_data(
                 .sorted()
                 .dedup()
                 .collect_vec();
-            let frags = dataset.get_frags_from_ordered_ids(&fragment_ids);
             let frags: Result<Vec<_>> = fragment_ids
                 .iter()
-                .zip(frags)
-                .map(|(id, frag)| {
-                    let Some(frag) = frag else {
-                        return Err(Error::invalid_input_source(
-                            format!("No fragment with id {}", id).into(),
-                        ));
-                    };
-                    Ok(frag.metadata().clone())
+                .map(|id| {
+                    read_ctx
+                        .find_fragment(u64::from(*id))
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::invalid_input_source(
+                                format!("No fragment with id {}", id).into(),
+                            )
+                        })
                 })
                 .collect();
             let selection = Some(TrainingRows::Fragments(frags?));
-            scan_training_data(dataset, column, criteria, selection, options).await
+            scan_training_data_with_context(
+                read_ctx, catalog, caches, history, column, criteria, selection, options,
+            )
+            .await
         } else {
             let selection = fragments.map(TrainingRows::Fragments);
-            scan_training_data(dataset, column, criteria, selection, options).await
+            scan_training_data_with_context(
+                read_ctx, catalog, caches, history, column, criteria, selection, options,
+            )
+            .await
         }
     } else {
-        TrainingRequest::create_empty_stream(dataset, column, criteria).await
+        TrainingRequest::create_empty_stream_for_schema(read_ctx.schema(), column, criteria).await
     }
 }
 
@@ -581,6 +619,34 @@ pub(crate) async fn load_fts_training_data(
     fragment_ids: Option<Vec<u32>>,
     params: &InvertedIndexParams,
 ) -> Result<SendableRecordBatchStream> {
+    load_fts_training_data_with_context(
+        dataset.read_context(),
+        dataset.index_catalog(),
+        dataset.index_caches(),
+        Some(dataset.commit_history()),
+        resolved,
+        criteria,
+        fragments,
+        train,
+        fragment_ids,
+        params,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_fts_training_data_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    resolved: &inverted::ResolvedFtsField,
+    criteria: &TrainingCriteria,
+    fragments: Option<Vec<Fragment>>,
+    train: bool,
+    fragment_ids: Option<Vec<u32>>,
+    params: &InvertedIndexParams,
+) -> Result<SendableRecordBatchStream> {
     let scan_config = resolve_fts_training_scan_config_for_limit(
         params,
         lance_core::memory::constrained_cgroup_limit_bytes(
@@ -588,25 +654,20 @@ pub(crate) async fn load_fts_training_data(
         ),
         get_num_compute_intensive_cpus(),
     );
-    // Row-count batching alone can retain large decoded text buffers in the
-    // scanner and indexing workers. Keep explicit reader settings, and apply
-    // a byte target only to this training scan, not to the caller's dataset.
-    let mut dataset = dataset.clone();
-    Arc::make_mut(
-        dataset
-            .table_state
-            .file_reader_options
-            .get_or_insert_with(Default::default),
-    )
-    .batch_size_bytes
-    .get_or_insert(scan_config.batch_size_bytes);
     let scan_column = if resolved.has_lists() {
         resolved.root_column.as_str()
     } else {
         resolved.canonical_path.as_str()
     };
-    let stream = load_training_data(
-        &dataset,
+    let batch_size_bytes = read_ctx
+        .file_reader_options()
+        .and_then(|opts| opts.batch_size_bytes)
+        .unwrap_or(scan_config.batch_size_bytes);
+    let stream = load_training_data_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
         scan_column,
         criteria,
         fragments,
@@ -618,6 +679,7 @@ pub(crate) async fn load_fts_training_data(
             batch_readahead: Some(scan_config.batch_readahead),
             fragment_readahead: scan_config.fragment_readahead,
             io_buffer_size: scan_config.io_buffer_size,
+            batch_size_bytes: Some(batch_size_bytes),
             ..Default::default()
         },
     )
@@ -791,6 +853,43 @@ pub(super) async fn build_scalar_index(
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<BuiltScalarIndex> {
+    build_scalar_index_with_context(
+        dataset.read_context(),
+        dataset.index_catalog(),
+        dataset.index_caches(),
+        Some(dataset.commit_history()),
+        Some(dataset),
+        column,
+        uuid,
+        params,
+        train,
+        fragment_ids,
+        preprocessed_data,
+        progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[instrument(level = "debug", skip_all)]
+pub(super) async fn build_scalar_index_with_context(
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    committed_dataset: Option<&Dataset>,
+    column: &str,
+    uuid: Uuid,
+    params: &ScalarIndexParams,
+    train: bool,
+    fragment_ids: Option<Vec<u32>>,
+    preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
+    progress: Arc<dyn IndexBuildProgress>,
+) -> Result<BuiltScalarIndex> {
+    let schema = read_ctx.schema();
+    let uses_stable_row_ids = read_ctx
+        .manifest()
+        .is_some_and(|manifest| manifest.uses_stable_row_ids());
     let inverted_params = (params.index_type.eq_ignore_ascii_case("inverted")
         || params.index_type.eq_ignore_ascii_case("fts"))
     .then(|| serde_json::from_str::<InvertedIndexParams>(params.params.as_deref().unwrap_or("{}")))
@@ -798,39 +897,40 @@ pub(super) async fn build_scalar_index(
     let resolved_fts_field = inverted_params
         .as_ref()
         .map(|params| {
-            inverted::resolve_fts_field(dataset.schema(), column, params.get_document_granularity())
+            inverted::resolve_fts_field(schema, column, params.get_document_granularity())
         })
         .transpose()?;
     let field = if let Some(resolved) = &resolved_fts_field {
-        let source = dataset
-            .schema()
-            .field_by_id(resolved.final_field_id)
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "FTS field id {} is missing from the dataset schema",
-                    resolved.final_field_id
-                ))
-            })?;
+        let source = schema.field_by_id(resolved.final_field_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "FTS field id {} is missing from the dataset schema",
+                resolved.final_field_id
+            ))
+        })?;
         if resolved.has_lists() {
             arrow_schema::Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true)
         } else {
             source.into()
         }
     } else {
-        let field = dataset
-            .schema()
-            .field(column)
-            .ok_or(Error::invalid_input_source(
-                format!("No column with name {}", column).into(),
-            ))?;
+        let field = schema.field(column).ok_or(Error::invalid_input_source(
+            format!("No column with name {}", column).into(),
+        ))?;
         field.into()
     };
 
-    let index_store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let index_store = new_index_store_with_context(&read_ctx, &uuid)?;
 
     let index_store = if let Some(params) = &inverted_params {
-        let ids = super::fts_covering::resolve(dataset, &params.covering_columns)?;
-        inverted::bind_document_columns(dataset, index_store, &ids).await?
+        let ids = super::fts_covering::resolve_for_schema(schema, &params.covering_columns)?;
+        inverted::bind_document_columns_with_context(
+            read_ctx.clone(),
+            caches.index_cache.clone(),
+            committed_dataset,
+            index_store,
+            &ids,
+        )
+        .await?
     } else {
         index_store
     };
@@ -843,17 +943,11 @@ pub(super) async fn build_scalar_index(
     })?;
     let mut training_request =
         trainer.new_training_request(params.params.as_deref().unwrap_or("{}"), &field)?;
-    // Only the plugin knows whether its stored layout depends on this, and the
-    // default is a no-op. FTS uses it to choose the `index_version` it trains
-    // at, which in turn names its document identity column -- the relabeling
-    // below covers the types whose version is a single fixed constant.
-    training_request.set_stable_row_ids(dataset.manifest.uses_stable_row_ids());
+    training_request.set_stable_row_ids(uses_stable_row_ids);
 
-    // A zone map trained from the table reuses the write seeds its fragments
-    // already carry and scans only the fragments without one. A caller that
-    // supplies the rows itself has already chosen what to train from.
     if train
         && preprocessed_data.is_none()
+        && let Some(dataset) = committed_dataset
         && params
             .index_type
             .eq_ignore_ascii_case(BuiltinIndexType::ZoneMap.as_str())
@@ -861,10 +955,7 @@ pub(super) async fn build_scalar_index(
         let zone_map_params = serde_json::from_str::<ZoneMapIndexBuilderParams>(
             params.params.as_deref().unwrap_or("{}"),
         )?;
-        // The zones hold what the scan yields: a blob column arrives as its
-        // descriptor, not as the schema's binary type.
-        let value_type = dataset
-            .schema()
+        let value_type = schema
             .field(column)
             .map(|field| {
                 lance_core::datatypes::BlobHandling::default()
@@ -903,8 +994,11 @@ pub(super) async fn build_scalar_index(
             let fts_params = inverted_params.as_ref().ok_or_else(|| {
                 Error::internal("resolved FTS field is missing its training parameters")
             })?;
-            load_fts_training_data(
-                dataset,
+            load_fts_training_data_with_context(
+                read_ctx.clone(),
+                catalog,
+                caches,
+                history,
                 resolved,
                 training_request.criteria(),
                 None,
@@ -915,8 +1009,11 @@ pub(super) async fn build_scalar_index(
             .await?
         }
         (None, None) => {
-            load_training_data(
-                dataset,
+            load_training_data_with_context(
+                read_ctx.clone(),
+                catalog,
+                caches,
+                history,
                 column,
                 training_request.criteria(),
                 None,
@@ -939,43 +1036,19 @@ pub(super) async fn build_scalar_index(
         )
         .await?;
 
-    // A list-element index names its keys; record which fields they are, so
-    // the index follows them through renames.
     if list_element::is_list_element(&created_index.index_details) {
-        let indexed_field = dataset
-            .schema()
+        let indexed_field = schema
             .field(column)
             .ok_or_else(|| Error::invalid_input(format!("No column with name {column}")))?;
         list_element::record_key_field_ids(indexed_field, &mut created_index)?;
     }
 
-    // BTree, Bitmap, LabelList, NGram, and RTree always train on physical row
-    // addresses -- the plugins' TrainingCriteria has no per-dataset awareness
-    // to vary that -- but a row address and a row id are the same value on a
-    // dataset that does not use stable row ids, so the trained page data is
-    // identical either way there. Label it with the pre-migration version in
-    // that case: an old build already understands it, so a user who never
-    // turns on stable row ids sees no forward-compatibility impact from the
-    // address-domain migration (see BTREE_ROW_ID_DOMAIN_VERSION,
-    // BITMAP_ROW_ID_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION,
-    // NGRAM_ROW_ID_DOMAIN_VERSION, and RTREE_ROW_ID_DOMAIN_VERSION).
-    // Only a stable-row-id dataset -- where the two domains genuinely
-    // diverge -- needs the address-domain version these plugins actually
-    // trained.
-    if !dataset.manifest.uses_stable_row_ids() {
+    if !uses_stable_row_ids {
         if let Some(version) = row_id_domain_version(&params.index_type) {
             created_index.index_version = version;
         } else if params.index_type.eq_ignore_ascii_case("json") {
-            // A JSON index trains its target the same way the target's own
-            // plugin would, so the same relabeling applies to a wrapped BTree,
-            // Bitmap, or LabelList.
             lance_index::scalar::json::relabel_as_row_id_domain(&mut created_index)?;
         }
-        // Inverted needs nothing here: its pre-migration version varies with
-        // the chosen posting format and document granularity, so it is settled
-        // before training instead (`set_stable_row_ids` on its training
-        // request) -- which is also what makes it write that version's
-        // identity column.
     }
 
     Ok(BuiltScalarIndex::from_created(created_index, &index_store))
@@ -1174,8 +1247,9 @@ fn scalar_index_cache(
     resolved: &Option<(Uuid, ResolvedRemapping)>,
 ) -> lance_core::cache::LanceCache {
     let cache_id = super::frag_reuse::fri_cache_id(resolved);
-    let index_cache = super::frag_reuse::scoped_index_cache_from_cache(&caches.index_cache, resolved)
-        .for_index(&index.uuid, cache_id);
+    let index_cache =
+        super::frag_reuse::scoped_index_cache_from_cache(&caches.index_cache, resolved)
+            .for_index(&index.uuid, cache_id);
     match super::local_fragment_aliases::alias_cache_namespace(index) {
         Some(namespace) => index_cache.with_key_prefix(&namespace),
         None => index_cache,
@@ -1313,30 +1387,6 @@ pub(crate) fn fragment_pruning_has_file_size(index: &IndexMetadata) -> bool {
     })
 }
 
-pub(crate) async fn open_scalar_index_for_pruning(
-    dataset: &Dataset,
-    column: &str,
-    index: &IndexMetadata,
-    stored: &[IndexMetadata],
-    shared: Option<&IndexReadSchedulers>,
-) -> Result<Arc<dyn ScalarIndex>> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    let history = dataset.commit_history();
-    open_scalar_index_for_pruning_with_context(
-        &read_ctx,
-        &catalog,
-        &caches,
-        Some(&history),
-        column,
-        index,
-        stored,
-        shared,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_scalar_index_for_pruning_with_context(
     read_ctx: &FragmentReadContext,
@@ -1363,19 +1413,6 @@ pub(crate) async fn open_scalar_index_for_pruning_with_context(
     .await?;
     let store = open_index_store_with_context(read_ctx, index, shared).await?;
     load_scalar_index_with_context(read_ctx, caches, column, index, resolved, metrics, store).await
-}
-
-pub(super) async fn open_scalar_index_with_remapping(
-    dataset: &Dataset,
-    column: &str,
-    index: &IndexMetadata,
-    resolved: Option<(Uuid, ResolvedRemapping)>,
-    metrics: &dyn MetricsCollector,
-) -> Result<Arc<dyn ScalarIndex>> {
-    let read_ctx = dataset.read_context();
-    let caches = dataset.index_caches();
-    open_scalar_index_with_remapping_context(&read_ctx, &caches, column, index, resolved, metrics)
-        .await
 }
 
 pub(super) async fn open_scalar_index_with_remapping_context(

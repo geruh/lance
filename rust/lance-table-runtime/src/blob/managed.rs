@@ -454,8 +454,14 @@ pub async fn managed_references_on_storage(
     stream: SendableRecordBatchStream,
     include_registered_sidecars: bool,
 ) -> Result<HashSet<(Option<u32>, String)>> {
-    collect_managed_references_on_storage(storage, manifest, stream, include_registered_sidecars, None)
-        .await
+    collect_managed_references_on_storage(
+        storage,
+        manifest,
+        stream,
+        include_registered_sidecars,
+        None,
+    )
+    .await
 }
 
 /// Discover referenced objects from stored descriptors without reading payloads.
@@ -466,8 +472,13 @@ pub async fn managed_references(
     include_registered_sidecars: bool,
 ) -> Result<HashSet<(Option<u32>, String)>> {
     let storage = table.state.to_storage();
-    managed_references_on_storage(&storage, &table.manifest, stream, include_registered_sidecars)
-        .await
+    managed_references_on_storage(
+        &storage,
+        &table.manifest,
+        stream,
+        include_registered_sidecars,
+    )
+    .await
 }
 
 /// Commit-free variant of [`managed_clone_references`].

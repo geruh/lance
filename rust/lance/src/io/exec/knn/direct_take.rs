@@ -489,12 +489,11 @@ pub(super) async fn execute_direct_take(
 
     metrics.direct_take_rows.add(row_ids.len());
 
-    let taken =
-        TakeBuilder::try_new_from_ids_with_context(read_ctx, caches, row_ids, projection)
-            .map_err(DataFusionError::from)?
-            .execute_with_io_stats(io_stats)
-            .await
-            .map_err(DataFusionError::from)?;
+    let taken = TakeBuilder::try_new_from_ids_with_context(read_ctx, caches, row_ids, projection)
+        .map_err(DataFusionError::from)?
+        .execute_with_io_stats(io_stats)
+        .await
+        .map_err(DataFusionError::from)?;
 
     if taken.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));

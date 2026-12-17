@@ -69,7 +69,6 @@ pub async fn table_identifier_from_read_context_with_manifest(
 /// Includes the dataset's latest storage options (if any) so the remote executor
 /// can open or cache the dataset with the correct storage configuration.
 pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::TableIdentifier> {
-    dataset.ensure_published()?;
     table_identifier_from_read_context(&dataset.read_context()).await
 }
 
@@ -79,7 +78,6 @@ pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::Tabl
 pub async fn table_identifier_from_dataset_with_manifest(
     dataset: &Dataset,
 ) -> Result<pb::TableIdentifier> {
-    dataset.ensure_published()?;
     table_identifier_from_read_context_with_manifest(&dataset.read_context()).await
 }
 
@@ -217,11 +215,10 @@ mod tests {
     #[tokio::test]
     async fn test_staged_dataset_scan_serialization_is_rejected(#[case] encoder: ScanEncoder) {
         let (staged_ctx, _dir) = staged_read_context_after_competing_append().await;
-        let options = FilteredReadOptions::new(lance_core::datatypes::Projection::full(
-            staged_ctx.clone(),
-        ));
-        let exec = FilteredReadExec::try_new_with_context(staged_ctx.clone(), options, None)
-            .unwrap();
+        let options =
+            FilteredReadOptions::new(lance_core::datatypes::Projection::full(staged_ctx.clone()));
+        let exec =
+            FilteredReadExec::try_new_with_context(staged_ctx.clone(), options, None).unwrap();
         let state = SessionContext::new().state();
         let prebuilt_identifier = pb::TableIdentifier {
             uri: staged_ctx.storage().uri.clone(),

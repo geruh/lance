@@ -54,6 +54,7 @@ pub(in crate::dataset) struct MergeInsertOutput {
     pub(in crate::dataset) read_version: u64,
     pub(in crate::dataset) write_result: MergeInsertWriteResult,
     pub(in crate::dataset) inserted_rows_filter: Option<KeyExistenceFilter>,
+    pub(in crate::dataset) condition_target_columns: Vec<String>,
     pub(in crate::dataset) target_bases_info: Option<Vec<TargetBaseInfo>>,
     pub(in crate::dataset) created_blob_payloads: Option<BlobPayloadInventory>,
     pub(in crate::dataset) stats: MergeStats,

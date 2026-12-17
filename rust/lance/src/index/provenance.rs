@@ -636,17 +636,6 @@ fn same_field_inputs(
 /// The physical field inputs must still match on fragments that kept their
 /// IDs. A remap may also address a fragment under an intermediate or new ID;
 /// only a recorded, value-preserving rewrite can establish that connection.
-pub(super) async fn verified_field_fragments(
-    built: &Dataset,
-    current: &Dataset,
-    fields: &[i32],
-) -> Result<RoaringBitmap> {
-    let built_ctx = built.read_context();
-    let current_ctx = current.read_context();
-    let history = current.commit_history();
-    verified_field_fragments_with_context(&built_ctx, &current_ctx, &history, fields).await
-}
-
 pub(super) async fn verified_field_fragments_with_context(
     built: &FragmentReadContext,
     current: &FragmentReadContext,
@@ -871,10 +860,6 @@ pub(crate) struct OrderedCoverageVerifier {
 }
 
 impl OrderedCoverageVerifier {
-    pub(crate) fn new(dataset: &Dataset) -> Self {
-        Self::with_context(dataset.read_context(), Some(dataset.commit_history()))
-    }
-
     pub(crate) fn with_context(
         read_ctx: Arc<FragmentReadContext>,
         history: Option<CommitHistory>,
@@ -1896,13 +1881,9 @@ pub(super) async fn normalize_optimize_source_coverage(
 ) -> Result<()> {
     let listing = load_all_indices(dataset).await?;
     for segment in segments {
-        let in_listing = if dataset.staged_indices.is_none() {
-            listing
-                .iter()
-                .any(|stored| same_optimize_source_metadata(stored, segment))
-        } else {
-            listing.contains(segment)
-        };
+        let in_listing = listing
+            .iter()
+            .any(|stored| same_optimize_source_metadata(stored, segment));
         if !in_listing {
             let unverified = unverified_coverage(dataset, segment, None, None, &[], true).await?;
             withdraw_unverified_coverage(segment, &unverified);

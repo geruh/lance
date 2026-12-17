@@ -9,8 +9,6 @@ use crate::index::frag_reuse_v0_cache::{
 use crate::index::loading::{
     IndexCaches, IndexCatalog, load_all_indices_with_catalog, open_frag_reuse_index_with_context,
 };
-use lance_table_runtime::commit::CommitHistory;
-use lance_table_runtime::fragment::FragmentReadContext;
 use lance_core::Error;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::deepsize::DeepSizeOf;
@@ -27,7 +25,9 @@ use lance_table::format::pb::FragmentReuseIndexDetails;
 use lance_table::format::pb::fragment_reuse_index_details::{self as pb_fri};
 #[cfg(test)]
 use lance_table::format::pb::fragment_reuse_index_details::{Content, InlineContent};
+use lance_table_runtime::commit::CommitHistory;
 use lance_table_runtime::frag_reuse as table_fri;
+use lance_table_runtime::fragment::FragmentReadContext;
 #[cfg(test)]
 use table_fri::{AddedRecords, encode_length_delimited_field, records_added_since};
 pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_frag_reuse_content};
@@ -85,6 +85,7 @@ impl std::fmt::Debug for ResolvedRemapping {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn v0_cache_identity(dataset: &Dataset, entry: &IndexMetadata) -> Uuid {
     lance_table_runtime::frag_reuse::v0_cache_identity(&dataset.manifest, entry)
 }
@@ -135,13 +136,6 @@ pub(crate) fn fri_cache_id(resolved: &Option<(Uuid, ResolvedRemapping)>) -> Opti
 /// `remap_row_ids_excluding` (see `translation_fingerprint`); cached
 /// translated objects hold the `FragmentReuseIndex` they were filled with, so
 /// a stale one must never be served under a changed state.
-pub(crate) fn scoped_index_cache(
-    dataset: &Dataset,
-    resolved: &Option<(Uuid, ResolvedRemapping)>,
-) -> crate::session::index_caches::DSIndexCache {
-    scoped_index_cache_from_cache(&dataset.index_cache, resolved)
-}
-
 pub(crate) fn scoped_index_cache_from_cache(
     index_cache: &crate::session::index_caches::DSIndexCache,
     resolved: &Option<(Uuid, ResolvedRemapping)>,
@@ -593,6 +587,7 @@ async fn fri_query_plan_with_context(
 /// metadata resolved for the query listing. Query callers must not substitute provenance for
 /// derived coverage, and an unknown or unavailable plan is refused instead of treated as empty
 /// coverage.
+#[cfg(test)]
 pub(crate) async fn resolve_query_segment_coverages(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
@@ -626,26 +621,6 @@ pub(crate) async fn resolve_query_segment_coverages_with_context(
 }
 
 /// Resolve query coverage using the unfiltered index listing for this snapshot.
-pub(crate) async fn resolve_query_segment_coverages_from_metadata(
-    dataset: &Dataset,
-    segments: &[&IndexMetadata],
-    stored: &[IndexMetadata],
-) -> lance_core::Result<Vec<RoaringBitmap>> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    let history = dataset.commit_history();
-    resolve_query_segment_coverages_from_metadata_with_context(
-        &read_ctx,
-        &catalog,
-        &caches,
-        Some(&history),
-        segments,
-        stored,
-    )
-    .await
-}
-
 pub(crate) async fn resolve_query_segment_coverages_from_metadata_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
@@ -1262,32 +1237,6 @@ pub(super) async fn open_row_id_remapping_with_plan_context(
 }
 
 /// Resolve the remapper using the unfiltered index listing for this snapshot.
-pub(super) async fn open_row_id_remapping_from_metadata(
-    dataset: &Dataset,
-    index: &IndexMetadata,
-    stored: &[IndexMetadata],
-    staged: Option<&SegmentRemappingPlan>,
-    purpose: OpenPurpose,
-    metrics: &dyn MetricsCollector,
-) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    let history = dataset.commit_history();
-    open_row_id_remapping_from_metadata_with_context(
-        &read_ctx,
-        &catalog,
-        &caches,
-        Some(&history),
-        index,
-        stored,
-        staged,
-        purpose,
-        metrics,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn open_row_id_remapping_from_metadata_with_context(
     read_ctx: &FragmentReadContext,
@@ -1349,7 +1298,14 @@ pub(super) async fn open_row_id_remapping_from_metadata_with_context(
         Some(plan) => plan,
         None => {
             snapshot_plan = fri_query_plan_with_context(
-                read_ctx, catalog, caches, history, fri, stored, &mapping, &[index],
+                read_ctx,
+                catalog,
+                caches,
+                history,
+                fri,
+                stored,
+                &mapping,
+                &[index],
             )
             .await?;
             match snapshot_plan.segments.get(&index.uuid) {

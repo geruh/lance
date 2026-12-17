@@ -23,13 +23,18 @@
 //! here share one such file.
 
 use crate::{Dataset, Result};
+#[cfg(test)]
 use lance_table::format::RowDatasetVersionSequence;
+#[cfg(test)]
 use lance_table::rowids::RowIdSequence;
-use lance_table_runtime::rowids::{self as runtime, CarriedRowLineage};
+use lance_table_runtime::rowids as runtime;
+#[cfg(test)]
+use lance_table_runtime::rowids::CarriedRowLineage;
 
 pub use runtime::{
     DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES, INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY,
     PlacedRowLineage, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY,
+    inline_row_lineage_max_bytes_for_manifest, place_carried_row_lineage_with_storage,
 };
 #[cfg(test)]
 pub use runtime::{RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
@@ -47,6 +52,7 @@ pub async fn place_row_lineage(
     runtime::place_row_lineage(&dataset.table_view().to_table(), lineage).await
 }
 
+#[cfg(test)]
 pub async fn place_carried_row_lineage(
     dataset: &Dataset,
     limit: usize,

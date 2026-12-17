@@ -17,8 +17,12 @@ use lance_table::rowids::segment::{SegmentCursor, U64Segment};
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 use roaring::{RoaringBitmap, RoaringTreemap};
 
-use crate::Dataset;
-use crate::dataset::rowids::{RowVersionKind, load_row_id_sequence, load_row_version_sequence};
+use lance_table_runtime::fragment::FragmentReadContext;
+use lance_table_runtime::rowids::{
+    load_row_id_sequence_from_context, load_row_version_sequence_from_context,
+};
+
+use crate::dataset::rowids::RowVersionKind;
 
 /// Minimum contiguous `Range` slice length emitted directly into a
 /// [`RowIdSequence`] without buffering into `pending`.
@@ -225,21 +229,21 @@ pub(super) struct LoadedFragmentLineage {
 /// actually matched by the update scan, using the existing metadata-cached
 /// loaders so concurrent cold loads coalesce and cache keys stay unchanged.
 pub(super) async fn load_touched_fragment_lineage(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     touched_fragment_ids: &[u64],
     include_created_at: bool,
 ) -> Result<HashMap<u32, LoadedFragmentLineage>> {
+    let manifest = read_ctx
+        .manifest()
+        .ok_or_else(|| Error::internal("Update lineage load requires a manifest"))?;
     let mut fragments = Vec::with_capacity(touched_fragment_ids.len());
     for &fragment_id in touched_fragment_ids {
-        let fragment = dataset
-            .manifest
-            .find_present_fragment(fragment_id)
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "Update scan matched fragment {fragment_id}, which is absent from dataset version {}",
-                    dataset.manifest.version
-                ))
-            })?;
+        let fragment = manifest.find_present_fragment(fragment_id).ok_or_else(|| {
+            Error::internal(format!(
+                "Update scan matched fragment {fragment_id}, which is absent from dataset version {}",
+                manifest.version
+            ))
+        })?;
         let fragment_id_u32 = u32::try_from(fragment_id).map_err(|_| {
             Error::internal(format!(
                 "Matched fragment id {fragment_id} does not fit in u32"
@@ -248,7 +252,7 @@ pub(super) async fn load_touched_fragment_lineage(
         fragments.push((fragment_id_u32, fragment));
     }
 
-    let io_parallelism = dataset.table_state.object_store.io_parallelism();
+    let io_parallelism = read_ctx.storage().object_store.io_parallelism();
     // A `for` loop rather than `.map(...)`: a closure returning an async block
     // that borrows `&Fragment` trips the higher-ranked lifetime check on the
     // outer `Send` future.
@@ -257,11 +261,18 @@ pub(super) async fn load_touched_fragment_lineage(
         loads.push(async move {
             let (row_ids, created_at) = if include_created_at {
                 tokio::try_join!(
-                    load_row_id_sequence(dataset, fragment),
-                    load_row_version_sequence(dataset, fragment, RowVersionKind::CreatedAt),
+                    load_row_id_sequence_from_context(read_ctx, fragment),
+                    load_row_version_sequence_from_context(
+                        read_ctx,
+                        fragment,
+                        RowVersionKind::CreatedAt,
+                    ),
                 )?
             } else {
-                (load_row_id_sequence(dataset, fragment).await?, None)
+                (
+                    load_row_id_sequence_from_context(read_ctx, fragment).await?,
+                    None,
+                )
             };
             Ok::<_, Error>((
                 fragment_id,

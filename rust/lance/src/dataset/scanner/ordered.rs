@@ -969,22 +969,22 @@ impl Scanner {
                 .as_ref()
                 .filter(|fragments| fragments.as_slice() != dataset_fragments)
             {
-            // The node applies the dataset's deletion files, not the list's, and has to
-            // skip the index rows of every other fragment, which can be most of the index.
-            Some(
-                format!(
-                    "the scan reads a list of {} fragments that differs from the dataset's {} \
+                // The node applies the dataset's deletion files, not the list's, and has to
+                // skip the index rows of every other fragment, which can be most of the index.
+                Some(
+                    format!(
+                        "the scan reads a list of {} fragments that differs from the dataset's {} \
                      fragments",
-                    fragments.len(),
-                    dataset_fragments.len()
+                        fragments.len(),
+                        dataset_fragments.len()
+                    )
+                    .into(),
                 )
-                .into(),
-            )
-        } else if self.include_deleted_rows {
-            Some("the scan includes deleted rows".into())
-        } else {
-            None
-        };
+            } else if self.include_deleted_rows {
+                Some("the scan includes deleted rows".into())
+            } else {
+                None
+            };
         if let Some(reason) = unsupported {
             return Err(OrderedIndexDecline::UnsupportedScan {
                 column: column.to_owned(),

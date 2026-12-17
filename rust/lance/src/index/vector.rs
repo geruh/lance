@@ -2485,32 +2485,6 @@ pub(crate) async fn remap_vector_index(
     }
 }
 
-/// Open the Vector index on dataset, specified by the `uuid`.
-#[instrument(level = "debug", skip(dataset, vec_idx, reader))]
-pub(crate) async fn open_vector_index(
-    dataset: Arc<Dataset>,
-    uuid: &Uuid,
-    vec_idx: &lance_index::pb::VectorIndex,
-    reader: Arc<dyn Reader>,
-    metadata_offset: usize,
-    frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
-) -> Result<Arc<dyn VectorIndex>> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    open_vector_index_with_context(
-        &read_ctx,
-        &catalog,
-        &caches,
-        uuid,
-        vec_idx,
-        reader,
-        metadata_offset,
-        frag_reuse_index,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip(read_ctx, catalog, caches, vec_idx, reader))]
 pub(crate) async fn open_vector_index_with_context(
@@ -2555,9 +2529,7 @@ pub(crate) async fn open_vector_index_with_context(
                     reader.clone(),
                     last_stage.unwrap(),
                     metric_type,
-                    caches
-                        .index_cache
-                        .for_index(uuid, frag_reuse_uuid.as_ref()),
+                    caches.index_cache.for_index(uuid, frag_reuse_uuid.as_ref()),
                 )?));
             }
             Some(Stage::Pq(pq_proto)) => {
@@ -2654,34 +2626,6 @@ pub(crate) async fn open_cache_reader(
     }
 }
 
-#[instrument(
-    level = "debug",
-    skip(dataset, index_meta, reader),
-    fields(uuid = %index_meta.uuid)
-)]
-pub(crate) async fn open_vector_index_v2(
-    dataset: Arc<Dataset>,
-    column: &str,
-    index_meta: &IndexMetadata,
-    reader: V1FileReader,
-    frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
-) -> Result<Arc<dyn VectorIndex>> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    open_vector_index_v2_with_context(
-        &read_ctx,
-        &catalog,
-        &caches,
-        Some(dataset),
-        column,
-        index_meta,
-        reader,
-        frag_reuse_index,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 #[instrument(
     level = "debug",
@@ -2748,9 +2692,7 @@ pub(crate) async fn open_vector_index_v2_with_context(
                 reader.object_reader.clone(),
                 Arc::new(hnsw),
                 distance_type,
-                caches
-                    .index_cache
-                    .for_index(uuid, frag_reuse_uuid.as_ref()),
+                caches.index_cache.for_index(uuid, frag_reuse_uuid.as_ref()),
             )?)
         }
 
@@ -2787,9 +2729,7 @@ pub(crate) async fn open_vector_index_v2_with_context(
                 reader.object_reader.clone(),
                 Arc::new(hnsw),
                 distance_type,
-                caches
-                    .index_cache
-                    .for_index(uuid, frag_reuse_uuid.as_ref()),
+                caches.index_cache.for_index(uuid, frag_reuse_uuid.as_ref()),
             )?)
         }
 

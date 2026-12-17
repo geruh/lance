@@ -36,7 +36,7 @@ use crate::index::scalar::{
     IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning_with_context,
 };
 
-pub(crate) async fn candidate_fragment_ids_with_context(
+pub async fn candidate_fragment_ids_with_context(
     read_ctx: &Arc<FragmentReadContext>,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -189,8 +189,15 @@ async fn evaluate_fragment_filter_with_context(
     let Some(query) = create_filter_plan(expr.clone(), index_info, true)?.index_query else {
         return Ok(all_fragments.clone());
     };
-    evaluate_fragment_query_with_context(read_ctx, catalog, caches, history, &query, pruning_indices)
-        .await
+    evaluate_fragment_query_with_context(
+        read_ctx,
+        catalog,
+        caches,
+        history,
+        &query,
+        pruning_indices,
+    )
+    .await
 }
 
 #[async_recursion]

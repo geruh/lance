@@ -555,13 +555,14 @@ pub(super) async fn open_combined_fields_scan(
             field_params.push(index.params().clone());
         }
         if !omitted_segments.is_empty() {
-            let omitted_loaded: Vec<InvertedIndexParams> = stream::iter(omitted_segments)
-                .map(|segment| async move {
-                    load_segment_params_with_context(read_ctx, &segment).await
-                })
-                .buffered(read_ctx.storage().object_store.io_parallelism())
-                .try_collect()
-                .await?;
+            let omitted_loaded: Vec<InvertedIndexParams> =
+                stream::iter(omitted_segments)
+                    .map(|segment| async move {
+                        load_segment_params_with_context(read_ctx, &segment).await
+                    })
+                    .buffered(read_ctx.storage().object_store.io_parallelism())
+                    .try_collect()
+                    .await?;
             field_params.extend(omitted_loaded);
         }
         for params in field_params {

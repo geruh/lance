@@ -173,8 +173,7 @@ fn inline_row_id_spans_for_fragments(
             return Ok(None);
         };
         // Leave legacy or unrepresentable fragment IDs to the existing index.
-        if u32::try_from(fragment.id).is_err()
-            || slot > 0 && fragments[slot - 1].id >= fragment.id
+        if u32::try_from(fragment.id).is_err() || slot > 0 && fragments[slot - 1].id >= fragment.id
         {
             return Ok(None);
         }
@@ -335,8 +334,13 @@ pub async fn try_resolve_point_take_row_id(
         .session
         .index_cache()
         .with_key_prefix(table.uri());
-    try_resolve_point_take_row_id_with_context(&table.read_context(), row_id, with_deletions, &cache)
-        .await
+    try_resolve_point_take_row_id_with_context(
+        &table.read_context(),
+        row_id,
+        with_deletions,
+        &cache,
+    )
+    .await
 }
 
 #[doc(hidden)]

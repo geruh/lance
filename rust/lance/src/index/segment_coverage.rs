@@ -20,6 +20,7 @@ use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
+#[cfg(test)]
 use crate::Dataset;
 use crate::index::frag_reuse::resolve_query_segment_coverages_with_context;
 use crate::index::loading::{IndexCaches, IndexCatalog};
@@ -102,6 +103,7 @@ impl SegmentCoverage {
     /// `None` for a single segment, whose coverage is the union the scan already applies, and
     /// for row-id hits on a table without stable row ids. Callers should pass
     /// [`SegmentRowDomain::RowAddress`] for those ids so fragment restrictions apply.
+    #[cfg(test)]
     pub(crate) async fn resolve(
         dataset: &Dataset,
         segments: &[&IndexMetadata],

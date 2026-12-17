@@ -224,10 +224,7 @@ async fn prefilter_union_metadata_roundtrip(
     let child = decoded.children()[0].clone();
     let union = child.downcast_ref::<PrefilterUnionExec>().unwrap();
     assert_eq!(union.read_context().storage().uri, receiver.uri());
-    assert_eq!(
-        union.read_context().version(),
-        receiver.version_id()
-    );
+    assert_eq!(union.read_context().version(), receiver.version_id());
     assert_eq!(union.fragment_scope(), &scope);
     assert_eq!(union.fragments_covered(), &coverage);
     assert_eq!(union.result_format(), format);
@@ -690,10 +687,7 @@ mod scanner_components {
         let union = find::<PrefilterUnionExec>(&decoded).unwrap();
         let union = union.downcast_ref::<PrefilterUnionExec>().unwrap();
         assert_eq!(union.read_context().storage().uri, receiver.uri());
-    assert_eq!(
-        union.read_context().version(),
-        receiver.version_id()
-    );
+        assert_eq!(union.read_context().version(), receiver.version_id());
         let children = union.children();
         assert_eq!(children.len(), 2);
         assert!(children[0].is::<ScalarIndexExec>());
@@ -711,10 +705,7 @@ mod scanner_components {
         let read_plan = find::<FilteredReadExec>(&decoded).unwrap();
         let read = read_plan.downcast_ref::<FilteredReadExec>().unwrap();
         assert_eq!(read.read_context().storage().uri, receiver.uri());
-        assert_eq!(
-            read.read_context().version(),
-            receiver.version_id()
-        );
+        assert_eq!(read.read_context().version(), receiver.version_id());
         assert_eq!(
             read.options()
                 .fragments
@@ -841,10 +832,7 @@ mod scanner_components {
         let decoded = decode_union(&union_bytes, receiver.clone(), &[scalar]).unwrap();
         let union = decoded.downcast_ref::<PrefilterUnionExec>().unwrap();
         assert_eq!(union.read_context().storage().uri, receiver.uri());
-    assert_eq!(
-        union.read_context().version(),
-        receiver.version_id()
-    );
+        assert_eq!(union.read_context().version(), receiver.version_id());
         assert_eq!(union.fragment_scope(), &[1].into_iter().collect());
         assert_eq!(union.fragments_covered(), &[1].into_iter().collect());
         assert_eq!(union.result_format(), format);

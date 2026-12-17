@@ -83,8 +83,8 @@ use lance_select::{
 use lance_table::format::Fragment;
 use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::ReadBatchFut;
-use lance_table_runtime::fragment::read_defaults::{self, fragment_readahead_for_budget};
 use lance_table_runtime::fragment::FragmentReadContext;
+use lance_table_runtime::fragment::read_defaults::{self, fragment_readahead_for_budget};
 use lance_table_runtime::rowids::load_row_id_sequence_from_context;
 use roaring::RoaringBitmap;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -488,6 +488,7 @@ pub enum FilteredReadThreadingMode {
 
 /// The I/O buffer of a filtered read, which a session read memory limit
 /// admits: see [`read_defaults::io_buffer_size`].
+#[cfg(test)]
 pub(crate) fn io_buffer_size(dataset: &Dataset, options: &FilteredReadOptions) -> Option<u64> {
     io_buffer_size_for_context(&dataset.read_context(), options)
 }
@@ -2915,17 +2916,16 @@ impl FilteredReadExec {
             read_options.projection = read_options.projection.with_row_addr();
         }
 
-        let scoped_fragment_positions =
-            if key_column == ROW_ID && read_ctx.uses_stable_row_ids() {
-                HashMap::new()
-            } else {
-                read_options
-                    .fragments
-                    .iter()
-                    .flat_map(|fragments| fragments.iter().enumerate())
-                    .map(|(position, fragment)| (fragment.id as u32, position))
-                    .collect()
-            };
+        let scoped_fragment_positions = if key_column == ROW_ID && read_ctx.uses_stable_row_ids() {
+            HashMap::new()
+        } else {
+            read_options
+                .fragments
+                .iter()
+                .flat_map(|fragments| fragments.iter().enumerate())
+                .map(|(position, fragment)| (fragment.id as u32, position))
+                .collect()
+        };
 
         Ok(Self {
             materialization_context: BlobMaterializationContext::new(
@@ -3253,15 +3253,16 @@ impl FilteredReadExec {
                 )
                 .await
                 .map_err(|e| DataFusionError::External(e.into()))?;
-                let scan_budget = query_read_budget_for_context(&read_ctx, &context).map(|reader| {
-                    ScanBudget::new(
-                        reader,
-                        super::budget_wait_time(
-                            metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
-                        ),
-                    )
-                    .with_decoded_column_widths(decoded_column_widths)
-                });
+                let scan_budget =
+                    query_read_budget_for_context(&read_ctx, &context).map(|reader| {
+                        ScanBudget::new(
+                            reader,
+                            super::budget_wait_time(
+                                metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                            ),
+                        )
+                        .with_decoded_column_widths(decoded_column_widths)
+                    });
                 let new_running_stream = FilteredReadStream::try_new(
                     read_ctx,
                     options,
@@ -3429,10 +3430,11 @@ impl FilteredReadExec {
             .and_then(|options| options.batch_size_bytes)
             .zip(self.bytes_per_row)
             .filter(|_| {
-                versions::supports_byte_bounded_decode(read_ctx.data_storage_format()) && output_schema
-                    .fields()
-                    .iter()
-                    .all(|field| schema_fixes_width(field.data_type()))
+                versions::supports_byte_bounded_decode(read_ctx.data_storage_format())
+                    && output_schema
+                        .fields()
+                        .iter()
+                        .all(|field| schema_fixes_width(field.data_type()))
             })
             .map(|(bytes, width)| ((bytes as f64 / width) as usize).max(1));
         let metrics = self.metrics.clone();

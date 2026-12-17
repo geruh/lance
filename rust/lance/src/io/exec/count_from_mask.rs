@@ -199,9 +199,11 @@ impl CountFromMaskExec {
             ));
         }
         let caches = caches.unwrap_or_else(IndexCaches::uncached);
-        Ok(finalize_to_row_addrs_with_context(read_ctx, &caches, result)
-            .await?
-            .lower)
+        Ok(
+            finalize_to_row_addrs_with_context(read_ctx, &caches, result)
+                .await?
+                .lower,
+        )
     }
 
     /// Count the rows selected by `mask`, looking up `Full`-marker fragments

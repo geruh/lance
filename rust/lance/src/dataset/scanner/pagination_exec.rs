@@ -2468,9 +2468,8 @@ impl Scanner {
         let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
         let mut desc_plan = self.take(source.clone(), desc_proj)?;
         if self.projection_plan.must_add_row_offset {
-            desc_plan = Arc::new(
-                AddRowOffsetExec::try_new_with_context(desc_plan, &self.read_ctx).await?,
-            );
+            desc_plan =
+                Arc::new(AddRowOffsetExec::try_new_with_context(desc_plan, &self.read_ctx).await?);
         }
         let desc_schema = desc_plan.schema();
 
@@ -2482,8 +2481,7 @@ impl Scanner {
         let mut hydrated_plan = self.take(source, orig_proj.clone())?;
         if self.projection_plan.must_add_row_offset {
             hydrated_plan = Arc::new(
-                AddRowOffsetExec::try_new_with_context(hydrated_plan, &self.read_ctx)
-                    .await?,
+                AddRowOffsetExec::try_new_with_context(hydrated_plan, &self.read_ctx).await?,
             );
         }
         let hydrated_plan_schema = hydrated_plan.schema();
@@ -2673,9 +2671,7 @@ impl Scanner {
 
         let mut plan = self.take(source, self.projection_plan.physical_projection.clone())?;
         if self.projection_plan.must_add_row_offset {
-            plan = Arc::new(
-                AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?,
-            );
+            plan = Arc::new(AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?);
         }
         let final_projection = self.calculate_final_projection(plan.schema().as_ref())?;
         plan = Arc::new(DFProjectionExec::try_new(final_projection, plan)?);
@@ -2732,8 +2728,7 @@ impl Scanner {
                     self.take(source, self.projection_plan.physical_projection.clone())?;
                 if self.projection_plan.must_add_row_offset {
                     take_plan = Arc::new(
-                        AddRowOffsetExec::try_new_with_context(take_plan, &self.read_ctx)
-                            .await?,
+                        AddRowOffsetExec::try_new_with_context(take_plan, &self.read_ctx).await?,
                     );
                 }
                 let final_projection =
@@ -2825,8 +2820,7 @@ impl Scanner {
                     self.take(source, self.projection_plan.physical_projection.clone())?;
                 if self.projection_plan.must_add_row_offset {
                     take_plan = Arc::new(
-                        AddRowOffsetExec::try_new_with_context(take_plan, &self.read_ctx)
-                            .await?,
+                        AddRowOffsetExec::try_new_with_context(take_plan, &self.read_ctx).await?,
                     );
                 }
                 let final_projection =

@@ -84,28 +84,13 @@ impl Scanner {
         Self::new_inner(read_ctx, catalog, caches, history, committed_dataset)
     }
 
-    pub(crate) fn from_working_state(
+    pub(crate) fn from_read_state(
         read_ctx: Arc<FragmentReadContext>,
-        indices: Arc<Vec<IndexMetadata>>,
+        catalog: IndexCatalog,
         caches: IndexCaches,
+        history: Option<CommitHistory>,
     ) -> Self {
-        Self::new_inner(
-            read_ctx,
-            IndexCatalog::InMemory(indices),
-            caches,
-            None,
-            None,
-        )
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn with_commit_history(mut self, history: CommitHistory) -> Self {
-        self.history = Some(history);
-        self
-    }
-
-    pub(crate) fn read_context(&self) -> &Arc<FragmentReadContext> {
-        &self.read_ctx
+        Self::new_inner(read_ctx, catalog, caches, history, None)
     }
 
     pub(super) fn clone_empty(&self) -> Self {
@@ -127,7 +112,7 @@ impl Scanner {
         Projection::full(self.read_ctx.clone())
     }
 
-    pub(super) fn supports_physical_row_selection(&self) -> bool {
+    pub(in crate::dataset) fn supports_physical_row_selection(&self) -> bool {
         self.read_ctx
             .manifest()
             .is_some_and(|manifest| supports_physical_row_selection(manifest))

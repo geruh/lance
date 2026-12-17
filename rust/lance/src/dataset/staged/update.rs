@@ -8,25 +8,31 @@ use std::sync::Arc;
 use datafusion::prelude::Expr;
 use lance_core::Result;
 use lance_file::version::LanceFileVersion;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use super::StagedTransaction;
-use crate::Dataset;
 use crate::dataset::UpdateBuilder;
 
 /// Builder for executing an update step inside a [`StagedTransaction`].
 pub struct StagedUpdateBuilder<'a> {
     tx: &'a mut StagedTransaction,
-    target: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     builder: UpdateBuilder,
 }
 
 impl<'a> StagedUpdateBuilder<'a> {
     pub(super) fn try_new(tx: &'a mut StagedTransaction) -> Result<Self> {
-        let target = tx.staged_dataset()?;
-        let builder = UpdateBuilder::new(target.clone());
+        let state = tx.staged_read_state()?;
+        let read_ctx = state.read_ctx.clone();
+        let builder = UpdateBuilder::from_read_state(
+            state.read_ctx,
+            state.catalog,
+            state.caches,
+            state.history,
+        );
         Ok(Self {
             tx,
-            target,
+            read_ctx,
             builder,
         })
     }
@@ -76,7 +82,7 @@ impl<'a> StagedUpdateBuilder<'a> {
         // column on touched committed fragments against concurrent column rewrites.
         // Row relocation itself still emits Forbid::RelocationFrom over touched fragments.
         let read_field_ids: Vec<i32> = self
-            .target
+            .read_ctx
             .schema()
             .fields
             .iter()

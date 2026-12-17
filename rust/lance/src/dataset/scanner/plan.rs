@@ -59,7 +59,9 @@ use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
-use crate::dataset::fragment_slice::{has_repeated_fragment_ids, validate_physical_rows_with_context};
+use crate::dataset::fragment_slice::{
+    has_repeated_fragment_ids, validate_physical_rows_with_context,
+};
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
 use crate::index::loading::scalar_index_info_for_filter_with_context;
@@ -1440,11 +1442,7 @@ impl Scanner {
             if filter_plan.has_refine() {
                 pre_filter_projection = pre_filter_projection.union_columns(
                     filter_plan
-                        .refine_columns_with_context(
-                            &self.read_ctx,
-                            &self.catalog,
-                            &self.caches,
-                        )
+                        .refine_columns_with_context(&self.read_ctx, &self.catalog, &self.caches)
                         .await?,
                     OnMissing::Ignore,
                 )?;
@@ -1460,9 +1458,7 @@ impl Scanner {
         }
 
         if has_deferred_filter {
-            plan = Arc::new(
-                AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?,
-            );
+            plan = Arc::new(AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?);
         }
 
         // Filter
@@ -1562,9 +1558,7 @@ impl Scanner {
 
         // Add system columns, if requested
         if self.projection_plan.must_add_row_offset && !has_deferred_filter {
-            plan = Arc::new(
-                AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?,
-            );
+            plan = Arc::new(AddRowOffsetExec::try_new_with_context(plan, &self.read_ctx).await?);
         }
 
         // Final projection

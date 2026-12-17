@@ -356,9 +356,9 @@ impl FlatCombinedFieldsExec {
     /// Snapshot whose schema resolves query paths and whose indices supply
     /// tokenizer and corpus statistics. See [`Self`] for reconstruction.
     pub fn dataset(&self) -> &Arc<Dataset> {
-        self.dataset
-            .as_ref()
-            .expect("FlatCombinedFieldsExec::dataset() is only available on committed Dataset plans")
+        self.dataset.as_ref().expect(
+            "FlatCombinedFieldsExec::dataset() is only available on committed Dataset plans",
+        )
     }
 
     pub fn read_context(&self) -> &Arc<FragmentReadContext> {

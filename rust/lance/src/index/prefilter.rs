@@ -283,15 +283,6 @@ impl DatasetPreFilter {
         Self::new_with_filter_future_in_domain(dataset, indices, filter, false)
     }
 
-    pub(crate) fn new_with_context(
-        read_ctx: Arc<FragmentReadContext>,
-        indices: &[IndexMetadata],
-        filter: Option<Box<dyn FilterLoader>>,
-    ) -> Self {
-        let filter = filter.map(|filter| filter.load().in_current_span().boxed());
-        Self::new_with_context_in_domain(read_ctx, indices, filter, false)
-    }
-
     /// Create a prefilter carrying only a query predicate (and optional overlay block),
     /// with no dataset-wide deletion mask. Used when every segment carries its own
     /// cached ownership+deletion mask that will be intersected per segment.
@@ -348,8 +339,7 @@ impl DatasetPreFilter {
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
         force_address_domain: bool,
     ) -> Self {
-        let (fragments, all_have_bitmaps) =
-            Self::fragment_coverage_for_indices(&read_ctx, indices);
+        let (fragments, all_have_bitmaps) = Self::fragment_coverage_for_indices(&read_ctx, indices);
         let deleted_ids = Self::create_deletion_mask_impl(
             read_ctx,
             fragments,
@@ -407,7 +397,11 @@ impl DatasetPreFilter {
         let (fragments, restrict_to_fragments) =
             Self::fragment_coverage_for_indices(read_ctx, indices);
         let (missing_frags, frags_with_deletion_files, needs_restriction) =
-            Self::classify_deletion_and_ownership_state(read_ctx, &fragments, restrict_to_fragments);
+            Self::classify_deletion_and_ownership_state(
+                read_ctx,
+                &fragments,
+                restrict_to_fragments,
+            );
         !missing_frags.is_empty() || !frags_with_deletion_files.is_empty() || needs_restriction
     }
 

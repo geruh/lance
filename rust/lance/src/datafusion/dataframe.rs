@@ -20,7 +20,9 @@ use lance_derive::async_trait;
 
 use crate::Dataset;
 use crate::dataset::scanner::Scanner;
+use crate::index::loading::{IndexCaches, IndexCatalog};
 use crate::io::exec::{arrow_descriptor_fields, with_field_metadata};
+use lance_table_runtime::{CommitHistory, FragmentReadContext};
 
 /// A [TableProvider] for Lance datasets.
 ///
@@ -37,7 +39,11 @@ use crate::io::exec::{arrow_descriptor_fields, with_field_metadata};
 /// if you are working in LanceDB.
 #[derive(Debug)]
 pub struct LanceTableProvider {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    catalog: IndexCatalog,
+    caches: IndexCaches,
+    history: Option<CommitHistory>,
+    committed_dataset: Option<Arc<Dataset>>,
     full_schema: Arc<Schema>,
     row_id_idx: Option<usize>,
     row_addr_idx: Option<usize>,
@@ -60,6 +66,32 @@ impl LanceTableProvider {
         with_row_addr: bool,
         ordered: bool,
     ) -> Self {
+        let read_ctx = dataset.read_context();
+        let catalog = dataset.index_catalog();
+        let caches = dataset.index_caches();
+        let history = Some(dataset.commit_history());
+        let mut provider = Self::from_read_state_with_ordering(
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            with_row_id,
+            with_row_addr,
+            ordered,
+        );
+        provider.committed_dataset = Some(dataset);
+        provider
+    }
+
+    pub(crate) fn from_read_state_with_ordering(
+        read_ctx: Arc<FragmentReadContext>,
+        catalog: IndexCatalog,
+        caches: IndexCaches,
+        history: Option<CommitHistory>,
+        with_row_id: bool,
+        with_row_addr: bool,
+        ordered: bool,
+    ) -> Self {
         // A default scan returns Blob v2 descriptors. DataFusion plans aggregates
         // against this schema before it asks the scanner for its physical plan.
         fn prepare_sql_field(field: &mut Field) -> bool {
@@ -75,7 +107,7 @@ impl LanceTableProvider {
             }
             has_blob
         }
-        let mut scan_schema = dataset.schema().clone();
+        let mut scan_schema = read_ctx.schema().clone();
         let mut has_blob_v2 = false;
         for field in &mut scan_schema.fields {
             has_blob_v2 |= prepare_sql_field(field);
@@ -92,7 +124,11 @@ impl LanceTableProvider {
             row_addr_idx = Some(full_schema.fields.len() - 1);
         }
         Self {
-            dataset,
+            read_ctx,
+            catalog,
+            caches,
+            history,
+            committed_dataset: None,
             full_schema: Arc::new(full_schema),
             row_id_idx,
             row_addr_idx,
@@ -164,13 +200,13 @@ impl LanceTableProvider {
     }
 
     pub fn dataset(&self) -> Arc<Dataset> {
-        self.dataset.clone()
+        self.committed_dataset
+            .clone()
+            .expect("LanceTableProvider::dataset requires a committed Dataset")
     }
 
     pub(crate) fn dataset_projection(&self) -> Projection {
-        let mut projection = self
-            .dataset
-            .full_projection()
+        let mut projection = Projection::full(self.read_ctx.clone())
             .with_blob_handling(self.blob_handling.clone().unwrap_or_default());
         projection.with_row_id = self.row_id_idx.is_some();
         projection.with_row_addr = self.row_addr_idx.is_some();
@@ -179,7 +215,12 @@ impl LanceTableProvider {
     }
 
     pub(crate) fn dataset_scanner(&self) -> Scanner {
-        let mut scan = self.dataset.scan();
+        let mut scan = Scanner::from_read_state(
+            self.read_ctx.clone(),
+            self.catalog.clone(),
+            self.caches.clone(),
+            self.history.clone(),
+        );
         if let Some(batch_size) = self.batch_size {
             scan.batch_size(batch_size);
         }
@@ -290,14 +331,6 @@ impl TableProvider for LanceTableProvider {
 }
 
 pub trait SessionContextExt {
-    /// Creates a DataFrame for reading a Lance dataset
-    fn read_lance(
-        &self,
-        dataset: Arc<Dataset>,
-        with_row_id: bool,
-        with_row_addr: bool,
-    ) -> datafusion::common::Result<DataFrame>;
-
     /// Creates a DataFrame for reading a stream of data
     ///
     /// This dataframe may only be queried once, future queries will fail
@@ -344,19 +377,6 @@ impl PartitionStream for OneShotPartitionStream {
 }
 
 impl SessionContextExt for SessionContext {
-    fn read_lance(
-        &self,
-        dataset: Arc<Dataset>,
-        with_row_id: bool,
-        with_row_addr: bool,
-    ) -> datafusion::common::Result<DataFrame> {
-        self.read_table(Arc::new(LanceTableProvider::new(
-            dataset,
-            with_row_id,
-            with_row_addr,
-        )))
-    }
-
     fn read_one_shot(
         &self,
         data: SendableRecordBatchStream,

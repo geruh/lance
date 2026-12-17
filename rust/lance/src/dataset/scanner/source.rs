@@ -52,13 +52,13 @@ use crate::io::exec::filtered_read::{
 };
 use crate::io::exec::scalar_index::{MaterializeIndexExec, ScalarIndexExec};
 use crate::io::exec::utils::row_id_mask_to_row_addr_domain_with_context;
-use lance_table_runtime::take::row_offsets_to_row_addresses_with_context;
 use crate::io::exec::{
     AddRowAddrExec, AddRowIdExec, FilterPlan as ExprFilterPlan, FragmentIdColumn, LanceFilterExec,
     LancePushdownScanExec, LanceScanConfig, LanceScanExec, Planner, RowAddrMaskFilterExec,
     ScanConfig, TakeExec, project,
 };
 use crate::{Error, Result};
+use lance_table_runtime::take::row_offsets_to_row_addresses_with_context;
 
 use super::{
     LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner, default_io_buffer_size,
@@ -643,12 +643,9 @@ impl Scanner {
         if let Some(fragments) = &self.fragments {
             stale_options = stale_options.with_fragments(Arc::new(fragments.clone()));
         }
-        let mut stale_node: Arc<dyn ExecutionPlan> =
-            Arc::new(FilteredReadExec::try_new_with_context(
-                self.read_ctx.clone(),
-                stale_options,
-                None,
-            )?);
+        let mut stale_node: Arc<dyn ExecutionPlan> = Arc::new(
+            FilteredReadExec::try_new_with_context(self.read_ctx.clone(), stale_options, None)?,
+        );
         if let Some(mask) = &self.external_row_mask {
             stale_node = if masks_by_row_addr {
                 let mask = row_id_mask_to_row_addr_domain_with_context(
@@ -803,13 +800,14 @@ impl Scanner {
                 let (sorting, content) = self.ordering_projections(ordering)?;
                 // Keep row identity until descriptors have been replaced by bytes,
                 // including hidden content sort keys on an unfiltered scan.
-                let requires_payload_take = self.read_ctx.schema().fields_pre_order().any(|field| {
-                    field.is_blob_v2()
-                        && (projection.field_ids.contains(&field.id)
-                            || content.field_ids.contains(&field.id))
-                        && !projection.blob_handling.returns_description(field)
-                        && sorting.blob_handling.returns_description(field)
-                });
+                let requires_payload_take =
+                    self.read_ctx.schema().fields_pre_order().any(|field| {
+                        field.is_blob_v2()
+                            && (projection.field_ids.contains(&field.id)
+                                || content.field_ids.contains(&field.id))
+                            && !projection.blob_handling.returns_description(field)
+                            && sorting.blob_handling.returns_description(field)
+                    });
                 projection.with_row_addr |= requires_payload_take;
                 projection.blob_handling = sorting.blob_handling;
             }

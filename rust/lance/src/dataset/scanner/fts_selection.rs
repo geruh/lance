@@ -221,7 +221,11 @@ impl Scanner {
                     )));
                 }
                 for column in query.column_names() {
-                    index.validate_target_with_context(&self.read_ctx, column, DocumentGranularity::Row)?;
+                    index.validate_target_with_context(
+                        &self.read_ctx,
+                        column,
+                        DocumentGranularity::Row,
+                    )?;
                 }
                 *query = CombinedFieldsQuery::try_new(
                     query.terms().to_owned(),

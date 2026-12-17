@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
+use crate::paths::TRANSACTIONS_DIR;
 use lance_core::{Error, Result, box_error};
 use lance_io::utils::read_message;
 use lance_table::format::{IndexMetadata, Manifest, pb};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::io::manifest::{read_manifest_indexes, read_manifest_with_size};
 use lance_table::transaction::Transaction;
-use crate::paths::TRANSACTIONS_DIR;
 use prost::Message;
 
 use crate::TableStorage;
@@ -46,14 +46,21 @@ impl std::fmt::Debug for CommitHistory {
 
 impl CommitHistory {
     /// Resolve and read the committed manifest at `version`.
-    pub async fn checkout_manifest(&self, version: u64) -> Result<(ManifestLocation, Arc<Manifest>)> {
+    pub async fn checkout_manifest(
+        &self,
+        version: u64,
+    ) -> Result<(ManifestLocation, Arc<Manifest>)> {
         if version == self.base_version && self.branch.is_none() {
             return Ok((self.manifest_location.clone(), self.base_manifest.clone()));
         }
 
         let mut manifest_location = self
             .commit_handler
-            .resolve_version_location(&self.storage.base, version, &self.storage.object_store.inner)
+            .resolve_version_location(
+                &self.storage.base,
+                version,
+                &self.storage.object_store.inner,
+            )
             .await?;
 
         let cached_manifest = if manifest_location.size.is_some()
@@ -63,7 +70,10 @@ impl CommitHistory {
                 version: manifest_location.version,
                 e_tag: manifest_location.e_tag.as_deref(),
             };
-            self.storage.metadata_cache.get_with_key(&manifest_key).await
+            self.storage
+                .metadata_cache
+                .get_with_key(&manifest_key)
+                .await
         } else {
             None
         };

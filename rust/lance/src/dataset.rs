@@ -266,8 +266,6 @@ pub struct Dataset {
     pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
-    /// Index metadata held in memory for an uncommitted staged dataset.
-    pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -570,7 +568,6 @@ impl Dataset {
             opened_vector_indices: Arc::default(),
             fts_coverage_withdrawals: Arc::default(),
             filter_schema: Default::default(),
-            staged_indices: None,
         }
     }
 
@@ -579,18 +576,7 @@ impl Dataset {
     }
 
     pub(crate) fn read_context(&self) -> Arc<lance_table_runtime::fragment::FragmentReadContext> {
-        if self.manifest.version == lance_table::format::STAGED_VERSION {
-            Arc::new(
-                lance_table_runtime::fragment::FragmentReadContext::from_uncommitted(
-                    Arc::new(self.table_state.to_storage()),
-                    self.manifest.clone(),
-                    self.table_state.file_reader_options.clone(),
-                    self.table_view().read_context().read_budget().cloned(),
-                ),
-            )
-        } else {
-            Arc::new(self.table_view().read_context())
-        }
+        Arc::new(self.table_view().read_context())
     }
 
     pub(crate) fn commit_history(&self) -> lance_table_runtime::CommitHistory {
@@ -607,11 +593,7 @@ impl Dataset {
     }
 
     pub(crate) fn index_catalog(&self) -> crate::index::loading::IndexCatalog {
-        if let Some(staged) = &self.staged_indices {
-            crate::index::loading::IndexCatalog::InMemory(staged.metadata.clone())
-        } else {
-            crate::index::loading::IndexCatalog::Committed(Arc::new(self.table_view().to_table()))
-        }
+        crate::index::loading::IndexCatalog::Committed(Arc::new(self.table_view().to_table()))
     }
 
     /// Open an existing dataset.
@@ -664,7 +646,6 @@ impl Dataset {
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
         self.filter_schema = Default::default();
-        self.staged_indices = None;
     }
 
     /// Check out the latest version of the branch.
@@ -1223,7 +1204,6 @@ impl Dataset {
     /// If there was no transaction file written for this version of the dataset
     /// then this will return None.
     pub async fn read_transaction(&self) -> Result<Option<Transaction>> {
-        self.ensure_published()?;
         self.table_view().read_transaction().await
     }
 
@@ -2928,7 +2908,6 @@ impl Dataset {
 
     /// Return whether the dataset has a newer committed version.
     pub async fn is_stale(&self) -> Result<bool> {
-        self.ensure_published()?;
         self.table_view().is_stale().await
     }
 
@@ -2940,7 +2919,6 @@ impl Dataset {
     /// [`Self::is_stale`].
     #[doc(hidden)]
     pub async fn has_successor_version(&self) -> Result<bool> {
-        self.ensure_published()?;
         self.table_view().has_successor_version().await
     }
 

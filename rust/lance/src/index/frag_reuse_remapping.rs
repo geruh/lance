@@ -75,7 +75,7 @@ pub async fn inverted_supports_batch_remapping(
     inverted_supports_batch_remapping_with_context(&read_ctx, &caches, index).await
 }
 
-pub(crate) async fn inverted_supports_batch_remapping_with_context(
+pub async fn inverted_supports_batch_remapping_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
     index: &IndexMetadata,
@@ -115,7 +115,7 @@ pub async fn vector_supports_batch_remapping(
     vector_supports_batch_remapping_with_context(&read_ctx, &caches, index).await
 }
 
-pub(crate) async fn vector_supports_batch_remapping_with_context(
+pub async fn vector_supports_batch_remapping_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
     index: &IndexMetadata,

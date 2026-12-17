@@ -51,8 +51,6 @@ use crate::index::loading::{
     DatasetIndexInternalExt, IndexCaches, IndexCatalog, load_all_indices, load_all_indices_by_name,
     load_all_indices_with_catalog,
 };
-use lance_table_runtime::commit::CommitHistory;
-use lance_table_runtime::fragment::FragmentReadContext;
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
@@ -84,6 +82,8 @@ use crate::session::index_caches::{
     DerivedIndexListingKey, QueryIndexListing, QueryIndexListingKey,
 };
 use crate::{Dataset, Error, Result};
+use lance_table_runtime::commit::CommitHistory;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 pub(super) async fn build_index_metadata_from_segments(
     dataset: &Dataset,
@@ -688,7 +688,7 @@ impl Dataset {
     }
 }
 
-pub(crate) async fn derive_index_listing_with_context(
+pub async fn derive_index_listing_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
     indices: Arc<Vec<IndexMetadata>>,
@@ -728,7 +728,7 @@ pub(crate) async fn derive_index_listing_with_context(
     }
 }
 
-pub(crate) async fn load_indices_with_context(
+pub async fn load_indices_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -785,7 +785,7 @@ pub(crate) async fn load_indices_with_context(
     Ok(listing.indices.clone())
 }
 
-pub(crate) async fn load_indices_by_name_with_context(
+pub async fn load_indices_by_name_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -827,7 +827,7 @@ fn legacy_json_verification_uses_projected_bloom_for_manifest(
         )
 }
 
-pub(crate) async fn load_indices_with_verified_legacy_json_coverage_with_context(
+pub async fn load_indices_with_verified_legacy_json_coverage_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -851,7 +851,7 @@ pub(crate) async fn load_indices_with_verified_legacy_json_coverage_with_context
     Ok(indices)
 }
 
-pub(crate) async fn verified_legacy_json_query_fragments_with_context(
+pub async fn verified_legacy_json_query_fragments_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
     index: &IndexMetadata,
@@ -1784,7 +1784,7 @@ pub(in crate::index) async fn decide_segment_commit(
     Ok((transaction, requires_unchanged_snapshot))
 }
 
-pub(crate) async fn load_scalar_index_meta_with_context<'b>(
+pub async fn load_scalar_index_meta_with_context<'b>(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -1823,7 +1823,13 @@ pub(crate) async fn load_scalar_index_meta_with_context<'b>(
         for &idx in group {
             let field = read_ctx.schema().field_by_id(idx.fields[0]);
             if let Some(field) = field
-                && index_matches_criteria(idx, &criteria, &[field], has_multiple, read_ctx.schema())?
+                && index_matches_criteria(
+                    idx,
+                    &criteria,
+                    &[field],
+                    has_multiple,
+                    read_ctx.schema(),
+                )?
             {
                 let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
                     bitmap.intersection_len(read_ctx.fragment_bitmap().as_ref()) > 0

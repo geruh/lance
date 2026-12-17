@@ -38,7 +38,8 @@ pub use spill::write::{
     CarriedRowLineage, DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES,
     INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, PlacedRowLineage, RowLineage, RowLineagePlan,
     RowLineageSpill, SPILL_ROW_LINEAGE_CONFIG_KEY, inline_row_lineage_max_bytes,
-    place_carried_row_lineage, place_row_lineage, plan_row_lineage_spill,
+    inline_row_lineage_max_bytes_for_manifest, place_carried_row_lineage,
+    place_carried_row_lineage_with_storage, place_row_lineage, plan_row_lineage_spill,
 };
 pub use spill::{
     read_spilled_row_ids, read_spilled_row_ids_from_context, read_spilled_versions,

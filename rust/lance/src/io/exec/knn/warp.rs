@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 use super::adaptive_probe::interpolate_budget;
 use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, prefilter_for_segment_with_context};
+#[cfg(test)]
 use crate::dataset::Dataset;
 use crate::index::loading::{
     IndexCaches, IndexCatalog, open_vector_index_for_query_with_context,
@@ -172,6 +173,7 @@ impl WarpParams {
 /// Only centroids and partition sizes are read; they live in the IVF model
 /// loaded (and cached) when a segment is opened, so no partition data is
 /// fetched from storage.
+#[cfg(test)]
 pub async fn warp_select(
     dataset: &Dataset,
     column: &str,
@@ -201,7 +203,7 @@ pub async fn warp_select(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn warp_select_with_context(
+pub async fn warp_select_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -433,6 +435,7 @@ pub(crate) async fn warp_select_with_context(
 ///
 /// `pre_filter` removes deleted and filtered rows; rows a segment no longer
 /// owns are dropped per segment, as in ANN search.
+#[cfg(test)]
 pub async fn warp_score(
     dataset: &Arc<Dataset>,
     selection: &WarpSelection,
@@ -444,7 +447,7 @@ pub async fn warp_score(
     warp_score_with_context(&read_ctx, &caches, selection, pre_filter, metrics).await
 }
 
-pub(crate) async fn warp_score_with_context(
+pub async fn warp_score_with_context(
     read_ctx: &Arc<FragmentReadContext>,
     caches: &IndexCaches,
     selection: &WarpSelection,
@@ -981,21 +984,8 @@ fn cosine_similarity_conversion(index: &dyn VectorIndex, uuid: Uuid) -> Result<f
 }
 
 /// Whether WARP can search every one of `segments`, i.e. whether
-/// [`warp_score`] would not reject any of them as unsupported.
-pub async fn warp_supports_segments(
-    dataset: &Dataset,
-    column: &str,
-    segments: &[IndexMetadata],
-) -> Result<bool> {
-    let read_ctx = dataset.read_context();
-    let catalog = dataset.index_catalog();
-    let caches = dataset.index_caches();
-    let history = dataset.commit_history();
-    warp_supports_segments_with_context(&read_ctx, &catalog, &caches, Some(&history), column, segments)
-        .await
-}
-
-pub(crate) async fn warp_supports_segments_with_context(
+/// [`warp_score_with_context`] would not reject any of them as unsupported.
+pub async fn warp_supports_segments_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -1045,32 +1035,6 @@ pub struct WarpExec {
 }
 
 impl WarpExec {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        dataset: Arc<Dataset>,
-        indices: Vec<IndexMetadata>,
-        query: Query,
-        dim: usize,
-        params: WarpParams,
-        prefilter_source: PreFilterSource,
-        overlay_block: Option<RowAddrMask>,
-        external_mask: Option<Arc<RowAddrMask>>,
-    ) -> Self {
-        Self::new_with_context(
-            dataset.read_context(),
-            dataset.index_catalog(),
-            dataset.index_caches(),
-            Some(dataset.commit_history()),
-            indices,
-            query,
-            dim,
-            params,
-            prefilter_source,
-            overlay_block,
-            external_mask,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_context(
         read_ctx: Arc<FragmentReadContext>,
@@ -1951,8 +1915,8 @@ mod tests {
                 &segment.metadata,
                 pre_filter.clone(),
             )
-                    .await
-                    .unwrap();
+            .await
+            .unwrap();
             let to_similarity =
                 cosine_similarity_conversion(segment.index.as_ref(), segment.metadata.uuid)
                     .unwrap();

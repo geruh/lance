@@ -327,11 +327,9 @@ impl ExecutionPlan for PrefilterUnionExec {
                     RowAddrMask::AllowList(set) => RowAddrMask::AllowList(set & scope_addresses),
                     RowAddrMask::BlockList(set) => RowAddrMask::BlockList(set & scope_addresses),
                 };
-                let result = finalize_to_row_ids_with_context(
-                    &read_ctx,
-                    IndexExprResult::exact(restricted),
-                )
-                .await?;
+                let result =
+                    finalize_to_row_ids_with_context(&read_ctx, IndexExprResult::exact(restricted))
+                        .await?;
                 Ok(result.upper)
             };
             let missing_future = async {
@@ -401,8 +399,8 @@ mod tests {
         );
         let error =
             PrefilterUnionExec::selection(dataset.read_context(), [9].into_iter().collect())
-            .await
-            .unwrap_err();
+                .await
+                .unwrap_err();
         assert!(matches!(error, Error::Internal { .. }));
         assert!(error.to_string().contains("missing fragment_ids"));
         assert!(error.to_string().contains('9'));

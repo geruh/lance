@@ -111,6 +111,14 @@ impl TableStorage {
         self
     }
 
+    pub fn store_params(&self) -> Option<&ObjectStoreParams> {
+        self.store_params.as_deref()
+    }
+
+    pub fn base_store_params(&self) -> Option<&HashMap<String, ObjectStoreParams>> {
+        self.base_store_params.as_deref()
+    }
+
     pub fn with_base_store_params(
         mut self,
         base_store_params: HashMap<String, ObjectStoreParams>,

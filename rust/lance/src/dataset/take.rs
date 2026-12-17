@@ -367,7 +367,7 @@ pub async fn take_rows(
     take_rows_with_context(&read_ctx, &caches, row_ids, projection).await
 }
 
-pub(crate) async fn take_rows_with_context(
+pub async fn take_rows_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
     row_ids: &[u64],
@@ -574,8 +574,10 @@ async fn execute_rows_take_with_context(
                 .await?
         }
         TakeOutput::Expressions(projection) => {
-            take_expressions_with_context(read_ctx, caches, selection, projection, options, io_stats)
-                .await?
+            take_expressions_with_context(
+                read_ctx, caches, selection, projection, options, io_stats,
+            )
+            .await?
         }
     };
     // A physical-address take omits deleted rows without naming them.

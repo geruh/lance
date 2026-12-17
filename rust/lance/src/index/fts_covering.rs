@@ -73,11 +73,13 @@ fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
             ))
 }
 
-pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
+pub fn resolve_for_schema(
+    schema: &lance_core::datatypes::Schema,
+    names: &[String],
+) -> Result<Vec<i32>> {
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
-        let field = dataset
-            .schema()
+        let field = schema
             .fields
             .iter()
             .find(|field| &field.name == name)
@@ -205,9 +207,10 @@ pub(super) async fn record_build(segment: &mut IndexMetadata, dataset: &Dataset)
 }
 
 /// [`record_build`] directly on an uncommitted [`crate::index::IndexSegment`].
-pub(super) async fn record_build_segment(
+pub(super) async fn record_build_segment_with_context(
     segment: &mut crate::index::IndexSegment,
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    committed_dataset: Option<&Dataset>,
 ) -> Result<()> {
     let is_covering_fts = stored_fields_parts(
         segment.covering_fields(),
@@ -220,18 +223,70 @@ pub(super) async fn record_build_segment(
     segment
         .files_mut()
         .sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    if let Some(value) = population_parts(segment.uuid(), segment.fragment_bitmap(), dataset) {
+    if let Some(value) =
+        population_parts_with_context(segment.uuid(), segment.fragment_bitmap(), read_ctx)
+    {
         segment.metadata_mut().insert(POPULATION.into(), value);
     } else {
         segment.metadata_mut().remove(POPULATION);
     }
     segment.metadata_mut().remove(COVERING_SOURCE);
-    if let Some(source) = source_snapshot(dataset).await? {
+    if let Some(dataset) = committed_dataset
+        && let Some(source) = source_snapshot(dataset).await?
+    {
         segment
             .metadata_mut()
             .insert(COVERING_SOURCE.into(), source);
     }
     Ok(())
+}
+
+fn population_parts_with_context(
+    uuid: Uuid,
+    fragment_bitmap: &RoaringBitmap,
+    read_ctx: &FragmentReadContext,
+) -> Option<String> {
+    let uses_stable_row_ids = read_ctx
+        .manifest()
+        .is_some_and(|manifest| manifest.uses_stable_row_ids());
+    let mut digest = blake3::Hasher::new();
+    digest.update(uuid.as_bytes());
+    for frag_id in fragment_bitmap {
+        let frag = read_ctx.find_fragment(frag_id as u64)?;
+        digest.update(&frag_id.to_le_bytes());
+        if uses_stable_row_ids {
+            if let Some(file) = &frag.deletion_file {
+                digest.update(&[1]);
+                digest.update(&file.id.to_le_bytes());
+                digest.update(&file.read_version.to_le_bytes());
+                digest.update(file.file_type.suffix().as_bytes());
+                if let Some(base_id) = file.base_id {
+                    digest.update(&[1]);
+                    digest.update(&base_id.to_le_bytes());
+                } else {
+                    digest.update(&[0]);
+                }
+                for component in [
+                    file.path.as_ref().map(|path| path.as_bytes()),
+                    file.inline.as_deref(),
+                ] {
+                    match component {
+                        Some(bytes) => {
+                            digest.update(&[1]);
+                            digest.update(&(bytes.len() as u64).to_le_bytes());
+                            digest.update(bytes);
+                        }
+                        None => {
+                            digest.update(&[0]);
+                        }
+                    }
+                }
+            } else {
+                digest.update(&[0]);
+            }
+        }
+    }
+    Some(digest.finalize().to_hex().to_string())
 }
 
 pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
@@ -776,12 +831,12 @@ impl Payload {
             cache_only,
         )
         .await
-            .map(|binding| binding.covers(segment))
-            .unwrap_or_else(|error| {
-                log::debug!("Cannot verify stored FTS field {}: {error}", self.id);
-                false
-            })
-            .then_some(field.name.as_str())
+        .map(|binding| binding.covers(segment))
+        .unwrap_or_else(|error| {
+            log::debug!("Cannot verify stored FTS field {}: {error}", self.id);
+            false
+        })
+        .then_some(field.name.as_str())
     }
 
     async fn apply(
@@ -972,28 +1027,6 @@ impl FtsCoveringExec {
         }
     }
 
-    pub(crate) async fn plan(
-        dataset: Arc<Dataset>,
-        input: Arc<dyn ExecutionPlan>,
-        projection: &Projection,
-        query: &FullTextSearchQuery,
-        index_name: Option<&str>,
-        take: impl Fn(Arc<dyn ExecutionPlan>, Projection) -> Result<Arc<dyn ExecutionPlan>>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        Self::plan_with_context(
-            dataset.read_context(),
-            &dataset.index_catalog(),
-            dataset.index_caches(),
-            Some(dataset.commit_history()),
-            input,
-            projection,
-            query,
-            index_name,
-            take,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn plan_with_context(
         read_ctx: Arc<FragmentReadContext>,
@@ -1010,9 +1043,7 @@ impl FtsCoveringExec {
             .manifest()
             .map(|manifest| manifest.reader_feature_flags)
             .unwrap_or(0);
-        if reader_feature_flags
-            & lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS
-            == 0
+        if reader_feature_flags & lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS == 0
             || input.schema().column_with_name(ROW_ADDR).is_none()
         {
             return Ok(input);

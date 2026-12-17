@@ -117,13 +117,9 @@ impl Scanner {
                 None => default_text_tokenizer(),
             }
         } else {
-            let details = load_segment_details_with_context(
-                &self.read_ctx,
-                &self.caches,
-                column,
-                &segments,
-            )
-            .await?;
+            let details =
+                load_segment_details_with_context(&self.read_ctx, &self.caches, column, &segments)
+                    .await?;
             InvertedIndexParams::try_from(&details)?.build()?
         };
         if !matches!(tokenizer.doc_type(), DocType::Text) {

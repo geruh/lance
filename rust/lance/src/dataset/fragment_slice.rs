@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::Dataset;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -69,15 +68,7 @@ pub fn fragment_slice_planning_metadata(
     (physical_rows, can_split)
 }
 
-pub(super) async fn physical_rows_from_slices(
-    dataset: &Dataset,
-    slices: &[FragmentSlice],
-) -> Result<RowAddrTreeMap> {
-    let read_ctx = dataset.table_view().read_context();
-    physical_rows_from_slices_with_context(&read_ctx, slices).await
-}
-
-pub(crate) async fn physical_rows_from_slices_with_context(
+pub async fn physical_rows_from_slices_with_context(
     read_ctx: &FragmentReadContext,
     slices: &[FragmentSlice],
 ) -> Result<RowAddrTreeMap> {
@@ -121,12 +112,7 @@ pub(crate) async fn physical_rows_from_slices_with_context(
     Ok(rows)
 }
 
-pub async fn validate_physical_rows(dataset: &Dataset, rows: &RowAddrTreeMap) -> Result<()> {
-    let read_ctx = dataset.table_view().read_context();
-    validate_physical_rows_with_context(&read_ctx, rows).await
-}
-
-pub(crate) async fn validate_physical_rows_with_context(
+pub async fn validate_physical_rows_with_context(
     read_ctx: &FragmentReadContext,
     rows: &RowAddrTreeMap,
 ) -> Result<()> {

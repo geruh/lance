@@ -395,14 +395,21 @@ async fn test_same_commit_index_catchup_via_index_segment_builder_and_composite_
     tx.append(vec![rte_batch(&[(2, Some("b"), Some(2))])])
         .await
         .unwrap();
-    let staged_ds = tx.staged_dataset().unwrap();
-    let local_frag_id = u32::try_from(staged_ds.get_fragments()[1].id()).unwrap();
-    let built_segment = staged_ds
-        .index_segment_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
-        .fragments(vec![local_frag_id])
-        .execute()
-        .await
-        .unwrap();
+    let read_state = tx.staged_read_state().unwrap();
+    let local_frag_id = u32::try_from(read_state.read_ctx.fragments()[1].id).unwrap();
+    let built_segment = IndexSegmentBuilder::from_read_state(
+        read_state.read_ctx,
+        read_state.catalog,
+        read_state.caches,
+        read_state.history,
+        &["id"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .fragments(vec![local_frag_id])
+    .execute()
+    .await
+    .unwrap();
     let mut add_seg_parts = built_segment
         .into_add_index_segment_unchecked("id_idx")
         .unwrap()

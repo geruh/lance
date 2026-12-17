@@ -34,7 +34,9 @@ use crate::{
         append::is_definition_only_segment,
         frag_reuse::{OpenPurpose, SegmentRemappingPlan},
         lifecycle::load_indices_with_context,
-        loading::{IndexCaches, IndexCatalog, open_vector_index_from_metadata_for_query_with_context},
+        loading::{
+            IndexCaches, IndexCatalog, open_vector_index_from_metadata_for_query_with_context,
+        },
         vector::{
             open_index_file,
             utils::{get_vector_type, infer_vector_dim},
@@ -262,7 +264,7 @@ impl CacheKey for VectorFileTypeKey {
     }
 }
 
-pub(crate) async fn vector_index_types_for_segments_with_context(
+pub async fn vector_index_types_for_segments_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -279,7 +281,7 @@ pub(crate) async fn vector_index_types_for_segments_with_context(
     .collect())
 }
 
-pub(crate) async fn vector_index_capabilities_for_segments_with_context(
+pub async fn vector_index_capabilities_for_segments_with_context(
     read_ctx: &FragmentReadContext,
     catalog: &IndexCatalog,
     caches: &IndexCaches,
@@ -423,27 +425,6 @@ impl Dataset {
         let caches = self.index_caches();
         let history = self.commit_history();
         vector_index_types_for_segments_with_context(
-            &read_ctx,
-            &catalog,
-            &caches,
-            Some(&history),
-            column,
-            segments,
-        )
-        .await
-    }
-
-    /// Physical index type and shared batch support for the selected segments.
-    pub(crate) async fn vector_index_capabilities_for_segments(
-        &self,
-        column: &str,
-        segments: &[TableIndexMetadata],
-    ) -> Result<Vec<(IndexType, bool)>> {
-        let read_ctx = self.read_context();
-        let catalog = self.index_catalog();
-        let caches = self.index_caches();
-        let history = self.commit_history();
-        vector_index_capabilities_for_segments_with_context(
             &read_ctx,
             &catalog,
             &caches,

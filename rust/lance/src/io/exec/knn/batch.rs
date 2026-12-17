@@ -47,24 +47,8 @@ use crate::{Error, Result};
 /// Build a batch (multi-query) indexed vector search plan.
 ///
 /// `query.key` must hold all `query_count` query vectors concatenated.
-pub fn new_knn_batch_exec(
-    dataset: Arc<Dataset>,
-    indices: &[IndexMetadata],
-    query: &Query,
-    query_count: usize,
-    prefilter_source: PreFilterSource,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    Ok(Arc::new(ANNIvfBatchExec::try_new(
-        dataset,
-        indices.to_vec(),
-        query.clone(),
-        query_count,
-        prefilter_source,
-    )?))
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn new_knn_batch_exec_with_context(
+pub fn new_knn_batch_exec_with_context(
     read_ctx: Arc<FragmentReadContext>,
     catalog: IndexCatalog,
     caches: IndexCaches,

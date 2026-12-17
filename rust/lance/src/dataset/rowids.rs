@@ -30,6 +30,8 @@ use lance_table_runtime::fragment::FragmentReadContext;
 use std::sync::{Arc, OnceLock};
 
 pub use lance_table_runtime::rowids::RowVersionKind;
+#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use spill::place_carried_row_lineage;
 pub use spill::{
     DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES, INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY,
@@ -38,6 +40,9 @@ pub use spill::{
 };
 #[cfg(test)]
 pub(crate) use spill::{RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
+pub(crate) use spill::{
+    inline_row_lineage_max_bytes_for_manifest, place_carried_row_lineage_with_storage,
+};
 
 /// Load a row id sequence from the given dataset and fragment.
 pub async fn load_row_id_sequence(
@@ -189,6 +194,7 @@ pub(crate) async fn get_row_id_index_with_context(
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn resolve_take_row_ids(
     dataset: &Dataset,
     row_ids: &[u64],
@@ -678,10 +684,9 @@ pub(crate) async fn translate_addr_treemap_to_row_ids_with_context(
         read_ctx
             .find_fragment(u64::from(fragment_id))
             .map(|fragment| async move {
-                let sequence_fut =
-                    lance_table_runtime::rowids::load_row_id_sequence_from_context(
-                        read_ctx, fragment,
-                    );
+                let sequence_fut = lance_table_runtime::rowids::load_row_id_sequence_from_context(
+                    read_ctx, fragment,
+                );
                 let deletion_fut = read_ctx.get_deletion_vector(fragment);
                 let (sequence, deletion_vector) = tokio::join!(sequence_fut, deletion_fut);
                 Ok((sequence?, deletion_vector?))
@@ -703,15 +708,6 @@ pub(crate) async fn translate_addr_treemap_to_row_ids_with_context(
 /// shortcut ("this whole physical fragment matches") that no row-id-domain
 /// index ever produces, since a row-id-domain index has no notion of
 /// physical fragment layout to begin with.
-pub(crate) async fn translate_row_id_treemap_to_row_addrs(
-    dataset: &Dataset,
-    ids: &RowAddrTreeMap,
-) -> Result<RowAddrTreeMap> {
-    let read_ctx = dataset.table_view().read_context();
-    let caches = dataset.index_caches();
-    translate_row_id_treemap_to_row_addrs_with_context(&read_ctx, &caches, ids).await
-}
-
 pub(crate) async fn translate_row_id_treemap_to_row_addrs_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
@@ -753,16 +749,7 @@ async fn translate_row_id_set_to_row_addrs_with_context(
 /// domain. Unlike the address -> row-id direction, both `AllowList` and
 /// `BlockList` are supported here: either way, only the ids actually listed
 /// in the mask need a lookup, never the full id universe (see
-/// [`translate_row_id_treemap_to_row_addrs`]).
-pub(crate) async fn translate_row_id_mask_to_row_addrs(
-    dataset: &Dataset,
-    mask: NullableRowAddrMask,
-) -> Result<NullableRowAddrMask> {
-    let read_ctx = dataset.table_view().read_context();
-    let caches = dataset.index_caches();
-    translate_row_id_mask_to_row_addrs_with_context(&read_ctx, &caches, mask).await
-}
-
+/// [`translate_row_id_treemap_to_row_addrs_with_context`]).
 pub(crate) async fn translate_row_id_mask_to_row_addrs_with_context(
     read_ctx: &FragmentReadContext,
     caches: &IndexCaches,
@@ -1043,10 +1030,9 @@ pub(crate) async fn live_row_addr_to_row_id_lookup_with_context<T: IntoIterator<
         .collect();
     let loaded: Vec<_> = futures::stream::iter(to_load)
         .map(|(fragment_id, fragment)| async move {
-            let sequence = lance_table_runtime::rowids::load_row_id_sequence_from_context(
-                read_ctx, &fragment,
-            )
-            .await?;
+            let sequence =
+                lance_table_runtime::rowids::load_row_id_sequence_from_context(read_ctx, &fragment)
+                    .await?;
             let deletion_vector = read_ctx.get_deletion_vector(&fragment).await?;
             Result::Ok((fragment_id, sequence, deletion_vector))
         })

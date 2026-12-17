@@ -38,8 +38,8 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::read_budget::BudgetReader;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::Fragment;
-use lance_table_runtime::fragment::FragmentReadContext;
 use lance_table::utils::stream::ReadBatchFut;
+use lance_table_runtime::fragment::FragmentReadContext;
 use log::debug;
 use tracing::Instrument;
 
@@ -352,31 +352,6 @@ impl LanceStream {
     ///  - ***with_row_address***: load row address from the datasets.
     ///  - ***with_make_deletions_null***: make deletions null.
     ///  - ***scan_in_order***: whether to scan the fragments in the provided order.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_new(
-        dataset: Arc<Dataset>,
-        fragments: Arc<Vec<Fragment>>,
-        offsets: Option<Range<u64>>,
-        projection: Arc<Schema>,
-        config: LanceScanConfig,
-        scan_budget: Option<ScanBudget>,
-        metrics: &ExecutionPlanMetricsSet,
-        partition: usize,
-        fragment_id_column: Option<FragmentIdColumn>,
-    ) -> Result<Self> {
-        Self::try_new_with_context(
-            dataset.read_context(),
-            fragments,
-            offsets,
-            projection,
-            config,
-            scan_budget,
-            metrics,
-            partition,
-            fragment_id_column,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new_with_context(
         read_ctx: Arc<FragmentReadContext>,
@@ -979,16 +954,6 @@ impl LanceScanExec {
             config,
             fragment_id_column,
         )
-    }
-
-    pub(crate) fn new_with_context(
-        read_ctx: Arc<FragmentReadContext>,
-        fragments: Arc<Vec<Fragment>>,
-        range: Option<Range<u64>>,
-        projection: Arc<Schema>,
-        config: LanceScanConfig,
-    ) -> Self {
-        Self::new_with_context_and_fragment_id(read_ctx, fragments, range, projection, config, None)
     }
 
     pub(crate) fn new_with_context_and_fragment_id(
