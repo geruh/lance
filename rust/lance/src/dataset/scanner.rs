@@ -536,7 +536,7 @@ struct ScalarIndexSelection {
 
 #[derive(Clone)]
 pub struct Scanner {
-    dataset: Arc<Dataset>,
+    pub(crate) dataset: Arc<Dataset>,
 
     /// The projection plan for the scanner
     ///

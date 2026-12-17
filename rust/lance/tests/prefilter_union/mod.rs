@@ -55,8 +55,8 @@ fn encode_union(union: &PrefilterUnionExec) -> Result<Vec<u8>> {
     let mut coverage = Vec::new();
     union.fragments_covered().serialize_into(&mut coverage)?;
     Ok(UnionMetadata {
-        uri: union.dataset().uri().to_owned(),
-        version: union.dataset().version_id(),
+        uri: union.read_context().storage().uri.to_owned(),
+        version: union.read_context().version(),
         scope,
         coverage,
         format: match union.result_format() {
@@ -223,7 +223,11 @@ async fn prefilter_union_metadata_roundtrip(
     ));
     let child = decoded.children()[0].clone();
     let union = child.downcast_ref::<PrefilterUnionExec>().unwrap();
-    assert!(Arc::ptr_eq(union.dataset(), &receiver));
+    assert_eq!(union.read_context().storage().uri, receiver.uri());
+    assert_eq!(
+        union.read_context().version(),
+        receiver.version_id()
+    );
     assert_eq!(union.fragment_scope(), &scope);
     assert_eq!(union.fragments_covered(), &coverage);
     assert_eq!(union.result_format(), format);
@@ -684,7 +688,11 @@ mod scanner_components {
         }
         let union = find::<PrefilterUnionExec>(&decoded).unwrap();
         let union = union.downcast_ref::<PrefilterUnionExec>().unwrap();
-        assert!(Arc::ptr_eq(union.dataset(), &receiver));
+        assert_eq!(union.read_context().storage().uri, receiver.uri());
+    assert_eq!(
+        union.read_context().version(),
+        receiver.version_id()
+    );
         let children = union.children();
         assert_eq!(children.len(), 2);
         assert!(children[0].is::<ScalarIndexExec>());
@@ -701,7 +709,11 @@ mod scanner_components {
         assert_eq!(scalar.result_format(), format);
         let read_plan = find::<FilteredReadExec>(&decoded).unwrap();
         let read = read_plan.downcast_ref::<FilteredReadExec>().unwrap();
-        assert!(Arc::ptr_eq(read.dataset(), &receiver));
+        assert_eq!(read.read_context().storage().uri, receiver.uri());
+        assert_eq!(
+            read.read_context().version(),
+            receiver.version_id()
+        );
         assert_eq!(
             read.options()
                 .fragments
@@ -827,7 +839,11 @@ mod scanner_components {
         let scalar = decode_scalar(&scalar_bytes, receiver.clone()).await;
         let decoded = decode_union(&union_bytes, receiver.clone(), &[scalar]).unwrap();
         let union = decoded.downcast_ref::<PrefilterUnionExec>().unwrap();
-        assert!(Arc::ptr_eq(union.dataset(), &receiver));
+        assert_eq!(union.read_context().storage().uri, receiver.uri());
+    assert_eq!(
+        union.read_context().version(),
+        receiver.version_id()
+    );
         assert_eq!(union.fragment_scope(), &[1].into_iter().collect());
         assert_eq!(union.fragments_covered(), &[1].into_iter().collect());
         assert_eq!(union.result_format(), format);

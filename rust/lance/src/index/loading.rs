@@ -196,6 +196,49 @@ pub(crate) struct OpenedVectorIndexCacheInner {
 
 pub(crate) type OpenedVectorIndexCache = Arc<RwLock<OpenedVectorIndexCacheInner>>;
 
+/// Shared session and index caches carried across read/execution paths without
+/// coupling those paths to `Dataset` or commit authority.
+#[derive(Clone)]
+pub(crate) struct IndexCaches {
+    pub(crate) session: Arc<crate::session::Session>,
+    pub(crate) index_cache: Arc<crate::session::index_caches::DSIndexCache>,
+    pub(crate) opened_vector_indices: OpenedVectorIndexCache,
+    pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
+}
+
+impl IndexCaches {
+    pub(crate) fn uncached() -> Self {
+        Self {
+            session: Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+            )),
+            index_cache: Arc::new(crate::session::index_caches::DSIndexCache(
+                lance_core::cache::LanceCache::no_cache(),
+            )),
+            opened_vector_indices: Default::default(),
+            fts_coverage_withdrawals: Default::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for IndexCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexCaches").finish_non_exhaustive()
+    }
+}
+
+/// Source of index metadata for query planning and index execution.
+#[derive(Clone)]
+pub(crate) enum IndexCatalog {
+    /// Load index metadata lazily from the manifest's index section on storage.
+    ManifestBacked,
+    /// Use an immutable in-memory index list (e.g., an uncommitted transaction
+    /// state that has added, replaced, or dropped indices).
+    InMemory(Arc<Vec<IndexMetadata>>),
+}
+
 // Cache keys for different index types
 #[derive(Debug, Clone)]
 pub(crate) struct LegacyVectorIndexCacheKey<'a> {

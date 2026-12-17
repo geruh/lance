@@ -7,7 +7,7 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use lance_table::format::{Fragment, Manifest};
-use lance_table_runtime::fragment::trusted_manifest_physical_rows;
+use lance_table_runtime::fragment::{FragmentReadContext, trusted_manifest_physical_rows};
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashSet};
 
@@ -73,17 +73,25 @@ pub(super) async fn physical_rows_from_slices(
     dataset: &Dataset,
     slices: &[FragmentSlice],
 ) -> Result<RowAddrTreeMap> {
+    let read_ctx = dataset.table_view().read_context();
+    physical_rows_from_slices_with_context(&read_ctx, slices).await
+}
+
+pub(crate) async fn physical_rows_from_slices_with_context(
+    read_ctx: &FragmentReadContext,
+    slices: &[FragmentSlice],
+) -> Result<RowAddrTreeMap> {
     let mut grouped = BTreeMap::<u32, Vec<&FragmentSlice>>::new();
     for slice in slices {
         grouped.entry(slice.fragment_id).or_default().push(slice);
     }
     let mut rows = RowAddrTreeMap::new();
     for (fragment_id, slices) in grouped {
-        let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| Error::invalid_input(format!(
+        let fragment = read_ctx.find_fragment(u64::from(fragment_id)).ok_or_else(|| Error::invalid_input(format!(
             "fragment slice references a fragment that is not present: fragment_id={fragment_id}, row_offset={}, row_count={}, physical_row_count=unknown, dataset_version={}",
-            slices[0].row_offset, slices[0].row_count, dataset.version().version
+            slices[0].row_offset, slices[0].row_count, read_ctx.version()
         )))?;
-        let physical_row_count = fragment.physical_rows().await? as u64;
+        let physical_row_count = read_ctx.physical_rows(fragment).await? as u64;
         let mut offsets = RoaringBitmap::new();
         for slice in slices {
             let FragmentSlice {
@@ -92,12 +100,12 @@ pub(super) async fn physical_rows_from_slices(
                 ..
             } = *slice;
             let end = row_offset.checked_add(row_count).ok_or_else(|| Error::invalid_input(format!(
-                "fragment slice end overflow: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={}", dataset.version().version
+                "fragment slice end overflow: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={}", read_ctx.version()
             )))?;
             if end > physical_row_count || end > RowAddress::FRAGMENT_SIZE {
                 return Err(Error::invalid_input(format!(
                     "fragment slice is outside fragment bounds: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={}",
-                    dataset.version().version
+                    read_ctx.version()
                 )));
             }
             if row_count != 0 {
@@ -114,23 +122,31 @@ pub(super) async fn physical_rows_from_slices(
 }
 
 pub async fn validate_physical_rows(dataset: &Dataset, rows: &RowAddrTreeMap) -> Result<()> {
+    let read_ctx = dataset.table_view().read_context();
+    validate_physical_rows_with_context(&read_ctx, rows).await
+}
+
+pub(crate) async fn validate_physical_rows_with_context(
+    read_ctx: &FragmentReadContext,
+    rows: &RowAddrTreeMap,
+) -> Result<()> {
     for (fragment_id, selection) in rows.iter() {
-        let fragment = dataset
-                .get_fragment(*fragment_id as usize)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "physical row selection references fragment_id={fragment_id}, which is not present in dataset version={}",
-                        dataset.version().version
-                    ))
-                })?;
+        let fragment = read_ctx
+            .find_fragment(u64::from(*fragment_id))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "physical row selection references fragment_id={fragment_id}, which is not present in dataset version={}",
+                    read_ctx.version()
+                ))
+            })?;
         if let RowAddrSelection::Partial(offsets) = selection
             && let Some(max_offset) = offsets.max()
         {
-            let physical_row_count = fragment.physical_rows().await? as u64;
+            let physical_row_count = read_ctx.physical_rows(fragment).await? as u64;
             if u64::from(max_offset) >= physical_row_count {
                 return Err(Error::invalid_input(format!(
                     "physical row selection for fragment_id={fragment_id} contains row_offset={max_offset}, but the fragment has physical_row_count={physical_row_count} in dataset version={}",
-                    dataset.version().version
+                    read_ctx.version()
                 )));
             }
         }

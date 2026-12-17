@@ -9,7 +9,6 @@ use crate::dataset::optimize::{
 use crate::dataset::write::WriteProgressFn;
 use crate::dataset::{DeleteBuilder, MergeInsertBuilder, WhenMatched, WhenNotMatched};
 use crate::index::DatasetIndexExt;
-use crate::io::exec::filtered_read::FilteredReadExec;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{ArrayRef, Int32Array, record_batch};
@@ -58,14 +57,7 @@ async fn table_with_staged_append(uri: &str) -> (Dataset, StagedTransaction) {
 }
 
 async fn snapshot_from_scan_plan(tx: &mut StagedTransaction) -> Arc<Dataset> {
-    let mut plans = vec![tx.scan().unwrap().create_plan().await.unwrap()];
-    loop {
-        let plan = plans.pop().expect("scan must contain a FilteredReadExec");
-        if let Some(read) = plan.downcast_ref::<FilteredReadExec>() {
-            return read.dataset().clone();
-        }
-        plans.extend(plan.children().into_iter().cloned());
-    }
+    tx.scan().unwrap().dataset.clone()
 }
 
 fn merge_small_fragments() -> CompactionOptions {

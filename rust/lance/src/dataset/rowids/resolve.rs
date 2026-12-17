@@ -17,11 +17,14 @@ use lance_table::rowids::{
     FragmentRowIdIndex, InlineRangeWireIndex, RowIdIndex, is_first_segment_wire_range,
     lookup_inline_row_ids, parse_single_inline_range, segment::U64Segment,
 };
+use lance_table_runtime::fragment::FragmentReadContext;
 use lance_table_runtime::rowids::{
-    INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, cached_inline_row_id_spans, try_resolve_point_take_row_id,
+    INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, cached_inline_row_id_spans_with_context,
+    try_resolve_point_take_row_id_with_context,
 };
 use roaring::RoaringBitmap;
 
+use crate::index::loading::IndexCaches;
 use crate::session::index_caches::{
     PreparedRowIdFragmentKey, RowIdFragmentAliasKey, RowIdFragmentSpanKey, RowIdIndexKey,
 };
@@ -31,7 +34,7 @@ use super::cache::{
     deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
     validate_deletion_base_id,
 };
-use super::{get_row_id_index_with, read_row_id_sequence};
+use super::{get_row_id_index_with_context, read_row_id_sequence_with_context};
 
 /// Small encoded inline sources need no CPU-pool dispatch to prepare a lookup.
 pub(super) const INLINE_PREPARE_BYTES: usize = 16 * 1024;
@@ -192,7 +195,8 @@ const INLINE_DIRECT_TAKE_MAX_IDS: usize = 256;
 /// Returns `Ok(None)` when the snapshot or request should fall back to
 /// [`resolve_row_ids`].
 pub(super) async fn try_resolve_inline_take_row_ids(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     row_ids: &[u64],
     with_deletions: bool,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
@@ -204,10 +208,14 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         // single-ID lookups use `Table`'s fast path, while bitmap/overlapping
         // snapshots delegate to `resolve_row_ids` -> `get_row_id_index_with`.
         return if let [row_id] = *row_ids {
-            let table = dataset.table_view().to_table();
-            try_resolve_point_take_row_id(&table, row_id, false)
-                .await
-                .map(|opt| opt.map(|addr| vec![addr]))
+            try_resolve_point_take_row_id_with_context(
+                read_ctx,
+                row_id,
+                false,
+                &caches.index_cache,
+            )
+            .await
+            .map(|opt| opt.map(|addr| vec![addr]))
         } else {
             Ok(None)
         };
@@ -215,26 +223,26 @@ pub(super) async fn try_resolve_inline_take_row_ids(
     if row_ids.len() > INLINE_DIRECT_TAKE_MAX_IDS {
         return Ok(None);
     }
+    let next_row_id = read_ctx
+        .manifest()
+        .map_or(0, |manifest| manifest.next_row_id);
     // Preserve `resolve_row_ids`'s exclusive `next_row_id` upper-bound
     // short-circuit before touching caches or validating fragments.
-    if row_ids.iter().all(|id| *id >= dataset.manifest.next_row_id) {
+    if row_ids.iter().all(|id| *id >= next_row_id) {
         return Ok(Some(vec![None; row_ids.len()]));
     }
 
     // Step 1: Prefer an already-resident full RowIdIndex matching `with_deletions`,
     // applying the same `next_row_id` upper-bound filter as the cold path.
-    let (scoped_cache, e_tag) = dataset
-        .table_state
-        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+    let (scoped_cache, e_tag) = read_ctx.row_visibility_cache(&caches.index_cache);
     if let Some(index) = scoped_cache
         .get_with_key(&RowIdIndexKey {
-            version: dataset.manifest.version,
+            version: read_ctx.version(),
             with_deletions: true,
             e_tag,
         })
         .await
     {
-        let next_row_id = dataset.manifest.next_row_id;
         if row_ids.iter().all(|&id| id < next_row_id) {
             return Ok(Some(index.get_many(row_ids)?));
         }
@@ -254,21 +262,23 @@ pub(super) async fn try_resolve_inline_take_row_ids(
     }
 
     // Step 2: Reuse an already-cached view-scoped `MergedSourceGroup` route.
-    if let Some(addresses) = super::group::try_resolve_cached_group(dataset, row_ids).await? {
+    if let Some(addresses) =
+        super::group::try_resolve_cached_group(read_ctx, caches, row_ids).await?
+    {
         return Ok(Some(addresses));
     }
 
     // Step 3: Preserve `Dataset`'s per-fragment metadata validation on every
     // fragment (uncached so shared-session manifest views with distinct
     // `base_paths` never bypass validation).
-    for fragment in dataset.manifest.fragments.iter() {
+    let fragments = read_ctx.fragments();
+    for fragment in fragments.iter() {
         let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
-        validate_deletion_base_id(dataset, fragment)?;
+        validate_deletion_base_id(read_ctx, fragment)?;
     }
 
     // Step 4: Load cached declared-bound spans for eligible inline snapshots.
-    let table = dataset.table_view().to_table();
-    let spans = cached_inline_row_id_spans(&table, &dataset.index_cache).await?;
+    let spans = cached_inline_row_id_spans_with_context(read_ctx, &caches.index_cache).await?;
     let Some(spans) = spans.as_ref() else {
         return Ok(None);
     };
@@ -289,7 +299,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         let mut lookups = Vec::with_capacity(matching_indices.len());
         for idx in matching_indices {
             let span = &spans[idx];
-            let fragment = &dataset.manifest.fragments[span.slot];
+            let fragment = &fragments[span.slot];
             let offset = if let Some(start) = span.single_range_start {
                 Some((row_id - start) as u32)
             } else {
@@ -302,11 +312,13 @@ pub(super) async fn try_resolve_inline_take_row_ids(
                 };
                 offsets[0]
             };
-            let deletion = deletion_identity(dataset, fragment, true)?;
+            let deletion = deletion_identity(read_ctx, fragment, true)?;
             let address = offset.map(|off| RowAddress::new_from_parts(fragment.id as u32, off));
             lookups.push(async move {
                 let deleted = match deletion {
-                    Some(identity) => Some(load_deletions(dataset, fragment, identity).await?),
+                    Some(identity) => {
+                        Some(load_deletions(read_ctx, &caches.index_cache, fragment, identity).await?)
+                    }
                     None => None,
                 };
                 let Some(address) = address else {
@@ -323,7 +335,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         }
         let mut live = None;
         let mut candidates = futures::stream::iter(lookups)
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+            .buffer_unordered(read_ctx.storage().object_store.io_parallelism());
         while let Some(candidate) = candidates.try_next().await? {
             if let Some(address) = candidate
                 && live.replace(address).is_some()
@@ -341,7 +353,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         .iter()
         .copied()
         .enumerate()
-        .filter(|(_, id)| *id < dataset.manifest.next_row_id)
+        .filter(|(_, id)| *id < next_row_id)
         .map(|(position, id)| (id, position))
         .collect();
     if sorted.is_empty() {
@@ -373,7 +385,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
     let mut lookups = Vec::with_capacity(per_span.len());
     for (span_idx, u_indices) in per_span {
         let span = &spans[span_idx];
-        let fragment = &dataset.manifest.fragments[span.slot];
+        let fragment = &fragments[span.slot];
         let frag_id = fragment.id as u32;
         let offsets: Vec<Option<u32>> = if let Some(start) = span.single_range_start {
             u_indices
@@ -390,10 +402,12 @@ pub(super) async fn try_resolve_inline_take_row_ids(
             };
             offsets
         };
-        let deletion = deletion_identity(dataset, fragment, true)?;
+        let deletion = deletion_identity(read_ctx, fragment, true)?;
         lookups.push(async move {
             let deleted = match deletion {
-                Some(identity) => Some(load_deletions(dataset, fragment, identity).await?),
+                Some(identity) => {
+                    Some(load_deletions(read_ctx, &caches.index_cache, fragment, identity).await?)
+                }
                 None => None,
             };
             let matches: Vec<(usize, Option<RowAddress>)> = u_indices
@@ -416,7 +430,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
 
     let mut found = vec![None; unique_ids.len()];
     let mut loads = futures::stream::iter(lookups)
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(read_ctx.storage().object_store.io_parallelism());
     while let Some(matches) = loads.try_next().await? {
         for (u_idx, address) in matches {
             if let Some(address) = address
@@ -453,7 +467,18 @@ pub async fn resolve_row_ids(
     row_ids: &[u64],
     with_deletions: bool,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    if !dataset.manifest.uses_stable_row_ids() {
+    let read_ctx = dataset.table_view().read_context();
+    let caches = dataset.index_caches();
+    resolve_row_ids_with_context(&read_ctx, &caches, row_ids, with_deletions).await
+}
+
+pub(crate) async fn resolve_row_ids_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    if !read_ctx.uses_stable_row_ids() {
         return Ok(None);
     }
     // Allocation uses an exclusive high-water mark, preserved by clone/restore.
@@ -461,16 +486,21 @@ pub async fn resolve_row_ids(
     if row_ids.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    if with_deletions && row_ids.iter().all(|id| *id >= dataset.manifest.next_row_id) {
+    let next_row_id = read_ctx
+        .manifest()
+        .map_or(0, |manifest| manifest.next_row_id);
+    if with_deletions && row_ids.iter().all(|id| *id >= next_row_id) {
         return Ok(Some(vec![None; row_ids.len()]));
     }
     if !with_deletions {
-        return get_row_id_index_with(dataset, with_deletions)
+        return get_row_id_index_with_context(read_ctx, with_deletions, &caches.index_cache)
             .await?
             .map(|index| index.get_many(row_ids))
             .transpose();
     }
-    if let Some(addresses) = super::group::try_resolve_with_group(dataset, row_ids).await? {
+    if let Some(addresses) =
+        super::group::try_resolve_with_group(read_ctx, caches, row_ids).await?
+    {
         return Ok(Some(addresses));
     }
     // Sort once for fragment-bound slicing, but retain every original position.
@@ -480,19 +510,19 @@ pub async fn resolve_row_ids(
         .iter()
         .copied()
         .enumerate()
-        .filter(|(_, id)| *id < dataset.manifest.next_row_id)
+        .filter(|(_, id)| *id < next_row_id)
         .map(|(position, id)| (id, position))
         .collect();
     sorted.sort_unstable_by_key(|&(id, _)| id);
     let mut unique_ids: Vec<_> = sorted.iter().map(|&(id, _)| id).collect();
     unique_ids.dedup();
     let mut found = vec![None; unique_ids.len()];
-    let fragments: Vec<&Fragment> = dataset.manifest.fragments.iter().collect();
+    let fragments: Vec<&Fragment> = read_ctx.fragments().iter().collect();
     let (cached_fragments, loaded_fragments, prepared_fragments, excluded_fragments, parallelism) =
-        resolve_fragments(dataset, &fragments, &unique_ids, &mut found).await?;
+        resolve_fragments(read_ctx, caches, &fragments, &unique_ids, &mut found).await?;
     tracing::debug!(
         event = "row_id_fragment_resolution",
-        total_fragments = dataset.manifest.fragments.len(),
+        total_fragments = read_ctx.fragments().len(),
         cached_fragments,
         loaded_fragments,
         prepared_fragments,
@@ -517,7 +547,8 @@ pub async fn resolve_row_ids(
 /// Resolve sorted deduplicated `unique_ids` against `fragments`, accumulating
 /// live matches into `found` and rejecting duplicate live IDs across fragments.
 pub(super) async fn resolve_fragments(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     fragments: &[&Fragment],
     unique_ids: &[u64],
     found: &mut [Option<RowAddress>],
@@ -541,7 +572,7 @@ pub(super) async fn resolve_fragments(
             // even on span-exterior misses (matching `sequence_identity` +
             // `deletion_identity` on the general path).
             let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
-            validate_deletion_base_id(dataset, fragment)?;
+            validate_deletion_base_id(read_ctx, fragment)?;
             if range.is_empty() {
                 excluded_fragments += 1;
                 continue;
@@ -552,7 +583,7 @@ pub(super) async fn resolve_fragments(
                 excluded_fragments += 1;
                 continue;
             }
-            let deletion = deletion_identity(dataset, fragment, true)?;
+            let deletion = deletion_identity(read_ctx, fragment, true)?;
             single_range_hits.push((fragment, fragment_id, range.start, deletion, q_range));
             cached_fragments += 1;
             continue;
@@ -567,11 +598,11 @@ pub(super) async fn resolve_fragments(
     // must not evict a useful resident entry before this request has queried it.
     for fragment in general_fragments {
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(dataset, fragment)?,
-            deletion: deletion_identity(dataset, fragment, true)?,
+            source: sequence_identity(read_ctx, fragment)?,
+            deletion: deletion_identity(read_ctx, fragment, true)?,
         };
         let mut range = 0..unique_ids.len();
-        if let Some(cached) = cached_fragment(dataset, fragment, &key).await {
+        if let Some(cached) = cached_fragment(&caches.index_cache, fragment, &key).await {
             range = candidate_range(&cached.span, unique_ids);
             if range.is_empty() {
                 excluded_fragments += 1;
@@ -582,8 +613,8 @@ pub(super) async fn resolve_fragments(
             continue;
         }
         let span_key = RowIdFragmentSpanKey { source: key.source };
-        if let Some(span) = dataset
-            .table_state
+        if let Some(span) = read_ctx
+            .storage()
             .metadata_cache
             .get_with_key(&span_key)
             .await
@@ -604,7 +635,9 @@ pub(super) async fn resolve_fragments(
             let ids = unique_ids;
             range_queries.push(async move {
                 let deleted = match deletion {
-                    Some(identity) => Some(load_deletions(dataset, fragment, identity).await?),
+                    Some(identity) => {
+                        Some(load_deletions(read_ctx, &caches.index_cache, fragment, identity).await?)
+                    }
                     None => None,
                 };
                 let addresses = ids[range.clone()]
@@ -622,7 +655,7 @@ pub(super) async fn resolve_fragments(
             });
         }
         let mut range_loads = futures::stream::iter(range_queries)
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+            .buffer_unordered(read_ctx.storage().object_store.io_parallelism());
         while let Some((range, addresses)) = range_loads.try_next().await? {
             record_matches(
                 &unique_ids[range.clone()],
@@ -637,14 +670,20 @@ pub(super) async fn resolve_fragments(
     for (fragment, deletion, prepared, range) in resident {
         let ids = unique_ids;
         resident_queries.push(async move {
-            let addresses =
-                lookup_fragment(dataset, fragment, deletion, &prepared, &ids[range.clone()])
-                    .await?;
+            let addresses = lookup_fragment(
+                read_ctx,
+                &caches.index_cache,
+                fragment,
+                deletion,
+                &prepared,
+                &ids[range.clone()],
+            )
+            .await?;
             Ok::<_, Error>((range, addresses))
         });
     }
     let mut resident_loads = futures::stream::iter(resident_queries)
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(read_ctx.storage().object_store.io_parallelism());
     while let Some((range, addresses)) = resident_loads.try_next().await? {
         record_matches(
             &unique_ids[range.clone()],
@@ -653,19 +692,20 @@ pub(super) async fn resolve_fragments(
         )?;
     }
     let parallelism = preparation_parallelism(
-        dataset,
+        read_ctx,
         misses.iter().map(|(fragment, _, _)| fragment.physical_rows),
     );
     let mut loads = Vec::with_capacity(misses.len());
     for (fragment, key, range) in misses {
         let ids = unique_ids;
         loads.push(async move {
-            let prepared = prepare_shared(dataset, fragment, &key, &ids[range]).await?;
+            let prepared = prepare_shared(read_ctx, caches, fragment, &key, &ids[range]).await?;
             // A newly read source can narrow the candidate slice further than
             // the metadata available when the request was first scheduled.
             let range = candidate_range(&prepared.span, ids);
             let addresses = lookup_fragment(
-                dataset,
+                read_ctx,
+                &caches.index_cache,
                 fragment,
                 key.deletion,
                 &prepared,
@@ -705,7 +745,10 @@ fn candidate_range(span: &Option<RangeInclusive<u64>>, ids: &[u64]) -> Range<usi
     start..end
 }
 
-fn preparation_parallelism(dataset: &Dataset, rows: impl Iterator<Item = Option<usize>>) -> usize {
+fn preparation_parallelism(
+    read_ctx: &FragmentReadContext,
+    rows: impl Iterator<Item = Option<usize>>,
+) -> usize {
     let largest = rows
         .map(|rows| rows.unwrap_or(PREPARE_ROW_BUDGET))
         .max()
@@ -713,11 +756,12 @@ fn preparation_parallelism(dataset: &Dataset, rows: impl Iterator<Item = Option<
         .max(1);
     (PREPARE_ROW_BUDGET / largest)
         .max(1)
-        .min(dataset.table_state.object_store.io_parallelism())
+        .min(read_ctx.storage().object_store.io_parallelism())
 }
 
 async fn prepare_shared(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     fragment: &Fragment,
     key: &PreparedRowIdFragmentKey,
     row_ids: &[u64],
@@ -726,8 +770,8 @@ async fn prepare_shared(
         source: key.source,
         deletion: None,
     };
-    let registry = &dataset.session.row_id_fragment_registry;
-    let namespace = dataset.index_cache.namespace();
+    let registry = &caches.session.row_id_fragment_registry;
+    let namespace = caches.index_cache.namespace();
     let build = registry.for_fragment(namespace, &source_key)?;
     let mut slot = build.lock().await;
     if let Some(active) = slot.as_ref()
@@ -736,20 +780,20 @@ async fn prepare_shared(
     {
         return Ok(active.clone());
     }
-    if let Some(cached) = cached_fragment(dataset, fragment, key).await {
+    if let Some(cached) = cached_fragment(&caches.index_cache, fragment, key).await {
         *slot = Some(cached.clone());
         return Ok(cached);
     }
     let previous = match slot.as_ref() {
         Some(active) if active.lookup.is_some() => Some(active.clone()),
-        _ => match dataset
+        _ => match caches
             .index_cache
             .get_with_key(&RowIdFragmentAliasKey(source_key))
             .await
             .and_then(|alias| alias.0.upgrade())
         {
             Some(previous) => Some(previous),
-            None => dataset.index_cache.get_with_key(&source_key).await,
+            None => caches.index_cache.get_with_key(&source_key).await,
         },
     };
     let mut deletions = None;
@@ -762,7 +806,9 @@ async fn prepare_shared(
             .is_some_and(|count| previous.should_rebuild(count))
     {
         let deleted = match key.deletion {
-            Some(identity) => load_deletions(dataset, fragment, identity).await?,
+            Some(identity) => {
+                load_deletions(read_ctx, &caches.index_cache, fragment, identity).await?
+            }
             None => Arc::new(DeletionVector::default()),
         };
         if previous.lookup.is_some()
@@ -775,7 +821,10 @@ async fn prepare_shared(
     }
     let active = match reusable {
         Some(prepared) => prepared,
-        None => Arc::new(prepare_fragment(dataset, fragment, key, row_ids, deletions).await?),
+        None => Arc::new(
+            prepare_fragment(read_ctx, &caches.index_cache, fragment, key, row_ids, deletions)
+                .await?,
+        ),
     };
     if active.lookup.is_some() {
         // One charged entry owns each distinct mapping. Latest-source and
@@ -785,11 +834,11 @@ async fn prepare_shared(
             source: key.source,
             deletion: active.deletion,
         };
-        dataset
+        caches
             .index_cache
             .insert_with_key(&prepared_key, active.clone())
             .await;
-        dataset
+        caches
             .index_cache
             .insert_with_key(
                 &RowIdFragmentAliasKey(source_key),
@@ -797,7 +846,7 @@ async fn prepare_shared(
             )
             .await;
         if key.deletion != active.deletion {
-            dataset
+            caches
                 .index_cache
                 .insert_with_key(
                     &RowIdFragmentAliasKey(*key),
@@ -812,7 +861,7 @@ async fn prepare_shared(
 }
 
 async fn cached_fragment(
-    dataset: &Dataset,
+    index_cache: &crate::session::index_caches::DSIndexCache,
     fragment: &Fragment,
     key: &PreparedRowIdFragmentKey,
 ) -> Option<Arc<PreparedFragment>> {
@@ -820,20 +869,18 @@ async fn cached_fragment(
         source: key.source,
         deletion: None,
     };
-    if let Some(prepared) = dataset.index_cache.get_with_key(key).await {
+    if let Some(prepared) = index_cache.get_with_key(key).await {
         return Some(prepared);
     }
     if key.deletion.is_some()
-        && let Some(prepared) = dataset
-            .index_cache
+        && let Some(prepared) = index_cache
             .get_with_key(&RowIdFragmentAliasKey(*key))
             .await
             .and_then(|alias| alias.0.upgrade())
     {
         return Some(prepared);
     }
-    if let Some(prepared) = dataset
-        .index_cache
+    if let Some(prepared) = index_cache
         .get_with_key(&RowIdFragmentAliasKey(source_key))
         .await
         .and_then(|alias| alias.0.upgrade())
@@ -843,15 +890,15 @@ async fn cached_fragment(
     }
     // An older snapshot can still use the resident full source map. The same
     // threshold check prevents it from bypassing a needed deletion rebuild.
-    dataset
-        .index_cache
+    index_cache
         .get_with_key(&source_key)
         .await
         .filter(|prepared| prepared.usable_without_validation(fragment, key.deletion))
 }
 
 async fn lookup_fragment(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    index_cache: &crate::session::index_caches::DSIndexCache,
     fragment: &Fragment,
     deletion: Option<InternalCacheKey>,
     prepared: &PreparedFragment,
@@ -865,7 +912,7 @@ async fn lookup_fragment(
             if prepared.deletion != deletion
                 && let Some(deletion) = deletion
             {
-                let deleted = load_deletions(dataset, fragment, deletion).await?;
+                let deleted = load_deletions(read_ctx, index_cache, fragment, deletion).await?;
                 // The filter runs inside the probe, before duplicate validation. An old
                 // deleted copy and a new live copy may occur in different source segments.
                 return index.get_many_with_filter(row_ids, |address| {
@@ -887,7 +934,7 @@ async fn lookup_fragment(
                 // Always load deletions when the fragment span overlaps `row_ids`,
                 // preserving missing-deletion-file error boundaries identically to
                 // the `RowIdIndex` path.
-                let deleted = load_deletions(dataset, fragment, deletion).await?;
+                let deleted = load_deletions(read_ctx, index_cache, fragment, deletion).await?;
                 return wire_index.lookup_sorted_unique_with_filter(
                     inline,
                     fragment.id as u32,
@@ -902,7 +949,8 @@ async fn lookup_fragment(
 }
 
 async fn prepare_fragment(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    index_cache: &crate::session::index_caches::DSIndexCache,
     fragment: &Fragment,
     key: &PreparedRowIdFragmentKey,
     row_ids: &[u64],
@@ -922,8 +970,8 @@ async fn prepare_fragment(
         {
             let span = wire_index.span();
             let source_rows = wire_index.total_rows();
-            dataset
-                .table_state
+            read_ctx
+                .storage()
                 .metadata_cache
                 .insert_with_key(
                     &RowIdFragmentSpanKey { source: key.source },
@@ -951,15 +999,15 @@ async fn prepare_fragment(
         }
     }
 
-    let sequence = Arc::new(read_row_id_sequence(dataset, fragment).await?);
+    let sequence = Arc::new(read_row_id_sequence_with_context(read_ctx, fragment).await?);
     let span = sequence.row_id_range();
     let source_rows = sequence.len();
     let is_range_only = sequence
         .segments()
         .iter()
         .all(|segment| matches!(segment, U64Segment::Range(_)));
-    dataset
-        .table_state
+    read_ctx
+        .storage()
         .metadata_cache
         .insert_with_key(
             &RowIdFragmentSpanKey { source: key.source },
@@ -997,7 +1045,7 @@ async fn prepare_fragment(
         && deleted.is_none()
         && let Some(identity) = key.deletion
     {
-        deleted = Some(load_deletions(dataset, fragment, identity).await?);
+        deleted = Some(load_deletions(read_ctx, index_cache, fragment, identity).await?);
     }
     let deletion = key.deletion.filter(|_| {
         !is_range_only
@@ -1083,11 +1131,55 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::dataset::rowids::{RowLineage, get_row_id_index, place_row_lineage};
+    use crate::dataset::rowids::{
+        RowLineage, get_row_id_index, get_row_id_index_with, place_row_lineage,
+    };
     use crate::dataset::write::CommitBuilder;
     use crate::dataset::{DatasetRuntimeConfig, ProjectionRequest, WriteParams};
     use crate::session::Session;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    fn sequence_identity(dataset: &Dataset, fragment: &Fragment) -> Result<InternalCacheKey> {
+        super::sequence_identity(&dataset.table_view().read_context(), fragment)
+    }
+
+    fn deletion_identity(
+        dataset: &Dataset,
+        fragment: &Fragment,
+        needs_deletions: bool,
+    ) -> Result<Option<InternalCacheKey>> {
+        super::deletion_identity(
+            &dataset.table_view().read_context(),
+            fragment,
+            needs_deletions,
+        )
+    }
+
+    async fn load_deletions(
+        dataset: &Dataset,
+        fragment: &Fragment,
+        deletion: InternalCacheKey,
+    ) -> Result<Arc<DeletionVector>> {
+        super::load_deletions(
+            &dataset.table_view().read_context(),
+            &dataset.index_cache,
+            fragment,
+            deletion,
+        )
+        .await
+    }
+
+    async fn cached_fragment(
+        dataset: &Dataset,
+        fragment: &Fragment,
+        key: &PreparedRowIdFragmentKey,
+    ) -> Option<Arc<PreparedFragment>> {
+        super::cached_fragment(&dataset.index_cache, fragment, key).await
+    }
+
+    async fn read_row_id_sequence(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
+        super::super::read_row_id_sequence(dataset, fragment).await
+    }
 
     async fn scan_address(dataset: &Dataset, value: i32) -> RowAddress {
         let mut scan = dataset.scan();
@@ -2296,7 +2388,9 @@ mod tests {
             source: sequence_identity(&dataset, fragment).unwrap(),
             deletion: deletion_identity(&dataset, fragment, true).unwrap(),
         };
-        let held = prepare_shared(&dataset, fragment, &key, &[7])
+        let read_ctx = dataset.table_view().read_context();
+        let caches = dataset.index_caches();
+        let held = prepare_shared(&read_ctx, &caches, fragment, &key, &[7])
             .await
             .unwrap();
         // Expired unrelated builds trigger registry cleanup. The completed
@@ -2315,7 +2409,7 @@ mod tests {
             );
         }
         let before = dataset.table_state.object_store.io_stats_snapshot();
-        let other = prepare_shared(&dataset, fragment, &key, &[7])
+        let other = prepare_shared(&read_ctx, &caches, fragment, &key, &[7])
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&held, &other));
@@ -2352,7 +2446,9 @@ mod tests {
                 source: sequence_identity(&dataset, fragment).unwrap(),
                 deletion: None,
             };
-            let prepared = prepare_shared(&dataset, fragment, &key, &[0])
+            let read_ctx = dataset.table_view().read_context();
+            let caches = dataset.index_caches();
+            let prepared = prepare_shared(&read_ctx, &caches, fragment, &key, &[0])
                 .await
                 .unwrap();
             assert!(prepared.lookup.is_some());
@@ -3036,9 +3132,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let ds_ctx = ds.table_view().read_context();
+        let ds_caches = ds.index_caches();
         // Single-row cold takes (bitmap hit, bitmap hole, updated SortedArray hit, missing).
         for id in [0u64, 10, 90, 555, 990, 1500] {
-            let got = try_resolve_inline_take_row_ids(&ds, &[id], true)
+            let got = try_resolve_inline_take_row_ids(&ds_ctx, &ds_caches, &[id], true)
                 .await
                 .unwrap()
                 .expect("compact inline bitmap + sorted-array snapshot must hit wire fast path");
@@ -3050,7 +3148,7 @@ mod tests {
             .rev()
             .map(|i| if i % 10 == 0 { 90 } else { i * 11 })
             .collect();
-        let got = try_resolve_inline_take_row_ids(&ds, &batch_ids, true)
+        let got = try_resolve_inline_take_row_ids(&ds_ctx, &ds_caches, &batch_ids, true)
             .await
             .unwrap()
             .expect("100-row batch must hit wire fast path");

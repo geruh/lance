@@ -263,6 +263,12 @@ impl FragmentReadContext {
             .unwrap_or(&[])
     }
 
+    pub fn fragments_arc(&self) -> Arc<Vec<Fragment>> {
+        self.manifest()
+            .map(|m| m.fragments.clone())
+            .unwrap_or_default()
+    }
+
     /// Look up a fragment by ID in this context's manifest.
     pub fn find_fragment(&self, fragment_id: u64) -> Option<&Fragment> {
         let fragments = self.fragments();
@@ -317,6 +323,13 @@ impl FragmentReadContext {
     pub fn committed_location(&self) -> Option<(&str, u64)> {
         match &self.cache_scope {
             CacheScope::Committed { version, .. } => Some((&self.storage.uri, *version)),
+            CacheScope::Uncommitted(_) => None,
+        }
+    }
+
+    pub fn committed_e_tag(&self) -> Option<&str> {
+        match &self.cache_scope {
+            CacheScope::Committed { e_tag, .. } => e_tag.as_deref(),
             CacheScope::Uncommitted(_) => None,
         }
     }
@@ -407,7 +420,11 @@ impl FragmentReadContext {
         self.uses_stable_row_ids
     }
 
-    pub(crate) fn data_storage_format(&self) -> ConcreteFileVersion {
+    pub fn trust_physical_rows(&self) -> bool {
+        self.trust_physical_rows
+    }
+
+    pub fn data_storage_format(&self) -> ConcreteFileVersion {
         self.data_storage_format
     }
 
@@ -419,7 +436,7 @@ impl FragmentReadContext {
         self.file_reader_options.as_ref()
     }
 
-    pub(crate) fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
+    pub fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
         self.read_budget.as_ref()
     }
 

@@ -389,18 +389,21 @@ impl RowStreamRead {
     /// Estimate a whole contiguous fragment for initial row-stream batch
     /// sizing without decoding sample rows.
     async fn initial_fragment_estimate(&self, scan: &ScanBudget) -> Option<(u64, ReadEstimates)> {
-        let (fragment, physical_rows) =
-            self.dataset
-                .get_fragments()
-                .into_iter()
-                .find_map(|fragment| {
-                    let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
-                    (rows > 0).then_some((fragment, rows))
-                })?;
+        let (fragment, physical_rows) = self.read_ctx.fragments().iter().find_map(|fragment| {
+            let rows = fragment.physical_rows.unwrap_or(0) as u64;
+            (rows > 0).then_some((fragment.clone(), rows))
+        })?;
         let schema = crate::dataset::blob::blob_v2_descriptor_schema(
             &self.source.read_options.projection.to_bare_schema(),
         );
-        let reader = match fragment.open(&schema, FragReadConfig::default()).await {
+        let reader = match FragmentReader::open(
+            &self.read_ctx,
+            &fragment,
+            &schema,
+            FragReadConfig::default(),
+        )
+        .await
+        {
             Ok(reader) => reader,
             Err(err) => {
                 log::debug!("Row-stream initial estimate skipped: {err}");
@@ -434,33 +437,34 @@ impl RowStreamRead {
             .source
             .read_options
             .fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
+            .as_deref()
+            .map(|f| f.as_slice())
+            .unwrap_or_else(|| self.read_ctx.fragments())
             .len();
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
         let fragment_descriptors = options
             .fragments
             .clone()
-            .unwrap_or_else(|| self.dataset.fragments().clone());
+            .unwrap_or_else(|| self.read_ctx.fragments_arc());
         let output_schema =
             options.with_fragment_id_schema(scan_output_schema(&options.projection, false));
         let mut scoped_fragments = FilteredReadStream::plan_to_scoped_fragments(
             &internal_plan,
             &fragment_descriptors,
-            &self.dataset,
+            &self.read_ctx,
             &options,
             self.scan_scheduler.clone(),
             self.base_schedulers.clone(),
             false,
         )?;
-        let io_parallelism = self.dataset.table_state.object_store.io_parallelism();
+        let io_parallelism = self.read_ctx.storage().object_store.io_parallelism();
         let fragment_readahead = options.fragment_window(
             *DEFAULT_FRAGMENT_READAHEAD,
             self.scan_scheduler.io_buffer_size(),
             io_parallelism,
             false,
             scoped_fragments.iter().map(|scoped| {
-                let meta = scoped.fragment.metadata();
+                let meta = &scoped.fragment;
                 let rows = if meta.files.len() == 1 && meta.overlays.is_empty() {
                     meta.physical_rows
                 } else {
@@ -475,7 +479,7 @@ impl RowStreamRead {
             }
         }
         let opener = FragmentOpener {
-            dataset: self.dataset.clone(),
+            read_ctx: self.read_ctx.clone(),
             global_metrics: self.global_metrics.clone(),
             soft_limit: internal_plan
                 .scan_range_after_filter

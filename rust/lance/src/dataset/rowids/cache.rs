@@ -11,11 +11,14 @@ use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
+use lance_table_runtime::fragment::FragmentReadContext;
 use rayon::prelude::*;
 
 use crate::session::caches::{DeletionFileKey, RowIdSequenceKey};
-use crate::session::index_caches::{PreparedRowIdFragmentKey, RowIdFragmentDeletionKey};
-use crate::{Dataset, Error, Result};
+use crate::session::index_caches::{
+    DSIndexCache, PreparedRowIdFragmentKey, RowIdFragmentDeletionKey,
+};
+use crate::{Error, Result};
 
 /// Share source preparation and active lookups within each dataset index cache
 /// namespace, including lookups too large for cache admission. A source can
@@ -189,7 +192,7 @@ impl DeepSizeOf for RowIdFragmentRegistry {
 }
 
 pub(super) fn deletion_identity(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     fragment: &Fragment,
     needs_deletions: bool,
 ) -> Result<Option<InternalCacheKey>> {
@@ -203,10 +206,10 @@ pub(super) fn deletion_identity(
                 DeletionFileKey::stable_type_id(),
                 DeletionFileKey::schema(),
             );
-            DeletionFileKey::try_new(fragment.id, file, &dataset.manifest.base_paths)?
+            DeletionFileKey::try_new(fragment.id, file, read_ctx.base_paths())?
                 .write_key(&mut builder);
             if file.inline.is_none() {
-                write_base_identity(dataset, file.base_id, &mut builder)?;
+                write_base_identity(read_ctx, file.base_id, &mut builder)?;
             }
             Ok(builder.finish())
         })
@@ -214,40 +217,39 @@ pub(super) fn deletion_identity(
 }
 
 pub(super) async fn load_deletions(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    index_cache: &DSIndexCache,
     fragment: &Fragment,
     deletion: InternalCacheKey,
 ) -> Result<Arc<DeletionVector>> {
-    let file = fragment
-        .deletion_file
-        .as_ref()
-        .ok_or_else(|| Error::internal("row id deletion identity has no deletion file"))?;
+    if fragment.deletion_file.is_none() {
+        return Err(Error::internal("row id deletion identity has no deletion file"));
+    }
     // Fragment reads use the metadata cache. Share its allocation while keeping
     // the index-cache entry available when the metadata cache is disabled.
-    dataset
-        .index_cache
+    index_cache
         .get_or_insert_unsized_with_key(RowIdFragmentDeletionKey { deletion }, || async {
-            dataset
-                .table_view()
-                .read_deletion_file(fragment.id, file)
-                .await
+            read_ctx
+                .get_deletion_vector(fragment)
+                .await?
+                .ok_or_else(|| Error::internal("row id deletion identity has no deletion file"))
         })
         .await
 }
 
 fn write_base_identity(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     base_id: Option<u32>,
     builder: &mut KeyBuilder,
 ) -> Result<()> {
     if let Some(base_id) = base_id {
-        let base = dataset.manifest.base_paths.get(&base_id).ok_or_else(|| {
+        let base = read_ctx.base_paths().get(&base_id).ok_or_else(|| {
             Error::invalid_input(format!("row id index references unknown base_id {base_id}"))
         })?;
         builder.write_str(&base.path);
         builder.write_u64(base.is_dataset_root as u64);
     } else {
-        builder.write_str(&dataset.table_state.uri);
+        builder.write_str(&read_ctx.storage().uri);
         builder.write_u64(1);
     }
     Ok(())
@@ -255,11 +257,14 @@ fn write_base_identity(
 
 /// Validate that an external deletion file's `base_id`, if present, exists in
 /// the manifest's `base_paths` without performing any I/O or hashing.
-pub(super) fn validate_deletion_base_id(dataset: &Dataset, fragment: &Fragment) -> Result<()> {
+pub(super) fn validate_deletion_base_id(
+    read_ctx: &FragmentReadContext,
+    fragment: &Fragment,
+) -> Result<()> {
     if let Some(file) = &fragment.deletion_file
         && file.inline.is_none()
         && let Some(base_id) = file.base_id
-        && !dataset.manifest.base_paths.contains_key(&base_id)
+        && !read_ctx.base_paths().contains_key(&base_id)
     {
         return Err(Error::invalid_input(format!(
             "row id index references unknown base_id {base_id}"
@@ -296,7 +301,7 @@ pub(super) async fn precompute_inline_digests<'a>(
 }
 
 pub(super) fn sequence_identity(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<InternalCacheKey> {
     let row_id_meta = fragment.row_id_meta.as_ref().ok_or_else(|| {
@@ -318,11 +323,11 @@ pub(super) fn sequence_identity(
     if let RowIdMeta::Column = row_id_meta {
         let file = file.ok_or_else(|| {
             Error::corrupt_file_named(
-                &dataset.table_state.uri,
+                &read_ctx.storage().uri,
                 format!("fragment {} has no spilled row id file", fragment.id),
             )
         })?;
-        write_base_identity(dataset, file.base_id, &mut builder)?;
+        write_base_identity(read_ctx, file.base_id, &mut builder)?;
     }
     Ok(builder.finish())
 }
@@ -342,6 +347,7 @@ pub(super) mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::Dataset;
     use crate::dataset::rowids::{
         INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY,
         get_row_id_index_with, place_row_lineage, resolve_row_ids,
@@ -422,7 +428,7 @@ pub(super) mod tests {
         let mut fragment = dataset.manifest.fragments[0].clone();
         let file = fragment.row_lineage_file(ROW_ID_FIELD_ID).unwrap().unwrap();
         let path = file.path.clone();
-        let initial = sequence_identity(&dataset, &fragment).unwrap();
+        let initial = sequence_identity(&dataset.table_view().read_context(), &fragment).unwrap();
         let file = fragment
             .files
             .iter_mut()
@@ -433,14 +439,17 @@ pub(super) mod tests {
             9,
             BasePath::new(9, "s3://first/root".to_owned(), None, true),
         );
-        let first = sequence_identity(&dataset, &fragment).unwrap();
+        let first = sequence_identity(&dataset.table_view().read_context(), &fragment).unwrap();
         assert_ne!(initial, first);
         Arc::make_mut(&mut dataset.manifest).base_paths.insert(
             9,
             BasePath::new(9, "s3://second/root".to_owned(), None, true),
         );
-        assert_ne!(first, sequence_identity(&dataset, &fragment).unwrap());
-        let second = sequence_identity(&dataset, &fragment).unwrap();
+        assert_ne!(
+            first,
+            sequence_identity(&dataset.table_view().read_context(), &fragment).unwrap()
+        );
+        let second = sequence_identity(&dataset.table_view().read_context(), &fragment).unwrap();
         let file = fragment
             .files
             .iter_mut()
@@ -452,7 +461,10 @@ pub(super) mod tests {
             .position(|id| *id == ROW_ID_FIELD_ID)
             .unwrap();
         Arc::make_mut(&mut file.column_indices)[position] += 1;
-        assert_ne!(second, sequence_identity(&dataset, &fragment).unwrap());
+        assert_ne!(
+            second,
+            sequence_identity(&dataset.table_view().read_context(), &fragment).unwrap()
+        );
     }
 
     #[tokio::test]

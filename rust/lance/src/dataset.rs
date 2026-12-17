@@ -578,6 +578,34 @@ impl Dataset {
         TableView::new(&self.table_state, &self.manifest, &self.refs)
     }
 
+    pub(crate) fn read_context(&self) -> Arc<lance_table_runtime::fragment::FragmentReadContext> {
+        if self.manifest.version == lance_table::format::STAGED_VERSION {
+            Arc::new(
+                lance_table_runtime::fragment::FragmentReadContext::from_uncommitted(
+                    Arc::new(self.table_state.to_storage()),
+                    self.manifest.clone(),
+                    self.table_state.file_reader_options.clone(),
+                    self.table_view().read_context().read_budget().cloned(),
+                ),
+            )
+        } else {
+            Arc::new(self.table_view().read_context())
+        }
+    }
+
+    pub(crate) fn commit_history(&self) -> lance_table_runtime::CommitHistory {
+        self.table_view().commit_history()
+    }
+
+    pub(crate) fn index_caches(&self) -> crate::index::loading::IndexCaches {
+        crate::index::loading::IndexCaches {
+            session: self.session.clone(),
+            index_cache: self.index_cache.clone(),
+            opened_vector_indices: self.opened_vector_indices.clone(),
+            fts_coverage_withdrawals: self.fts_coverage_withdrawals.clone(),
+        }
+    }
+
     /// Open an existing dataset.
     ///
     /// See also [DatasetBuilder].

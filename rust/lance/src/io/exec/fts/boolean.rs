@@ -30,11 +30,12 @@ use lance_datafusion::utils::{MetricsExt, PARTITIONS_SEARCHED_METRIC};
 use lance_index::scalar::inverted::query::BooleanQuery;
 use lance_index::scalar::inverted::query::{BoostQuery, FtsSearchParams};
 use lance_index::scalar::inverted::{DOC_INDEX_COL, FTS_SCHEMA, FtsSearchMemory};
+use lance_table_runtime::fragment::FragmentReadContext;
 use tracing::instrument;
 
 use super::matches::{
     batch_document_keys, batch_scored_document_keys, batch_scored_document_keys_sum_scores,
-    fused_documents_batch, native_search_error,
+    fused_documents_batch_with_context, native_search_error,
 };
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
@@ -44,7 +45,7 @@ use crate::Dataset;
 pub struct BoostQueryExec {
     query: BoostQuery,
     params: FtsSearchParams,
-    stable_row_id_dataset: Option<Arc<Dataset>>,
+    stable_row_id_context: Option<Arc<FragmentReadContext>>,
     positive: Arc<dyn ExecutionPlan>,
     negative: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
@@ -79,7 +80,16 @@ impl BoostQueryExec {
     /// The children must supply candidates from that snapshot, with any child
     /// cutoffs using the same tie order. See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self, dataset: Arc<Dataset>) -> Self {
-        self.stable_row_id_dataset = dataset.manifest.uses_stable_row_ids().then_some(dataset);
+        let read_ctx = dataset.read_context();
+        self.stable_row_id_context = read_ctx.uses_stable_row_ids().then_some(read_ctx);
+        self
+    }
+
+    pub fn with_stable_row_id_tiebreak_context(
+        mut self,
+        read_ctx: Arc<FragmentReadContext>,
+    ) -> Self {
+        self.stable_row_id_context = read_ctx.uses_stable_row_ids().then_some(read_ctx);
         self
     }
 
@@ -99,7 +109,7 @@ impl BoostQueryExec {
         Self {
             query,
             params,
-            stable_row_id_dataset: None,
+            stable_row_id_context: None,
             positive,
             negative,
             schema,
@@ -165,7 +175,7 @@ impl ExecutionPlan for BoostQueryExec {
         Ok(Arc::new(Self {
             query: self.query.clone(),
             params: self.params.clone(),
-            stable_row_id_dataset: self.stable_row_id_dataset.clone(),
+            stable_row_id_context: self.stable_row_id_context.clone(),
             positive,
             negative,
             schema: self.schema.clone(),
@@ -182,8 +192,8 @@ impl ExecutionPlan for BoostQueryExec {
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let query = self.query.clone();
         let params = self.params.clone();
-        let stable_row_id_dataset = self.stable_row_id_dataset.clone();
-        let memory = stable_row_id_dataset
+        let stable_row_id_context = self.stable_row_id_context.clone();
+        let memory = stable_row_id_context
             .as_ref()
             .and_then(|_| FtsSearchMemory::for_pool(context.memory_pool()));
         let positive = self.positive.execute(partition, context.clone())?;
@@ -209,11 +219,11 @@ impl ExecutionPlan for BoostQueryExec {
                 }
             }
 
-            let batch = fused_documents_batch(
+            let batch = fused_documents_batch_with_context(
                 schema,
                 res.into_iter(),
                 params.limit,
-                stable_row_id_dataset.as_deref(),
+                stable_row_id_context.as_deref(),
                 memory.as_deref(),
             )
             .await
@@ -343,7 +353,7 @@ pub fn build_boolean_query_children_with_schema(
 pub struct BooleanQueryExec {
     query: BooleanQuery,
     params: FtsSearchParams,
-    stable_row_id_dataset: Option<Arc<Dataset>>,
+    stable_row_id_context: Option<Arc<FragmentReadContext>>,
     should: Arc<dyn ExecutionPlan>,
     must: Option<Arc<dyn ExecutionPlan>>,
     must_not: Arc<dyn ExecutionPlan>,
@@ -385,7 +395,16 @@ impl BooleanQueryExec {
     /// The children must supply candidates from that snapshot, with any child
     /// cutoffs using the same tie order. See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
     pub fn with_stable_row_id_tiebreak(mut self, dataset: Arc<Dataset>) -> Self {
-        self.stable_row_id_dataset = dataset.manifest.uses_stable_row_ids().then_some(dataset);
+        let read_ctx = dataset.read_context();
+        self.stable_row_id_context = read_ctx.uses_stable_row_ids().then_some(read_ctx);
+        self
+    }
+
+    pub fn with_stable_row_id_tiebreak_context(
+        mut self,
+        read_ctx: Arc<FragmentReadContext>,
+    ) -> Self {
+        self.stable_row_id_context = read_ctx.uses_stable_row_ids().then_some(read_ctx);
         self
     }
 
@@ -406,7 +425,7 @@ impl BooleanQueryExec {
         Self {
             query,
             params,
-            stable_row_id_dataset: None,
+            stable_row_id_context: None,
             must,
             should,
             must_not,
@@ -475,7 +494,7 @@ impl ExecutionPlan for BooleanQueryExec {
                 Ok(Arc::new(Self {
                     query: self.query.clone(),
                     params: self.params.clone(),
-                    stable_row_id_dataset: self.stable_row_id_dataset.clone(),
+                    stable_row_id_context: self.stable_row_id_context.clone(),
                     should,
                     must: None,
                     must_not: self.must_not.clone(),
@@ -490,7 +509,7 @@ impl ExecutionPlan for BooleanQueryExec {
                 Ok(Arc::new(Self {
                     query: self.query.clone(),
                     params: self.params.clone(),
-                    stable_row_id_dataset: self.stable_row_id_dataset.clone(),
+                    stable_row_id_context: self.stable_row_id_context.clone(),
                     should,
                     must: None,
                     must_not,
@@ -506,7 +525,7 @@ impl ExecutionPlan for BooleanQueryExec {
                 Ok(Arc::new(Self {
                     query: self.query.clone(),
                     params: self.params.clone(),
-                    stable_row_id_dataset: self.stable_row_id_dataset.clone(),
+                    stable_row_id_context: self.stable_row_id_context.clone(),
                     should,
                     must: Some(must),
                     must_not,
@@ -528,8 +547,8 @@ impl ExecutionPlan for BooleanQueryExec {
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let params = self.params.clone();
-        let stable_row_id_dataset = self.stable_row_id_dataset.clone();
-        let memory = stable_row_id_dataset
+        let stable_row_id_context = self.stable_row_id_context.clone();
+        let memory = stable_row_id_context
             .as_ref()
             .and_then(|_| FtsSearchMemory::for_pool(context.memory_pool()));
         let should_plan = self.should.clone();
@@ -609,11 +628,11 @@ impl ExecutionPlan for BooleanQueryExec {
 
             // sort the results and take the top k
             let _timer = elapsed_time.timer();
-            let batch = fused_documents_batch(
+            let batch = fused_documents_batch_with_context(
                 schema,
                 res.into_iter(),
                 params.limit,
-                stable_row_id_dataset.as_deref(),
+                stable_row_id_context.as_deref(),
                 memory.as_deref(),
             )
             .await

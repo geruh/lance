@@ -14,6 +14,7 @@ use lance_index::metrics::{IndexTiming, MetricsCollector};
 use lance_io::read_budget::{BudgetReader, QueryId};
 use lance_io::scheduler::{IoStats, ScanScheduler, ScanStats};
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::fragment::FragmentReadContext;
 use pin_project::pin_project;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap};
@@ -52,7 +53,7 @@ use tracing::Instrument;
 
 use super::prefilter_union::PrefilterUnionExec;
 use super::row_addr_mask::MaskAndLoader;
-use super::scalar_index::{ScalarIndexExec, prefilter_upper_to_row_ids};
+use super::scalar_index::ScalarIndexExec;
 use crate::Dataset;
 use crate::dataset::rowids::row_ids_to_row_addrs;
 use crate::index::prefilter::DatasetPreFilter;
@@ -840,7 +841,7 @@ impl FilterLoader for FilteredRowIdsToPrefilter {
 // Utility to convert a serialized selection vector into a prefilter
 pub(crate) struct SelectionVectorToPrefilter {
     stream: SendableRecordBatchStream,
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     is_union: bool,
     exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -852,7 +853,22 @@ impl SelectionVectorToPrefilter {
         context: Arc<datafusion::execution::TaskContext>,
         dataset: Arc<Dataset>,
     ) -> Result<Self> {
-        Self::try_new_with_exactness(source, partition, context, dataset, None)
+        Self::try_new_with_context_exactness(
+            source,
+            partition,
+            context,
+            dataset.read_context(),
+            None,
+        )
+    }
+
+    pub(crate) fn try_new_with_context(
+        source: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+        read_ctx: Arc<FragmentReadContext>,
+    ) -> Result<Self> {
+        Self::try_new_with_context_exactness(source, partition, context, read_ctx, None)
     }
 
     pub(crate) fn try_new_with_exactness(
@@ -862,9 +878,25 @@ impl SelectionVectorToPrefilter {
         dataset: Arc<Dataset>,
         exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Self> {
+        Self::try_new_with_context_exactness(
+            source,
+            partition,
+            context,
+            dataset.read_context(),
+            exact_flag,
+        )
+    }
+
+    pub(crate) fn try_new_with_context_exactness(
+        source: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+        read_ctx: Arc<FragmentReadContext>,
+        exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self> {
         Ok(Self {
             stream: source.execute(partition, context)?,
-            dataset,
+            read_ctx,
             is_union: is_prefilter_union(source),
             exact_flag,
         })
@@ -915,6 +947,17 @@ pub(crate) fn query_read_budget(
         .map(|budget| budget.reader(query_id_for_context(context)))
 }
 
+/// A reader of `read_ctx`'s read memory budget for the query `context` runs,
+/// `None` when no budget is attached.
+pub(crate) fn query_read_budget_for_context(
+    read_ctx: &FragmentReadContext,
+    context: &Arc<datafusion::execution::TaskContext>,
+) -> Option<BudgetReader> {
+    read_ctx
+        .read_budget()
+        .map(|budget| budget.reader(query_id_for_context(context)))
+}
+
 #[cfg(test)]
 pub(crate) fn scalar_index_prefilter_loader(
     source: &Arc<dyn ExecutionPlan>,
@@ -932,6 +975,22 @@ pub(crate) fn scalar_index_prefilter_loader_with_exactness(
     dataset: Arc<Dataset>,
     exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Box<dyn FilterLoader>> {
+    scalar_index_prefilter_loader_with_context_exactness(
+        source,
+        partition,
+        context,
+        dataset.read_context(),
+        exact_flag,
+    )
+}
+
+pub(crate) fn scalar_index_prefilter_loader_with_context_exactness(
+    source: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+    context: Arc<datafusion::execution::TaskContext>,
+    read_ctx: Arc<FragmentReadContext>,
+    exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Box<dyn FilterLoader>> {
     if let Some(scalar) = source.downcast_ref::<ScalarIndexExec>() {
         Ok(Box::new(ScalarIndexToPrefilter {
             future: scalar.prefilter_mask_with_exactness_future(&context),
@@ -939,8 +998,8 @@ pub(crate) fn scalar_index_prefilter_loader_with_exactness(
         }))
     } else {
         Ok(Box::new(
-            SelectionVectorToPrefilter::try_new_with_exactness(
-                source, partition, context, dataset, exact_flag,
+            SelectionVectorToPrefilter::try_new_with_context_exactness(
+                source, partition, context, read_ctx, exact_flag,
             )?,
         ))
     }
@@ -966,16 +1025,21 @@ impl FilterLoader for SelectionVectorToPrefilter {
         let is_exact = result.is_exact();
         let upper = match result.domain {
             MaskDomain::RowAddress => {
-                prefilter_upper_to_row_ids(&self.dataset, result.upper, &covered).await?
+                crate::io::exec::scalar_index::prefilter_upper_to_row_ids_with_context(
+                    &self.read_ctx,
+                    result.upper,
+                    &covered,
+                )
+                .await?
             }
             // Match prefilter_upper_to_row_ids: restrict only allow lists.
             // Block lists keep all exclusions, even outside the covered fragments.
             MaskDomain::RowId
                 if !self.is_union
                     && result.upper.allow_list().is_some()
-                    && covered != *self.dataset.table_state.fragment_bitmap =>
+                    && covered != **self.read_ctx.fragment_bitmap() =>
             {
-                let selection = PrefilterUnionExec::selection(self.dataset, covered).await?;
+                let selection = PrefilterUnionExec::selection(self.read_ctx, covered).await?;
                 result.upper.intersect_with(&selection)
             }
             MaskDomain::RowId => result.upper,

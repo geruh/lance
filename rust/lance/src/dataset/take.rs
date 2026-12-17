@@ -24,13 +24,14 @@ use lance_core::datatypes::Schema;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_table_runtime::{
-    MissingRowPolicy, TableView, TakeOptions, TakeProjection, TakeSelection,
+    MissingRowPolicy, TakeOptions, TakeProjection, TakeSelection, fragment::FragmentReadContext,
 };
 use tracing::Span;
 
 use super::{
     Dataset, ProjectionRequest, fragment::FileFragment, scanner::DatasetRecordBatchStream,
 };
+use crate::index::loading::IndexCaches;
 use crate::{Error, Result};
 
 #[derive(Debug, Default)]
@@ -289,6 +290,27 @@ async fn execute_take(
     io_parallelism: Option<u32>,
     io_stats: Option<Arc<TakeIoStats>>,
 ) -> Result<RecordBatch> {
+    let read_ctx = dataset.table_view().read_context();
+    let caches = dataset.index_caches();
+    execute_take_with_context(
+        &read_ctx,
+        &caches,
+        offsets,
+        projection,
+        io_parallelism,
+        io_stats,
+    )
+    .await
+}
+
+async fn execute_take_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    offsets: &[u64],
+    projection: ProjectionRequest,
+    io_parallelism: Option<u32>,
+    io_stats: Option<Arc<TakeIoStats>>,
+) -> Result<RecordBatch> {
     let io_parallelism = io_parallelism
         .map(|limit| {
             NonZeroU32::new(limit).ok_or_else(|| {
@@ -296,26 +318,32 @@ async fn execute_take(
             })
         })
         .transpose()?;
-    let view = dataset.table_view();
+    let manifest = read_ctx
+        .manifest()
+        .cloned()
+        .ok_or_else(|| Error::internal("FragmentReadContext missing manifest for take"))?;
     let io_stats = io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>);
     match projection {
         ProjectionRequest::Schema(schema) => {
-            let projection = TakeProjection::try_new(dataset.manifest.clone(), &schema)?;
-            view.take_with_options_with_io_stats(
-                TakeSelection::Indices(offsets),
-                &projection,
-                TakeOptions {
-                    io_parallelism,
-                    ..Default::default()
-                },
-                io_stats,
-            )
-            .await
+            let projection = TakeProjection::try_new(manifest, &schema)?;
+            projection
+                .take_with_context(
+                    read_ctx,
+                    &caches.index_cache,
+                    TakeSelection::Indices(offsets),
+                    TakeOptions {
+                        io_parallelism,
+                        ..Default::default()
+                    },
+                    io_stats,
+                )
+                .await
         }
         projection @ ProjectionRequest::Sql(_) => {
-            let projection = projection.into_projection_plan_for(dataset.manifest.clone())?;
-            take_expressions(
-                &view,
+            let projection = projection.into_projection_plan_for(manifest)?;
+            take_expressions_with_context(
+                read_ctx,
+                caches,
                 TakeSelection::Indices(offsets),
                 Arc::new(projection),
                 TakeOptions {
@@ -334,9 +362,12 @@ pub async fn take_rows(
     row_ids: &[u64],
     projection: ProjectionRequest,
 ) -> Result<RecordBatch> {
+    let read_ctx = dataset.table_view().read_context();
+    let caches = dataset.index_caches();
     let output = build_take_output(dataset.manifest.clone(), projection)?;
-    execute_rows_take(
-        dataset,
+    execute_rows_take_with_context(
+        &read_ctx,
+        &caches,
         TakeRowsRef::Ids(row_ids),
         output,
         TakeOptions::default(),
@@ -346,22 +377,24 @@ pub async fn take_rows(
     .await
 }
 
-async fn take_expressions(
-    view: &TableView<'_>,
+async fn take_expressions_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     selection: TakeSelection<'_>,
     mut projection: Arc<ProjectionPlan>,
     options: TakeOptions,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<RecordBatch> {
-    let batch = view
-        .take_physical_with_io_stats(
-            selection,
-            &projection.physical_projection,
-            projection.must_add_row_offset,
-            options,
-            io_stats,
-        )
-        .await?;
+    let batch = lance_table_runtime::take::take_physical_with_context(
+        read_ctx,
+        &caches.index_cache,
+        selection,
+        &projection.physical_projection,
+        projection.must_add_row_offset,
+        options,
+        io_stats,
+    )
+    .await?;
     let Some(batch) = batch else {
         let mut batch = RecordBatch::new_empty(Arc::new(projection.output_schema()?));
         if options.with_row_address && batch.column_by_name(ROW_ADDR).is_none() {
@@ -475,8 +508,9 @@ fn build_take_output(
     }
 }
 
-async fn execute_rows_take(
-    dataset: &Dataset,
+async fn execute_rows_take_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     rows: TakeRowsRef<'_>,
     output: TakeOutput,
     options: TakeOptions,
@@ -488,8 +522,9 @@ async fn execute_rows_take(
     let selection = match rows {
         TakeRowsRef::Ids([]) => TakeSelection::RowAddresses(&[]),
         TakeRowsRef::Ids(ids) => {
-            if let Some(resolved) = crate::dataset::rowids::resolve_take_row_ids(
-                dataset,
+            if let Some(resolved) = crate::dataset::rowids::resolve_take_row_ids_with_context(
+                read_ctx,
+                caches,
                 ids,
                 !options.ignore_deletions,
             )
@@ -522,14 +557,15 @@ async fn execute_rows_take(
     let requested = match rows {
         TakeRowsRef::Ids(rows) | TakeRowsRef::Addresses(rows) => rows.len(),
     };
-    let view = dataset.table_view();
     let batch = match output {
         TakeOutput::Schema(projection) => {
-            view.take_with_options_with_io_stats(selection, &projection, options, io_stats)
+            projection
+                .take_with_context(read_ctx, &caches.index_cache, selection, options, io_stats)
                 .await?
         }
         TakeOutput::Expressions(projection) => {
-            take_expressions(&view, selection, projection, options, io_stats).await?
+            take_expressions_with_context(read_ctx, caches, selection, projection, options, io_stats)
+                .await?
         }
     };
     // A physical-address take omits deleted rows without naming them.
@@ -545,7 +581,8 @@ async fn execute_rows_take(
 /// Builder for the `take` operation.
 #[derive(Clone, Debug)]
 pub struct TakeBuilder {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    caches: IndexCaches,
     rows: TakeRows,
     output: TakeOutput,
     with_row_address: bool,
@@ -561,9 +598,28 @@ impl TakeBuilder {
         row_ids: Vec<u64>,
         projection: ProjectionRequest,
     ) -> Result<Self> {
-        let output = build_take_output(dataset.manifest.clone(), projection)?;
+        Self::try_new_from_ids_with_context(
+            dataset.read_context(),
+            dataset.index_caches(),
+            row_ids,
+            projection,
+        )
+    }
+
+    pub(crate) fn try_new_from_ids_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        caches: IndexCaches,
+        row_ids: Vec<u64>,
+        projection: ProjectionRequest,
+    ) -> Result<Self> {
+        let manifest = read_ctx
+            .manifest()
+            .cloned()
+            .ok_or_else(|| Error::internal("FragmentReadContext missing manifest for take"))?;
+        let output = build_take_output(manifest, projection)?;
         Ok(Self {
-            dataset,
+            read_ctx,
+            caches,
             rows: TakeRows::Ids(row_ids),
             output,
             with_row_address: false,
@@ -579,8 +635,23 @@ impl TakeBuilder {
         addresses: Vec<u64>,
         projection: Arc<ProjectionPlan>,
     ) -> Result<Self> {
+        Self::try_new_from_addresses_with_context(
+            dataset.read_context(),
+            dataset.index_caches(),
+            addresses,
+            projection,
+        )
+    }
+
+    pub(crate) fn try_new_from_addresses_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        caches: IndexCaches,
+        addresses: Vec<u64>,
+        projection: Arc<ProjectionPlan>,
+    ) -> Result<Self> {
         Ok(Self {
-            dataset,
+            read_ctx,
+            caches,
             rows: TakeRows::Addresses(addresses),
             output: TakeOutput::Expressions(projection),
             with_row_address: false,
@@ -715,8 +786,9 @@ impl TakeBuilder {
             io_parallelism,
             ..Default::default()
         };
-        execute_rows_take(
-            &self.dataset,
+        execute_rows_take_with_context(
+            &self.read_ctx,
+            &self.caches,
             self.rows.as_ref(),
             self.output,
             options,

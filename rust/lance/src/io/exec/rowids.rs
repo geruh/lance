@@ -26,9 +26,11 @@ use lance_core::{
     Result as LanceResult,
 };
 use lance_table::rowids::{FragmentRowOffset, RowIdIndex, compute_row_offset_array};
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Dataset;
-use crate::dataset::rowids::get_row_id_index;
+use crate::dataset::rowids::get_row_id_index_with_context;
+use crate::session::index_caches::DSIndexCache;
 use crate::utils::future::SharedPrerequisite;
 
 /// Add a `_rowaddr` column to a stream of record batches that have a `_rowid`.
@@ -38,7 +40,8 @@ use crate::utils::future::SharedPrerequisite;
 #[derive(Clone)]
 pub struct AddRowAddrExec {
     input: Arc<dyn ExecutionPlan>,
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    index_cache: Arc<DSIndexCache>,
     /// Task to get the rowid index. Is not initialized until the first call to
     /// `execute`.
     row_id_index: OnceLock<Arc<SharedPrerequisite<Option<Arc<RowIdIndex>>>>>,
@@ -56,7 +59,7 @@ impl std::fmt::Debug for AddRowAddrExec {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("AddRowAddrExec")
             .field("input", &self.input)
-            .field("dataset", &self.dataset)
+            .field("read_ctx", &self.read_ctx)
             .field("rowid_pos", &self.rowid_pos)
             .field("rowaddr_pos", &self.rowaddr_pos)
             .field("output_schema", &self.output_schema)
@@ -82,6 +85,20 @@ impl AddRowAddrExec {
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,
+        rowaddr_pos: usize,
+    ) -> Result<Self> {
+        Self::try_new_with_context(
+            input,
+            dataset.read_context(),
+            dataset.index_cache.clone(),
+            rowaddr_pos,
+        )
+    }
+
+    pub(crate) fn try_new_with_context(
+        input: Arc<dyn ExecutionPlan>,
+        read_ctx: Arc<FragmentReadContext>,
+        index_cache: Arc<DSIndexCache>,
         rowaddr_pos: usize,
     ) -> Result<Self> {
         // Need to know the physical position of the row id field, so we don't
@@ -116,7 +133,8 @@ impl AddRowAddrExec {
 
         Ok(Self {
             input,
-            dataset,
+            read_ctx,
+            index_cache,
             row_id_index,
             rowid_pos,
             rowaddr_pos,
@@ -184,8 +202,11 @@ impl AddRowAddrExec {
         let index_prereq = self
             .row_id_index
             .get_or_init(|| {
-                let dataset = self.dataset.clone();
-                let fut = async move { get_row_id_index(dataset.as_ref()).await };
+                let read_ctx = self.read_ctx.clone();
+                let index_cache = self.index_cache.clone();
+                let fut = async move {
+                    get_row_id_index_with_context(&read_ctx, true, &index_cache).await
+                };
                 SharedPrerequisite::spawn(fut)
             })
             .clone();
@@ -277,9 +298,10 @@ impl ExecutionPlan for AddRowAddrExec {
                 "AddRowAddrExec: invalid number of children".into(),
             ))
         } else {
-            Ok(Arc::new(Self::try_new(
+            Ok(Arc::new(Self::try_new_with_context(
                 children.into_iter().next().unwrap(),
-                self.dataset.clone(),
+                self.read_ctx.clone(),
+                self.index_cache.clone(),
                 self.rowaddr_pos,
             )?))
         }
@@ -410,11 +432,14 @@ impl AddRowOffsetExec {
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,
     ) -> LanceResult<Self> {
-        let offsets = dataset
-            .table_view()
-            .to_table()
-            .fragment_row_offsets()
-            .await?;
+        Self::try_new_with_context(input, &dataset.read_context()).await
+    }
+
+    pub async fn try_new_with_context(
+        input: Arc<dyn ExecutionPlan>,
+        read_ctx: &FragmentReadContext,
+    ) -> LanceResult<Self> {
+        let offsets = read_ctx.fragment_row_offsets(read_ctx.fragments()).await?;
         Self::internal_new(input, Arc::new(offsets))
     }
 
@@ -422,11 +447,14 @@ impl AddRowOffsetExec {
         row_addr: &ArrayRef,
         dataset: Arc<Dataset>,
     ) -> Result<ArrayRef> {
-        let frag_id_to_offset = dataset
-            .table_view()
-            .to_table()
-            .fragment_row_offsets()
-            .await?;
+        Self::compute_row_offset_array_with_context(row_addr, &dataset.read_context()).await
+    }
+
+    pub async fn compute_row_offset_array_with_context(
+        row_addr: &ArrayRef,
+        read_ctx: &FragmentReadContext,
+    ) -> Result<ArrayRef> {
+        let frag_id_to_offset = read_ctx.fragment_row_offsets(read_ctx.fragments()).await?;
         Ok(Arc::new(compute_row_offset_array(
             row_addr.as_primitive::<UInt64Type>(),
             &frag_id_to_offset,
@@ -967,7 +995,7 @@ mod test {
 #[derive(Clone)]
 pub struct AddRowIdExec {
     input: Arc<dyn ExecutionPlan>,
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     rowaddr_pos: usize,
     rowid_pos: usize,
     output_schema: SchemaRef,
@@ -992,7 +1020,7 @@ impl FragmentScopedLookup {
     /// The lookup, extended if `fragment_ids` reaches past what it covers.
     async fn get(
         &mut self,
-        dataset: &Dataset,
+        read_ctx: &FragmentReadContext,
         fragment_ids: impl IntoIterator<Item = u32>,
     ) -> LanceResult<&RowAddrToRowIdLookup> {
         let before = self.covered.len();
@@ -1000,7 +1028,8 @@ impl FragmentScopedLookup {
         if self.lookup.is_none() || self.covered.len() != before {
             let scope = self.covered.iter().copied().collect::<Vec<_>>();
             let lookup =
-                crate::dataset::rowids::live_row_addr_to_row_id_lookup(dataset, scope).await?;
+                crate::dataset::rowids::live_row_addr_to_row_id_lookup_with_context(read_ctx, scope)
+                    .await?;
             self.lookup = Some(Box::new(lookup) as RowAddrToRowIdLookup);
         }
         Ok(self
@@ -1019,6 +1048,14 @@ impl AddRowIdExec {
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,
+        rowid_pos: usize,
+    ) -> Result<Self> {
+        Self::try_new_with_context(input, dataset.read_context(), rowid_pos)
+    }
+
+    pub fn try_new_with_context(
+        input: Arc<dyn ExecutionPlan>,
+        read_ctx: Arc<FragmentReadContext>,
         rowid_pos: usize,
     ) -> Result<Self> {
         let input_schema = input.schema();
@@ -1044,7 +1081,7 @@ impl AddRowIdExec {
         );
         Ok(Self {
             input,
-            dataset,
+            read_ctx,
             rowaddr_pos,
             rowid_pos,
             output_schema,
@@ -1085,8 +1122,8 @@ impl AddRowIdExec {
         let rowaddr_pos = self.rowaddr_pos;
         let rowid_pos = self.rowid_pos;
         let output_schema = self.output_schema.clone();
-        let dataset = self.dataset.clone();
-        let translates = dataset.manifest.uses_stable_row_ids();
+        let read_ctx = self.read_ctx.clone();
+        let translates = read_ctx.uses_stable_row_ids();
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let elapsed_compute = baseline.elapsed_compute().clone();
         // Per stream, not per node: the batches of one partition share it, and
@@ -1094,7 +1131,7 @@ impl AddRowIdExec {
         let lookup = Arc::new(tokio::sync::Mutex::new(FragmentScopedLookup::default()));
         let stream = input_stream.then(move |batch_result| {
             let output_schema = output_schema.clone();
-            let dataset = dataset.clone();
+            let read_ctx = read_ctx.clone();
             let lookup = lookup.clone();
             let elapsed_compute = elapsed_compute.clone();
             async move {
@@ -1110,7 +1147,7 @@ impl AddRowIdExec {
                         lance_core::utils::address::RowAddress::from(addr).fragment_id()
                     });
                     let mut lookup = lookup.lock().await;
-                    let lookup = lookup.get(&dataset, fragment_ids).await?;
+                    let lookup = lookup.get(&read_ctx, fragment_ids).await?;
                     let _t = elapsed_compute.timer();
                     Self::compute_row_ids(&row_addrs, Some(lookup))?
                 } else {
@@ -1192,9 +1229,9 @@ impl ExecutionPlan for AddRowIdExec {
                 "AddRowIdExec: invalid number of children".into(),
             ));
         }
-        Ok(Arc::new(Self::try_new(
+        Ok(Arc::new(Self::try_new_with_context(
             children.into_iter().next().unwrap(),
-            self.dataset.clone(),
+            self.read_ctx.clone(),
             self.rowid_pos,
         )?))
     }

@@ -30,7 +30,9 @@ use lance_index::scalar::inverted::{
 use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank};
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
-use crate::dataset::rowids::{FragmentRowIdLookup, load_row_id_sequence};
+use crate::dataset::rowids::FragmentRowIdLookup;
+use lance_table_runtime::fragment::FragmentReadContext;
+use lance_table_runtime::rowids::load_row_id_sequence_from_context;
 
 #[derive(Clone)]
 pub struct PreparedMatch {
@@ -231,20 +233,30 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
     fragments: roaring::RoaringBitmap,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<FtsStableRowIdFn> {
+    stable_row_id_lookup_for_fragments_with_context(&dataset.read_context(), fragments, memory)
+        .await
+}
+
+/// Only pin row-ID metadata for fragments that may produce candidates.
+pub(super) async fn stable_row_id_lookup_for_fragments_with_context(
+    read_ctx: &FragmentReadContext,
+    fragments: roaring::RoaringBitmap,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<FtsStableRowIdFn> {
     let mut lookups = FtsSearchResults::with_capacity(fragments.len() as usize, memory)?;
     // The metadata cache handles fetch and decode as usual. Each query admits
     // the decoded backing immediately after acquisition, before retaining it
     // across another read or sharing it with a scorer.
     let loads = stream::iter(fragments)
         .map(|id| async move {
-            let Some(fragment) = dataset.get_fragment(id as usize) else {
+            let Some(fragment) = read_ctx.find_fragment(id as u64) else {
                 return Result::Ok(None);
             };
-            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+            let sequence = load_row_id_sequence_from_context(read_ctx, fragment).await?;
             let sequence_pin = memory
                 .map(|memory| memory.pin_cached_metadata(&sequence))
                 .transpose()?;
-            let deletions = fragment.get_deletion_vector().await?;
+            let deletions = read_ctx.get_deletion_vector(fragment).await?;
             let deletion_pin = memory
                 .zip(deletions.as_ref())
                 .map(|(memory, deletions)| memory.pin_cached_metadata(deletions))
@@ -267,7 +279,7 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
                 },
             )))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(read_ctx.storage().object_store.io_parallelism());
     futures::pin_mut!(loads);
     while let Some(entry) = loads.try_next().await? {
         if let Some(entry) = entry {
@@ -289,10 +301,18 @@ pub(super) async fn stable_row_id_lookup(
     row_addrs: impl Iterator<Item = u64> + Send,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<FtsStableRowIdFn> {
+    stable_row_id_lookup_with_context(&dataset.read_context(), row_addrs, memory).await
+}
+
+pub(super) async fn stable_row_id_lookup_with_context(
+    read_ctx: &FragmentReadContext,
+    row_addrs: impl Iterator<Item = u64> + Send,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<FtsStableRowIdFn> {
     let fragments = row_addrs
         .map(|addr| RowAddress::from(addr).fragment_id())
         .collect();
-    stable_row_id_lookup_for_fragments(dataset, fragments, memory).await
+    stable_row_id_lookup_for_fragments_with_context(read_ctx, fragments, memory).await
 }
 
 /// Rank the completed candidates without changing the addresses in the output.
@@ -304,10 +324,22 @@ pub(super) async fn stable_row_id_rank_order<D: Sync>(
     memory: Option<&FtsSearchMemory>,
     key: impl Fn(&D) -> (u64, f32, &[u32]) + Send + Sync,
 ) -> Result<FtsSearchResults<(usize, u64)>> {
+    stable_row_id_rank_order_with_context(&dataset.read_context(), hits, limit, memory, key).await
+}
+
+pub(super) async fn stable_row_id_rank_order_with_context<D: Sync>(
+    read_ctx: &FragmentReadContext,
+    hits: &[D],
+    limit: Option<usize>,
+    memory: Option<&FtsSearchMemory>,
+    key: impl Fn(&D) -> (u64, f32, &[u32]) + Send + Sync,
+) -> Result<FtsSearchResults<(usize, u64)>> {
     if hits.is_empty() || limit == Some(0) {
         return Ok(FtsSearchResults::unaccounted(Vec::new()));
     }
-    let lookup = stable_row_id_lookup(dataset, hits.iter().map(|hit| key(hit).0), memory).await?;
+    let lookup =
+        stable_row_id_lookup_with_context(read_ctx, hits.iter().map(|hit| key(hit).0), memory)
+            .await?;
     let mut order = FtsSearchResults::with_capacity(hits.len(), memory)?;
     // An address with no live ID denotes a stale hit, as in legacy FTS reads.
     for (index, hit) in hits.iter().enumerate() {
@@ -537,18 +569,22 @@ fn document_key_scores_batch(
     )
 }
 
-pub(super) async fn fused_documents_batch(
+pub(super) async fn fused_documents_batch_with_context(
     schema: SchemaRef,
     documents: impl Iterator<Item = (DocumentKey, f32)> + Send,
     limit: Option<usize>,
-    stable_row_id_dataset: Option<&Dataset>,
+    stable_row_id_context: Option<&FragmentReadContext>,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<RecordBatch> {
-    if let Some(dataset) = stable_row_id_dataset {
+    if let Some(read_ctx) = stable_row_id_context {
         let mut documents = documents.collect::<Vec<_>>();
-        let order = stable_row_id_rank_order(dataset, &documents, limit, memory, |(doc, score)| {
-            (doc.row_id, *score, &doc.doc_index)
-        })
+        let order = stable_row_id_rank_order_with_context(
+            read_ctx,
+            &documents,
+            limit,
+            memory,
+            |(doc, score)| (doc.row_id, *score, &doc.doc_index),
+        )
         .await?;
         return document_key_scores_batch(
             schema,

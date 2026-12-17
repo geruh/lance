@@ -69,9 +69,10 @@ use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion_physical_expr::{
     DynamicFilterTracking, LexOrdering, PhysicalExpr, PhysicalSortExpr,
 };
-use lance_core::datatypes::OnMissing;
+use lance_core::datatypes::{OnMissing, Projection};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::RowSetOps;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use super::filtered_read::FilteredReadExec;
 use super::{TakeExec, with_field_metadata};
@@ -194,10 +195,10 @@ impl TopKLateMaterialization {
                 // payload bytes. Keep the outermost take's requested representation.
                 output_blob_handling
                     .get_or_insert_with(|| read.options().projection.blob_handling.clone());
-                dropped_takes.push(read.dataset().clone());
+                dropped_takes.push(read.read_context().clone());
             } else if let Some(take) = current.downcast_ref::<TakeExec>() {
                 record_augmented_fields(&current, &mut augmented_fields);
-                dropped_takes.push(take.dataset().clone());
+                dropped_takes.push(take.read_context().clone());
             } else {
                 self.check_pass_through(&current)?;
                 if let Some(projection) = current.downcast_ref::<ProjectionExec>() {
@@ -225,9 +226,10 @@ impl TopKLateMaterialization {
         let read = current
             .downcast_ref::<FilteredReadExec>()
             .ok_or("the loop exits on a FilteredReadExec")?;
-        let dataset = read.dataset().clone();
-        if dropped_takes.iter().any(|take| {
-            take.uri() != dataset.uri() || take.manifest.version != dataset.manifest.version
+        let read_ctx = read.read_context().clone();
+        if dropped_takes.iter().any(|take: &Arc<FragmentReadContext>| {
+            take.storage().uri != read_ctx.storage().uri
+                || take.cache_scope() != read_ctx.cache_scope()
         }) {
             return Err("a take in the chain reads a different dataset".into());
         }
@@ -288,13 +290,11 @@ impl TopKLateMaterialization {
                 .map(|(field, source)| field.as_ref().clone().with_name(source.clone()))
                 .collect::<Vec<_>>(),
         );
-        let wanted = dataset
-            .empty_projection()
+        let wanted = Projection::empty(read_ctx.clone())
             .union_arrow_schema(&source_schema, OnMissing::Ignore)
             .map_err(|e| e.to_string())?
             .with_blob_handling(output_blob_handling.unwrap_or_else(|| full.blob_handling.clone()));
-        let mut narrow = dataset
-            .empty_projection()
+        let mut narrow = Projection::empty(read_ctx.clone())
             .union_columns(read_columns, OnMissing::Ignore)
             .map_err(|e| e.to_string())?
             .with_row_id();
@@ -337,9 +337,15 @@ impl TopKLateMaterialization {
                 .filter(|(name, source)| schema.index_of(name).is_ok() && seen.insert(*source));
             top = project(top, available)?;
         }
-        let take = TakeExec::try_new(dataset, top, wanted)
-            .map_err(|e| e.to_string())?
-            .ok_or("the sort reads every output column")?;
+        let take = TakeExec::try_new_with_context(
+            read_ctx,
+            read.index_cache().cloned(),
+            top,
+            wanted,
+            None,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or("the sort reads every output column")?;
         // Reapplied wrappers restore the schema's own metadata.
         let mut output = select_columns_from(Arc::new(take), original.fields(), &output_sources)?;
         for node in chain.iter().rev().filter(|node| rewrites_metadata(node)) {
@@ -622,7 +628,7 @@ fn max_rows(read: &FilteredReadExec) -> Option<usize> {
         .fragments
         .as_deref()
         .map(Vec::as_slice)
-        .unwrap_or_else(|| read.dataset().fragments().as_slice())
+        .unwrap_or_else(|| read.read_context().fragments())
         .iter()
         .map(|fragment| fragment.num_rows().or(fragment.physical_rows))
         .sum()

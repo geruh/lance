@@ -10,6 +10,8 @@ mod spill;
 mod validate;
 
 use super::Dataset;
+use crate::index::loading::IndexCaches;
+use crate::session::index_caches::DSIndexCache;
 use crate::{Error, Result};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::utils::address::RowAddress;
@@ -24,6 +26,7 @@ use lance_table::{
         RowIdIndex, RowIdSequence, read_row_ids, segment::U64Segment, version::SpilledRowLineage,
     },
 };
+use lance_table_runtime::fragment::FragmentReadContext;
 use std::sync::{Arc, OnceLock};
 
 pub use lance_table_runtime::rowids::RowVersionKind;
@@ -49,12 +52,22 @@ pub async fn load_row_id_sequence(
 }
 
 /// Decode the row id sequence of `fragment`, bypassing every cache.
-async fn read_row_id_sequence(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
+async fn read_row_id_sequence_with_context(
+    read_ctx: &FragmentReadContext,
+    fragment: &Fragment,
+) -> Result<RowIdSequence> {
     match &fragment.row_id_meta {
         None => Err(Error::internal("Missing row id meta")),
         Some(RowIdMeta::Inline(data)) => read_row_ids(data),
-        Some(RowIdMeta::Column) => read_spilled_row_ids(dataset, fragment).await,
+        Some(RowIdMeta::Column) => {
+            lance_table_runtime::rowids::read_spilled_row_ids_from_context(read_ctx, fragment).await
+        }
     }
+}
+
+#[cfg(test)]
+async fn read_row_id_sequence(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
+    read_row_id_sequence_with_context(&dataset.table_view().read_context(), fragment).await
 }
 
 /// Load one of the fragment's per-row version sequences, wherever it is stored.
@@ -137,7 +150,9 @@ pub async fn get_row_id_index(dataset: &Dataset) -> Result<Option<Arc<RowIdIndex
     get_row_id_index_with(dataset, true).await
 }
 
+#[cfg(test)]
 pub(crate) use resolve::resolve_row_ids;
+pub(crate) use resolve::resolve_row_ids_with_context;
 
 /// The row id index, built with or without the deletion vectors.
 ///
@@ -149,10 +164,19 @@ pub(crate) async fn get_row_id_index_with(
     dataset: &Dataset,
     with_deletions: bool,
 ) -> Result<Option<Arc<RowIdIndex>>> {
-    lance_table_runtime::rowids::get_row_id_index_with_cache(
-        &dataset.table_view().to_table(),
+    let read_ctx = dataset.table_view().read_context();
+    get_row_id_index_with_context(&read_ctx, with_deletions, &dataset.index_cache).await
+}
+
+pub(crate) async fn get_row_id_index_with_context(
+    read_ctx: &FragmentReadContext,
+    with_deletions: bool,
+    index_cache: &DSIndexCache,
+) -> Result<Option<Arc<RowIdIndex>>> {
+    lance_table_runtime::rowids::get_row_id_index_with_context(
+        read_ctx,
         with_deletions,
-        &dataset.index_cache,
+        index_cache,
     )
     .await
 }
@@ -162,15 +186,26 @@ pub(super) async fn resolve_take_row_ids(
     row_ids: &[u64],
     with_deletions: bool,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    if !dataset.manifest.uses_stable_row_ids() {
+    let read_ctx = dataset.table_view().read_context();
+    let caches = dataset.index_caches();
+    resolve_take_row_ids_with_context(&read_ctx, &caches, row_ids, with_deletions).await
+}
+
+pub(crate) async fn resolve_take_row_ids_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    if !read_ctx.uses_stable_row_ids() {
         return Ok(None);
     }
     if let Some(addresses) =
-        resolve::try_resolve_inline_take_row_ids(dataset, row_ids, with_deletions).await?
+        resolve::try_resolve_inline_take_row_ids(read_ctx, caches, row_ids, with_deletions).await?
     {
         return Ok(Some(addresses));
     }
-    resolve_row_ids(dataset, row_ids, with_deletions).await
+    resolve_row_ids_with_context(read_ctx, caches, row_ids, with_deletions).await
 }
 /// The [`RowIdIndex`] a row-id -> row-address translation needs, or `None` when
 /// the dataset has no stable row ids and an id already *is* an address, so there
@@ -618,17 +653,28 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
     dataset: &Dataset,
     addrs: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
-    let max_batch_fragments = dataset
-        .table_state
+    let read_ctx = dataset.table_view().read_context();
+    translate_addr_treemap_to_row_ids_with_context(&read_ctx, addrs).await
+}
+
+pub(crate) async fn translate_addr_treemap_to_row_ids_with_context(
+    read_ctx: &FragmentReadContext,
+    addrs: &RowAddrTreeMap,
+) -> Result<RowAddrTreeMap> {
+    let max_batch_fragments = read_ctx
+        .storage()
         .object_store
         .io_parallelism()
         .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
     translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
-        dataset
-            .get_fragment(fragment_id as usize)
-            .map(|file_fragment| async move {
-                let sequence_fut = load_row_id_sequence(dataset, file_fragment.metadata());
-                let deletion_fut = file_fragment.get_deletion_vector();
+        read_ctx
+            .find_fragment(u64::from(fragment_id))
+            .map(|fragment| async move {
+                let sequence_fut =
+                    lance_table_runtime::rowids::load_row_id_sequence_from_context(
+                        read_ctx, fragment,
+                    );
+                let deletion_fut = read_ctx.get_deletion_vector(fragment);
                 let (sequence, deletion_vector) = tokio::join!(sequence_fut, deletion_fut);
                 Ok((sequence?, deletion_vector?))
             })
@@ -653,7 +699,17 @@ pub(crate) async fn translate_row_id_treemap_to_row_addrs(
     dataset: &Dataset,
     ids: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
-    if !dataset.manifest.uses_stable_row_ids() {
+    let read_ctx = dataset.table_view().read_context();
+    let caches = dataset.index_caches();
+    translate_row_id_treemap_to_row_addrs_with_context(&read_ctx, &caches, ids).await
+}
+
+pub(crate) async fn translate_row_id_treemap_to_row_addrs_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    ids: &RowAddrTreeMap,
+) -> Result<RowAddrTreeMap> {
+    if !read_ctx.uses_stable_row_ids() {
         return Ok(ids.clone());
     }
     let Some(id_iter) = ids.row_addrs() else {
@@ -663,22 +719,25 @@ pub(crate) async fn translate_row_id_treemap_to_row_addrs(
         ));
     };
     let ids: Vec<u64> = id_iter.map(u64::from).collect();
-    let addrs = resolve_row_ids(dataset, &ids, true).await?.ok_or_else(|| {
-        Error::internal("dataset uses stable row ids but resolver returned no mapping")
-    })?;
+    let addrs = resolve_row_ids_with_context(read_ctx, caches, &ids, true)
+        .await?
+        .ok_or_else(|| {
+            Error::internal("dataset uses stable row ids but resolver returned no mapping")
+        })?;
     Ok(RowAddrTreeMap::from_iter(
         addrs.into_iter().flatten().map(u64::from),
     ))
 }
 
-async fn translate_row_id_set_to_row_addrs(
-    dataset: &Dataset,
+async fn translate_row_id_set_to_row_addrs_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     set: NullableRowAddrSet,
 ) -> Result<NullableRowAddrSet> {
     let (selected, nulls) = set.into_parts();
     Ok(NullableRowAddrSet::new(
-        translate_row_id_treemap_to_row_addrs(dataset, &selected).await?,
-        translate_row_id_treemap_to_row_addrs(dataset, &nulls).await?,
+        translate_row_id_treemap_to_row_addrs_with_context(read_ctx, caches, &selected).await?,
+        translate_row_id_treemap_to_row_addrs_with_context(read_ctx, caches, &nulls).await?,
     ))
 }
 
@@ -691,12 +750,22 @@ pub(crate) async fn translate_row_id_mask_to_row_addrs(
     dataset: &Dataset,
     mask: NullableRowAddrMask,
 ) -> Result<NullableRowAddrMask> {
+    let read_ctx = dataset.table_view().read_context();
+    let caches = dataset.index_caches();
+    translate_row_id_mask_to_row_addrs_with_context(&read_ctx, &caches, mask).await
+}
+
+pub(crate) async fn translate_row_id_mask_to_row_addrs_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    mask: NullableRowAddrMask,
+) -> Result<NullableRowAddrMask> {
     match mask {
         NullableRowAddrMask::AllowList(set) => Ok(NullableRowAddrMask::AllowList(
-            translate_row_id_set_to_row_addrs(dataset, set).await?,
+            translate_row_id_set_to_row_addrs_with_context(read_ctx, caches, set).await?,
         )),
         NullableRowAddrMask::BlockList(set) => Ok(NullableRowAddrMask::BlockList(
-            translate_row_id_set_to_row_addrs(dataset, set).await?,
+            translate_row_id_set_to_row_addrs_with_context(read_ctx, caches, set).await?,
         )),
     }
 }
@@ -708,12 +777,22 @@ pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
     dataset: &Dataset,
     mask: RowAddrMask,
 ) -> Result<RowAddrMask> {
+    let read_ctx = dataset.table_view().read_context();
+    let caches = dataset.index_caches();
+    translate_row_id_plain_mask_to_row_addrs_with_context(&read_ctx, &caches, mask).await
+}
+
+pub(crate) async fn translate_row_id_plain_mask_to_row_addrs_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    mask: RowAddrMask,
+) -> Result<RowAddrMask> {
     match mask {
         RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
-            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
+            translate_row_id_treemap_to_row_addrs_with_context(read_ctx, caches, &set).await?,
         )),
         RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
-            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
+            translate_row_id_treemap_to_row_addrs_with_context(read_ctx, caches, &set).await?,
         )),
     }
 }
@@ -730,8 +809,16 @@ pub async fn row_addrs_to_row_ids(
     dataset: &Dataset,
     addrs: impl IntoIterator<Item = Option<u64>>,
 ) -> Result<Vec<Option<u64>>> {
+    let read_ctx = dataset.table_view().read_context();
+    row_addrs_to_row_ids_with_context(&read_ctx, addrs).await
+}
+
+pub(crate) async fn row_addrs_to_row_ids_with_context(
+    read_ctx: &FragmentReadContext,
+    addrs: impl IntoIterator<Item = Option<u64>>,
+) -> Result<Vec<Option<u64>>> {
     let addrs: Vec<Option<u64>> = addrs.into_iter().collect();
-    if !dataset.manifest.uses_stable_row_ids() {
+    if !read_ctx.uses_stable_row_ids() {
         return Ok(addrs);
     }
 
@@ -749,10 +836,12 @@ pub async fn row_addrs_to_row_ids(
 
     let mut ids: Vec<Option<u64>> = vec![None; addrs.len()];
     for (fragment_id, mut entries) in entries_by_fragment {
-        let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+        let Some(fragment) = read_ctx.find_fragment(u64::from(fragment_id)) else {
             continue;
         };
-        let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+        let sequence =
+            lance_table_runtime::rowids::load_row_id_sequence_from_context(read_ctx, fragment)
+                .await?;
         entries.sort_unstable_by_key(|&(offset, _)| offset);
         let segments = sequence.segments();
         let mut seg_idx = 0usize;
@@ -914,24 +1003,35 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
     dataset: &Dataset,
     fragment_ids: impl IntoIterator<Item = u32>,
 ) -> Result<impl Fn(u64) -> Option<u64> + Send + Sync + 'static> {
+    let read_ctx = dataset.table_view().read_context();
+    live_row_addr_to_row_id_lookup_with_context(&read_ctx, fragment_ids).await
+}
+
+pub(crate) async fn live_row_addr_to_row_id_lookup_with_context<T: IntoIterator<Item = u32>>(
+    read_ctx: &FragmentReadContext,
+    fragment_ids: T,
+) -> Result<impl Fn(u64) -> Option<u64> + Send + Sync + 'static + use<T>> {
     // Loaded concurrently (bounded by io_parallelism): on a dataset with many
     // fragments, loading each one's row id sequence and deletion vector in
     // turn serializes IO that has no reason to wait on the last one.
     let to_load: Vec<_> = fragment_ids
         .into_iter()
         .filter_map(|fragment_id| {
-            dataset
-                .get_fragment(fragment_id as usize)
-                .map(|fragment| (fragment_id, fragment))
+            read_ctx
+                .find_fragment(u64::from(fragment_id))
+                .map(|fragment| (fragment_id, fragment.clone()))
         })
         .collect();
     let loaded: Vec<_> = futures::stream::iter(to_load)
         .map(|(fragment_id, fragment)| async move {
-            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
-            let deletion_vector = fragment.get_deletion_vector().await?;
+            let sequence = lance_table_runtime::rowids::load_row_id_sequence_from_context(
+                read_ctx, &fragment,
+            )
+            .await?;
+            let deletion_vector = read_ctx.get_deletion_vector(&fragment).await?;
             Result::Ok((fragment_id, sequence, deletion_vector))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(read_ctx.storage().object_store.io_parallelism())
         .try_collect()
         .await?;
     let fragments: std::collections::HashMap<_, _> = loaded

@@ -23,17 +23,19 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, RowIdMeta};
 use lance_table::rowids::RowIdSequence;
+use lance_table_runtime::fragment::FragmentReadContext;
 use rayon::prelude::*;
 
+use crate::index::loading::IndexCaches;
 use crate::session::index_caches::{
     MergedRowIdGroupKey, RowIdFragmentSpanKey, SnapshotRowIdRouteKey,
 };
-use crate::{Dataset, Error, Result};
+use crate::{Error, Result};
 
 use super::cache::{
     deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
 };
-use super::read_row_id_sequence;
+use super::read_row_id_sequence_with_context;
 use super::resolve::{FragmentSpan, INLINE_PREPARE_BYTES, resolve_fragments};
 
 /// Overlap depth above which a shared source-merged lookup beats probing
@@ -133,11 +135,13 @@ impl DeepSizeOf for SnapshotRowIdRoute {
 /// Returns `Ok(Some(addresses))` when a group handled the request, or `Ok(None)`
 /// when this snapshot should use the per-fragment cache path.
 pub(super) async fn try_resolve_with_group(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     row_ids: &[u64],
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
     try_resolve_with_threshold(
-        dataset,
+        read_ctx,
+        caches,
         row_ids,
         GROUP_OVERLAP_THRESHOLD,
         SAMPLE_OVERLAP_TRIGGER,
@@ -151,25 +155,24 @@ pub(super) async fn try_resolve_with_group(
 /// Only valid for `with_deletions == true` callers because [`MergedSourceGroup`]
 /// always filters tombstones.
 pub(super) async fn try_resolve_cached_group(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     row_ids: &[u64],
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    let (route_cache, e_tag) = dataset
-        .table_state
-        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+    let (route_cache, e_tag) = read_ctx.row_visibility_cache(&caches.index_cache);
     let route_key = SnapshotRowIdRouteKey {
-        version: dataset.manifest.version,
+        version: read_ctx.version(),
         e_tag: e_tag.unwrap_or_default(),
     };
     if let Some(route) = route_cache.get_with_key(&route_key).await
-        && let Some(group) = dataset
+        && let Some(group) = caches
             .index_cache
             .get_with_key(&MergedRowIdGroupKey {
                 group: route.group_key,
             })
             .await
     {
-        return resolve_with_route(dataset, &route, &group, row_ids)
+        return resolve_with_route(read_ctx, caches, &route, &group, row_ids)
             .await
             .map(Some);
     }
@@ -177,32 +180,31 @@ pub(super) async fn try_resolve_cached_group(
 }
 
 async fn try_resolve_with_threshold(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     row_ids: &[u64],
     min_candidates: usize,
     sample_overlap_trigger: usize,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    let (route_cache, e_tag) = dataset
-        .table_state
-        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+    let (route_cache, e_tag) = read_ctx.row_visibility_cache(&caches.index_cache);
     let route_key = SnapshotRowIdRouteKey {
-        version: dataset.manifest.version,
+        version: read_ctx.version(),
         e_tag: e_tag.unwrap_or_default(),
     };
     if let Some(route) = route_cache.get_with_key(&route_key).await
-        && let Some(group) = dataset
+        && let Some(group) = caches
             .index_cache
             .get_with_key(&MergedRowIdGroupKey {
                 group: route.group_key,
             })
             .await
     {
-        return resolve_with_route(dataset, &route, &group, row_ids)
+        return resolve_with_route(read_ctx, caches, &route, &group, row_ids)
             .await
             .map(Some);
     }
 
-    let fragments = dataset.manifest.fragments.as_ref();
+    let fragments = read_ctx.fragments();
     if fragments.len() <= min_candidates {
         return Ok(None);
     }
@@ -210,19 +212,19 @@ async fn try_resolve_with_threshold(
     // Step 1: Reuse an already-resident group whose sources are a subset of this
     // snapshot (e.g. after deletions or small incremental appends). Avoid hashing
     // large inline sequences when no live group exists and the budget rejects build.
-    let live = dataset
+    let live = caches
         .session
         .row_id_fragment_registry
-        .live_groups(dataset.index_cache.namespace())?;
+        .live_groups(caches.index_cache.namespace())?;
     let mut source_keys: Option<Vec<InternalCacheKey>> = None;
     if !live.is_empty() {
-        let keys = compute_source_keys(dataset, fragments).await?;
+        let keys = compute_source_keys(read_ctx, fragments).await?;
         if let Some((group_key, group)) =
-            find_reusable_group_from_live(dataset, live, &keys, min_candidates).await?
+            find_reusable_group_from_live(caches, live, &keys, min_candidates).await?
         {
-            let route = Arc::new(build_snapshot_route(dataset, &keys, group_key, &group)?);
+            let route = Arc::new(build_snapshot_route(read_ctx, &keys, group_key, &group)?);
             route_cache.insert_with_key(&route_key, route.clone()).await;
-            return resolve_with_route(dataset, &route, &group, row_ids)
+            return resolve_with_route(read_ctx, caches, &route, &group, row_ids)
                 .await
                 .map(Some);
         }
@@ -231,7 +233,8 @@ async fn try_resolve_with_threshold(
 
     // Step 2: Check whether this snapshot qualifies for building a new shared group.
     let Some((group_key, group)) = maybe_build_group(
-        dataset,
+        read_ctx,
+        caches,
         &mut source_keys,
         min_candidates,
         sample_overlap_trigger,
@@ -243,27 +246,27 @@ async fn try_resolve_with_threshold(
     let keys = source_keys
         .as_deref()
         .ok_or_else(|| Error::internal("group build completed without source keys"))?;
-    let route = Arc::new(build_snapshot_route(dataset, keys, group_key, &group)?);
+    let route = Arc::new(build_snapshot_route(read_ctx, keys, group_key, &group)?);
     route_cache.insert_with_key(&route_key, route.clone()).await;
-    resolve_with_route(dataset, &route, &group, row_ids)
+    resolve_with_route(read_ctx, caches, &route, &group, row_ids)
         .await
         .map(Some)
 }
 
 async fn compute_source_keys(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     fragments: &[Fragment],
 ) -> Result<Vec<InternalCacheKey>> {
     precompute_inline_digests(fragments.iter(), INLINE_PREPARE_BYTES).await?;
     let mut source_keys = Vec::with_capacity(fragments.len());
     for fragment in fragments {
-        source_keys.push(sequence_identity(dataset, fragment)?);
+        source_keys.push(sequence_identity(read_ctx, fragment)?);
     }
     Ok(source_keys)
 }
 
 async fn find_reusable_group_from_live(
-    dataset: &Dataset,
+    caches: &IndexCaches,
     live: Vec<(InternalCacheKey, Arc<MergedSourceGroup>)>,
     source_keys: &[InternalCacheKey],
     min_candidates: usize,
@@ -290,7 +293,7 @@ async fn find_reusable_group_from_live(
         }
         // Only reuse groups still resident in index_cache so evicted allocations
         // are never kept alive by the registry.
-        if let Some(resident) = dataset
+        if let Some(resident) = caches
             .index_cache
             .get_with_key(&MergedRowIdGroupKey { group: group_key })
             .await
@@ -302,7 +305,7 @@ async fn find_reusable_group_from_live(
 }
 
 fn build_snapshot_route(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     source_keys: &[InternalCacheKey],
     group_key: InternalCacheKey,
     group: &Arc<MergedSourceGroup>,
@@ -310,15 +313,9 @@ fn build_snapshot_route(
     let covered: HashSet<InternalCacheKey> = group.sources.iter().copied().collect();
     let mut group_deletions = HashMap::new();
     let mut uncovered_indices = Vec::new();
-    for (idx, (fragment, source)) in dataset
-        .manifest
-        .fragments
-        .iter()
-        .zip(source_keys)
-        .enumerate()
-    {
+    for (idx, (fragment, source)) in read_ctx.fragments().iter().zip(source_keys).enumerate() {
         if covered.contains(source) {
-            if let Some(del_key) = deletion_identity(dataset, fragment, true)? {
+            if let Some(del_key) = deletion_identity(read_ctx, fragment, true)? {
                 let frag_id = u32::try_from(fragment.id).map_err(|_| {
                     Error::invalid_input(format!("fragment id {} exceeds u32", fragment.id))
                 })?;
@@ -337,12 +334,13 @@ fn build_snapshot_route(
 }
 
 async fn maybe_build_group(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     source_keys: &mut Option<Vec<InternalCacheKey>>,
     min_candidates: usize,
     sample_overlap_trigger: usize,
 ) -> Result<Option<(InternalCacheKey, Arc<MergedSourceGroup>)>> {
-    let Some(cache_capacity) = dataset.index_cache.capacity_bytes() else {
+    let Some(cache_capacity) = caches.index_cache.capacity_bytes() else {
         return Ok(None);
     };
     if cache_capacity == 0 {
@@ -353,7 +351,7 @@ async fn maybe_build_group(
         return Ok(None);
     }
 
-    let fragments = dataset.manifest.fragments.as_ref();
+    let fragments = read_ctx.fragments();
     let mut candidate_indices: Vec<usize> = Vec::new();
     let mut total_physical_rows: u64 = 0;
     let mut total_deleted_rows: u64 = 0;
@@ -390,7 +388,9 @@ async fn maybe_build_group(
         return Ok(None);
     }
 
-    let next_row_id = dataset.manifest.next_row_id;
+    let next_row_id = read_ctx
+        .manifest()
+        .map_or(0, |manifest| manifest.next_row_id);
     let dense_len = usize::try_from(next_row_id).ok().filter(|&len| {
         len > 0
             && (len as u64) <= total_physical_rows.saturating_mul(2)
@@ -406,7 +406,7 @@ async fn maybe_build_group(
     let keys = match source_keys {
         Some(keys) => keys.as_slice(),
         None => {
-            let computed = compute_source_keys(dataset, fragments).await?;
+            let computed = compute_source_keys(read_ctx, fragments).await?;
             source_keys.insert(computed).as_slice()
         }
     };
@@ -426,11 +426,11 @@ async fn maybe_build_group(
     let loaded_sample: Vec<(usize, InternalCacheKey, Arc<RowIdSequence>)> =
         futures::stream::iter(sample_indices)
             .map(|(frag_idx, source)| async move {
-                let fragment = &dataset.manifest.fragments[frag_idx];
-                let seq = Arc::new(read_row_id_sequence(dataset, fragment).await?);
+                let fragment = &fragments[frag_idx];
+                let seq = Arc::new(read_row_id_sequence_with_context(read_ctx, fragment).await?);
                 let span = seq.row_id_range();
-                dataset
-                    .table_state
+                read_ctx
+                    .storage()
                     .metadata_cache
                     .insert_with_key(
                         &RowIdFragmentSpanKey { source },
@@ -439,7 +439,7 @@ async fn maybe_build_group(
                     .await;
                 Ok::<_, Error>((frag_idx, source, seq))
             })
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+            .buffer_unordered(read_ctx.storage().object_store.io_parallelism())
             .try_collect()
             .await?;
 
@@ -460,11 +460,11 @@ async fn maybe_build_group(
         return Ok(None);
     }
     let group_key = group_identity(&sorted_sources);
-    let registry = &dataset.session.row_id_fragment_registry;
-    let namespace = dataset.index_cache.namespace();
+    let registry = &caches.session.row_id_fragment_registry;
+    let namespace = caches.index_cache.namespace();
     let build_lock = registry.for_group(namespace, group_key)?;
     let mut slot = build_lock.lock().await;
-    if let Some(resident) = dataset
+    if let Some(resident) = caches
         .index_cache
         .get_with_key(&MergedRowIdGroupKey { group: group_key })
         .await
@@ -479,10 +479,10 @@ async fn maybe_build_group(
         .collect();
 
     let lookup = if let Some(len) = dense_len {
-        build_dense_lookup(dataset, &candidates, preloaded, len).await?
+        build_dense_lookup(read_ctx, &candidates, preloaded, len).await?
     } else {
         build_sparse_lookup(
-            dataset,
+            read_ctx,
             &candidates,
             preloaded,
             total_physical_rows as usize,
@@ -494,12 +494,12 @@ async fn maybe_build_group(
         sources: sorted_sources,
         lookup,
     });
-    dataset
+    caches
         .index_cache
         .insert_with_key(&MergedRowIdGroupKey { group: group_key }, group.clone())
         .await;
     // Only register if the cache actually retained the entry.
-    if dataset
+    if caches
         .index_cache
         .get_with_key(&MergedRowIdGroupKey { group: group_key })
         .await
@@ -512,11 +512,12 @@ async fn maybe_build_group(
 }
 
 async fn build_dense_lookup(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     candidates: &[(usize, InternalCacheKey)],
     mut preloaded: HashMap<usize, Arc<RowIdSequence>>,
     len: usize,
 ) -> Result<GroupLookup> {
+    let fragments = read_ctx.fragments();
     let addrs = spawn_cpu(move || {
         let mut v = Vec::with_capacity(len);
         v.resize_with(len, || AtomicU64::new(EMPTY_SLOT));
@@ -529,10 +530,10 @@ async fn build_dense_lookup(
     let mut remaining = Vec::with_capacity(candidates.len().saturating_sub(preloaded.len()));
     for &(frag_idx, source) in candidates {
         if let Some(seq) = preloaded.remove(&frag_idx) {
-            let frag_id = u32::try_from(dataset.manifest.fragments[frag_idx].id).map_err(|_| {
+            let frag_id = u32::try_from(fragments[frag_idx].id).map_err(|_| {
                 Error::invalid_input(format!(
                     "fragment id {} exceeds u32",
-                    dataset.manifest.fragments[frag_idx].id
+                    fragments[frag_idx].id
                 ))
             })?;
             initial.push((frag_id, seq));
@@ -552,18 +553,18 @@ async fn build_dense_lookup(
         .await?;
     }
 
-    let io_par = dataset.table_state.object_store.io_parallelism();
+    let io_par = read_ctx.storage().object_store.io_parallelism();
     let batch_size = io_par.clamp(1, 32);
     let mut stream = futures::stream::iter(remaining)
         .map(|(frag_idx, source)| async move {
-            let fragment = &dataset.manifest.fragments[frag_idx];
+            let fragment = &fragments[frag_idx];
             let frag_id = u32::try_from(fragment.id).map_err(|_| {
                 Error::invalid_input(format!("fragment id {} exceeds u32", fragment.id))
             })?;
-            let seq = read_row_id_sequence(dataset, fragment).await?;
+            let seq = read_row_id_sequence_with_context(read_ctx, fragment).await?;
             let span = seq.row_id_range();
-            dataset
-                .table_state
+            read_ctx
+                .storage()
                 .metadata_cache
                 .insert_with_key(
                     &RowIdFragmentSpanKey { source },
@@ -675,19 +676,20 @@ fn insert_dense_slot(
 }
 
 async fn build_sparse_lookup(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     candidates: &[(usize, InternalCacheKey)],
     mut preloaded: HashMap<usize, Arc<RowIdSequence>>,
     expected_rows: usize,
 ) -> Result<GroupLookup> {
+    let fragments = read_ctx.fragments();
     let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(expected_rows);
     let mut remaining = Vec::with_capacity(candidates.len().saturating_sub(preloaded.len()));
     for &(frag_idx, source) in candidates {
         if let Some(seq) = preloaded.remove(&frag_idx) {
-            let frag_id = u32::try_from(dataset.manifest.fragments[frag_idx].id).map_err(|_| {
+            let frag_id = u32::try_from(fragments[frag_idx].id).map_err(|_| {
                 Error::invalid_input(format!(
                     "fragment id {} exceeds u32",
-                    dataset.manifest.fragments[frag_idx].id
+                    fragments[frag_idx].id
                 ))
             })?;
             append_pairs(frag_id, &seq, &mut pairs)?;
@@ -696,17 +698,17 @@ async fn build_sparse_lookup(
         }
     }
 
-    let io_par = dataset.table_state.object_store.io_parallelism();
+    let io_par = read_ctx.storage().object_store.io_parallelism();
     let mut stream = futures::stream::iter(remaining)
         .map(|(frag_idx, source)| async move {
-            let fragment = &dataset.manifest.fragments[frag_idx];
+            let fragment = &fragments[frag_idx];
             let frag_id = u32::try_from(fragment.id).map_err(|_| {
                 Error::invalid_input(format!("fragment id {} exceeds u32", fragment.id))
             })?;
-            let seq = read_row_id_sequence(dataset, fragment).await?;
+            let seq = read_row_id_sequence_with_context(read_ctx, fragment).await?;
             let span = seq.row_id_range();
-            dataset
-                .table_state
+            read_ctx
+                .storage()
                 .metadata_cache
                 .insert_with_key(
                     &RowIdFragmentSpanKey { source },
@@ -777,12 +779,15 @@ fn append_pairs(frag_id: u32, seq: &RowIdSequence, out: &mut Vec<(u64, u64)>) ->
 }
 
 async fn resolve_with_route(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
     route: &SnapshotRowIdRoute,
     group: &MergedSourceGroup,
     row_ids: &[u64],
 ) -> Result<Vec<Option<RowAddress>>> {
-    let next_row_id = dataset.manifest.next_row_id;
+    let next_row_id = read_ctx
+        .manifest()
+        .map_or(0, |manifest| manifest.next_row_id);
 
     // Fast path: every fragment is covered by the group and none have deletions.
     // Avoids sorting `row_ids` or allocating deletion maps.
@@ -833,7 +838,7 @@ async fn resolve_with_route(
         }
         tracing::debug!(
             event = "row_id_fragment_resolution",
-            total_fragments = dataset.manifest.fragments.len(),
+            total_fragments = read_ctx.fragments().len(),
             grouped_fragments = group.sources.len(),
             cached_fragments = 0usize,
             loaded_fragments = 0usize,
@@ -928,16 +933,22 @@ async fn resolve_with_route(
     let loaded_deletions: HashMap<u32, Arc<DeletionVector>> = if needed_del_frags.is_empty() {
         HashMap::new()
     } else {
-        let fragments = dataset.manifest.fragments.as_ref();
+        let fragments = read_ctx.fragments();
         futures::stream::iter(needed_del_frags)
             .map(|frag_id| {
                 let (frag_idx, del_key) = route.group_deletions[&frag_id];
                 async move {
-                    let dv = load_deletions(dataset, &fragments[frag_idx], del_key).await?;
+                    let dv = load_deletions(
+                        read_ctx,
+                        &caches.index_cache,
+                        &fragments[frag_idx],
+                        del_key,
+                    )
+                    .await?;
                     Ok::<_, Error>((frag_id, dv))
                 }
             })
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+            .buffer_unordered(read_ctx.storage().object_store.io_parallelism())
             .try_collect()
             .await?
     };
@@ -978,14 +989,14 @@ async fn resolve_with_route(
             let uncovered: Vec<&Fragment> = route
                 .uncovered_indices
                 .iter()
-                .map(|&idx| &dataset.manifest.fragments[idx])
+                .map(|&idx| &read_ctx.fragments()[idx])
                 .collect();
-            resolve_fragments(dataset, &uncovered, &unique_ids, &mut found).await?
+            resolve_fragments(read_ctx, caches, &uncovered, &unique_ids, &mut found).await?
         };
 
     tracing::debug!(
         event = "row_id_fragment_resolution",
-        total_fragments = dataset.manifest.fragments.len(),
+        total_fragments = read_ctx.fragments().len(),
         grouped_fragments = group.sources.len(),
         cached_fragments,
         loaded_fragments,
@@ -1059,6 +1070,7 @@ mod tests {
     use lance_table::transaction::{Operation, Transaction};
 
     use super::*;
+    use crate::Dataset;
     use crate::dataset::rowids::{
         INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY,
         get_row_id_index, place_row_lineage, resolve_row_ids,

@@ -67,7 +67,7 @@ use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_i
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
 };
-use crate::{Dataset, Error, Result};
+use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
 use super::sort_view::{bound_sort_input, sort_with_byte_views};
@@ -1656,18 +1656,18 @@ impl Scanner {
         }
 
         let original = plan.clone();
-        let widths_for = |dataset: &Dataset| {
+        let widths_for = |read_ctx: &lance_table_runtime::fragment::FragmentReadContext| {
             self.decoded_column_widths
                 .as_ref()
                 .filter(|_| {
-                    dataset.uri() == self.dataset.uri()
-                        && dataset.manifest().version == self.dataset.manifest().version
+                    read_ctx.storage().uri == self.dataset.uri()
+                        && read_ctx.version() == self.dataset.manifest().version
                 })
                 .cloned()
         };
         plan.transform_up(|node| {
             if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
-                let widths = widths_for(scan.dataset());
+                let widths = widths_for(scan.read_context());
                 if measured.is_empty() && widths.is_none() {
                     return Ok(Transformed::no(node));
                 }
@@ -1679,7 +1679,7 @@ impl Scanner {
                 return Ok(Transformed::yes(Arc::new(rebuilt)));
             }
             if let Some(read) = node.downcast_ref::<FilteredReadExec>() {
-                let widths = widths_for(read.dataset());
+                let widths = widths_for(read.read_context());
                 if measured.is_empty() && widths.is_none() {
                     return Ok(Transformed::no(node));
                 }
@@ -2179,8 +2179,8 @@ mod tests {
         let plan = scan.create_plan().await?;
         let read = find_filtered_read(plan.as_ref()).expect("exported scalar read");
         let one_row = full[ROW_ADDR].as_primitive::<UInt64Type>().value(20);
-        let precomputed = FilteredReadExec::try_new(
-            read.dataset().clone(),
+        let precomputed = FilteredReadExec::try_new_with_context(
+            read.read_context().clone(),
             read.options().clone(),
             read.index_input().cloned(),
         )?

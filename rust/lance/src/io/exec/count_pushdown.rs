@@ -190,9 +190,9 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         );
         return Ok(None);
     }
-    let dataset = filtered_read.dataset().clone();
+    let read_ctx = filtered_read.read_context().clone();
     let dataset_fragments: RoaringBitmap =
-        dataset.fragments().iter().map(|f| f.id as u32).collect();
+        read_ctx.fragments().iter().map(|f| f.id as u32).collect();
     let fragment_scope = if let Some(fragments) = options.fragments.as_ref() {
         let fragment_scope = fragments
             .iter()
@@ -206,11 +206,11 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
             let Ok(fragment_id) = u32::try_from(fragment.id) else {
                 return false;
             };
-            if !dataset.table_state.fragment_bitmap.contains(fragment_id) {
+            if !read_ctx.fragment_bitmap().contains(fragment_id) {
                 return false;
             }
-            let fragment_index = dataset.table_state.fragment_bitmap.rank(fragment_id) as usize - 1;
-            dataset.fragments().get(fragment_index) == Some(fragment)
+            let fragment_index = read_ctx.fragment_bitmap().rank(fragment_id) as usize - 1;
+            read_ctx.fragments().get(fragment_index) == Some(fragment)
         });
         if has_duplicate_fragments || !descriptors_are_current {
             return Ok(None);
@@ -261,24 +261,26 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
     let (partial_stream, partial_state_schema): (Arc<dyn ExecutionPlan>, _) = match index_coverage {
         None => {
             // No prefilter at all (verified above): nothing to restrict.
-            let exec = CountFromMaskExec::try_new_restricted(
-                dataset,
+            let exec = CountFromMaskExec::try_new_restricted_with_context(
+                read_ctx,
                 aggr_exprs.clone(),
                 prefilter_input,
                 fragment_scope,
-            )?;
+            )?
+            .with_caches(filtered_read.caches().cloned());
             let schema = exec.schema();
             (Arc::new(exec), schema)
         }
         Some(coverage) if (&target_fragments - &coverage).is_empty() => {
             // Prefilter exists and the index covers every targeted fragment —
             // safe to push the whole count down.
-            let exec = CountFromMaskExec::try_new_restricted(
-                dataset,
+            let exec = CountFromMaskExec::try_new_restricted_with_context(
+                read_ctx,
                 aggr_exprs.clone(),
                 prefilter_input,
                 fragment_scope,
-            )?;
+            )?
+            .with_caches(filtered_read.caches().cloned());
             let schema = exec.schema();
             (Arc::new(exec), schema)
         }
@@ -289,12 +291,13 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
             if covered.is_empty() {
                 return Ok(None);
             }
-            let pushdown_exec = CountFromMaskExec::try_new_restricted(
-                dataset,
+            let pushdown_exec = CountFromMaskExec::try_new_restricted_with_context(
+                read_ctx,
                 aggr_exprs.clone(),
                 prefilter_input,
                 Some(covered),
-            )?;
+            )?
+            .with_caches(filtered_read.caches().cloned());
             let partial_state_schema = pushdown_exec.schema();
             let pushdown_branch: Arc<dyn ExecutionPlan> = Arc::new(pushdown_exec);
             // A fast search skips the fragments the index does not cover.
@@ -361,17 +364,17 @@ fn build_scan_branch(
     uncovered: &RoaringBitmap,
     aggr_exprs: Vec<Arc<AggregateFunctionExpr>>,
 ) -> DFResult<Arc<dyn ExecutionPlan>> {
-    let dataset = filtered_read.dataset().clone();
-    let uncovered_fragments: Vec<_> = dataset
-        .manifest()
-        .fragments
+    let read_ctx = filtered_read.read_context().clone();
+    let uncovered_fragments: Vec<_> = read_ctx
+        .fragments()
         .iter()
         .filter(|f| uncovered.contains(f.id as u32))
         .cloned()
         .collect();
     let mut scan_options = options.clone();
     scan_options.fragments = Some(Arc::new(uncovered_fragments));
-    let scan = FilteredReadExec::try_new(dataset, scan_options, None)?;
+    let scan = FilteredReadExec::try_new_with_context(read_ctx, scan_options, None)?
+        .with_caches(filtered_read.caches().cloned());
     let scan: Arc<dyn ExecutionPlan> = Arc::new(scan);
     let scan_schema = scan.schema();
     // Per-aggregate `FILTER (WHERE ...)` placeholders — see the matching

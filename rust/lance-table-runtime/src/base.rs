@@ -300,7 +300,7 @@ impl TableStorage {
         Ok(())
     }
 
-    fn data_dir(&self) -> Path {
+    pub fn data_dir(&self) -> Path {
         self.base.clone().join(DATA_DIR)
     }
 

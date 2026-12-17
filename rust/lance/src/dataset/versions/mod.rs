@@ -18,6 +18,7 @@ use lance_core::{
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::Fragment;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use super::Dataset;
 use super::fragment::FileFragment;
@@ -39,7 +40,7 @@ pub use lance_table_runtime::fragment::validate_write_version;
 #[allow(clippy::too_many_arguments)]
 pub fn create_scan_stream(
     version: ConcreteFileVersion,
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     fragments: Arc<Vec<Fragment>>,
     offsets: Option<Range<u64>>,
     projection: Arc<Schema>,
@@ -51,7 +52,7 @@ pub fn create_scan_stream(
 ) -> datafusion::error::Result<LanceStream> {
     match version {
         ConcreteFileVersion::V1 => LanceStream::try_new_v1(
-            dataset,
+            read_ctx,
             fragments,
             offsets,
             projection,
@@ -64,7 +65,7 @@ pub fn create_scan_stream(
         | ConcreteFileVersion::V2_1
         | ConcreteFileVersion::V2_2
         | ConcreteFileVersion::V2_3 => LanceStream::try_new_v2(
-            dataset,
+            read_ctx,
             fragments,
             offsets,
             projection,

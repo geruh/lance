@@ -84,19 +84,24 @@ use lance_table::format::Fragment;
 use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::ReadBatchFut;
 use lance_table_runtime::fragment::read_defaults::{self, fragment_readahead_for_budget};
-use lance_table_runtime::{Table, rowids::load_row_id_sequence};
+use lance_table_runtime::fragment::FragmentReadContext;
+use lance_table_runtime::rowids::load_row_id_sequence_from_context;
 use roaring::RoaringBitmap;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tracing::{Instrument, instrument};
 
 use crate::Dataset;
 use crate::dataset::blob::{BlobMaterializationContext, MaterializedBlobBatch};
-use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
-use crate::dataset::fragment_slice::{has_repeated_fragment_ids, validate_physical_rows};
+use crate::dataset::fragment::{BaseSchedulers, FragReadConfig, FragmentReader};
+use crate::dataset::fragment_slice::{
+    has_repeated_fragment_ids, validate_physical_rows_with_context,
+};
 use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size,
 };
 use crate::dataset::versions;
+use crate::index::loading::IndexCaches;
+use crate::session::index_caches::DSIndexCache;
 use read_schemas::FragmentReadSchemas;
 
 use super::FragmentIdColumn;
@@ -105,9 +110,9 @@ use super::read_budget::{
     self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
     UnitSplitter,
 };
-use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
+use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs_with_context};
 use super::utils::{
-    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, query_read_budget,
+    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, query_read_budget_for_context,
     schema_fixes_width,
 };
 
@@ -213,7 +218,7 @@ impl EvaluatedIndex {
 
 /// A fragment along with ranges of row offsets to read
 struct ScopedFragmentRead {
-    fragment: Arc<FileFragment>,
+    fragment: Fragment,
     // Physical offsets selected before coalescing reads across small holes.
     selected_offsets: Option<Arc<RoaringBitmap>>,
     ranges: Vec<Range<u64>>,
@@ -262,7 +267,7 @@ struct LoadedFragment {
     /// scan path needs no `RowIdSequence` at all, since its mask is address-domain.
     row_id_sequence: Option<Arc<RowIdSequence>>,
     deletion_vector: Option<Arc<DeletionVector>>,
-    fragment: Arc<FileFragment>,
+    fragment: Fragment,
     // The number of physical rows in the fragment
     //
     // This count includes deleted rows
@@ -484,9 +489,16 @@ pub enum FilteredReadThreadingMode {
 /// The I/O buffer of a filtered read, which a session read memory limit
 /// admits: see [`read_defaults::io_buffer_size`].
 pub(crate) fn io_buffer_size(dataset: &Dataset, options: &FilteredReadOptions) -> Option<u64> {
+    io_buffer_size_for_context(&dataset.read_context(), options)
+}
+
+pub(crate) fn io_buffer_size_for_context(
+    read_ctx: &FragmentReadContext,
+    options: &FilteredReadOptions,
+) -> Option<u64> {
     read_defaults::io_buffer_size(
         options.io_buffer_size_bytes,
-        dataset.session.read_budget().is_some(),
+        read_ctx.read_budget().is_some(),
     )
 }
 
@@ -713,7 +725,7 @@ impl FilteredReadStream {
     #[instrument(name = "init_filtered_read_stream", skip_all)]
     #[allow(clippy::too_many_arguments)]
     fn try_new(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         options: FilteredReadOptions,
         global_metrics: Arc<FilteredReadGlobalMetrics>,
         plan: FilteredReadInternalPlan,
@@ -726,17 +738,17 @@ impl FilteredReadStream {
         scan_budget: Option<ScanBudget>,
     ) -> Result<Self> {
         let scan_scheduler =
-            scan_scheduler.unwrap_or_else(|| Self::make_scan_scheduler(&dataset, &options));
+            scan_scheduler.unwrap_or_else(|| Self::make_scan_scheduler(&read_ctx, &options));
         let base_schedulers =
-            base_schedulers.unwrap_or_else(|| Self::make_base_schedulers(&dataset, &options));
+            base_schedulers.unwrap_or_else(|| Self::make_base_schedulers(&read_ctx, &options));
         let threading_mode = options.threading_mode;
 
-        let io_parallelism = dataset.table_state.object_store.io_parallelism();
-        let object_store = dataset.table_state.object_store.clone();
+        let io_parallelism = read_ctx.storage().object_store.io_parallelism();
+        let object_store = read_ctx.storage().object_store.clone();
         let fragment_descriptors = options
             .fragments
             .clone()
-            .unwrap_or_else(|| dataset.fragments().clone());
+            .unwrap_or_else(|| read_ctx.fragments_arc());
 
         let output_schema = options.with_fragment_id_schema(scan_output_schema(
             &options.projection,
@@ -749,7 +761,7 @@ impl FilteredReadStream {
         let mut scoped_fragments = Self::plan_to_scoped_fragments(
             &plan,
             &fragment_descriptors,
-            &dataset,
+            &read_ctx,
             &options,
             scan_scheduler.clone(),
             base_schedulers,
@@ -761,7 +773,7 @@ impl FilteredReadStream {
             io_parallelism,
             indexed_scan,
             scoped_fragments.iter().map(|scoped| {
-                let meta = scoped.fragment.metadata();
+                let meta = &scoped.fragment;
                 let rows = if meta.files.len() == 1 && meta.overlays.is_empty() {
                     meta.physical_rows
                 } else {
@@ -783,7 +795,7 @@ impl FilteredReadStream {
         }
 
         let opener = FragmentOpener {
-            dataset,
+            read_ctx,
             global_metrics: global_metrics.clone(),
             soft_limit: scan_range_after_filter.as_ref().map(|r| r.end),
             materialization_context,
@@ -858,20 +870,18 @@ impl FilteredReadStream {
     }
 
     async fn load_fragments_with_row_ids(
-        dataset: &Arc<Dataset>,
+        read_ctx: &Arc<FragmentReadContext>,
         options: &FilteredReadOptions,
     ) -> Result<Vec<LoadedFragment>> {
-        let io_parallelism = dataset.table_state.object_store.io_parallelism();
-        let fragments = options.selected_fragments(dataset.as_ref());
-        let table = Arc::new(dataset.table_view().to_table());
+        let io_parallelism = read_ctx.storage().object_store.io_parallelism();
+        let fragments = options.selected_fragments(read_ctx.as_ref());
         // Ideally we don't need to collect here but if we don't we get "implementation of FnOnce is
         // not general enough" false positives from rustc
         let frag_futs = fragments
             .iter()
             .map(|frag| {
                 Result::Ok(Self::load_fragment(
-                    dataset.clone(),
-                    table.clone(),
+                    read_ctx.clone(),
                     frag.clone(),
                     options.with_deleted_rows,
                     true,
@@ -887,9 +897,12 @@ impl FilteredReadStream {
 
     /// Create the I/O scheduler for a read, with the I/O buffer of
     /// [`io_buffer_size`]
-    fn make_scan_scheduler(dataset: &Dataset, options: &FilteredReadOptions) -> Arc<ScanScheduler> {
-        let obj_store = dataset.table_state.object_store.clone();
-        let scheduler_config = match io_buffer_size(dataset, options) {
+    fn make_scan_scheduler(
+        read_ctx: &FragmentReadContext,
+        options: &FilteredReadOptions,
+    ) -> Arc<ScanScheduler> {
+        let obj_store = read_ctx.storage().object_store.clone();
+        let scheduler_config = match io_buffer_size_for_context(read_ctx, options) {
             Some(io_buffer_size_bytes) => SchedulerConfig::new(io_buffer_size_bytes),
             None => SchedulerConfig::max_bandwidth(obj_store.as_ref()),
         };
@@ -898,29 +911,29 @@ impl FilteredReadStream {
 
     /// Create the per-base scheduler cache for a read, sized like the scan
     /// scheduler
-    fn make_base_schedulers(dataset: &Dataset, options: &FilteredReadOptions) -> BaseSchedulers {
-        match io_buffer_size(dataset, options) {
+    fn make_base_schedulers(
+        read_ctx: &FragmentReadContext,
+        options: &FilteredReadOptions,
+    ) -> BaseSchedulers {
+        match io_buffer_size_for_context(read_ctx, options) {
             Some(io_buffer_size_bytes) => BaseSchedulers::new(io_buffer_size_bytes),
             None => BaseSchedulers::max_bandwidth(),
         }
     }
 
     async fn load_fragment(
-        dataset: Arc<Dataset>,
-        table: Arc<Table>,
+        read_ctx: Arc<FragmentReadContext>,
         frag: Fragment,
         include_deleted_rows: bool,
         needs_row_ids: bool,
     ) -> Result<LoadedFragment> {
-        let file_fragment = FileFragment::from_table(dataset.clone(), table.clone(), frag);
-        let frag = file_fragment.metadata();
         let deletion_vector = if include_deleted_rows {
             None
         } else {
-            file_fragment.get_deletion_vector().await?
+            read_ctx.get_deletion_vector(&frag).await?
         };
 
-        let num_physical_rows = file_fragment.physical_rows().await? as u64;
+        let num_physical_rows = read_ctx.physical_rows(&frag).await? as u64;
         let num_deleted_rows = deletion_vector
             .as_ref()
             .map_or(0_u64, |deletion_vector| deletion_vector.len() as u64);
@@ -932,7 +945,7 @@ impl FilteredReadStream {
                 .checked_sub(num_deleted_rows)
                 .ok_or_else(|| {
                     Error::corrupt_file(
-                        dataset.table_state.base.clone(),
+                        read_ctx.storage().base.clone(),
                         format!(
                             "Fragment {} has {} physical rows but {} deleted rows",
                             frag.id, num_physical_rows, num_deleted_rows
@@ -943,8 +956,8 @@ impl FilteredReadStream {
         // `LoadedFragment::row_id_sequence`).
         let row_id_sequence = if !needs_row_ids {
             None
-        } else if dataset.manifest.uses_stable_row_ids() {
-            Some(load_row_id_sequence(&table, frag).await?)
+        } else if read_ctx.uses_stable_row_ids() {
+            Some(load_row_id_sequence_from_context(&read_ctx, &frag).await?)
         } else {
             let row_ids_start = frag.id << 32;
             let row_ids_end = row_ids_start + num_physical_rows;
@@ -952,7 +965,7 @@ impl FilteredReadStream {
         };
         Ok(LoadedFragment {
             row_id_sequence,
-            fragment: Arc::new(file_fragment),
+            fragment: frag,
             num_physical_rows,
             num_logical_rows,
             deletion_vector,
@@ -1036,7 +1049,7 @@ impl FilteredReadStream {
                 Self::full_frag_range(*num_physical_rows, deletion_vector);
 
             if let Some(rows) = &options.physical_row_addr_prefilter {
-                let fragment_id = fragment.id() as u32;
+                let fragment_id = fragment.id as u32;
                 let Some(selection) = rows.get(&fragment_id) else {
                     continue;
                 };
@@ -1076,7 +1089,7 @@ impl FilteredReadStream {
                 options.only_indexed_fragments,
             )?;
 
-            let fragment_id = fragment.id() as u32;
+            let fragment_id = fragment.id as u32;
             if fragments_to_read.contains_key(&fragment_id)
                 && !scan_push_down_fragments_to_read.contains_key(&fragment_id)
             {
@@ -1099,7 +1112,7 @@ impl FilteredReadStream {
         let refine_filter = options.refine_filter.clone().map(Arc::new);
         let mut filters = HashMap::new();
         for fragment in fragments.iter() {
-            let fragment_id = fragment.fragment.id() as u32;
+            let fragment_id = fragment.fragment.id as u32;
             if let Some(to_read) = fragments_to_read.get(&fragment_id) {
                 if !to_read.is_empty() {
                     // Resolve filter for this fragment
@@ -1167,7 +1180,7 @@ impl FilteredReadStream {
     fn plan_to_scoped_fragments(
         plan: &FilteredReadInternalPlan,
         fragments: &[Fragment],
-        dataset: &Arc<Dataset>,
+        read_ctx: &Arc<FragmentReadContext>,
         options: &FilteredReadOptions,
         scan_scheduler: Arc<ScanScheduler>,
         base_schedulers: BaseSchedulers,
@@ -1176,16 +1189,15 @@ impl FilteredReadStream {
         let default_batch_size = options.batch_size.unwrap_or_else(|| {
             get_default_batch_size().unwrap_or_else(|| {
                 std::cmp::max(
-                    dataset.table_state.object_store.as_ref().block_size() / 4,
+                    read_ctx.storage().object_store.block_size() / 4,
                     BATCH_SIZE_FALLBACK,
                 )
             }) as u32
         });
         let projection = Arc::new(options.projection.clone());
-        let block_bytes = dataset.table_state.object_store.block_size();
+        let block_bytes = read_ctx.storage().object_store.block_size();
         let vector_row_bytes = options.vector_row_bytes();
         let mut scoped_fragments = Vec::new();
-        let table = Arc::new(dataset.table_view().to_table());
         // Read projection and physical filter for each distinct filter, keyed by
         // `Arc` identity since fragments share their filter's `Arc`
         let mut planned_filters: HashMap<*const Expr, (Arc<Projection>, Arc<dyn PhysicalExpr>)> =
@@ -1241,7 +1253,7 @@ impl FilteredReadStream {
                     .entry(Arc::as_ptr(&read_projection))
                     .or_insert_with(|| {
                         Arc::new(FragmentReadSchemas::new(
-                            dataset,
+                            read_ctx,
                             &read_projection,
                             output_schema.clone(),
                             materialize_blob_v2_binary,
@@ -1252,11 +1264,7 @@ impl FilteredReadStream {
                 // Coalescing can widen the physical ranges across deleted rows.
                 let ignore_deletions = plan.ranges_exclude_deletions && selected_offsets.is_none();
                 scoped_fragments.push(ScopedFragmentRead {
-                    fragment: Arc::new(FileFragment::from_table(
-                        dataset.clone(),
-                        table.clone(),
-                        fragment.clone(),
-                    )),
+                    fragment: fragment.clone(),
                     ranges,
                     selected_offsets,
                     read_projection,
@@ -1360,7 +1368,7 @@ impl FilteredReadStream {
     #[allow(clippy::too_many_arguments)]
     fn apply_index_to_fragment(
         evaluated_index: &Option<Arc<EvaluatedIndex>>,
-        fragment: &FileFragment,
+        fragment: &Fragment,
         to_read: Vec<Range<u64>>,
         to_skip: &mut u64,
         to_take: &mut u64,
@@ -1368,7 +1376,7 @@ impl FilteredReadStream {
         scan_push_down_fragments_to_read: &mut BTreeMap<u32, Vec<Range<u64>>>,
         only_indexed_fragments: bool,
     ) -> Result<()> {
-        let fragment_id = fragment.id() as u32;
+        let fragment_id = fragment.id as u32;
 
         if let Some(evaluated_index) = evaluated_index {
             if evaluated_index.applicable_fragments.contains(fragment_id) {
@@ -2263,11 +2271,11 @@ impl FilteredReadOptions {
         Ok(self)
     }
 
-    fn selected_fragments(&self, dataset: &Dataset) -> Arc<Vec<Fragment>> {
+    fn selected_fragments(&self, read_ctx: &FragmentReadContext) -> Arc<Vec<Fragment>> {
         let fragments = self
             .fragments
             .clone()
-            .unwrap_or_else(|| dataset.fragments().clone());
+            .unwrap_or_else(|| read_ctx.fragments_arc());
         match &self.physical_row_addr_prefilter {
             Some(rows) => Arc::new(
                 fragments
@@ -2503,7 +2511,8 @@ impl FilteredReadOptions {
 /// would be better.  In that case we accept the force_scan hint to skip the index search.
 #[derive(Debug)]
 pub struct FilteredReadExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    caches: Option<IndexCaches>,
     options: FilteredReadOptions,
     decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     /// Cached from the output schema and dataset blob metadata at construction.
@@ -2636,12 +2645,13 @@ impl FilteredReadExec {
     /// running stream are shared: this node stands in for the original.
     pub fn with_measured_widths(&self, measured: &MeasuredWidths) -> Self {
         Self {
-            dataset: self.dataset.clone(),
+            read_ctx: self.read_ctx.clone(),
+            caches: self.caches.clone(),
             options: self.options.clone(),
             decoded_column_widths: self.decoded_column_widths.clone(),
             bytes_per_row: estimated_bytes_per_row(
                 self.schema().as_ref(),
-                self.dataset.schema(),
+                self.read_ctx.schema(),
                 measured,
             ),
             materialization_context: self.materialization_context.clone(),
@@ -2663,7 +2673,7 @@ impl FilteredReadExec {
     /// # use lance::io::exec::filtered_read::FilteredReadExec;
     /// # fn example(read: FilteredReadExec) -> lance::Result<FilteredReadExec> {
     /// let mut widths = DecodedColumnWidths::default();
-    /// if let Some(field) = read.dataset().schema().field("payload") {
+    /// if let Some(field) = read.read_context().schema().field("payload") {
     ///     widths.insert(field, 2048.0)?;
     /// }
     /// Ok(read.with_decoded_column_widths(widths))
@@ -2682,6 +2692,29 @@ impl FilteredReadExec {
         options: FilteredReadOptions,
         input: Option<Arc<dyn ExecutionPlan>>,
     ) -> Result<Self> {
+        let mut exec = Self::try_new_with_context(dataset.read_context(), options, input)?;
+        exec.caches = Some(dataset.index_caches());
+        Ok(exec)
+    }
+
+    pub(crate) fn with_caches(mut self, caches: Option<IndexCaches>) -> Self {
+        self.caches = caches;
+        self
+    }
+
+    pub(crate) fn caches(&self) -> Option<&IndexCaches> {
+        self.caches.as_ref()
+    }
+
+    pub(crate) fn index_cache(&self) -> Option<&Arc<DSIndexCache>> {
+        self.caches.as_ref().map(|c| &c.index_cache)
+    }
+
+    pub fn try_new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        options: FilteredReadOptions,
+        input: Option<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Self> {
         // Validate here as well as in setters: options can be assembled in either order.
         if options.physical_row_addr_prefilter.is_some()
             && options.scan_range_before_filter.is_some()
@@ -2697,10 +2730,10 @@ impl FilteredReadExec {
         }
         match input {
             Some(input) if Self::is_index_query_schema(input.schema().as_ref()) => {
-                Self::try_new_scan(dataset, options, Some(input))
+                Self::try_new_scan(read_ctx, options, Some(input))
             }
-            Some(input) => Self::try_new_row_stream(dataset, options, input),
-            None => Self::try_new_scan(dataset, options, None),
+            Some(input) => Self::try_new_row_stream(read_ctx, options, input),
+            None => Self::try_new_scan(read_ctx, options, None),
         }
     }
 
@@ -2733,13 +2766,11 @@ impl FilteredReadExec {
 
     /// Construct a read over a row-stream source
     fn try_new_row_stream(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         options: FilteredReadOptions,
         input: Arc<dyn ExecutionPlan>,
     ) -> Result<Self> {
-        versions::validate_row_stream_read(
-            dataset.manifest().data_storage_format.lance_file_format(),
-        )?;
+        versions::validate_row_stream_read(read_ctx.data_storage_format())?;
         if options.refine_filter.is_some() || options.full_filter.is_some() {
             return Err(Error::invalid_input_source(
                 "filters are not supported when taking rows from an input plan".into(),
@@ -2790,7 +2821,7 @@ impl FilteredReadExec {
 
         // Output = carried columns ⊕ fetched fields ⊕ synthesized identity
         let materialization_output_schema = super::TakeExec::calculate_output_schema(
-            dataset.schema(),
+            read_ctx.schema(),
             carried_schema.as_ref(),
             &fields_to_read,
         );
@@ -2801,7 +2832,7 @@ impl FilteredReadExec {
         ));
         let bytes_per_row = estimated_bytes_per_row(
             output_schema.as_ref(),
-            dataset.schema(),
+            read_ctx.schema(),
             &MeasuredWidths::default(),
         );
 
@@ -2885,7 +2916,7 @@ impl FilteredReadExec {
         }
 
         let scoped_fragment_positions =
-            if key_column == ROW_ID && dataset.manifest.uses_stable_row_ids() {
+            if key_column == ROW_ID && read_ctx.uses_stable_row_ids() {
                 HashMap::new()
             } else {
                 read_options
@@ -2901,7 +2932,8 @@ impl FilteredReadExec {
                 options.io_buffer_size_bytes,
                 options.materialization_readahead_bytes,
             ),
-            dataset,
+            read_ctx,
+            caches: None,
             options,
             decoded_column_widths: None,
             properties,
@@ -2922,7 +2954,7 @@ impl FilteredReadExec {
     }
 
     fn try_new_scan(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         mut options: FilteredReadOptions,
         index_input: Option<Arc<dyn ExecutionPlan>>,
     ) -> Result<Self> {
@@ -2983,7 +3015,7 @@ impl FilteredReadExec {
             .with_fragment_id_schema(public_blob_v2_binary_projection_schema(&options.projection));
         let bytes_per_row = estimated_bytes_per_row(
             output_schema.as_ref(),
-            dataset.schema(),
+            read_ctx.schema(),
             &MeasuredWidths::default(),
         );
         let num_partitions = match options.threading_mode {
@@ -3005,7 +3037,8 @@ impl FilteredReadExec {
                 options.io_buffer_size_bytes,
                 options.materialization_readahead_bytes,
             ),
-            dataset,
+            read_ctx,
+            caches: None,
             options,
             decoded_column_widths: None,
             bytes_per_row,
@@ -3025,14 +3058,14 @@ impl FilteredReadExec {
                 RowAddrSelection::Partial(bitmap) => bitmap_to_ranges(bitmap),
                 RowAddrSelection::Full => {
                     let fragment = self
-                        .dataset
-                        .get_fragment(*fragment_id as usize)
+                        .read_ctx
+                        .find_fragment(u64::from(*fragment_id))
                         .ok_or_else(|| {
                             Error::invalid_input_source(
                                 format!("Fragment {} not found", fragment_id).into(),
                             )
                         })?;
-                    let num_rows = fragment.physical_rows().await?;
+                    let num_rows = self.read_ctx.physical_rows(fragment).await?;
                     vec![0..num_rows as u64]
                 }
             };
@@ -3057,7 +3090,8 @@ impl FilteredReadExec {
     /// Get or create the internal plan
     async fn get_or_create_plan_impl<'a>(
         plan_cell: &'a OnceCell<FilteredReadInternalPlan>,
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        caches: Option<&IndexCaches>,
         options: &FilteredReadOptions,
         index_input: Option<&Arc<dyn ExecutionPlan>>,
         partition: usize,
@@ -3066,7 +3100,7 @@ impl FilteredReadExec {
         plan_cell
             .get_or_try_init(|| async {
                 if let Some(rows) = &options.physical_row_addr_prefilter {
-                    validate_physical_rows(&dataset, rows).await?;
+                    validate_physical_rows_with_context(&read_ctx, rows).await?;
                 }
                 // Execute index if present
                 let mut evaluated_index = None;
@@ -3076,7 +3110,20 @@ impl FilteredReadExec {
                         Error::internal("Index search did not yield any results".to_string())
                     })??;
                     let mut idx = EvaluatedIndex::try_from_arrow(&index_search_result)?;
-                    idx.index_result = finalize_to_row_addrs(&dataset, idx.index_result).await?;
+                    let fallback_caches;
+                    let resolved_caches = match caches {
+                        Some(caches) => caches,
+                        None => {
+                            fallback_caches = IndexCaches::uncached();
+                            &fallback_caches
+                        }
+                    };
+                    idx.index_result = finalize_to_row_addrs_with_context(
+                        &read_ctx,
+                        resolved_caches,
+                        idx.index_result,
+                    )
+                    .await?;
                     // `overlay_block` is always constructed as a block list (see
                     // `Scanner::stale_rows_block_mask`), so `block_list()` is always `Some`.
                     if let Some(block_list) =
@@ -3088,9 +3135,8 @@ impl FilteredReadExec {
                 }
 
                 // Load fragments to compute the plan
-                let io_parallelism = dataset.table_state.object_store.io_parallelism();
-                let fragments = options.selected_fragments(dataset.as_ref());
-                let table = Arc::new(dataset.table_view().to_table());
+                let io_parallelism = read_ctx.storage().object_store.io_parallelism();
+                let fragments = options.selected_fragments(read_ctx.as_ref());
 
                 let with_deleted_rows = options.with_deleted_rows;
                 // A range before filtering is expressed in dataset/fragment order. Planning it
@@ -3114,8 +3160,7 @@ impl FilteredReadExec {
                     .map(|fragment| {
                         // Scan masks contain physical addresses and never need a row-ID sequence.
                         FilteredReadStream::load_fragment(
-                            dataset.clone(),
-                            table.clone(),
+                            read_ctx.clone(),
                             fragment.clone(),
                             with_deleted_rows,
                             false,
@@ -3146,7 +3191,8 @@ impl FilteredReadExec {
         }
         let internal_plan = Self::get_or_create_plan_impl(
             &self.plan,
-            self.dataset.clone(),
+            self.read_ctx.clone(),
+            self.caches.as_ref(),
             &self.options,
             self.input.row_set_plan(),
             0,
@@ -3167,7 +3213,8 @@ impl FilteredReadExec {
         //
         // Second, multiple partitions all share the same underlying task stream (see get_stream)
         let running_stream_lock = self.running_stream.clone();
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
+        let caches = self.caches.clone();
         let target_partitions = context.session_config().target_partitions();
         let mut options = self.options.clone();
         if let FilteredReadThreadingMode::OnePartitionMultipleThreads(n) = options.threading_mode {
@@ -3197,7 +3244,8 @@ impl FilteredReadExec {
             } else {
                 let plan = Self::get_or_create_plan_impl(
                     &plan_cell,
-                    dataset.clone(),
+                    read_ctx.clone(),
+                    caches.as_ref(),
                     &options,
                     index_input.as_ref(),
                     partition,
@@ -3205,7 +3253,7 @@ impl FilteredReadExec {
                 )
                 .await
                 .map_err(|e| DataFusionError::External(e.into()))?;
-                let scan_budget = query_read_budget(&dataset.session, &context).map(|reader| {
+                let scan_budget = query_read_budget_for_context(&read_ctx, &context).map(|reader| {
                     ScanBudget::new(
                         reader,
                         super::budget_wait_time(
@@ -3215,7 +3263,7 @@ impl FilteredReadExec {
                     .with_decoded_column_widths(decoded_column_widths)
                 });
                 let new_running_stream = FilteredReadStream::try_new(
-                    dataset,
+                    read_ctx,
                     options,
                     Arc::new(FilteredReadGlobalMetrics::new(&metrics)),
                     plan.clone(),
@@ -3282,8 +3330,8 @@ impl FilteredReadExec {
         Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream))
     }
 
-    pub fn dataset(&self) -> &Arc<Dataset> {
-        &self.dataset
+    pub fn read_context(&self) -> &Arc<FragmentReadContext> {
+        &self.read_ctx
     }
 
     pub fn options(&self) -> &FilteredReadOptions {
@@ -3296,7 +3344,7 @@ impl FilteredReadExec {
 
     pub(crate) fn with_native_scalar_index_range(&self, range: Range<u64>) -> Result<Option<Self>> {
         let options = &self.options;
-        if !self.dataset.manifest.uses_stable_row_ids()
+        if !self.read_ctx.uses_stable_row_ids()
             || !self
                 .index_input()
                 .is_some_and(|input| input.is::<ScalarIndexExec>())
@@ -3321,7 +3369,12 @@ impl FilteredReadExec {
         }
 
         let options = options.clone().with_scan_range_after_filter(range)?;
-        let read = Self::try_new(self.dataset.clone(), options, self.index_input().cloned())?;
+        let read = Self::try_new_with_context(
+            self.read_ctx.clone(),
+            options,
+            self.index_input().cloned(),
+        )?
+        .with_caches(self.caches.clone());
         Ok(Some(self.carry_read_estimates(read)))
     }
 
@@ -3339,7 +3392,12 @@ impl FilteredReadExec {
             .options
             .clone()
             .with_projection_keeping_filters(projection)?;
-        let read = Self::try_new(self.dataset.clone(), options, self.index_input().cloned())?;
+        let read = Self::try_new_with_context(
+            self.read_ctx.clone(),
+            options,
+            self.index_input().cloned(),
+        )?
+        .with_caches(self.caches.clone());
         if let Some(plan) = self.plan.get() {
             let _ = read.plan.set(plan.clone());
         }
@@ -3357,9 +3415,9 @@ impl FilteredReadExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let budget_reader = query_read_budget(&self.dataset.session, &context);
+        let budget_reader = query_read_budget_for_context(&self.read_ctx, &context);
         let input_stream = source.plan.execute(partition, context)?;
-        let dataset = self.dataset.clone();
+        let read_ctx = self.read_ctx.clone();
         let source = source.clone();
         let carried_schema =
             Self::carried_schema(source.plan.schema().as_ref(), &self.options.projection);
@@ -3371,9 +3429,7 @@ impl FilteredReadExec {
             .and_then(|options| options.batch_size_bytes)
             .zip(self.bytes_per_row)
             .filter(|_| {
-                versions::supports_byte_bounded_decode(
-                    dataset.manifest().data_storage_format.lance_file_format(),
-                ) && output_schema
+                versions::supports_byte_bounded_decode(read_ctx.data_storage_format()) && output_schema
                     .fields()
                     .iter()
                     .all(|field| schema_fixes_width(field.data_type()))
@@ -3386,10 +3442,10 @@ impl FilteredReadExec {
         let decoded_column_widths = self.decoded_column_widths.clone();
         let lazy_stream = futures::stream::once(async move {
             if let Some(rows) = &options.physical_row_addr_prefilter {
-                validate_physical_rows(&dataset, rows).await?;
+                validate_physical_rows_with_context(&read_ctx, rows).await?;
             }
             let row_stream_read = Arc::new(RowStreamRead::new(
-                dataset,
+                read_ctx,
                 source,
                 carried_schema,
                 output_schema,
@@ -3409,7 +3465,9 @@ impl FilteredReadExec {
     }
 
     fn retained_physical_row_count(&self, fragments: &[Fragment]) -> Option<u64> {
-        self.dataset.manifest().writer_version.as_ref()?;
+        if !self.read_ctx.trust_physical_rows() {
+            return None;
+        }
         fragments
             .iter()
             .map(|fragment| fragment.physical_rows)
@@ -3435,7 +3493,7 @@ struct StableRowIdFragments {
 
 /// Executes a [`FilteredReadExec`] over a row-stream source
 struct RowStreamRead {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     source: Arc<RowStreamSource>,
     /// The input columns that carry through to the output
     carried_schema: SchemaRef,
@@ -3453,7 +3511,7 @@ struct RowStreamRead {
 impl RowStreamRead {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         source: Arc<RowStreamSource>,
         carried_schema: SchemaRef,
         output_schema: SchemaRef,
@@ -3464,13 +3522,13 @@ impl RowStreamRead {
         decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     ) -> Self {
         let scan_scheduler =
-            FilteredReadStream::make_scan_scheduler(&dataset, &source.read_options);
+            FilteredReadStream::make_scan_scheduler(&read_ctx, &source.read_options);
         let base_schedulers =
-            FilteredReadStream::make_base_schedulers(&dataset, &source.read_options);
+            FilteredReadStream::make_base_schedulers(&read_ctx, &source.read_options);
         let mut global_metrics = FilteredReadGlobalMetrics::new(metrics);
         global_metrics.scoped_io_stats = source.read_options.scoped_io_stats.clone();
         Self {
-            dataset,
+            read_ctx,
             source,
             carried_schema,
             output_schema,
@@ -3497,7 +3555,7 @@ impl RowStreamRead {
         self.stable_row_id_fragments
             .get_or_try_init(|| async {
                 let fragments = FilteredReadStream::load_fragments_with_row_ids(
-                    &self.dataset,
+                    &self.read_ctx,
                     &self.source.read_options,
                 )
                 .await?;
@@ -3524,7 +3582,6 @@ impl RowStreamRead {
         addrs: &RowAddrTreeMap,
     ) -> Result<(FilteredReadInternalPlan, Vec<Fragment>)> {
         let options = &self.source.read_options;
-        let table = Arc::new(self.dataset.table_view().to_table());
         let fragment_futures = addrs
             .iter()
             .filter_map(|(&fragment_id, requested)| {
@@ -3536,15 +3593,14 @@ impl RowStreamRead {
                     }
                     None => (
                         fragment_id as usize,
-                        self.dataset.find_fragment(u64::from(fragment_id))?,
+                        self.read_ctx.find_fragment(u64::from(fragment_id))?,
                     ),
                 };
-                let dataset = self.dataset.clone();
-                let table = table.clone();
+                let read_ctx = self.read_ctx.clone();
                 let descriptor = descriptor.clone();
                 Some(async move {
                     let fragment =
-                        FilteredReadStream::load_fragment(dataset, table, descriptor, false, false)
+                        FilteredReadStream::load_fragment(read_ctx, descriptor, false, false)
                             .await?;
                     let matched = match requested {
                         RowAddrSelection::Full => {
@@ -3569,7 +3625,7 @@ impl RowStreamRead {
             })
             .collect::<Vec<_>>();
         let mut matched_fragments = futures::stream::iter(fragment_futures)
-            .buffered(self.dataset.table_state.object_store.io_parallelism())
+            .buffered(self.read_ctx.storage().object_store.io_parallelism())
             .try_collect::<Vec<_>>()
             .await?;
         matched_fragments.sort_unstable_by_key(|(position, _, _, _)| *position);
@@ -3578,7 +3634,7 @@ impl RowStreamRead {
         let mut fragments = Vec::with_capacity(matched_fragments.len());
         for (_, fragment_id, fragment, ranges) in matched_fragments {
             if !ranges.is_empty() {
-                fragments.push(fragment.metadata().clone());
+                fragments.push(fragment.clone());
                 rows.insert(fragment_id, ranges);
             }
         }
@@ -3774,7 +3830,7 @@ impl RowStreamRead {
             let sequence = fragment.row_id_sequence.as_ref().ok_or_else(|| {
                 Error::internal(format!(
                     "Row IDs were not loaded for row-stream fragment {}",
-                    fragment.fragment.id()
+                    fragment.fragment.id
                 ))
             })?;
             let Some(id_span) = id_span else { continue };
@@ -3785,7 +3841,7 @@ impl RowStreamRead {
             if offsets.is_empty() {
                 continue;
             }
-            let fragment_id = fragment.fragment.id() as u32;
+            let fragment_id = fragment.fragment.id as u32;
             let offsets = match physical_row_addr_prefilter {
                 Some(allowed) => match allowed.get(&fragment_id) {
                     Some(RowAddrSelection::Full) => offsets,
@@ -3850,7 +3906,7 @@ impl RowStreamRead {
 
         let options = self.source.read_options.clone();
         // Non-stable row IDs encode the physical address too.
-        if self.source.key_column == ROW_ADDR || !self.dataset.manifest.uses_stable_row_ids() {
+        if self.source.key_column == ROW_ADDR || !self.read_ctx.uses_stable_row_ids() {
             if let Some(allowed) = options.physical_row_addr_prefilter.as_deref() {
                 batch_keys &= allowed;
             }
@@ -3881,13 +3937,14 @@ impl RowStreamRead {
             .source
             .read_options
             .fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
+            .as_deref()
+            .map(|f| f.as_slice())
+            .unwrap_or_else(|| self.read_ctx.fragments())
             .len();
         // Use the full scope as the stride even when this batch reads a subset.
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
         Ok(FilteredReadStream::try_new(
-            self.dataset.clone(),
+            self.read_ctx.clone(),
             options,
             self.global_metrics.clone(),
             internal_plan,
@@ -4037,7 +4094,7 @@ impl DisplayAs for FilteredReadExec {
                     write!(
                         f,
                         "LanceRead: uri={}, projection=[{}], source=stream({}){order}",
-                        self.dataset.data_dir(),
+                        self.read_ctx.storage().data_dir(),
                         columns,
                         source.key_column,
                     )
@@ -4046,7 +4103,7 @@ impl DisplayAs for FilteredReadExec {
                     write!(
                         f,
                         "LanceRead\nuri={}\nprojection=[{}]\nsource=stream({}){order}",
-                        self.dataset.data_dir(),
+                        self.read_ctx.storage().data_dir(),
                         columns,
                         source.key_column,
                     )
@@ -4059,13 +4116,13 @@ impl DisplayAs for FilteredReadExec {
                 write!(
                     f,
                     "LanceRead: uri={}, projection=[{}], num_fragments={}, range_before={:?}, range_after={:?}, row_id={}, row_addr={}, full_filter={}, refine_filter={}",
-                    self.dataset.data_dir(),
+                    self.read_ctx.storage().data_dir(),
                     columns,
                     self.options
                         .fragments
                         .as_ref()
                         .map(|f| f.len())
-                        .unwrap_or(self.dataset.fragments().len()),
+                        .unwrap_or(self.read_ctx.fragments().len()),
                     self.options.scan_range_before_filter,
                     self.options.scan_range_after_filter,
                     self.options.projection.with_row_id,
@@ -4086,13 +4143,13 @@ impl DisplayAs for FilteredReadExec {
                 write!(
                     f,
                     "LanceRead\nuri={}\nprojection=[{}]\nnum_fragments={}\nrange_before={:?}\nrange_after={:?}\nrow_id={}\nrow_addr={}\nfull_filter={}\nrefine_filter={}",
-                    self.dataset.data_dir(),
+                    self.read_ctx.storage().data_dir(),
                     columns,
                     self.options
                         .fragments
                         .as_ref()
                         .map(|f| f.len())
-                        .unwrap_or(self.dataset.fragments().len()),
+                        .unwrap_or(self.read_ctx.fragments().len()),
                     self.options.scan_range_before_filter,
                     self.options.scan_range_after_filter,
                     self.options.projection.with_row_id,
@@ -4175,7 +4232,7 @@ impl ExecutionPlan for FilteredReadExec {
                 ..Statistics::new_unknown(self.schema().as_ref())
             }));
         }
-        let fragments = self.options.selected_fragments(&self.dataset);
+        let fragments = self.options.selected_fragments(&self.read_ctx);
 
         let total_rows = if self.options.with_deleted_rows {
             if self.options.scan_range_before_filter.is_some()
@@ -4269,8 +4326,8 @@ impl ExecutionPlan for FilteredReadExec {
             .options
             .with_fragment_id_schema(public_blob_v2_binary_projection_schema(&read_projection));
 
-        let mock_input = Arc::new(Self::try_new(
-            self.dataset.clone(),
+        let mock_input = Arc::new(Self::try_new_with_context(
+            self.read_ctx.clone(),
             FilteredReadOptions {
                 scan_range_after_filter: None,
                 refine_filter: None,
@@ -4354,8 +4411,10 @@ impl ExecutionPlan for FilteredReadExec {
             // Rebuild via try_new so the selector and derived state are
             // re-derived from the new child's schema
             let child = children.into_iter().next();
-            let rebuilt = Self::try_new(self.dataset.clone(), self.options.clone(), child)
-                .map_err(|e| DataFusionError::External(e.into()))?;
+            let rebuilt =
+                Self::try_new_with_context(self.read_ctx.clone(), self.options.clone(), child)
+                    .map_err(|e| DataFusionError::External(e.into()))?
+                    .with_caches(self.caches.clone());
             Ok(Arc::new(self.carry_read_estimates(rebuilt)))
         }
     }
@@ -4392,8 +4451,9 @@ impl ExecutionPlan for FilteredReadExec {
         // Measure what the read decodes and record it when the read finishes.
         // A filter, a refine, an index input, a range, a fragment subset or a row
         // address allow-list all mean this read saw a sample. Only an unrestricted
-        // read measures the column.
-        let representative = self.options.full_filter.is_none()
+        // committed read measures the column into the shared metadata cache.
+        let representative = self.read_ctx.is_committed()
+            && self.options.full_filter.is_none()
             && self.options.refine_filter.is_none()
             // Every selector but `AllRows` carries a chosen subset: a row set from
             // an index, or a stream of rows another node already filtered.
@@ -4413,14 +4473,9 @@ impl ExecutionPlan for FilteredReadExec {
             );
         let measured = column_width::measuring(
             stream.boxed(),
-            self.dataset.table_state.metadata_cache.clone(),
-            self.dataset.manifest().version,
-            self.dataset
-                .table_state
-                .manifest_location
-                .e_tag
-                .clone()
-                .map(Arc::<str>::from),
+            self.read_ctx.storage().metadata_cache.clone(),
+            self.read_ctx.version(),
+            self.read_ctx.committed_e_tag().map(Arc::<str>::from),
             output_schema.clone(),
             representative,
         );
@@ -4440,7 +4495,7 @@ impl ExecutionPlan for FilteredReadExec {
                 .scan_range_before_filter
                 .as_ref()
                 .map(|range| (range.end - range.start) as usize)
-        } else if !self.dataset.manifest.uses_stable_row_ids() {
+        } else if !self.read_ctx.uses_stable_row_ids() {
             self.options
                 .scan_range_after_filter
                 .as_ref()
@@ -4472,7 +4527,7 @@ impl ExecutionPlan for FilteredReadExec {
         }
         let limit = limit?;
 
-        if self.dataset.manifest.uses_stable_row_ids()
+        if self.read_ctx.uses_stable_row_ids()
             || options
                 .fragments
                 .as_ref()
@@ -4503,16 +4558,18 @@ impl ExecutionPlan for FilteredReadExec {
             updated_options.scan_range_after_filter = Some(0..(limit as u64));
         }
 
-        match Self::try_new(
-            self.dataset.clone(),
+        match Self::try_new_with_context(
+            self.read_ctx.clone(),
             updated_options,
             self.input.row_set_plan().cloned(),
         ) {
-            Ok(exec) => Some(Arc::new(self.carry_read_estimates(exec))),
+            Ok(exec) => Some(Arc::new(
+                self.carry_read_estimates(exec.with_caches(self.caches.clone())),
+            )),
             Err(e) => {
                 log::warn!(
                     "Failed to create FilteredReadExec for {} with fetch limit: {}",
-                    self.dataset.uri(),
+                    self.read_ctx.storage().uri,
                     e
                 );
                 None
@@ -5960,13 +6017,14 @@ mod tests {
         assert_eq!(filters.len(), 3);
         assert!(filters.iter().all(|f| Arc::ptr_eq(f, filters[0])));
 
+        let read_ctx = fixture.dataset.read_context();
         let scoped = FilteredReadStream::plan_to_scoped_fragments(
             read.plan.get().unwrap(),
             fixture.dataset.fragments(),
-            &fixture.dataset,
+            &read_ctx,
             &options,
-            FilteredReadStream::make_scan_scheduler(&fixture.dataset, &options),
-            FilteredReadStream::make_base_schedulers(&fixture.dataset, &options),
+            FilteredReadStream::make_scan_scheduler(&read_ctx, &options),
+            FilteredReadStream::make_base_schedulers(&read_ctx, &options),
             true,
         )
         .unwrap();
@@ -8188,14 +8246,15 @@ mod tests {
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
             };
+            let read_ctx = dataset.read_context();
             let options = FilteredReadOptions::basic_full_read(dataset);
-            let scheduler = FilteredReadStream::make_scan_scheduler(dataset, &options);
-            let base_schedulers = FilteredReadStream::make_base_schedulers(dataset, &options);
+            let scheduler = FilteredReadStream::make_scan_scheduler(&read_ctx, &options);
+            let base_schedulers = FilteredReadStream::make_base_schedulers(&read_ctx, &options);
 
             let scoped = FilteredReadStream::plan_to_scoped_fragments(
                 &plan,
                 &descriptors,
-                dataset,
+                &read_ctx,
                 &options,
                 scheduler,
                 base_schedulers,
@@ -8203,7 +8262,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(scoped.len(), 1);
-            assert_eq!(scoped[0].fragment.id(), 2);
+            assert_eq!(scoped[0].fragment.id, 2);
             assert_eq!(scoped[0].priority, 2);
         }
 
@@ -8244,13 +8303,14 @@ mod tests {
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
             };
+            let cloned_ctx = cloned.read_context();
             let options = FilteredReadOptions::basic_full_read(&cloned);
-            let scheduler = FilteredReadStream::make_scan_scheduler(&cloned, &options);
-            let base_schedulers = FilteredReadStream::make_base_schedulers(&cloned, &options);
+            let scheduler = FilteredReadStream::make_scan_scheduler(&cloned_ctx, &options);
+            let base_schedulers = FilteredReadStream::make_base_schedulers(&cloned_ctx, &options);
             let scoped = FilteredReadStream::plan_to_scoped_fragments(
                 &plan,
                 &descriptors,
-                &cloned,
+                &cloned_ctx,
                 &options,
                 scheduler,
                 base_schedulers.clone(),
@@ -8260,11 +8320,14 @@ mod tests {
             assert_eq!(scoped.len(), 3);
 
             for scoped_fragment in &scoped {
-                scoped_fragment
-                    .fragment
-                    .open(cloned.schema(), scoped_fragment.frag_read_config())
-                    .await
-                    .unwrap();
+                FragmentReader::open(
+                    &cloned_ctx,
+                    &scoped_fragment.fragment,
+                    cloned.schema(),
+                    scoped_fragment.frag_read_config(),
+                )
+                .await
+                .unwrap();
             }
             assert_eq!(base_schedulers.num_cached_bases(), 1);
         }

@@ -4,11 +4,10 @@
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{Projection, Schema};
+use lance_table_runtime::fragment::FragmentReadContext;
 
-use crate::dataset::Dataset;
 use crate::dataset::fragment::FragmentOpenCache;
-use lance_core::datatypes::Projection;
 
 /// Schemas derived from one read projection of a scan, shared by every
 /// fragment read with it.
@@ -24,7 +23,7 @@ pub(super) struct FragmentReadSchemas {
 
 impl FragmentReadSchemas {
     pub(super) fn new(
-        dataset: &Arc<Dataset>,
+        read_ctx: &Arc<FragmentReadContext>,
         read_projection: &Projection,
         output_schema: SchemaRef,
         materialize_blob_v2_binary: bool,
@@ -42,7 +41,10 @@ impl FragmentReadSchemas {
             output_schema,
             output_read_schema,
             open_cache: Arc::new(FragmentOpenCache::new(
-                dataset.manifest.clone(),
+                read_ctx
+                    .manifest()
+                    .expect("FilteredReadExec requires a manifest-backed FragmentReadContext")
+                    .clone(),
                 read_schema.clone(),
             )),
             read_schema,

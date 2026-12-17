@@ -5,13 +5,61 @@
 
 use std::sync::Arc;
 
-use lance_core::Result;
+use lance_core::{Error, Result};
 use lance_datafusion::pb;
 use lance_io::object_store::StorageOptions;
+use lance_table_runtime::fragment::FragmentReadContext;
 use prost::Message;
 
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
+
+/// Build a [`TableIdentifier`] from a committed [`FragmentReadContext`].
+pub async fn table_identifier_from_read_context(
+    read_ctx: &FragmentReadContext,
+) -> Result<pb::TableIdentifier> {
+    let location = read_ctx.committed_location().ok_or_else(|| {
+        Error::invalid_input(
+            "Cannot serialize TableIdentifier for an uncommitted staged dataset",
+        )
+    })?;
+    Ok(pb::TableIdentifier {
+        uri: read_ctx.storage().uri().to_string(),
+        version: read_ctx.manifest().version,
+        manifest_etag: location.e_tag.clone(),
+        serialized_manifest: None,
+        storage_options: read_ctx
+            .storage()
+            .latest_storage_options()
+            .await?
+            .map(|StorageOptions(m)| m)
+            .unwrap_or_default(),
+    })
+}
+
+/// Build a [`TableIdentifier`] with serialized manifest bytes from a committed [`FragmentReadContext`].
+pub async fn table_identifier_from_read_context_with_manifest(
+    read_ctx: &FragmentReadContext,
+) -> Result<pb::TableIdentifier> {
+    let location = read_ctx.committed_location().ok_or_else(|| {
+        Error::invalid_input(
+            "Cannot serialize TableIdentifier for an uncommitted staged dataset",
+        )
+    })?;
+    let manifest_proto = lance_table::format::pb::Manifest::from(read_ctx.manifest().as_ref());
+    Ok(pb::TableIdentifier {
+        uri: read_ctx.storage().uri().to_string(),
+        version: read_ctx.manifest().version,
+        manifest_etag: location.e_tag.clone(),
+        serialized_manifest: Some(manifest_proto.encode_to_vec()),
+        storage_options: read_ctx
+            .storage()
+            .latest_storage_options()
+            .await?
+            .map(|StorageOptions(m)| m)
+            .unwrap_or_default(),
+    })
+}
 
 /// Build a [`TableIdentifier`] from a [`Dataset`].
 ///
@@ -20,17 +68,7 @@ use crate::dataset::builder::DatasetBuilder;
 /// can open or cache the dataset with the correct storage configuration.
 pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::TableIdentifier> {
     dataset.ensure_published()?;
-    Ok(pb::TableIdentifier {
-        uri: dataset.uri().to_string(),
-        version: dataset.manifest.version,
-        manifest_etag: dataset.manifest_location().e_tag.clone(),
-        serialized_manifest: None,
-        storage_options: dataset
-            .latest_storage_options()
-            .await?
-            .map(|StorageOptions(m)| m)
-            .unwrap_or_default(),
-    })
+    table_identifier_from_read_context(&dataset.read_context()).await
 }
 
 /// Build a [`TableIdentifier`] with serialized manifest bytes included.
@@ -40,18 +78,7 @@ pub async fn table_identifier_from_dataset_with_manifest(
     dataset: &Dataset,
 ) -> Result<pb::TableIdentifier> {
     dataset.ensure_published()?;
-    let manifest_proto = lance_table::format::pb::Manifest::from(dataset.manifest.as_ref());
-    Ok(pb::TableIdentifier {
-        uri: dataset.uri().to_string(),
-        version: dataset.manifest.version,
-        manifest_etag: dataset.manifest_location().e_tag.clone(),
-        serialized_manifest: Some(manifest_proto.encode_to_vec()),
-        storage_options: dataset
-            .latest_storage_options()
-            .await?
-            .map(|StorageOptions(m)| m)
-            .unwrap_or_default(),
-    })
+    table_identifier_from_read_context_with_manifest(&dataset.read_context()).await
 }
 
 /// Open a dataset from a table identifier proto.
@@ -138,14 +165,7 @@ mod tests {
             .await
             .unwrap();
         let scanner = transaction.scan().unwrap();
-        let mut plans = vec![scanner.create_plan().await.unwrap()];
-        let staged_dataset = loop {
-            let plan = plans.pop().expect("scan must contain a FilteredReadExec");
-            if let Some(read) = plan.downcast_ref::<FilteredReadExec>() {
-                break read.dataset().clone();
-            }
-            plans.extend(plan.children().into_iter().cloned());
-        };
+        let staged_dataset = scanner.dataset.clone();
         InsertBuilder::new(dataset)
             .with_params(&WriteParams {
                 mode: WriteMode::Append,

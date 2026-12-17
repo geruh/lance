@@ -35,16 +35,14 @@ use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID_FIELD};
 use lance_file::reader::FileReaderOptions;
 use lance_io::ReadBatchParams;
 use lance_table::format::Fragment;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 use crate::Error;
 use crate::dataset::fragment::FragReadConfig;
 use crate::dataset::scanner::LEGACY_DEFAULT_FRAGMENT_READAHEAD;
 use crate::{
     Dataset,
-    dataset::{
-        ROW_ID,
-        fragment::{FileFragment, V1FragmentReader},
-    },
+    dataset::{ROW_ID, fragment::V1FragmentReader},
     datatypes::Schema,
 };
 
@@ -91,7 +89,7 @@ impl Default for ScanConfig {
 
 #[derive(Debug, Clone)]
 pub struct LancePushdownScanExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
     fragments: Arc<Vec<Fragment>>,
     projection: Arc<Schema>,
     predicate_projection: Arc<Schema>,
@@ -110,13 +108,29 @@ impl LancePushdownScanExec {
         predicate: Expr,
         config: ScanConfig,
     ) -> Result<Self> {
+        Self::try_new_with_context(
+            dataset.read_context(),
+            fragments,
+            projection,
+            predicate,
+            config,
+        )
+    }
+
+    pub fn try_new_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        fragments: Arc<Vec<Fragment>>,
+        projection: Arc<Schema>,
+        predicate: Expr,
+        config: ScanConfig,
+    ) -> Result<Self> {
         // This should be infallible.
         let columns: Vec<_> = predicate
             .column_refs()
             .into_iter()
             .map(|col| col.name.as_str())
             .collect();
-        let dataset_schema = dataset.schema();
+        let dataset_schema = read_ctx.schema();
         let predicate_projection = Arc::new(dataset_schema.project(&columns)
             .map_err(|err| Error::invalid_input(format!("Filter predicate '{:?}' references columns {:?}, but some of them were not found in the dataset schema: {}\nInner error: {:?}", predicate, columns, dataset_schema, err)))?);
 
@@ -143,7 +157,7 @@ impl LancePushdownScanExec {
         ));
 
         Ok(Self {
-            dataset,
+            read_ctx,
             fragments,
             projection,
             predicate,
@@ -219,7 +233,7 @@ impl ExecutionPlan for LancePushdownScanExec {
             |(exec, fragment)| async move {
                 let frag_scanner = FragmentScanner::open(
                     fragment,
-                    exec.dataset,
+                    exec.read_ctx,
                     exec.projection,
                     exec.predicate_projection,
                     exec.predicate,
@@ -259,7 +273,7 @@ impl DisplayAs for LancePushdownScanExec {
                 write!(
                     f,
                     "LancePushdownScan: uri={}, projection=[{}], predicate={}, row_id={}, row_addr={}, ordered={}",
-                    self.dataset.data_dir(),
+                    self.read_ctx.storage().data_dir(),
                     columns,
                     self.predicate,
                     self.config.with_row_id,
@@ -271,7 +285,7 @@ impl DisplayAs for LancePushdownScanExec {
                 write!(
                     f,
                     "LancePushdownScan\nuri={}\nprojection=[{}]\npredicate={}\nrow_id={}\nrow_addr={}\nordered={}",
-                    self.dataset.data_dir(),
+                    self.read_ctx.storage().data_dir(),
                     columns,
                     self.predicate,
                     self.config.with_row_id,
@@ -285,7 +299,7 @@ impl DisplayAs for LancePushdownScanExec {
 
 #[derive(Debug)]
 struct FragmentScanner {
-    fragment: FileFragment,
+    read_ctx: Arc<FragmentReadContext>,
     projection: Arc<Schema>,
     predicate_projection: Arc<Schema>,
     predicate: Expr,
@@ -297,22 +311,20 @@ struct FragmentScanner {
 impl FragmentScanner {
     pub async fn open(
         fragment: Fragment,
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         projection: Arc<Schema>,
         predicate_projection: Arc<Schema>,
         predicate: Expr,
         config: ScanConfig,
     ) -> Result<Self> {
-        let fragment = FileFragment::new(dataset.clone(), fragment);
-
         // We will call the reader with projections. In order for this to work
         // we must ensure that we open the fragment with the maximal schema.
         let mut frag_config = FragReadConfig::default();
         if let Some(file_reader_options) = config.file_reader_options.clone() {
             frag_config = frag_config.with_file_reader_options(file_reader_options);
         }
-        let mut reader = fragment
-            .open_v1_fragment_reader(dataset.schema(), &frag_config)
+        let mut reader = read_ctx
+            .open_v1_fragment_reader(&fragment, read_ctx.schema(), &frag_config)
             .await?;
         if config.make_deletions_null {
             reader.with_make_deletions_null();
@@ -322,7 +334,7 @@ impl FragmentScanner {
         let stats = reader.read_page_stats(Some(&predicate_projection)).await?;
 
         Ok(Self {
-            fragment,
+            read_ctx,
             projection,
             predicate_projection,
             predicate,
@@ -431,7 +443,7 @@ impl FragmentScanner {
                     .map(|col| col.name.as_str())
                     .collect();
                 let predicate_projection =
-                    Arc::new(self.fragment.dataset().schema().project(&columns).unwrap());
+                    Arc::new(self.read_ctx.schema().project(&columns).unwrap());
                 let mut reader = self.reader.clone();
 
                 // Make deletions null so we can have correct indices when we
@@ -1278,7 +1290,7 @@ mod test {
 
         let fragment_scanner = FragmentScanner::open(
             fragment,
-            dataset.clone(),
+            dataset.read_context(),
             schema.clone(),
             schema.clone(),
             predicate.clone(),

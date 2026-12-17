@@ -41,10 +41,11 @@ use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
-use super::scalar_index::finalize_to_row_addrs;
+use super::scalar_index::finalize_to_row_addrs_with_context;
 use super::utils::InstrumentedRecordBatchStreamAdapter;
 use crate::Dataset;
-use crate::dataset::fragment::FileFragment;
+use crate::index::loading::IndexCaches;
+use lance_table_runtime::fragment::FragmentReadContext;
 
 /// An execution node that computes a `COUNT(*)`-style aggregate from an
 /// optional row-address mask supplied by an upstream scalar-index search,
@@ -56,7 +57,8 @@ use crate::dataset::fragment::FileFragment;
 /// the same shape an `AggregateExec(Partial)` would emit.
 #[derive(Debug)]
 pub struct CountFromMaskExec {
-    dataset: Arc<Dataset>,
+    read_ctx: Arc<FragmentReadContext>,
+    caches: Option<IndexCaches>,
     /// One per output column. Used only for `state_fields()` to build the
     /// output schema; the actual count is computed identically for all of
     /// them since every entry is a non-distinct `COUNT(<literal>)`.
@@ -112,6 +114,26 @@ impl CountFromMaskExec {
         prefilter_input: Option<Arc<dyn ExecutionPlan>>,
         restrict_to_fragments: Option<RoaringBitmap>,
     ) -> Result<Self> {
+        Ok(Self::try_new_restricted_with_context(
+            dataset.read_context(),
+            aggregate_funcs,
+            prefilter_input,
+            restrict_to_fragments,
+        )?
+        .with_caches(Some(dataset.index_caches())))
+    }
+
+    pub(crate) fn with_caches(mut self, caches: Option<IndexCaches>) -> Self {
+        self.caches = caches;
+        self
+    }
+
+    pub fn try_new_restricted_with_context(
+        read_ctx: Arc<FragmentReadContext>,
+        aggregate_funcs: Vec<Arc<AggregateFunctionExpr>>,
+        prefilter_input: Option<Arc<dyn ExecutionPlan>>,
+        restrict_to_fragments: Option<RoaringBitmap>,
+    ) -> Result<Self> {
         if aggregate_funcs.is_empty() {
             return Err(Error::invalid_input(
                 "CountFromMaskExec requires at least one aggregate".to_string(),
@@ -138,7 +160,8 @@ impl CountFromMaskExec {
         ));
 
         Ok(Self {
-            dataset,
+            read_ctx,
+            caches: None,
             aggregate_funcs,
             prefilter_input,
             restrict_to_fragments,
@@ -151,7 +174,8 @@ impl CountFromMaskExec {
     /// Drain the prefilter and resolve the exact mask to physical addresses
     /// before checking fragment coverage and deletions.
     async fn load_prefilter(
-        dataset: &Dataset,
+        read_ctx: &FragmentReadContext,
+        caches: Option<IndexCaches>,
         prefilter_input: Arc<dyn ExecutionPlan>,
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> Result<RowAddrMask> {
@@ -174,7 +198,10 @@ impl CountFromMaskExec {
                 "CountFromMaskExec requires an exact mask",
             ));
         }
-        Ok(finalize_to_row_addrs(dataset, result).await?.lower)
+        let caches = caches.unwrap_or_else(IndexCaches::uncached);
+        Ok(finalize_to_row_addrs_with_context(read_ctx, &caches, result)
+            .await?
+            .lower)
     }
 
     /// Count the rows selected by `mask`, looking up `Full`-marker fragments
@@ -287,21 +314,26 @@ impl CountFromMaskExec {
 
     /// Live (non-deleted) row count of the covered fragments, from fragment
     /// metadata. Used for an unfiltered stable-row-id count.
-    async fn count_live_rows(dataset: &Dataset, fragments_covered: &RoaringBitmap) -> Result<i64> {
-        let frags = dataset
-            .get_fragments()
-            .into_iter()
-            .filter(|f| fragments_covered.contains(f.id() as u32));
+    async fn count_live_rows(
+        read_ctx: &FragmentReadContext,
+        fragments_covered: &RoaringBitmap,
+    ) -> Result<i64> {
+        let frags: Vec<Fragment> = read_ctx
+            .fragments()
+            .iter()
+            .filter(|f| fragments_covered.contains(f.id as u32))
+            .cloned()
+            .collect();
         let counts = stream::iter(frags)
-            .map(|f| async move { f.count_rows(None).await })
-            .buffer_unordered(dataset.table_state.object_store.as_ref().io_parallelism())
+            .map(|f| async move { read_ctx.live_rows(&f).await })
+            .buffer_unordered(read_ctx.storage().object_store.io_parallelism())
             .try_collect::<Vec<_>>()
             .await?;
         Ok(counts.iter().sum::<usize>() as i64)
     }
 
     async fn count_fragment_live_rows(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         frag: Fragment,
         physical: u64,
         safe_metadata: bool,
@@ -317,9 +349,7 @@ impl CountFromMaskExec {
                 ))
             });
         }
-        let dv = FileFragment::new(dataset, frag)
-            .get_deletion_vector()
-            .await?;
+        let dv = read_ctx.get_deletion_vector(&frag).await?;
         let deleted = dv
             .as_deref()
             .map_or(0, |dv| Self::count_dv_in_bounds(dv, physical));
@@ -328,7 +358,8 @@ impl CountFromMaskExec {
 
     #[instrument(name = "count_from_mask", skip_all, level = "debug")]
     async fn do_execute(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
+        caches: Option<IndexCaches>,
         aggregate_funcs_len: usize,
         prefilter_input: Option<Arc<dyn ExecutionPlan>>,
         restrict_to_fragments: Option<RoaringBitmap>,
@@ -337,10 +368,12 @@ impl CountFromMaskExec {
     ) -> Result<RecordBatch> {
         let prefilter = match prefilter_input {
             None => None,
-            Some(input) => Some(Self::load_prefilter(&dataset, input, context.clone()).await?),
+            Some(input) => {
+                Some(Self::load_prefilter(&read_ctx, caches, input, context.clone()).await?)
+            }
         };
 
-        let count = Self::count_rows(dataset, prefilter, restrict_to_fragments).await?;
+        let count = Self::count_rows(read_ctx, prefilter, restrict_to_fragments).await?;
         // Every aggregate is the same non-distinct COUNT shape — emit the
         // count once per output column.
         let arrays: Vec<Arc<dyn Array>> = (0..aggregate_funcs_len)
@@ -350,7 +383,7 @@ impl CountFromMaskExec {
     }
 
     async fn count_rows(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         prefilter: Option<RowAddrMask>,
         restrict_to_fragments: Option<RoaringBitmap>,
     ) -> Result<i64> {
@@ -362,8 +395,8 @@ impl CountFromMaskExec {
             // Historic manifests may contain duplicate physical IDs. Their count
             // intersection chooses the last descriptor while find_fragment can
             // choose the first. Keep the existing reader for these manifests.
-            let safe_metadata = dataset.manifest.writer_version.is_some()
-                && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
+            let safe_metadata = read_ctx.trust_physical_rows()
+                && read_ctx.fragment_bitmap().len() == read_ctx.fragments().len() as u64;
             let mut metadata_count = 0;
             let mut remaining = RoaringBitmap::new();
             for (&id, selection) in rows.iter() {
@@ -374,7 +407,7 @@ impl CountFromMaskExec {
                 {
                     continue;
                 }
-                let Some(fragment) = dataset.find_fragment(u64::from(id)) else {
+                let Some(fragment) = read_ctx.find_fragment(u64::from(id)) else {
                     continue;
                 };
                 // Old manifests can have untrusted physical lengths. Retain the existing
@@ -406,29 +439,29 @@ impl CountFromMaskExec {
             }
             (metadata_count, remaining)
         } else {
-            let dataset_fragments = dataset.fragment_bitmap().as_ref();
+            let dataset_fragments = read_ctx.fragment_bitmap();
             (
                 0,
                 match restrict_to_fragments {
-                    Some(restrict) => dataset_fragments & &restrict,
-                    None => dataset_fragments.clone(),
+                    Some(restrict) => dataset_fragments.as_ref() & &restrict,
+                    None => (**dataset_fragments).clone(),
                 },
             )
         };
-        let remaining = Self::count_in_fragments(dataset, prefilter, fragments_covered).await?;
+        let remaining = Self::count_in_fragments(read_ctx, prefilter, fragments_covered).await?;
         Ok(metadata_count + remaining)
     }
 
     async fn count_in_fragments(
-        dataset: Arc<Dataset>,
+        read_ctx: Arc<FragmentReadContext>,
         prefilter: Option<RowAddrMask>,
         fragments_covered: RoaringBitmap,
     ) -> Result<i64> {
         // Unfiltered stable-row-id counts keep the existing metadata path;
         // non-SRID unfiltered counts deduplicate historic duplicate fragment
         // IDs by keeping the last descriptor (matching `frag_map` below).
-        if prefilter.is_none() && dataset.manifest.uses_stable_row_ids() {
-            return Self::count_live_rows(&dataset, &fragments_covered).await;
+        if prefilter.is_none() && read_ctx.uses_stable_row_ids() {
+            return Self::count_live_rows(&read_ctx, &fragments_covered).await;
         }
 
         // `prefilter` (a `ScalarIndexExec`-produced mask) is always in physical
@@ -436,14 +469,14 @@ impl CountFromMaskExec {
         // slots are in 1-to-1 bijection with live rows, so counting directly in
         // physical address space avoids loading `RowIdSequence`s or building a
         // full-table bitmap universe.
-        let frag_map: HashMap<u32, &Fragment> = dataset
+        let frag_map: HashMap<u32, &Fragment> = read_ctx
             .fragments()
             .iter()
             .map(|f| (f.id as u32, f))
             .collect();
-        let safe_metadata = dataset.manifest.writer_version.is_some()
-            && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
-        let io_parallelism = dataset.table_state.object_store.as_ref().io_parallelism();
+        let safe_metadata = read_ctx.trust_physical_rows()
+            && read_ctx.fragment_bitmap().len() == read_ctx.fragments().len() as u64;
+        let io_parallelism = read_ctx.storage().object_store.io_parallelism();
 
         let mut work = Vec::with_capacity(fragments_covered.len() as usize);
         for frag_id in fragments_covered.iter() {
@@ -465,19 +498,19 @@ impl CountFromMaskExec {
         let prefilter = prefilter.map(Arc::new);
         let counts: Vec<u64> = stream::iter(work)
             .map(|(frag_id, frag, physical)| {
-                let dataset = dataset.clone();
+                let read_ctx = read_ctx.clone();
                 let prefilter = prefilter.clone();
                 async move {
                     match prefilter.as_deref() {
                         None => {
-                            Self::count_fragment_live_rows(dataset, frag, physical, safe_metadata)
+                            Self::count_fragment_live_rows(read_ctx, frag, physical, safe_metadata)
                                 .await
                         }
                         Some(RowAddrMask::AllowList(rows)) => match rows.get(&frag_id) {
                             None => Ok(0),
                             Some(RowAddrSelection::Full) => {
                                 Self::count_fragment_live_rows(
-                                    dataset,
+                                    read_ctx,
                                     frag,
                                     physical,
                                     safe_metadata,
@@ -491,9 +524,7 @@ impl CountFromMaskExec {
                                 if frag.deletion_file.is_none() {
                                     return Ok(Self::count_in_bounds(offsets, physical));
                                 }
-                                let dv = FileFragment::new(dataset, frag)
-                                    .get_deletion_vector()
-                                    .await?;
+                                let dv = read_ctx.get_deletion_vector(&frag).await?;
                                 Ok(Self::count_live_in_selection(
                                     offsets,
                                     physical,
@@ -505,7 +536,7 @@ impl CountFromMaskExec {
                             Some(RowAddrSelection::Full) => Ok(0),
                             None => {
                                 Self::count_fragment_live_rows(
-                                    dataset,
+                                    read_ctx,
                                     frag,
                                     physical,
                                     safe_metadata,
@@ -518,9 +549,7 @@ impl CountFromMaskExec {
                                         physical - Self::count_in_bounds(b_offsets, physical)
                                     );
                                 }
-                                let dv = FileFragment::new(dataset, frag)
-                                    .get_deletion_vector()
-                                    .await?;
+                                let dv = read_ctx.get_deletion_vector(&frag).await?;
                                 let deleted = dv
                                     .as_deref()
                                     .map_or(0, |dv| Self::count_dv_in_bounds(dv, physical));
@@ -587,7 +616,8 @@ impl ExecutionPlan for CountFromMaskExec {
             }
         };
         Ok(Arc::new(Self {
-            dataset: self.dataset.clone(),
+            read_ctx: self.read_ctx.clone(),
+            caches: self.caches.clone(),
             aggregate_funcs: self.aggregate_funcs.clone(),
             prefilter_input,
             restrict_to_fragments: self.restrict_to_fragments.clone(),
@@ -604,7 +634,8 @@ impl ExecutionPlan for CountFromMaskExec {
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
         let schema = self.schema.clone();
         let batch_fut = Self::do_execute(
-            self.dataset.clone(),
+            self.read_ctx.clone(),
+            self.caches.clone(),
             self.aggregate_funcs.len(),
             self.prefilter_input.clone(),
             self.restrict_to_fragments.clone(),
@@ -978,7 +1009,8 @@ mod tests {
             .unwrap();
 
         let error = CountFromMaskExec::load_prefilter(
-            &fixture.dataset,
+            &fixture.dataset.read_context(),
+            Some(fixture.dataset.index_caches()),
             Arc::new(OneShotExec::from_batch(batch)),
             Arc::new(TaskContext::default()),
         )
@@ -1004,8 +1036,12 @@ mod tests {
         let cold = Arc::new(Dataset::open(fixture._tmp.as_str()).await.unwrap());
         let mut rows = RowAddrTreeMap::new();
         rows.insert_bitmap(0, [1, 3].into_iter().collect());
-        let result =
-            CountFromMaskExec::count_rows(cold, Some(RowAddrMask::from_allowed(rows)), None).await;
+        let result = CountFromMaskExec::count_rows(
+            cold.read_context(),
+            Some(RowAddrMask::from_allowed(rows)),
+            None,
+        )
+        .await;
         assert!(
             result.is_err(),
             "must propagate the missing selected deletion object"
@@ -1029,7 +1065,7 @@ mod tests {
         last.physical_rows = Some(4);
         fragments.push(last);
         assert_eq!(
-            CountFromMaskExec::count_rows(Arc::new(duplicate.clone()), rows.clone(), None)
+            CountFromMaskExec::count_rows(duplicate.read_context(), rows.clone(), None)
                 .await
                 .unwrap(),
             4
@@ -1038,7 +1074,7 @@ mod tests {
         // last-descriptor-wins semantics instead of summing both descriptors.
         assert_eq!(
             CountFromMaskExec::count_rows(
-                Arc::new(duplicate),
+                duplicate.read_context(),
                 None,
                 Some([0u32].into_iter().collect()),
             )
@@ -1056,7 +1092,7 @@ mod tests {
             .unwrap()
             .num_deleted_rows = None;
         assert_eq!(
-            CountFromMaskExec::count_rows(Arc::new(dataset), rows, None)
+            CountFromMaskExec::count_rows(dataset.read_context(), rows, None)
                 .await
                 .unwrap(),
             9

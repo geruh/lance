@@ -378,6 +378,7 @@ impl DeepSizeOf for GlobalIndexCache {
 
 /// A type-safe wrapper around a LanceCache that enforces namespaces and keys
 /// for dataset-specific index data.
+#[derive(Debug)]
 pub struct DSIndexCache(pub(crate) LanceCache);
 
 impl Deref for DSIndexCache {

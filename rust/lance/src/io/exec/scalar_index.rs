@@ -10,11 +10,13 @@ use crate::{
     dataset::{
         fragment::FileFragment,
         rowids::{
-            load_row_id_sequences, translate_addr_treemap_to_row_ids,
+            load_row_id_sequences, translate_addr_treemap_to_row_ids_with_context,
             translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
+            translate_row_id_plain_mask_to_row_addrs_with_context,
         },
     },
     index::{
+        loading::IndexCaches,
         prefilter::DatasetPreFilter,
         scalar_logical::{
             open_named_scalar_index, open_scalar_index_segments, scalar_index_fragment_bitmap,
@@ -69,6 +71,7 @@ use lance_select::{
     RowAddrSelection, RowAddrTreeMap, RowSetOps, result::IndexExprResultWireFormat,
 };
 use lance_table::format::Fragment;
+use lance_table_runtime::fragment::FragmentReadContext;
 use roaring::RoaringBitmap;
 use tracing::{debug_span, instrument};
 
@@ -318,11 +321,21 @@ pub(crate) async fn finalize_to_row_addrs(
     dataset: &Dataset,
     result: IndexExprResult,
 ) -> Result<IndexExprResult> {
+    let read_ctx = dataset.table_view().read_context();
+    let caches = dataset.index_caches();
+    finalize_to_row_addrs_with_context(&read_ctx, &caches, result).await
+}
+
+pub(crate) async fn finalize_to_row_addrs_with_context(
+    read_ctx: &FragmentReadContext,
+    caches: &IndexCaches,
+    result: IndexExprResult,
+) -> Result<IndexExprResult> {
     if result.domain == MaskDomain::RowAddress {
         return Ok(result);
     }
     result
-        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs(dataset, mask))
+        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs_with_context(read_ctx, caches, mask))
         .await
         .map(|r| r.with_domain(MaskDomain::RowAddress))
 }
@@ -341,26 +354,34 @@ pub(crate) async fn finalize_to_row_ids(
     dataset: &Dataset,
     result: IndexExprResult,
 ) -> Result<IndexExprResult> {
-    if result.domain == MaskDomain::RowId || !dataset.manifest.uses_stable_row_ids() {
+    let read_ctx = dataset.table_view().read_context();
+    finalize_to_row_ids_with_context(&read_ctx, result).await
+}
+
+pub(crate) async fn finalize_to_row_ids_with_context(
+    read_ctx: &FragmentReadContext,
+    result: IndexExprResult,
+) -> Result<IndexExprResult> {
+    if result.domain == MaskDomain::RowId || !read_ctx.uses_stable_row_ids() {
         return Ok(result.with_domain(MaskDomain::RowId));
     }
     result
-        .try_map(|mask| translate_physical_mask_to_row_ids(dataset, mask))
+        .try_map(|mask| translate_physical_mask_to_row_ids(read_ctx, mask))
         .await
         .map(|r| r.with_domain(MaskDomain::RowId))
 }
 
 // Translate only the named rows and preserve the polarity of the mask.
 async fn translate_physical_mask_to_row_ids(
-    dataset: &Dataset,
+    read_ctx: &FragmentReadContext,
     mask: RowAddrMask,
 ) -> Result<RowAddrMask> {
     match mask {
         RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
-            translate_addr_treemap_to_row_ids(dataset, &set).await?,
+            translate_addr_treemap_to_row_ids_with_context(read_ctx, &set).await?,
         )),
         RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
-            translate_addr_treemap_to_row_ids(dataset, &set).await?,
+            translate_addr_treemap_to_row_ids_with_context(read_ctx, &set).await?,
         )),
     }
 }
@@ -371,14 +392,23 @@ async fn translate_physical_mask_to_row_ids(
 /// Keep all exclusions: removing a block-list entry would admit that row.
 pub(crate) async fn prefilter_upper_to_row_ids(
     dataset: &Dataset,
+    upper: RowAddrMask,
+    fragments_covered: &RoaringBitmap,
+) -> Result<RowAddrMask> {
+    let read_ctx = dataset.table_view().read_context();
+    prefilter_upper_to_row_ids_with_context(&read_ctx, upper, fragments_covered).await
+}
+
+pub(crate) async fn prefilter_upper_to_row_ids_with_context(
+    read_ctx: &FragmentReadContext,
     mut upper: RowAddrMask,
     fragments_covered: &RoaringBitmap,
 ) -> Result<RowAddrMask> {
     if let RowAddrMask::AllowList(set) = &mut upper {
         set.retain_fragments(fragments_covered.iter());
     }
-    if dataset.manifest.uses_stable_row_ids() {
-        translate_physical_mask_to_row_ids(dataset, upper).await
+    if read_ctx.uses_stable_row_ids() {
+        translate_physical_mask_to_row_ids(read_ctx, upper).await
     } else {
         Ok(upper)
     }
@@ -2125,6 +2155,7 @@ mod tests {
     use datafusion::physical_plan::StatisticsContext;
     use std::{collections::HashSet, ops::Bound, sync::Arc};
 
+    use crate::dataset::rowids::translate_addr_treemap_to_row_ids;
     use crate::index::DatasetIndexExt;
     use arrow::datatypes::{Float64Type, Int32Type, UInt64Type};
     use arrow::record_batch::RecordBatchIterator;
@@ -2407,7 +2438,7 @@ mod tests {
 
         let mut full_fragment = RowAddrTreeMap::new();
         full_fragment.insert_fragment(fragment_id);
-        let translated = super::translate_addr_treemap_to_row_ids(&dataset, &full_fragment)
+        let translated = translate_addr_treemap_to_row_ids(&dataset, &full_fragment)
             .await
             .unwrap();
         let row_ids = translated
@@ -2420,7 +2451,7 @@ mod tests {
         let mut partial_fragment = RowAddrTreeMap::new();
         partial_fragment.insert(RowAddress::new_from_parts(fragment_id, 1).into());
         partial_fragment.insert(RowAddress::new_from_parts(fragment_id, 3).into());
-        let translated = super::translate_addr_treemap_to_row_ids(&dataset, &partial_fragment)
+        let translated = translate_addr_treemap_to_row_ids(&dataset, &partial_fragment)
             .await
             .unwrap();
         let row_ids = translated
@@ -2513,7 +2544,7 @@ mod tests {
             .map(|offset| u64::from(RowAddress::new_from_parts(fragment_id, offset)))
             .collect::<RowAddrTreeMap>();
         for selection in [&full_fragment, &all_offsets] {
-            let live_ids = super::translate_addr_treemap_to_row_ids(&dataset, selection)
+            let live_ids = translate_addr_treemap_to_row_ids(&dataset, selection)
                 .await
                 .unwrap();
             assert_eq!(live_ids, [5, 6, 8, 9].into_iter().collect());
