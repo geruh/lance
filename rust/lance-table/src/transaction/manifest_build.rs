@@ -8901,6 +8901,128 @@ mod tests {
         assert_eq!(next.fragments[1].files.len(), 1);
     }
 
+    /// One-field fragment matching [`make_stable_row_id_manifest`]'s schema.
+    fn stable_id_fragment(id: u64, physical_rows: usize) -> Fragment {
+        let mut fragment = Fragment::new(id).with_physical_rows(physical_rows);
+        fragment.add_file(
+            format!("{id}.lance"),
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            std::num::NonZero::new(1000 + id),
+        );
+        fragment
+    }
+
+    /// Stable-row-id table with contiguous inline sequences and range segments on.
+    fn range_segment_manifest(n: u64) -> Manifest {
+        let fragments: Vec<Fragment> = (0..n)
+            .map(|id| {
+                let mut fragment = stable_id_fragment(id, 100);
+                fragment.row_id_meta = Some(RowIdMeta::Inline(
+                    write_row_ids(&RowIdSequence::from(id * 100..id * 100 + 100)).into(),
+                ));
+                fragment
+            })
+            .collect();
+        let mut manifest = make_stable_row_id_manifest(fragments);
+        manifest.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        manifest.next_row_id = n * 100;
+        manifest
+            .config
+            .insert(RANGE_SEGMENTS_CONFIG_KEY.to_string(), "true".to_string());
+        manifest.update_max_fragment_id();
+        manifest
+    }
+
+    /// V1 Append with range segments already on: assemble reuses encodings,
+    /// then `apply_range_segments` must not drop the cache via an empty-plan
+    /// `make_mut`. Proves the Fix A bug is independent of V2 action sets.
+    #[tokio::test]
+    async fn test_v1_append_with_range_segments_reuses_untouched_fragments() {
+        for n in [8u64, 64] {
+            let mut base = range_segment_manifest(n);
+            write_manifest_message(&mut base).await;
+            assert_eq!(cached_fragment_ids(&base), (0..n).collect::<Vec<_>>());
+
+            let added = stable_id_fragment(0, 100);
+            let next = apply_and_check(
+                &base,
+                Operation::Append {
+                    fragments: vec![added],
+                },
+                &(0..n).collect::<Vec<_>>(),
+            )
+            .await;
+            assert!(next.fragments.iter().any(|fragment| fragment.id == n));
+        }
+    }
+
+    /// Enabling range segments rewrites only fragments whose inline bytes
+    /// change. Contiguous sequences keep carried encodings; gap-spanning ones
+    /// must not. Also proves a pre-rewrite cache entry would disagree with the
+    /// live proto (stale-reuse counterexample).
+    #[tokio::test]
+    async fn test_v1_enabling_range_segments_rebinds_only_rewritten_fragments() {
+        use prost::Message;
+
+        let mut contiguous = stable_id_fragment(0, 100);
+        contiguous.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from(0u64..100)).into(),
+        ));
+        let mut gapped = stable_id_fragment(1, 200);
+        let mut gapped_ids = RowIdSequence::from(0u64..100);
+        gapped_ids.extend(RowIdSequence::from(1_000_000u64..1_000_100));
+        gapped.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&gapped_ids).into()));
+        let mut base = make_stable_row_id_manifest(vec![contiguous, gapped]);
+        base.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        base.next_row_id = 1_000_100;
+        base.update_max_fragment_id();
+        write_manifest_message(&mut base).await;
+        assert_eq!(cached_fragment_ids(&base), vec![0, 1]);
+
+        let before_gap = match &base.fragments[1].row_id_meta {
+            Some(RowIdMeta::Inline(data)) => data.to_vec(),
+            other => panic!("expected inline row ids, got {other:?}"),
+        };
+
+        let next = apply_and_check(
+            &base,
+            Operation::UpdateConfig {
+                config_updates: Some(crate::transaction::UpdateMap {
+                    update_entries: vec![(RANGE_SEGMENTS_CONFIG_KEY, Some("true")).into()],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            &[0],
+        )
+        .await;
+        assert_eq!(
+            next.config.get(RANGE_SEGMENTS_CONFIG_KEY).map(String::as_str),
+            Some("true")
+        );
+        let after_gap = match &next.fragments[1].row_id_meta {
+            Some(RowIdMeta::Inline(data)) => data.to_vec(),
+            other => panic!("expected inline row ids, got {other:?}"),
+        };
+        assert_ne!(before_gap, after_gap);
+        // `apply_and_check` already asserted post-build reuse is `[0]` (gap
+        // fragment dropped). `write_manifest_message` then fills a fresh cache
+        // for both ids; that is expected and not a rebind regression.
+
+        // Stale pre-rewrite cache for id 1 would disagree with the live proto.
+        let stale = base.encoded_fragments().unwrap()[1]
+            .as_ref()
+            .unwrap()
+            .clone();
+        let carried = pb::DataFragment::decode(stale.as_ref()).unwrap();
+        let fresh = pb::DataFragment::from(&next.fragments[1]);
+        assert_ne!(carried.row_id_sequence, fresh.row_id_sequence);
+    }
+
     #[test]
     fn test_update_rewrite_rows_only_registers_pure_update_fragments_in_indices() {
         let make_frag = |id: u64, name: &str, rows: usize, row_ids: Option<RowIdSequence>| {
