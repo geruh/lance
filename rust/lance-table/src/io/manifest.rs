@@ -747,6 +747,16 @@ impl V1ManifestProvider for ManifestDescribing {
     }
 }
 
+/// Encode `manifest` the way a commit write does, and keep the fragment cache.
+#[cfg(test)]
+pub(crate) fn encode_manifest_for_test(manifest: &mut Manifest) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let ranges = encode_manifest_message(manifest, &mut buf, PARALLEL_ENCODE)?;
+    let message = buf.clone();
+    cache_encoded_fragments(manifest, buf, ranges);
+    Ok(message)
+}
+
 #[cfg(test)]
 mod test {
     use arrow_array::{Int32Array, RecordBatch};

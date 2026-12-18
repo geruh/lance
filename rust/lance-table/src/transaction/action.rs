@@ -135,6 +135,8 @@ mod trim_frag_reuse;
 mod update_compacted_sstables;
 
 #[cfg(test)]
+mod encoded_fragment_reuse;
+#[cfg(test)]
 mod test_support;
 
 pub use add_base::AddBase;

@@ -354,6 +354,10 @@ pub struct WorkingManifest {
     added_row_ids_without_counter: bool,
     /// Changes accumulated across unvalidated [`Self::apply_step`] calls.
     unvalidated: UnvalidatedScope,
+    /// Fragment ids this operation added or rewrote, across every step.
+    /// [`UnvalidatedScope::dirty_fragments`] is only the latest step, and it
+    /// is cleared once that step is validated.
+    changed_fragment_ids: Vec<u64>,
     /// Base paths minted by this operation. Kept apart from the manifest's own
     /// base paths, which the manifest assembly inherits from the version being
     /// committed on top of.
@@ -573,6 +577,7 @@ impl WorkingManifest {
             row_ids_need_dry_run: false,
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
+            changed_fragment_ids: Vec::new(),
             indices: Arc::new(indices),
             new_clustering: Default::default(),
             existing_clustering_ids: Arc::new(
@@ -835,7 +840,9 @@ impl WorkingManifest {
         }
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
-        let mut fragments = self.build_fragments()?;
+        let (mut fragments, drop_rewritten) = self.build_fragments()?;
+        let mut changed_fragment_ids = std::mem::take(&mut self.changed_fragment_ids);
+        changed_fragment_ids.extend(drop_rewritten);
 
         let Self {
             mut schema,
@@ -870,7 +877,11 @@ impl WorkingManifest {
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
         validate_index_segment_sets(&indices, &touched_index_names)?;
 
-        Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::rejection)?;
+        let cleaned_fragment_ids =
+            Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::rejection)?;
+        // A file whose fields are all tombstoned is dropped here, including one
+        // that was already tombstoned in the manifest being committed onto.
+        changed_fragment_ids.extend(cleaned_fragment_ids);
         Transaction::check_row_lineage_carriers(&fragments).map_err(|(fragment_id, error)| {
             // The check also fails on a committed fragment that lost its carrier
             // before this set ran, which no replay can fix.
@@ -947,8 +958,9 @@ impl WorkingManifest {
             &indices,
             HashMap::new(),
             false,
-            // The actions do not yet say which fragments they leave untouched.
-            None,
+            // Ids this set rewrote. Every other fragment keeps the previous
+            // manifest's encoded bytes. An empty slice reuses them all.
+            Some(changed_fragment_ids.as_slice()),
             &build_config,
         )
         .map_err(ApplyError::rejection)?;
@@ -1205,7 +1217,9 @@ impl WorkingManifest {
     }
 
     pub(crate) fn live_fragments(&self) -> Result<Vec<Fragment>> {
-        self.build_fragments().map_err(Error::from)
+        self.build_fragments()
+            .map(|(fragments, _)| fragments)
+            .map_err(Error::from)
     }
 
     pub(crate) fn local_fragment_ids(&self) -> HashMap<u64, u32> {
@@ -1317,8 +1331,11 @@ impl WorkingManifest {
     }
 
     pub(super) fn tombstone_dropped_field(&mut self, field_id: i32) -> ApplyResult<()> {
-        self.fragments
-            .tombstone_dropped_field(field_id, &self.schema)
+        let changed = self
+            .fragments
+            .tombstone_dropped_field(field_id, &self.schema)?;
+        self.changed_fragment_ids.extend(changed);
+        Ok(())
     }
 
     pub(super) fn base_fragment(&self, fragment_id: u64) -> Option<&Fragment> {
@@ -1346,7 +1363,7 @@ impl WorkingManifest {
             })
     }
 
-    fn build_fragments(&self) -> ApplyResult<Vec<Fragment>> {
+    fn build_fragments(&self) -> ApplyResult<(Vec<Fragment>, Vec<u64>)> {
         self.fragments.build_fragments(&self.schema)
     }
 
@@ -1357,6 +1374,7 @@ impl WorkingManifest {
     ) -> ApplyResult<&mut Fragment> {
         let fragment = self.fragments.get_mut(fragment_id, &self.schema, action)?;
         self.unvalidated.dirty_fragments.push(fragment_id);
+        self.changed_fragment_ids.push(fragment_id);
         Ok(fragment)
     }
 
@@ -1377,6 +1395,7 @@ impl WorkingManifest {
             self.added_row_ids_without_counter = true;
         }
         self.unvalidated.dirty_fragments.push(fragment.id);
+        self.changed_fragment_ids.push(fragment.id);
         Arc::make_mut(&mut self.added_fragment_order).push(AddedFragment::Present(fragment.id));
         self.fragments.insert(fragment);
     }
@@ -1404,6 +1423,7 @@ impl WorkingManifest {
                 !std::ptr::eq(committed, fragment.as_ref()) && *committed != *fragment
             });
         self.fragments.remove(fragment_id);
+        self.changed_fragment_ids.push(fragment_id);
         Arc::make_mut(&mut self.removed_fragments).insert(
             fragment_id,
             RemovedFragment {

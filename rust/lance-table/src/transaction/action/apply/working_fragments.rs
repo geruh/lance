@@ -89,9 +89,8 @@ impl WorkingFragments {
                     Ok(Some(Cow::Borrowed(base)))
                 } else {
                     let live = schema_field_ids(schema);
-                    Ok(Some(Cow::Owned(
-                        self.with_dropped_fields_tombstoned(base, &live)?,
-                    )))
+                    let (masked, _) = self.with_dropped_fields_tombstoned(base, &live)?;
+                    Ok(Some(Cow::Owned(masked)))
                 }
             }
         }
@@ -114,7 +113,7 @@ impl WorkingFragments {
                 base.clone()
             } else {
                 let live = schema_field_ids(schema);
-                self.with_dropped_fields_tombstoned(base, &live)?
+                self.with_dropped_fields_tombstoned(base, &live)?.0
             };
             self.patched.insert(fragment_id, Some(Arc::new(masked)));
         }
@@ -146,21 +145,31 @@ impl WorkingFragments {
         unpatched_base.chain(patched)
     }
 
+    /// Tombstone `field_id` out of fragments already copied for this operation.
+    ///
+    /// Unpatched base fragments are masked later, when the fragment list is
+    /// built. Returns the ids whose bytes this call actually rewrote.
     pub(super) fn tombstone_dropped_field(
         &mut self,
         field_id: i32,
         schema: &Schema,
-    ) -> ApplyResult<()> {
+    ) -> ApplyResult<Vec<u64>> {
         Arc::make_mut(&mut self.dropped_fields).insert(field_id);
         if self.patched.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let single = BTreeSet::from([field_id]);
         let live = schema_field_ids(schema);
-        for patched in self.patched.values_mut().flatten() {
-            tombstone_fields_in_fragment(Arc::make_mut(patched), &single, &live)?;
+        let mut changed = Vec::new();
+        for (id, patched) in &mut self.patched {
+            let Some(fragment) = patched.as_mut() else {
+                continue;
+            };
+            if tombstone_fields_in_fragment(Arc::make_mut(fragment), &single, &live)? {
+                changed.push(*id);
+            }
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub(super) fn clear(&mut self) {
@@ -169,13 +178,17 @@ impl WorkingFragments {
         self.dropped_fields = Arc::default();
     }
 
-    pub(super) fn build_fragments(&self, schema: &Schema) -> ApplyResult<Vec<Fragment>> {
+    /// The live fragments, and the ids of base fragments whose bytes the lazy
+    /// dropped-field mask rewrote. Patched fragments are reported when the
+    /// drop is applied, not here.
+    pub(super) fn build_fragments(&self, schema: &Schema) -> ApplyResult<(Vec<Fragment>, Vec<u64>)> {
         let live = if self.dropped_fields.is_empty() {
             HashSet::new()
         } else {
             schema_field_ids(schema)
         };
         let mut fragments = Vec::with_capacity(self.base.len() + self.patched.len());
+        let mut rewritten = Vec::new();
         let mut patches = self.patched.iter().peekable();
         for base in self.base.iter() {
             while let Some((_, patch)) = patches.next_if(|(id, _)| **id < base.id) {
@@ -183,11 +196,17 @@ impl WorkingFragments {
             }
             match patches.next_if(|(id, _)| **id == base.id) {
                 Some((_, patch)) => fragments.extend(patch.as_deref().cloned()),
-                None => fragments.push(self.with_dropped_fields_tombstoned(base, &live)?),
+                None => {
+                    let (fragment, changed) = self.with_dropped_fields_tombstoned(base, &live)?;
+                    if changed {
+                        rewritten.push(base.id);
+                    }
+                    fragments.push(fragment);
+                }
             }
         }
         fragments.extend(patches.filter_map(|(_, patch)| patch.as_deref().cloned()));
-        Ok(fragments)
+        Ok((fragments, rewritten))
     }
 
     fn fragment_carries_dropped_field(&self, fragment: &Fragment) -> bool {
@@ -204,16 +223,21 @@ impl WorkingFragments {
         })
     }
 
+    /// `(fragment, changed)`. `changed` is false when the mask leaves the
+    /// fragment's bytes as they were, including a legacy V1 file that still
+    /// holds a live field and so keeps its field list whole.
     fn with_dropped_fields_tombstoned(
         &self,
         base: &Fragment,
         live_schema_fields: &HashSet<i32>,
-    ) -> ApplyResult<Fragment> {
+    ) -> ApplyResult<(Fragment, bool)> {
         let mut fragment = base.clone();
-        if !self.dropped_fields.is_empty() {
-            tombstone_fields_in_fragment(&mut fragment, &self.dropped_fields, live_schema_fields)?;
-        }
-        Ok(fragment)
+        let changed = if self.dropped_fields.is_empty() {
+            false
+        } else {
+            tombstone_fields_in_fragment(&mut fragment, &self.dropped_fields, live_schema_fields)?
+        };
+        Ok((fragment, changed))
     }
 }
 
@@ -257,11 +281,15 @@ fn schema_field_ids(schema: &Schema) -> HashSet<i32> {
     schema.fields_pre_order().map(|field| field.id).collect()
 }
 
+/// Returns whether `fragment`'s bytes changed. A V1 file that still holds a
+/// live field keeps its field list, so dropping one of its columns is not a
+/// change.
 fn tombstone_fields_in_fragment(
     fragment: &mut Fragment,
     dropped_fields: &BTreeSet<i32>,
     live_schema_fields: &HashSet<i32>,
-) -> ApplyResult<()> {
+) -> ApplyResult<bool> {
+    let mut changed = false;
     for file in fragment.files.iter_mut() {
         if !file
             .fields
@@ -279,6 +307,7 @@ fn tombstone_fields_in_fragment(
                 .any(|field_id| live_schema_fields.contains(field_id))
             {
                 file.fields = vec![TOMBSTONED_FIELD; file.fields.len()].into();
+                changed = true;
             }
             continue;
         }
@@ -294,15 +323,24 @@ fn tombstone_fields_in_fragment(
             })
             .collect::<Vec<_>>()
             .into();
+        changed = true;
     }
     let overlaid: Vec<u32> = dropped_fields
         .iter()
         .filter_map(|id| u32::try_from(*id).ok())
         .collect();
     if !fragment.overlays.is_empty() && !overlaid.is_empty() {
+        let touches = fragment.overlays.iter().any(|overlay| {
+            overlay
+                .data_file
+                .fields
+                .iter()
+                .any(|field_id| dropped_fields.contains(field_id))
+        });
         crate::format::overlay::tombstone_overlay_fields(&mut fragment.overlays, &overlaid);
+        changed |= touches;
     }
-    Ok(())
+    Ok(changed)
 }
 
 pub(super) fn fresh_row_id_count(fragment: &Fragment) -> ApplyResult<u64> {
