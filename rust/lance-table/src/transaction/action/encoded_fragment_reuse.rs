@@ -7,18 +7,25 @@
 //! prost encode.
 
 use super::{
-    Action, AddDataFile, AddField, AddFragment, AddFragmentParts, AddOverlays, CompositeOperation,
-    ConfigUpdate, DropField, FieldRef, Ref, RemoveFragment, SetDeletionFile, TombstoneFieldData,
-    UserStep,
+    Action, AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AddOverlays,
+    CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref, RemoveFragment, SetDeletionFile,
+    TombstoneFieldData, UserStep, WorkingManifest,
 };
-use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+use crate::feature_flags::{
+    FLAG_DELETION_FILE_PATHS, FLAG_STABLE_ROW_IDS, FLAG_UNSTABLE_DATA_OVERLAY_FILES,
+};
 use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
 use crate::format::{
-    DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment, Manifest, RowIdMeta, pb,
+    BasePath, DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment, IndexMetadata,
+    Manifest, RowIdMeta, pb,
 };
 use crate::io::manifest::encode_manifest_for_test;
 use crate::rowids::{RowIdSequence, write_row_ids};
-use crate::transaction::test_support::default_build_config;
+use crate::system_index::mem_wal::{
+    CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MemWalIndexDetails,
+    new_mem_wal_index_meta,
+};
+use crate::transaction::test_support::{default_build_config, sample_index_metadata};
 use crate::transaction::{
     Operation, RANGE_SEGMENTS_CONFIG_KEY, ReadVersionState, Transaction, UpdateMap,
 };
@@ -31,6 +38,7 @@ use std::collections::HashMap;
 use std::num::NonZero;
 use std::sync::Arc;
 use std::time::Instant;
+use uuid::Uuid;
 
 fn fragment(id: u64) -> Fragment {
     let mut fragment = Fragment::new(id).with_physical_rows(100);
@@ -733,4 +741,379 @@ fn test_stale_cache_after_range_rewrite_would_mismatch_fresh_encode() {
         carried.row_id_sequence, fresh.row_id_sequence,
         "proof: publishing the pre-rewrite cache would disagree with the live fragment"
     );
+}
+
+fn commit_with_indices(
+    base: &Manifest,
+    steps: Vec<UserStep>,
+    indices: Vec<IndexMetadata>,
+) -> Manifest {
+    let (manifest, _) = Transaction::new(
+        base.version,
+        Operation::CompositeOperation(CompositeOperation::new(steps)),
+        None,
+    )
+    .build_manifest(
+        Some(base),
+        indices,
+        "tx.txn",
+        &default_build_config(),
+    )
+    .unwrap();
+    manifest
+}
+
+/// Multi-base: AddBase + AddDataFile with a non-None `base_id` re-encodes only
+/// the fragment that gained the file; other fragments keep the warm cache.
+#[test]
+fn test_multi_base_data_file_reencodes_touched_fragment_only() {
+    let mut base = table(8);
+    warm(&mut base);
+    let mut next = commit(
+        &base,
+        vec![
+            UserStep::new(
+                "add_base",
+                vec![Action::AddBase(AddBase::new(
+                    0,
+                    BasePath::new(0, "s3://bucket/ext".into(), Some("ext".into()), false),
+                ))],
+            ),
+            UserStep::new(
+                "append_on_base",
+                vec![
+                    Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                        id: Ref::Local(0),
+                        physical_rows: 100,
+                        row_id_meta: None,
+                        last_updated_at_version_meta: None,
+                        created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
+                        data_change: true,
+                    })),
+                    Action::AddDataFile(
+                        AddDataFile::try_new_unchecked(
+                            Ref::Local(0),
+                            empty_data_file("data/ext.lance"),
+                            vec![FieldRef::Committed(0)],
+                            Some(Ref::Local(0)),
+                            true,
+                        )
+                        .unwrap(),
+                    ),
+                ],
+            ),
+        ],
+    );
+    assert!(next.base_paths.values().any(|bp| bp.path == "s3://bucket/ext"));
+    let added = next
+        .fragments
+        .iter()
+        .find(|fragment| fragment.id == 8)
+        .expect("new fragment");
+    assert_eq!(added.files[0].base_id, Some(1));
+    assert_eq!(reused_ids(&next), (0..8).collect::<Vec<_>>());
+    prove(&mut next);
+}
+
+/// MemWAL: an append against a table that already holds a MemWAL index must
+/// still reuse every existing fragment. Coverage rewrite touches indices only.
+#[test]
+fn test_memwal_append_reuses_every_existing_fragment() {
+    let mut base = table(8);
+    warm(&mut base);
+    let shard = Uuid::from_u128(42);
+    let mut user_index = sample_index_metadata("idx");
+    user_index.fragment_bitmap = Some(RoaringBitmap::from_iter(0u32..8));
+    let indices = vec![
+        user_index,
+        new_mem_wal_index_meta(
+            base.version,
+            MemWalIndexDetails {
+                compacted_sstables: vec![CompactedSsTable::new(shard, 1)],
+                index_catchup: vec![IndexCatchupProgress::new(
+                    "idx".to_string(),
+                    vec![CompactedSsTable::new(shard, 1)],
+                )],
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    ];
+    assert!(
+        indices.iter().any(|index| index.name == MEM_WAL_INDEX_NAME),
+        "fixture must include the MemWAL system index"
+    );
+
+    let mut next = commit_with_indices(
+        &base,
+        vec![UserStep::new(
+            "append",
+            add_fragment(Ref::Local(0), "data/new.lance"),
+        )],
+        indices,
+    );
+    assert!(next.fragments.iter().any(|fragment| fragment.id == 8));
+    assert_eq!(reused_ids(&next), (0..8).collect::<Vec<_>>());
+    prove(&mut next);
+}
+
+/// Implicit feature-flag side effects: an explicit deletion-file path sets
+/// `FLAG_DELETION_FILE_PATHS`, and an overlay sets the unstable overlay flag.
+/// Untouched fragments still match a fresh encode.
+#[test]
+fn test_feature_flag_side_effects_still_reuse_untouched_fragments() {
+    let mut base = table(8);
+    warm(&mut base);
+
+    let mut with_path = commit(
+        &base,
+        vec![UserStep::new(
+            "delete-with-path",
+            vec![Action::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(
+                    Ref::Committed(2),
+                    DeletionFile {
+                        read_version: 1,
+                        id: 2,
+                        file_type: DeletionFileType::Array,
+                        num_deleted_rows: Some(1),
+                        base_id: None,
+                        path: Some(
+                            "_deletions/ab/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.arrow"
+                                .to_string(),
+                        ),
+                        inline: None,
+                    },
+                    None,
+                    true,
+                )
+                .unwrap(),
+            )],
+        )],
+    );
+    assert_ne!(
+        with_path.reader_feature_flags & FLAG_DELETION_FILE_PATHS,
+        0
+    );
+    assert_ne!(
+        with_path.writer_feature_flags & FLAG_DELETION_FILE_PATHS,
+        0
+    );
+    assert_eq!(reused_ids(&with_path), vec![0, 1, 3, 4, 5, 6, 7]);
+    prove(&mut with_path);
+
+    let overlay = DataOverlayFile {
+        data_file: DataFile::new(
+            "overlay.lance",
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            NonZero::new(128),
+            None,
+        ),
+        coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+        committed_version: 0,
+    };
+    let mut with_overlay = commit(
+        &base,
+        vec![UserStep::new(
+            "overlay",
+            vec![Action::AddOverlays(AddOverlays::new_unchecked(
+                Ref::Committed(5),
+                vec![overlay],
+            ))],
+        )],
+    );
+    assert_ne!(
+        with_overlay.reader_feature_flags & FLAG_UNSTABLE_DATA_OVERLAY_FILES,
+        0
+    );
+    assert_ne!(
+        with_overlay.writer_feature_flags & FLAG_UNSTABLE_DATA_OVERLAY_FILES,
+        0
+    );
+    assert_eq!(reused_ids(&with_overlay), vec![0, 1, 2, 3, 4, 6, 7]);
+    prove(&mut with_overlay);
+}
+
+/// Staged WorkingManifest: append → delete → append inside one transaction.
+/// Each intermediate finish reuses every fragment the set has not rewritten,
+/// and a later rebase onto a concurrent append still carries the landing
+/// cache for untouched ids (including the concurrent fragment).
+#[test]
+fn test_repeated_staged_mutations_and_rebase_keep_cache() {
+    let mut base = table(8);
+    warm(&mut base);
+    let config = default_build_config();
+    let mut state =
+        WorkingManifest::at_read_version(Arc::new(base.clone()), Vec::new(), &config).unwrap();
+
+    state
+        .apply_step(&UserStep::new(
+            "append-a",
+            add_fragment(Ref::Local(0), "data/a.lance"),
+        ))
+        .unwrap();
+    let (mut after_append, _) = state.build_manifest().unwrap();
+    assert_eq!(reused_ids(&after_append), (0..8).collect::<Vec<_>>());
+    prove(&mut after_append);
+
+    state
+        .apply_step(&UserStep::new("delete", vec![deletion(3)]))
+        .unwrap();
+    let (mut after_delete, _) = state.build_manifest().unwrap();
+    assert_eq!(reused_ids(&after_delete), vec![0, 1, 2, 4, 5, 6, 7]);
+    prove(&mut after_delete);
+
+    state
+        .apply_step(&UserStep::new(
+            "append-b",
+            add_fragment(Ref::Local(1), "data/b.lance"),
+        ))
+        .unwrap();
+    let (mut after_second_append, _) = state.build_manifest().unwrap();
+    assert_eq!(
+        reused_ids(&after_second_append),
+        vec![0, 1, 2, 4, 5, 6, 7],
+        "both new fragments are encoded; delete target stays dirty; rest reuse"
+    );
+    prove(&mut after_second_append);
+
+    let mut concurrent = commit(
+        &base,
+        vec![UserStep::new(
+            "concurrent",
+            add_fragment(Ref::Local(0), "data/concurrent.lance"),
+        )],
+    );
+    warm(&mut concurrent);
+    let concurrent_id = concurrent.fragments.last().unwrap().id;
+
+    let (mut rebased, _) = Transaction::new(
+        base.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![
+            UserStep::new("append-a", add_fragment(Ref::Local(0), "data/a.lance")),
+            UserStep::new("delete", vec![deletion(3)]),
+            UserStep::new("append-b", add_fragment(Ref::Local(1), "data/b.lance")),
+        ])),
+        None,
+    )
+    .build_manifest_with_read_version(
+        Some(&concurrent),
+        Vec::new(),
+        "rebased.txn",
+        &config,
+        Some(ReadVersionState {
+            manifest: &base,
+            indices: &[],
+        }),
+    )
+    .unwrap();
+
+    let reused = reused_ids(&rebased);
+    assert!(
+        !reused.contains(&3),
+        "delete target must be re-encoded after rebase"
+    );
+    assert!(
+        reused.contains(&concurrent_id),
+        "landing concurrent fragment must keep its cache"
+    );
+    assert!(
+        reused.iter().all(|&id| id < concurrent_id || id == concurrent_id),
+        "only landing / untouched ids are reused"
+    );
+    prove(&mut rebased);
+}
+
+/// Strengthen concurrent rebase: delete on the read version, landing already
+/// deleted a different fragment and appended one. Untouched landing fragments
+/// (including the concurrent append) reuse; both delete targets re-encode.
+#[test]
+fn test_concurrent_rebase_two_deletes_and_append() {
+    let mut read = table(8);
+    warm(&mut read);
+    let mut landing = commit(
+        &read,
+        vec![
+            UserStep::new("concurrent-delete", vec![deletion(0)]),
+            UserStep::new(
+                "concurrent-append",
+                add_fragment(Ref::Local(0), "data/concurrent.lance"),
+            ),
+        ],
+    );
+    warm(&mut landing);
+    let concurrent_id = landing.fragments.iter().map(|f| f.id).max().unwrap();
+
+    let (mut rebased, _) = Transaction::new(
+        read.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "our-delete",
+            vec![deletion(4)],
+        )])),
+        None,
+    )
+    .build_manifest_with_read_version(
+        Some(&landing),
+        Vec::new(),
+        "rebased.txn",
+        &default_build_config(),
+        Some(ReadVersionState {
+            manifest: &read,
+            indices: &[],
+        }),
+    )
+    .unwrap();
+
+    let reused = reused_ids(&rebased);
+    assert!(!reused.contains(&4));
+    assert!(
+        reused.contains(&0),
+        "landing already rewrote 0; our set did not touch it, so landing bytes reuse"
+    );
+    assert!(reused.contains(&concurrent_id));
+    assert_eq!(
+        reused,
+        vec![0, 1, 2, 3, 5, 6, 7, concurrent_id]
+    );
+    prove(&mut rebased);
+}
+
+/// V1 `Operation::Append` with stable row ids and range segments already on:
+/// assemble reuses encodings, then `apply_range_segments` must not drop the
+/// cache via an empty-plan `make_mut`. Proves Fix A affects V1 independently
+/// of V2 action-set dirty-id tracking.
+#[test]
+fn test_v1_append_with_range_segments_reuses_untouched_fragments() {
+    for n in [8u64, 64] {
+        let mut base = range_segment_table(n);
+        warm(&mut base);
+        let mut added = fragment(0);
+        added.physical_rows = Some(100);
+        let (mut next, _) = Transaction::new(
+            base.version,
+            Operation::Append {
+                fragments: vec![added],
+            },
+            None,
+        )
+        .build_manifest(
+            Some(&base),
+            Vec::new(),
+            "v1-append.txn",
+            &default_build_config().with_use_stable_row_ids(true),
+        )
+        .unwrap();
+        let reused = reused_ids(&next);
+        assert_eq!(
+            reused,
+            (0..n).collect::<Vec<_>>(),
+            "n={n}: V1 append under range segments must reuse every existing fragment"
+        );
+        assert!(next.fragments.iter().any(|fragment| fragment.id == n));
+        prove(&mut next);
+    }
 }
