@@ -384,6 +384,43 @@ impl Manifest {
             EncodedFragmentCache::new(&self.fragments, encoded, retained_bytes);
     }
 
+    /// Size of the buffer the cached encodings keep alive, or 0 when empty.
+    pub(crate) fn encoded_fragments_retained_bytes(&self) -> usize {
+        self.encoded_fragments.retained_bytes()
+    }
+
+    /// Re-attach `carried` encodings to the current `fragments` Arc, dropping
+    /// every id in `changed_ids`.
+    ///
+    /// Used after `Arc::make_mut` of the fragment list: that move invalidates
+    /// [`EncodedFragmentCache`]'s `Weak`, even when most fragments were not
+    /// rewritten. `carried` must be the snapshot from [`Self::encoded_fragments`]
+    /// taken before the `make_mut`, in the same order as `fragments`.
+    pub(crate) fn rebind_encoded_fragments(
+        &mut self,
+        carried: Vec<Option<Bytes>>,
+        retained_bytes: usize,
+        changed_ids: &[u64],
+    ) {
+        debug_assert_eq!(carried.len(), self.fragments.len());
+        let mut changed_ids = changed_ids.to_vec();
+        changed_ids.sort_unstable();
+        changed_ids.dedup();
+        let encoded: Vec<Option<Bytes>> = self
+            .fragments
+            .iter()
+            .zip(carried)
+            .map(|(fragment, bytes)| {
+                if changed_ids.binary_search(&fragment.id).is_ok() {
+                    None
+                } else {
+                    bytes
+                }
+            })
+            .collect();
+        self.set_encoded_fragments(encoded, retained_bytes);
+    }
+
     /// Reuse `previous`'s encoded bytes for every fragment of this manifest
     /// that was taken unchanged from `previous`.
     ///

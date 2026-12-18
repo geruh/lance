@@ -176,6 +176,14 @@ fn writes_config_key(operation: &Operation, key: &str) -> bool {
 /// (their inline bytes are the very same allocation), so a commit pays only
 /// for the fragments it changed; enabling the key re-encodes every fragment
 /// once.
+///
+/// When no fragment needs a rewrite, this leaves `manifest.fragments` alone so
+/// an [`crate::format::encoded_fragments::EncodedFragmentCache`] carried by
+/// assemble still matches. A rewrite calls `Arc::make_mut`, which moves the
+/// list while that cache's `Weak` exists; the carried encodings are snapshotted
+/// first and rebound for every fragment this pass did not rewrite. Reusing a
+/// pre-rewrite encoding for a rewritten fragment would publish stale
+/// `row_id_meta` bytes.
 pub(super) fn apply_range_segments(
     manifest: &mut Manifest,
     current_manifest: Option<&Manifest>,
@@ -196,8 +204,11 @@ pub(super) fn apply_range_segments(
                 .collect()
         })
         .unwrap_or_default();
-    let fragments = Arc::make_mut(&mut manifest.fragments);
-    for fragment in fragments.iter_mut() {
+
+    // Decide what to rewrite without `make_mut`. An empty plan keeps the Arc
+    // (and any encoded-fragment cache) intact.
+    let mut rewrites: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (index, fragment) in manifest.fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             continue;
         };
@@ -211,8 +222,23 @@ pub(super) fn apply_range_segments(
         // piece in between, which cost one table 278 GB of merged map; on that
         // table the fragments concerned grew by 4 MB in all.
         if encoded.len() < data.len() || sequence.range_runs_span_a_gap() {
-            fragment.row_id_meta = Some(RowIdMeta::Inline(encoded.into()));
+            rewrites.push((index, encoded));
         }
+    }
+    if rewrites.is_empty() {
+        return Ok(());
+    }
+
+    let carried = manifest.encoded_fragments().map(|encoded| encoded.to_vec());
+    let retained_bytes = manifest.encoded_fragments_retained_bytes();
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    let mut rewritten_ids = Vec::with_capacity(rewrites.len());
+    for (index, encoded) in rewrites {
+        rewritten_ids.push(fragments[index].id);
+        fragments[index].row_id_meta = Some(RowIdMeta::Inline(encoded.into()));
+    }
+    if let Some(carried) = carried {
+        manifest.rebind_encoded_fragments(carried, retained_bytes, &rewritten_ids);
     }
     Ok(())
 }
@@ -2452,8 +2478,8 @@ impl Transaction {
             // So we always use new_from_previous which preserves base_paths
             let mut prev_manifest =
                 Manifest::new_from_previous(current_manifest, schema, Arc::new(fragments));
-            // A later `Arc::make_mut` of the fragment list (range segment
-            // re-encoding) moves it and so drops what is carried over here.
+            // `apply_range_segments` may later `Arc::make_mut` the list; when it
+            // does, it rebinds these encodings for fragments it did not rewrite.
             if let Some(changed_fragment_ids) = changed_fragment_ids {
                 prev_manifest.reuse_encoded_fragments(current_manifest, changed_fragment_ids);
             }
