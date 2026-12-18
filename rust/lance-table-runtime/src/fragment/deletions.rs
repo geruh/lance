@@ -16,7 +16,7 @@ impl FileFragment {
         new_deletions: impl IntoIterator<Item = u32>,
     ) -> Result<Option<Self>> {
         let deletion_vector =
-            merge_fragment_deletions(self.table().view(), self.metadata(), new_deletions).await?;
+            merge_fragment_deletions(self.read_context(), self.metadata(), new_deletions).await?;
 
         self.write_deletions(deletion_vector).await
     }
@@ -28,7 +28,7 @@ impl FileFragment {
     ) -> Result<Option<Self>> {
         let physical_rows = self.physical_rows().await?;
         let outcome = write_fragment_deletions(
-            self.table().view(),
+            self.read_context(),
             self.metadata().id,
             physical_rows,
             &deletion_vector,

@@ -238,6 +238,15 @@ impl FragmentReadContext {
             .flatten()
     }
 
+    pub(crate) fn inline_deletions_max_bytes(&self) -> Result<usize> {
+        match &self.metadata {
+            ReadMetadata::Manifest(manifest) => {
+                crate::io::deletion::inline_deletions_max_bytes(manifest)
+            }
+            ReadMetadata::Standalone { .. } => Ok(0),
+        }
+    }
+
     /// Read and cache the deletion vector for `fragment`, if any.
     pub async fn get_deletion_vector(
         &self,

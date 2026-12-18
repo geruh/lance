@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
-use lance_table::format::{DeletionFile, Fragment};
+use lance_table::format::{DeletionFile, Fragment, STAGED_VERSION};
 use lance_table::io::deletion::{relative_deletion_file_path, write_deletion_file};
 use roaring::RoaringTreemap;
 
-use crate::fragment::trusted_manifest_physical_rows;
-use crate::io::deletion::inline_deletions_max_bytes;
-use crate::{FileFragment, Table, TableView};
+use crate::{FragmentReadContext, TableView};
 
 /// Controls how external deletion file paths are recorded in [`DeletionFile`] metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,16 +40,18 @@ impl DeletionPathMode {
 pub struct DeletionWriteOptions {
     /// Override the `read_version` stamped into deletion file names and metadata.
     ///
-    /// When `None`, defaults to `view.version_id()`. Staged operations pass the
-    /// committed base version here so deletion artifacts never carry
-    /// [`lance_table::format::STAGED_VERSION`].
+    /// When `None`, defaults to `read_context.version()` (or `view.version_id()`).
+    /// Staged operations pass the committed base version here so deletion artifacts
+    /// never carry [`lance_table::format::STAGED_VERSION`].
     pub read_version: Option<u64>,
     /// Controls whether external deletion files record an explicit relative `path`.
     path_mode: DeletionPathMode,
+    /// Override the maximum serialized size, in bytes, of a deletion vector kept inline.
+    inline_max_bytes: Option<usize>,
 }
 
 impl DeletionWriteOptions {
-    /// Stamp deletion files with an explicit `read_version` instead of `view.version_id()`.
+    /// Stamp deletion files with an explicit `read_version` instead of `read_context.version()`.
     pub fn with_read_version(mut self, read_version: u64) -> Self {
         self.read_version = Some(read_version);
         self
@@ -67,6 +66,15 @@ impl DeletionWriteOptions {
     /// Record explicit relative paths only on external deletion files for `fragment_ids`.
     pub fn with_explicit_paths_for(mut self, fragment_ids: impl IntoIterator<Item = u64>) -> Self {
         self.path_mode = DeletionPathMode::ExplicitForFragments(fragment_ids.into_iter().collect());
+        self
+    }
+
+    /// Override the max serialized size (bytes) kept inline in the manifest.
+    ///
+    /// Unset falls back to `lance.deletions.inline_max_bytes` on manifest-backed
+    /// contexts and `0` (always external) on standalone contexts.
+    pub fn with_inline_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.inline_max_bytes = Some(max_bytes);
         self
     }
 }
@@ -103,7 +111,8 @@ pub struct DeletionArtifacts {
     pub removed_fragment_ids: Vec<u64>,
     /// Source slice positions in the originating `TableView::fragments()`,
     /// parallel to [`Self::updated`] when produced by [`write_deletions`].
-    updated_fragment_indices: Vec<usize>,
+    /// `None` for standalone or manually constructed artifacts.
+    updated_fragment_indices: Option<Vec<usize>>,
 }
 
 impl PartialEq for DeletionArtifacts {
@@ -120,7 +129,7 @@ impl DeletionArtifacts {
         Self {
             updated,
             removed_fragment_ids,
-            updated_fragment_indices: Vec::new(),
+            updated_fragment_indices: None,
         }
     }
 
@@ -143,19 +152,13 @@ impl DeletionArtifacts {
     /// Materialize legacy [`AppliedDeletions`] by cloning only the fragments in
     /// `view` whose deletion files changed.
     pub fn into_applied_deletions(self, view: TableView<'_>) -> Result<AppliedDeletions> {
-        if self.updated.is_empty() {
-            return Ok(AppliedDeletions {
-                updated_fragments: Vec::new(),
-                removed_fragment_ids: self.removed_fragment_ids,
-            });
-        }
-
         let fragments = view.fragments();
-        if self.updated_fragment_indices.len() == self.updated.len()
+        if let Some(indices) = self.updated_fragment_indices
+            && indices.len() == self.updated.len()
             && self
                 .updated
                 .iter()
-                .zip(self.updated_fragment_indices.iter())
+                .zip(indices.iter())
                 .all(|(entry, &index)| {
                     fragments
                         .get(index)
@@ -165,7 +168,7 @@ impl DeletionArtifacts {
             let updated_fragments = self
                 .updated
                 .into_iter()
-                .zip(self.updated_fragment_indices)
+                .zip(indices)
                 .map(|(entry, index)| {
                     let mut updated = fragments[index].clone();
                     updated.deletion_file = entry.deletion_file;
@@ -178,28 +181,43 @@ impl DeletionArtifacts {
             });
         }
 
-        let mut by_id: HashMap<u64, VecDeque<&Fragment>> =
-            HashMap::with_capacity(self.updated.len());
+        validate_removed_fragment_ids(&self.removed_fragment_ids, fragments, view.version_id())?;
+        if self.updated.is_empty() {
+            return Ok(AppliedDeletions {
+                updated_fragments: Vec::new(),
+                removed_fragment_ids: self.removed_fragment_ids,
+            });
+        }
+        let mut by_id: HashMap<u64, Vec<&Fragment>> = HashMap::with_capacity(self.updated.len());
         for entry in &self.updated {
             by_id.entry(entry.fragment_id).or_default();
         }
         for fragment in fragments.iter() {
             if let Some(entries) = by_id.get_mut(&fragment.id) {
-                entries.push_back(fragment);
+                entries.push(fragment);
             }
         }
         let mut updated_fragments = Vec::with_capacity(self.updated.len());
         for entry in self.updated {
-            let fragment = by_id
-                .get_mut(&entry.fragment_id)
-                .and_then(VecDeque::pop_front)
-                .ok_or_else(|| {
-                    Error::internal(format!(
+            let fragment = match by_id.remove(&entry.fragment_id) {
+                Some(mut matches) if matches.len() == 1 => matches.pop().unwrap(),
+                Some(matches) if matches.len() > 1 => {
+                    return Err(Error::invalid_input(format!(
+                        "Deletion artifacts for fragment {} have no source positions, \
+                         but table version {} has {} fragments with that id",
+                        entry.fragment_id,
+                        view.version_id(),
+                        matches.len()
+                    )));
+                }
+                _ => {
+                    return Err(Error::internal(format!(
                         "Deletion artifacts reference fragment {}, which is absent from table version {}",
                         entry.fragment_id,
                         view.version_id()
-                    ))
-                })?;
+                    )));
+                }
+            };
             let mut updated = fragment.clone();
             updated.deletion_file = entry.deletion_file;
             updated_fragments.push(updated);
@@ -211,17 +229,35 @@ impl DeletionArtifacts {
     }
 }
 
+fn validate_removed_fragment_ids(
+    removed_fragment_ids: &[u64],
+    fragments: &[Fragment],
+    version_id: u64,
+) -> Result<()> {
+    if removed_fragment_ids.is_empty() {
+        return Ok(());
+    }
+    let removed: HashSet<u64> = removed_fragment_ids.iter().copied().collect();
+    let mut seen = HashSet::with_capacity(removed.len());
+    for fragment in fragments {
+        if removed.contains(&fragment.id) && !seen.insert(fragment.id) {
+            return Err(Error::invalid_input(format!(
+                "Deletion artifacts remove fragment {} without source positions, \
+                 but table version {} has multiple fragments with that id",
+                fragment.id, version_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn merge_fragment_deletions(
-    view: TableView<'_>,
+    read_context: &FragmentReadContext,
     fragment: &Fragment,
     new_deletions: impl IntoIterator<Item = u32>,
 ) -> Result<DeletionVector> {
-    let mut deletion_vector = match fragment.deletion_file.as_ref() {
-        Some(deletion_file) => view
-            .read_deletion_file(fragment.id, deletion_file)
-            .await?
-            .as_ref()
-            .clone(),
+    let mut deletion_vector = match read_context.get_deletion_vector(fragment).await? {
+        Some(existing) => existing.as_ref().clone(),
         None => DeletionVector::default(),
     };
     deletion_vector.extend(new_deletions);
@@ -229,13 +265,13 @@ pub async fn merge_fragment_deletions(
 }
 
 pub async fn write_fragment_deletions(
-    view: TableView<'_>,
+    read_context: &FragmentReadContext,
     fragment_id: u64,
     physical_rows: usize,
     deletion_vector: &DeletionVector,
 ) -> Result<FragmentDeletion> {
     write_fragment_deletions_with_options(
-        view,
+        read_context,
         fragment_id,
         physical_rows,
         deletion_vector,
@@ -244,8 +280,8 @@ pub async fn write_fragment_deletions(
     .await
 }
 
-pub async fn write_fragment_deletions_with_options(
-    view: TableView<'_>,
+async fn write_fragment_deletions_with_options(
+    read_context: &FragmentReadContext,
     fragment_id: u64,
     physical_rows: usize,
     deletion_vector: &DeletionVector,
@@ -271,15 +307,25 @@ pub async fn write_fragment_deletions_with_options(
         return Ok(FragmentDeletion::Removed);
     }
 
-    let read_version = options.read_version.unwrap_or_else(|| view.version_id());
-
-    let max_bytes = inline_deletions_max_bytes(view.manifest)?;
+    let read_version = options
+        .read_version
+        .unwrap_or_else(|| read_context.version());
+    if read_version == STAGED_VERSION {
+        return Err(Error::invalid_input(
+            "Deletion write requires a committed read_version; set DeletionWriteOptions::with_read_version",
+        ));
+    }
+    let max_bytes = match options.inline_max_bytes {
+        Some(max_bytes) => max_bytes,
+        None => read_context.inline_deletions_max_bytes()?,
+    };
+    let storage = read_context.storage();
     let mut deletion_file = write_deletion_file(
-        &view.state.base,
+        &storage.base,
         fragment_id,
         read_version,
         deletion_vector,
-        view.state.object_store.as_ref(),
+        storage.object_store.as_ref(),
         max_bytes,
     )
     .await?;
@@ -292,22 +338,9 @@ pub async fn write_fragment_deletions_with_options(
     Ok(FragmentDeletion::Updated(deletion_file))
 }
 
-async fn fragment_physical_rows(
-    view: TableView<'_>,
-    fragment: &Fragment,
-    fallback_table: &OnceLock<Arc<Table>>,
-) -> Result<usize> {
-    if let Some(physical_rows) = trusted_manifest_physical_rows(view.manifest, fragment) {
-        return Ok(physical_rows);
-    }
-    let table = fallback_table.get_or_init(|| Arc::new(view.to_table()));
-    FileFragment::new(table.clone(), fragment.clone())
-        .physical_rows()
-        .await
-}
-
 async fn write_deletions_raw(
-    view: TableView<'_>,
+    read_context: &FragmentReadContext,
+    fragments: &[Fragment],
     row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<Vec<(usize, u64, FragmentDeletion)>> {
@@ -320,18 +353,16 @@ async fn write_deletions_raw(
         return Ok(Vec::new());
     }
 
-    let legacy_table = OnceLock::new();
-    let fragments = view.fragments();
+    let storage = read_context.storage();
     // Index the slice so the async stream stays Send across DataFusion plans.
     let writes = (0..fragments.len()).filter_map(|index| {
         let fragment = &fragments[index];
         let offsets = *by_fragment.get(&fragment.id)?;
-        let legacy_table = &legacy_table;
         Some(async move {
-            let deletion_vector = merge_fragment_deletions(view, fragment, offsets).await?;
-            let physical_rows = fragment_physical_rows(view, fragment, legacy_table).await?;
+            let deletion_vector = merge_fragment_deletions(read_context, fragment, offsets).await?;
+            let physical_rows = read_context.physical_rows(fragment).await?;
             let outcome = write_fragment_deletions_with_options(
-                view,
+                read_context,
                 fragment.id,
                 physical_rows,
                 &deletion_vector,
@@ -342,11 +373,65 @@ async fn write_deletions_raw(
         })
     });
     let mut outcomes: Vec<(usize, u64, FragmentDeletion)> = stream::iter(writes)
-        .buffer_unordered(view.state.object_store.io_parallelism())
+        .buffer_unordered(storage.object_store.io_parallelism())
         .try_collect()
         .await?;
     outcomes.sort_by_key(|(index, fragment_id, _)| (*fragment_id, *index));
     Ok(outcomes)
+}
+
+fn outcomes_to_artifacts(
+    outcomes: Vec<(usize, u64, FragmentDeletion)>,
+    record_indices: bool,
+) -> DeletionArtifacts {
+    let mut updated = Vec::new();
+    let mut removed_fragment_ids = Vec::new();
+    let mut updated_fragment_indices = record_indices.then(Vec::new);
+    for (index, fragment_id, outcome) in outcomes {
+        match outcome {
+            FragmentDeletion::Updated(deletion_file) => {
+                updated.push(UpdatedDeletionFile {
+                    fragment_id,
+                    deletion_file,
+                });
+                if let Some(indices) = &mut updated_fragment_indices {
+                    indices.push(index);
+                }
+            }
+            FragmentDeletion::Removed => removed_fragment_ids.push(fragment_id),
+        }
+    }
+    DeletionArtifacts {
+        updated,
+        removed_fragment_ids,
+        updated_fragment_indices,
+    }
+}
+
+/// Write deletion artifacts for `fragments` using a commit-free [`FragmentReadContext`].
+///
+/// `fragments` must have unique IDs and match the context's schema, base paths,
+/// and physical-row trust setting. Addresses for absent fragments are ignored.
+pub async fn write_deletions_for_fragments(
+    read_context: &FragmentReadContext,
+    fragments: &[Fragment],
+    row_addrs: &RoaringTreemap,
+    options: &DeletionWriteOptions,
+) -> Result<DeletionArtifacts> {
+    if row_addrs.is_empty() {
+        return Ok(DeletionArtifacts::default());
+    }
+    let mut seen_ids = HashSet::with_capacity(fragments.len());
+    for fragment in fragments {
+        if !seen_ids.insert(fragment.id) {
+            return Err(Error::invalid_input(format!(
+                "Duplicate fragment id {} in fragments",
+                fragment.id
+            )));
+        }
+    }
+    let outcomes = write_deletions_raw(read_context, fragments, row_addrs, options).await?;
+    Ok(outcomes_to_artifacts(outcomes, false))
 }
 
 /// Write deletion artifacts for physical row addresses against `view` using `options`,
@@ -356,21 +441,12 @@ pub async fn write_deletions(
     row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<DeletionArtifacts> {
-    let outcomes = write_deletions_raw(view, row_addrs, options).await?;
-    let mut artifacts = DeletionArtifacts::default();
-    for (index, fragment_id, outcome) in outcomes {
-        match outcome {
-            FragmentDeletion::Updated(deletion_file) => {
-                artifacts.updated.push(UpdatedDeletionFile {
-                    fragment_id,
-                    deletion_file,
-                });
-                artifacts.updated_fragment_indices.push(index);
-            }
-            FragmentDeletion::Removed => artifacts.removed_fragment_ids.push(fragment_id),
-        }
+    if row_addrs.is_empty() {
+        return Ok(DeletionArtifacts::default());
     }
-    Ok(artifacts)
+    let outcomes =
+        write_deletions_raw(&view.read_context(), view.fragments(), row_addrs, options).await?;
+    Ok(outcomes_to_artifacts(outcomes, true))
 }
 
 /// Stage deletions by physical row address against `view` with explicit `options`.
@@ -379,7 +455,11 @@ pub async fn apply_deletions_with_options(
     row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<AppliedDeletions> {
-    let outcomes = write_deletions_raw(view, row_addrs, options).await?;
+    if row_addrs.is_empty() {
+        return Ok(AppliedDeletions::default());
+    }
+    let outcomes =
+        write_deletions_raw(&view.read_context(), view.fragments(), row_addrs, options).await?;
     let fragments = view.fragments();
     let mut applied = AppliedDeletions::default();
     for (index, fragment_id, outcome) in outcomes {
@@ -418,13 +498,24 @@ pub async fn apply_deletions(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::CommitBuilder;
-    use crate::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
-    use crate::test_util::test_commit_table;
+    use std::sync::Arc;
+
+    use arrow_array::{Int32Array, RecordBatch};
+    use futures::TryStreamExt;
+    use lance_core::datatypes::Schema;
     use lance_core::utils::address::RowAddress;
+    use lance_file::version::ConcreteFileVersion;
+    use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use lance_table::format::BasePath;
+    use lance_table::transaction::action::{Ref, SetDeletionFile};
     use lance_table::transaction::{Operation, Transaction};
+    use object_store::path::Path;
     use rstest::rstest;
+
+    use super::*;
+    use crate::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
+    use crate::test_util::{test_commit_table, write_file};
+    use crate::{CommitBuilder, FileFragment, TableStorage};
 
     fn addresses(rows: &[(u32, u32)]) -> RoaringTreemap {
         rows.iter()
@@ -814,5 +905,441 @@ mod tests {
             err.to_string().contains("absent from table version"),
             "unexpected error: {err}"
         );
+    }
+
+    async fn write_standalone_fragment(
+        store: &ObjectStore,
+        base: &Path,
+        fragment_id: u64,
+        rows: usize,
+        base_id: Option<u32>,
+    ) -> (Fragment, Arc<Schema>) {
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "a",
+                arrow_schema::DataType::Int32,
+                false,
+            )])),
+            vec![Arc::new(Int32Array::from_iter_values(0..rows as i32))],
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::try_from(batch.schema_ref().as_ref()).unwrap());
+        let mut data_file = write_file(
+            store,
+            base,
+            &format!("{fragment_id}.lance"),
+            &batch,
+            ConcreteFileVersion::V2_1,
+        )
+        .await;
+        data_file.base_id = base_id;
+        let fragment = Fragment {
+            files: vec![data_file],
+            physical_rows: Some(rows),
+            ..Fragment::new(fragment_id)
+        };
+        (fragment, schema)
+    }
+
+    fn standalone_context(
+        store: Arc<ObjectStore>,
+        base: Path,
+        uri: &str,
+        schema: Arc<Schema>,
+        base_paths: HashMap<u32, BasePath>,
+        version: u64,
+        trust_physical_rows: bool,
+    ) -> FragmentReadContext {
+        FragmentReadContext::new(
+            Arc::new(TableStorage::simple(store, base, uri)),
+            schema,
+            Arc::new(base_paths),
+            version,
+            false,
+            trust_physical_rows,
+            ConcreteFileVersion::V2_1,
+        )
+    }
+
+    #[tokio::test]
+    async fn write_deletions_for_fragments_standalone() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (store, base) = ObjectStore::from_uri(uri).await.unwrap();
+        let (frag0, schema) = write_standalone_fragment(&store, &base, 0, 3, None).await;
+        let (mut frag1, _) = write_standalone_fragment(&store, &base, 1, 3, None).await;
+        let (mut frag2, _) = write_standalone_fragment(&store, &base, 2, 3, None).await;
+        frag1.deletion_file =
+            write_deletion_file(&base, 1, 1, &DeletionVector::from_iter([0u32]), &store, 0)
+                .await
+                .unwrap();
+        frag2.deletion_file = write_deletion_file(
+            &base,
+            2,
+            1,
+            &DeletionVector::from_iter([0u32]),
+            &store,
+            1024,
+        )
+        .await
+        .unwrap();
+        let ctx = standalone_context(
+            store.clone(),
+            base.clone(),
+            uri,
+            schema,
+            HashMap::new(),
+            2,
+            true,
+        );
+        let fragments = vec![frag0, frag1, frag2];
+
+        assert!(
+            write_deletions_for_fragments(
+                &ctx,
+                &fragments,
+                &addresses(&[(99, 0)]),
+                &DeletionWriteOptions::default(),
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+
+        let _ = store.io_stats_incremental();
+        let ext = write_deletions_for_fragments(
+            &ctx,
+            &fragments,
+            &addresses(&[(0, 0), (0, 1), (0, 2), (1, 2), (2, 1), (99, 0)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let io_stats = store.io_stats_incremental();
+        assert!(
+            io_stats
+                .requests
+                .iter()
+                .all(|req| req.method != "head" && req.path.as_ref().contains("_deletions/")),
+            "unexpected non-deletion I/O: {:?}",
+            io_stats.requests
+        );
+        assert_eq!(ext.removed_fragment_ids, [0]);
+        assert_eq!(ext.external_relative_paths().len(), 2);
+        for (entry, expected) in ext.updated.iter().zip([vec![0u32, 2], vec![0u32, 1]]) {
+            let file = entry.deletion_file.as_ref().unwrap();
+            assert!(!file.is_inline());
+            assert_eq!(file.read_version, 2);
+            let mut frag = fragments[entry.fragment_id as usize].clone();
+            frag.deletion_file = Some(file.clone());
+            assert_eq!(
+                *ctx.get_deletion_vector(&frag).await.unwrap().unwrap(),
+                DeletionVector::from_iter(expected)
+            );
+        }
+
+        // Inline budget fits -> inline with path: None.
+        let inline = write_deletions_for_fragments(
+            &ctx,
+            &fragments,
+            &addresses(&[(2, 2)]),
+            &DeletionWriteOptions::default().with_inline_max_bytes(1024),
+        )
+        .await
+        .unwrap();
+        let inline_file = inline.updated[0].deletion_file.as_ref().unwrap();
+        assert!(inline_file.is_inline());
+        assert!(inline_file.path.is_none());
+
+        // Tiny inline budget overflows -> external file with explicit path.
+        let spilled = write_deletions_for_fragments(
+            &ctx,
+            &fragments,
+            &addresses(&[(2, 2)]),
+            &DeletionWriteOptions::default()
+                .with_inline_max_bytes(1)
+                .with_explicit_paths(),
+        )
+        .await
+        .unwrap();
+        let spilled_file = spilled.updated[0].deletion_file.as_ref().unwrap();
+        assert!(!spilled_file.is_inline());
+        assert_eq!(
+            spilled_file.path.as_deref(),
+            Some(relative_deletion_file_path(2, spilled_file).as_str())
+        );
+
+        let err = write_deletions_for_fragments(
+            &ctx,
+            &fragments,
+            &addresses(&[(1, 3)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn write_deletions_for_fragments_untrusted_counts_and_secondary_base() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let primary_uri = primary_dir.path().to_str().unwrap();
+        let secondary_uri = secondary_dir.path().to_str().unwrap();
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (primary_store, primary_base) =
+            ObjectStore::from_uri_and_params(registry.clone(), primary_uri, &Default::default())
+                .await
+                .unwrap();
+        let (secondary_store, secondary_base) =
+            ObjectStore::from_uri_and_params(registry.clone(), secondary_uri, &Default::default())
+                .await
+                .unwrap();
+
+        let (mut stale, schema) =
+            write_standalone_fragment(&primary_store, &primary_base, 0, 3, None).await;
+        stale.physical_rows = Some(999);
+        let (mut secondary, _) =
+            write_standalone_fragment(&secondary_store, &secondary_base, 1, 4, Some(1)).await;
+        secondary.physical_rows = None;
+        let mut prior_del = write_deletion_file(
+            &secondary_base,
+            1,
+            1,
+            &DeletionVector::from_iter([1u32]),
+            &secondary_store,
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        prior_del.base_id = Some(1);
+        secondary.deletion_file = Some(prior_del);
+
+        let storage = Arc::new(
+            TableStorage::simple(primary_store.clone(), primary_base.clone(), primary_uri)
+                .with_store_registry(registry.clone())
+                .with_base_store_params(HashMap::from([(
+                    secondary_uri.to_string(),
+                    ObjectStoreParams::default(),
+                )])),
+        );
+        let ctx = FragmentReadContext::new(
+            storage,
+            schema.clone(),
+            Arc::new(HashMap::from([(
+                1,
+                BasePath::new(1, secondary_uri.to_string(), Some("base1".into()), true),
+            )])),
+            2,
+            false,
+            false,
+            ConcreteFileVersion::V2_1,
+        );
+        let frags = [stale, secondary.clone()];
+        let artifacts = write_deletions_for_fragments(
+            &ctx,
+            &frags,
+            &addresses(&[(0, 0), (0, 1), (0, 2), (1, 2)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(artifacts.removed_fragment_ids, [0]);
+        let new_file = artifacts.updated[0].deletion_file.as_ref().unwrap();
+        assert!(new_file.base_id.is_none());
+        let mut updated = secondary.clone();
+        updated.deletion_file = Some(new_file.clone());
+        assert_eq!(
+            *ctx.get_deletion_vector(&updated).await.unwrap().unwrap(),
+            DeletionVector::from_iter([1u32, 2])
+        );
+
+        let err = write_deletions_for_fragments(
+            &ctx,
+            &frags,
+            &addresses(&[(0, 3)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("with 3 physical rows"));
+
+        let missing_base_ctx = standalone_context(
+            primary_store,
+            primary_base,
+            primary_uri,
+            schema,
+            HashMap::new(),
+            2,
+            false,
+        );
+        assert!(
+            write_deletions_for_fragments(
+                &missing_base_ctx,
+                &[secondary],
+                &addresses(&[(1, 2)]),
+                &DeletionWriteOptions::default(),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_deletions_for_fragments_rejects_staged_version_and_handles_subset() {
+        let table = test_commit_table(9, 3).await;
+        let base_version = table.version_id();
+        let mut staged_manifest = table.manifest().clone();
+        staged_manifest.version = STAGED_VERSION;
+        let staged_table = table.with_manifest_view(Arc::new(staged_manifest));
+        let staged_ctx = staged_table.read_context();
+        let subset = &staged_table.fragments()[1..3];
+
+        let err = write_deletions_for_fragments(
+            &staged_ctx,
+            subset,
+            &addresses(&[(1, 0)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+        let artifacts = write_deletions_for_fragments(
+            &staged_ctx,
+            subset,
+            &addresses(&[(0, 1), (1, 0), (2, 1)]),
+            &DeletionWriteOptions::default()
+                .with_read_version(base_version)
+                .with_explicit_paths_for([1]),
+        )
+        .await
+        .unwrap();
+        let frag1 = artifacts.updated[0].deletion_file.as_ref().unwrap();
+        let frag2 = artifacts.updated[1].deletion_file.as_ref().unwrap();
+        assert_eq!(frag1.read_version, base_version);
+        assert!(frag1.path.is_some());
+        assert_eq!(frag2.read_version, base_version);
+        assert!(frag2.path.is_none());
+        SetDeletionFile::try_new_unchecked(Ref::Local(0), frag1.clone(), None, true).unwrap();
+
+        let materialized = artifacts.into_applied_deletions(table.view()).unwrap();
+        assert_eq!(
+            materialized
+                .updated_fragments
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn into_applied_deletions_rejects_ambiguous_duplicate_fragment_ids() {
+        let table = test_commit_table(9, 3).await;
+        let mut dup_manifest = table.manifest().clone();
+        let frags = Arc::make_mut(&mut dup_manifest.fragments);
+        // Legacy manifest: fragments A ("0.lance") and B ("1.lance") share id 7; C is id 2.
+        frags[0].id = 7;
+        frags[1].id = 7;
+        let dup_table = table.with_manifest_view(Arc::new(dup_manifest));
+        let only_b = &dup_table.fragments()[1..2];
+        let b_and_c = &dup_table.fragments()[1..3];
+
+        // Partial update of B only.
+        let artifacts = write_deletions_for_fragments(
+            &dup_table.read_context(),
+            only_b,
+            &addresses(&[(7, 0)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(artifacts.updated_fragment_indices.is_none());
+        let err = artifacts
+            .into_applied_deletions(dup_table.view())
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("2 fragments with that id"));
+
+        // Full removal of B only (no updated fragments).
+        let removed_b = write_deletions_for_fragments(
+            &dup_table.read_context(),
+            only_b,
+            &addresses(&[(7, 0), (7, 1), (7, 2)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(removed_b.updated.is_empty());
+        assert_eq!(removed_b.removed_fragment_ids, [7]);
+        let err = removed_b
+            .into_applied_deletions(dup_table.view())
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("multiple fragments with that id"));
+
+        // Mixed: full removal of B plus partial update of unique fragment C.
+        let mixed = write_deletions_for_fragments(
+            &dup_table.read_context(),
+            b_and_c,
+            &addresses(&[(7, 0), (7, 1), (7, 2), (2, 0)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed.removed_fragment_ids, [7]);
+        assert_eq!(mixed.updated.len(), 1);
+        assert_eq!(mixed.updated[0].fragment_id, 2);
+        let err = mixed.into_applied_deletions(dup_table.view()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("multiple fragments with that id"));
+
+        // Standalone API rejects duplicate fragment IDs ([A, B] or [B, B]) up front.
+        let b_twice = [only_b[0].clone(), only_b[0].clone()];
+        for input in [&dup_table.fragments()[..2], b_twice.as_slice()] {
+            let err = write_deletions_for_fragments(
+                &dup_table.read_context(),
+                input,
+                &addresses(&[(7, 0), (7, 1), (7, 2)]),
+                &DeletionWriteOptions::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            assert!(err.to_string().contains("Duplicate fragment id 7"));
+        }
+
+        // Manual artifacts matching the duplicate count ([7, 7]) are also rejected.
+        let err = DeletionArtifacts::new(Vec::new(), vec![7, 7])
+            .into_applied_deletions(dup_table.view())
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("multiple fragments with that id"));
+    }
+
+    #[tokio::test]
+    async fn into_applied_deletions_preserves_table_view_remove_only_duplicate_ids() {
+        let table = test_commit_table(2, 2).await;
+        let mut dup_manifest = table.manifest().clone();
+        let frags = Arc::make_mut(&mut dup_manifest.fragments);
+        frags[0].id = 7;
+        frags[1].id = 7;
+        let dup_table = table.with_manifest_view(Arc::new(dup_manifest));
+
+        let artifacts = write_deletions(
+            dup_table.view(),
+            &addresses(&[(7, 0)]),
+            &DeletionWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(artifacts.updated.is_empty());
+        assert_eq!(artifacts.removed_fragment_ids, [7, 7]);
+
+        let applied = artifacts.into_applied_deletions(dup_table.view()).unwrap();
+        assert!(applied.updated_fragments.is_empty());
+        assert_eq!(applied.removed_fragment_ids, [7, 7]);
     }
 }

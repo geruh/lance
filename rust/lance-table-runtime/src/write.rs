@@ -30,6 +30,7 @@ pub use column_rewrites::{
 pub use deletions::{
     AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, FragmentDeletion,
     UpdatedDeletionFile, apply_deletions, apply_deletions_with_options, write_deletions,
+    write_deletions_for_fragments,
 };
 pub(crate) use deletions::{merge_fragment_deletions, write_fragment_deletions};
 #[doc(hidden)]
