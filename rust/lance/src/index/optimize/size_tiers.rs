@@ -5,7 +5,7 @@
 
 use super::*;
 
-pub(super) fn validate_options(options: &OptimizeOptions) -> Result<()> {
+pub fn validate_options(options: &OptimizeOptions) -> Result<()> {
     let Some(ratio) = options.segment_size_ratio else {
         return Ok(());
     };

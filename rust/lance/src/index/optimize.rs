@@ -109,6 +109,7 @@
 mod consolidate;
 pub(crate) use consolidate::is_consolidation;
 mod size_tiers;
+pub(crate) use size_tiers::validate_options as validate_size_tiers_options;
 mod zonemap;
 
 pub use zonemap::ZoneMapMaintenance;
@@ -694,7 +695,7 @@ fn validate_partition_rebalancing_options(options: &OptimizeOptions) -> Result<(
     Ok(())
 }
 
-pub(super) fn check_build_resources(options: &OptimizeOptions) -> Result<()> {
+pub(crate) fn check_build_resources(options: &OptimizeOptions) -> Result<()> {
     options.index_build_options.validate()?;
     let coordinator = lance_index::resources::admission::process_index_build_coordinator();
     lance_index::resources::admission::resolve_index_build_options(
