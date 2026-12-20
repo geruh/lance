@@ -89,15 +89,36 @@ struct LayoutShapeKey {
 }
 
 /// Builder for an SST-local `LsmLayoutDict`.
+///
+/// Uses an `Arc` pointer fast-path (`ptr_cache`) so homogeneous tables with wide schemas
+/// (e.g., 1,000+ columns sharing the same `Arc<[i32]>`) intern in `O(1)` without cloning
+/// or hashing `fields`/`column_indices` on every fragment.
 #[derive(Debug, Default)]
 pub struct LayoutDictBuilder {
     index: HashMap<LayoutShapeKey, u32>,
+    ptr_cache: HashMap<(usize, usize, usize, usize, u32, u32), u32>,
     shapes: Vec<pb::LsmLayoutShape>,
 }
 
 impl LayoutDictBuilder {
+    #[inline]
+    fn ptr_key(file: &DataFile) -> (usize, usize, usize, usize, u32, u32) {
+        (
+            file.fields.as_ptr() as usize,
+            file.fields.len(),
+            file.column_indices.as_ptr() as usize,
+            file.column_indices.len(),
+            file.file_major_version,
+            file.file_minor_version,
+        )
+    }
+
     /// Intern a `DataFile`'s reusable column-layout shape and return its `layout_shape_id`.
     pub fn intern_data_file(&mut self, file: &DataFile) -> Result<u32> {
+        let pkey = Self::ptr_key(file);
+        if let Some(&id) = self.ptr_cache.get(&pkey) {
+            return Ok(id);
+        }
         let key = LayoutShapeKey {
             fields: file.fields.to_vec(),
             column_indices: file.column_indices.to_vec(),
@@ -105,6 +126,7 @@ impl LayoutDictBuilder {
             file_minor_version: file.file_minor_version,
         };
         if let Some(&id) = self.index.get(&key) {
+            self.ptr_cache.insert(pkey, id);
             return Ok(id);
         }
         let id = u32::try_from(self.shapes.len()).map_err(|_| {
@@ -117,7 +139,29 @@ impl LayoutDictBuilder {
             file_minor_version: key.file_minor_version,
         });
         self.index.insert(key, id);
+        self.ptr_cache.insert(pkey, id);
         Ok(id)
+    }
+
+    /// Read-only lookup of a previously interned `DataFile`'s `layout_shape_id`
+    /// (safe for concurrent parallel leaf encoding after a pre-intern pass).
+    pub fn lookup_data_file(&self, file: &DataFile) -> Result<u32> {
+        let pkey = Self::ptr_key(file);
+        if let Some(&id) = self.ptr_cache.get(&pkey) {
+            return Ok(id);
+        }
+        let key = LayoutShapeKey {
+            fields: file.fields.to_vec(),
+            column_indices: file.column_indices.to_vec(),
+            file_major_version: file.file_major_version,
+            file_minor_version: file.file_minor_version,
+        };
+        self.index.get(&key).copied().ok_or_else(|| {
+            Error::internal(format!(
+                "DataFile '{}' layout shape was not pre-interned in LayoutDictBuilder",
+                file.path
+            ))
+        })
     }
 
     /// Convert a [`Fragment`] into a lossless [`pb::LsmCompactFragment`].
@@ -202,11 +246,11 @@ pub struct LayoutDictResolver {
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedLayoutShape {
-    fields: Arc<[i32]>,
-    column_indices: Arc<[i32]>,
-    file_major_version: u32,
-    file_minor_version: u32,
+pub(crate) struct ResolvedLayoutShape {
+    pub(crate) fields: Arc<[i32]>,
+    pub(crate) column_indices: Arc<[i32]>,
+    pub(crate) file_major_version: u32,
+    pub(crate) file_minor_version: u32,
 }
 
 impl LayoutDictResolver {
@@ -223,6 +267,22 @@ impl LayoutDictResolver {
             })
             .collect();
         Self { shapes }
+    }
+
+    pub(crate) fn resolve_shape(
+        &self,
+        layout_shape_id: u32,
+        frag_id: u64,
+    ) -> Result<&ResolvedLayoutShape> {
+        self.shapes.get(layout_shape_id as usize).ok_or_else(|| {
+            Error::corrupt_file_named(
+                "manifest_lsm",
+                format!(
+                    "Fragment {frag_id} references unknown layout_shape_id {layout_shape_id} (dict len {})",
+                    self.shapes.len()
+                ),
+            )
+        })
     }
 
     /// Reconstruct a full [`Fragment`] from [`pb::LsmCompactFragment`], preserving all fields losslessly.

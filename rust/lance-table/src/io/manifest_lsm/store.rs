@@ -22,13 +22,17 @@ use crate::format::manifest_lsm::{
 };
 use crate::format::{BasePath, Fragment, IndexMetadata, Manifest, pb};
 
+use super::arrow_leaf::{
+    lookup_frag_base_batch_by_id, lookup_frag_base_batch_by_offset, lookup_frag_delta_batch_by_id,
+    lookup_idx_base_batch_by_prefix, materialize_frag_base_batch, materialize_frag_delta_batch,
+    materialize_idx_base_batch, materialize_idx_delta_batch,
+};
 use super::codec::{
     apply_frag_action_to_state, coalesce_frag_actions, decode_index_metadata_bytes,
     fragment_visible_rows, index_name_key_prefix,
 };
 use super::sst::{
-    CachedSstMeta, SstCache, decode_frag_base_leaf, decode_frag_delta_leaf, decode_idx_base_leaf,
-    decode_idx_delta_leaf, fetch_leaf_bytes_cached, fetch_pack_dict_cached, open_sst_meta,
+    CachedSstMeta, SstCache, fetch_leaf_batch_cached, fetch_pack_dict_cached, open_sst_meta,
     read_whole_frag_base_pack, read_whole_sst_leaves, verify_content_hash,
 };
 
@@ -459,7 +463,7 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        let (meta, pages) = read_whole_sst_leaves(
+        let (meta, batches) = read_whole_sst_leaves(
             &store,
             &full_path,
             sst_ref,
@@ -468,8 +472,8 @@ impl LsmManifestReader {
         )
         .await?;
         let mut actions = Vec::new();
-        for page in pages {
-            for mut act in decode_frag_delta_leaf(&page, &meta.layout_dict)? {
+        for batch in batches {
+            for mut act in materialize_frag_delta_batch(&batch, &meta.layout_dict)? {
                 stamp_action_base_id(&mut act, resolved.effective_base_id);
                 actions.push(act);
             }
@@ -526,6 +530,69 @@ impl LsmManifestReader {
             .as_ref()
             .cloned()
             .unwrap_or_default();
+
+        // Fast path: clean L2 base with 0 L1/L0 deltas -> parallel whole-pack decode directly into
+        // sorted Vec<Fragment> (skips HashMap build + sort over 100K+ fragments!).
+        if loaded_sb.inline_fragments.is_empty()
+            && !frag_root.l2_packs.is_empty()
+            && frag_root.l1_runs.is_empty()
+            && lsm.frag_l0_tail.is_empty()
+        {
+            let mut leaves_by_pack: Vec<Vec<&pb::LsmFlatLeafPtr>> =
+                vec![Vec::new(); frag_root.l2_packs.len()];
+            for leaf in &frag_root.l2_leaves {
+                leaves_by_pack[leaf.pack_idx as usize].push(leaf);
+            }
+            let base_futs: Vec<_> = frag_root
+                .l2_packs
+                .iter()
+                .zip(leaves_by_pack)
+                .map(|(pack, pack_leaves)| async move {
+                    self.read_all_frag_base_pack(
+                        manifest,
+                        loaded_sb.effective_base_id,
+                        pack,
+                        &pack_leaves,
+                    )
+                    .await
+                })
+                .collect();
+            let base_batches: Vec<Vec<Fragment>> = stream::iter(base_futs)
+                .buffered(LSM_READ_CONCURRENCY)
+                .try_collect()
+                .await?;
+            let total: usize = base_batches.iter().map(Vec::len).sum();
+            let mut ordered = Vec::with_capacity(total);
+            let mut prev_id: Option<u64> = None;
+            let mut strictly_sorted = true;
+            for batch in base_batches {
+                for frag in batch {
+                    if let Some(prev) = prev_id {
+                        if frag.id == prev {
+                            return Err(Error::corrupt_file_named(
+                                "manifest_lsm",
+                                "Duplicate frag_id in L2 base packs",
+                            ));
+                        }
+                        if frag.id < prev {
+                            strictly_sorted = false;
+                        }
+                    }
+                    prev_id = Some(frag.id);
+                    ordered.push(frag);
+                }
+            }
+            if !strictly_sorted {
+                ordered.sort_by_key(|f| f.id);
+                if ordered.windows(2).any(|w| w[0].id == w[1].id) {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        "Duplicate frag_id in L2 base packs",
+                    ));
+                }
+            }
+            return Ok(ordered);
+        }
 
         // 1. Load L2 base packs concurrently (1 whole GET per pack) and L1/L0 deltas concurrently.
         let mut by_id: HashMap<u64, Fragment> = HashMap::new();
@@ -749,7 +816,7 @@ impl LsmManifestReader {
                             .iter()
                             .filter(|d| frag_id >= d.min_frag_id && frag_id <= d.max_frag_id)
                             .map(|d| {
-                                fetch_leaf_bytes_cached(
+                                fetch_leaf_batch_cached(
                                     &store,
                                     &full_path,
                                     d.offset,
@@ -759,16 +826,16 @@ impl LsmManifestReader {
                                 )
                             })
                             .collect();
-                        let pages: Vec<bytes::Bytes> = stream::iter(leaf_futs)
+                        let batches = stream::iter(leaf_futs)
                             .buffered(LSM_READ_CONCURRENCY)
-                            .try_collect()
+                            .try_collect::<Vec<_>>()
                             .await?;
-                        for page in pages {
-                            for mut act in decode_frag_delta_leaf(&page, &meta.layout_dict)? {
-                                if act.frag_id == frag_id {
-                                    stamp_action_base_id(&mut act, resolved.effective_base_id);
-                                    matched.push(act);
-                                }
+                        for batch in batches {
+                            for mut act in
+                                lookup_frag_delta_batch_by_id(&batch, frag_id, &meta.layout_dict)?
+                            {
+                                stamp_action_base_id(&mut act, resolved.effective_base_id);
+                                matched.push(act);
                             }
                         }
                     }
@@ -864,8 +931,8 @@ impl LsmManifestReader {
                     &self.base_stores,
                     &resolved,
                 )?;
-                // 1 parallel RTT on cold pack: fetch pack LayoutDict and compressed leaf concurrently!
-                let (dict, page) = tokio::try_join!(
+                // 1 parallel RTT on cold pack: fetch pack LayoutDict and Arrow IPC leaf concurrently!
+                let (dict, batch) = tokio::try_join!(
                     fetch_pack_dict_cached(
                         &store,
                         &full_path,
@@ -873,7 +940,7 @@ impl LsmManifestReader {
                         pack.dict_len,
                         Some(&self.sst_cache),
                     ),
-                    fetch_leaf_bytes_cached(
+                    fetch_leaf_batch_cached(
                         &store,
                         &full_path,
                         leaf.offset,
@@ -882,12 +949,9 @@ impl LsmManifestReader {
                         Some(&self.sst_cache),
                     ),
                 )?;
-                for mut frag in decode_frag_base_leaf(&page, &dict)? {
-                    if frag.id == frag_id {
-                        inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
-                        base_record = Some(frag);
-                        break;
-                    }
+                if let Some(mut frag) = lookup_frag_base_batch_by_id(&batch, frag_id, &dict)? {
+                    inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                    base_record = Some(frag);
                 }
             }
         }
@@ -1006,7 +1070,7 @@ impl LsmManifestReader {
                 &self.base_stores,
                 &resolved,
             )?;
-            let (dict, page) = tokio::try_join!(
+            let (dict, batch) = tokio::try_join!(
                 fetch_pack_dict_cached(
                     &store,
                     &full_path,
@@ -1014,7 +1078,7 @@ impl LsmManifestReader {
                     pack.dict_len,
                     Some(&self.sst_cache),
                 ),
-                fetch_leaf_bytes_cached(
+                fetch_leaf_batch_cached(
                     &store,
                     &full_path,
                     leaf.offset,
@@ -1023,14 +1087,12 @@ impl LsmManifestReader {
                     Some(&self.sst_cache),
                 ),
             )?;
-            let mut c = leaf.visible_rows_prefix_sum;
-            for mut frag in decode_frag_base_leaf(&page, &dict)? {
-                let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
-                if target_offset < c + vis {
-                    inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
-                    return Ok(Some((frag, target_offset - c)));
-                }
-                c += vis;
+            let local_in_leaf = target_offset.saturating_sub(leaf.visible_rows_prefix_sum);
+            if let Some((mut frag, local_off)) =
+                lookup_frag_base_batch_by_offset(&batch, local_in_leaf, &dict)?
+            {
+                inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                return Ok(Some((frag, local_off)));
             }
             return Ok(None);
         }
@@ -1233,7 +1295,7 @@ impl LsmManifestReader {
                     let opened = &opened_spilled_l0[sst_i];
                     let dl = &opened.meta.leaf_dir[leaf_i];
                     async move {
-                        let page = fetch_leaf_bytes_cached(
+                        let batch = fetch_leaf_batch_cached(
                             &opened.store,
                             &opened.full_path,
                             dl.offset,
@@ -1242,7 +1304,8 @@ impl LsmManifestReader {
                             Some(&self.sst_cache),
                         )
                         .await?;
-                        let mut acts = decode_frag_delta_leaf(&page, &opened.meta.layout_dict)?;
+                        let mut acts =
+                            materialize_frag_delta_batch(&batch, &opened.meta.layout_dict)?;
                         for act in &mut acts {
                             stamp_action_base_id(act, opened.effective_base_id);
                         }
@@ -1342,7 +1405,7 @@ impl LsmManifestReader {
                             let opened = &opened_spilled_l0[sst_i];
                             let dl = &opened.meta.leaf_dir[leaf_i];
                             async move {
-                                let page = fetch_leaf_bytes_cached(
+                                let batch = fetch_leaf_batch_cached(
                                     &opened.store,
                                     &opened.full_path,
                                     dl.offset,
@@ -1352,7 +1415,7 @@ impl LsmManifestReader {
                                 )
                                 .await?;
                                 let mut acts =
-                                    decode_frag_delta_leaf(&page, &opened.meta.layout_dict)?;
+                                    materialize_frag_delta_batch(&batch, &opened.meta.layout_dict)?;
                                 for act in &mut acts {
                                     stamp_action_base_id(act, opened.effective_base_id);
                                 }
@@ -1435,7 +1498,7 @@ impl LsmManifestReader {
                         let Some((leaf, leaf_start_vis)) = target_leaf else {
                             return Ok(None);
                         };
-                        let (dict, page) = tokio::try_join!(
+                        let (dict, batch) = tokio::try_join!(
                             fetch_pack_dict_cached(
                                 &store,
                                 &full_path,
@@ -1443,7 +1506,7 @@ impl LsmManifestReader {
                                 pack.dict_len,
                                 Some(&self.sst_cache),
                             ),
-                            fetch_leaf_bytes_cached(
+                            fetch_leaf_batch_cached(
                                 &store,
                                 &full_path,
                                 leaf.offset,
@@ -1452,14 +1515,12 @@ impl LsmManifestReader {
                                 Some(&self.sst_cache),
                             ),
                         )?;
-                        let mut cur = leaf_start_vis;
-                        for mut frag in decode_frag_base_leaf(&page, &dict)? {
-                            let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
-                            if local_in_region < cur + vis {
-                                inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
-                                return Ok(Some((frag, local_in_region - cur)));
-                            }
-                            cur += vis;
+                        let local_in_leaf = local_in_region.saturating_sub(leaf_start_vis);
+                        if let Some((mut frag, local_off)) =
+                            lookup_frag_base_batch_by_offset(&batch, local_in_leaf, &dict)?
+                        {
+                            inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                            return Ok(Some((frag, local_off)));
                         }
                         return Ok(None);
                     }
@@ -1585,7 +1646,7 @@ impl LsmManifestReader {
                                 };
                                 let dl = &opened.meta.leaf_dir[leaf_i];
                                 async move {
-                                    let page = fetch_leaf_bytes_cached(
+                                    let batch = fetch_leaf_batch_cached(
                                         &opened.store,
                                         &opened.full_path,
                                         dl.offset,
@@ -1594,8 +1655,10 @@ impl LsmManifestReader {
                                         Some(&self.sst_cache),
                                     )
                                     .await?;
-                                    let mut acts =
-                                        decode_frag_delta_leaf(&page, &opened.meta.layout_dict)?;
+                                    let mut acts = materialize_frag_delta_batch(
+                                        &batch,
+                                        &opened.meta.layout_dict,
+                                    )?;
                                     for act in &mut acts {
                                         stamp_action_base_id(act, opened.effective_base_id);
                                     }
@@ -1650,7 +1713,7 @@ impl LsmManifestReader {
                                 };
                                 let dl = &opened.meta.leaf_dir[leaf_i];
                                 async move {
-                                    let page = fetch_leaf_bytes_cached(
+                                    let batch = fetch_leaf_batch_cached(
                                         &opened.store,
                                         &opened.full_path,
                                         dl.offset,
@@ -1659,8 +1722,10 @@ impl LsmManifestReader {
                                         Some(&self.sst_cache),
                                     )
                                     .await?;
-                                    let mut acts =
-                                        decode_frag_delta_leaf(&page, &opened.meta.layout_dict)?;
+                                    let mut acts = materialize_frag_delta_batch(
+                                        &batch,
+                                        &opened.meta.layout_dict,
+                                    )?;
                                     for act in &mut acts {
                                         stamp_action_base_id(act, opened.effective_base_id);
                                     }
@@ -1678,7 +1743,7 @@ impl LsmManifestReader {
                         let mut by_id: HashMap<u64, Fragment> = HashMap::new();
                         let delta_batches = if sid % 2 == 1 {
                             let target_leaf = pack_leaves[sid / 2];
-                            let (dict, page, batches) = tokio::try_join!(
+                            let (dict, batch, batches) = tokio::try_join!(
                                 fetch_pack_dict_cached(
                                     &store,
                                     &full_path,
@@ -1686,7 +1751,7 @@ impl LsmManifestReader {
                                     pack.dict_len,
                                     Some(&self.sst_cache),
                                 ),
-                                fetch_leaf_bytes_cached(
+                                fetch_leaf_batch_cached(
                                     &store,
                                     &full_path,
                                     target_leaf.offset,
@@ -1696,7 +1761,7 @@ impl LsmManifestReader {
                                 ),
                                 delta_fetch_fut
                             )?;
-                            for mut frag in decode_frag_base_leaf(&page, &dict)? {
+                            for mut frag in materialize_frag_base_batch(&batch, &dict)? {
                                 inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
                                 by_id.insert(frag.id, frag);
                             }
@@ -1775,7 +1840,7 @@ impl LsmManifestReader {
                 &self.base_stores,
                 &resolved,
             )?;
-            let (_meta, pages) = read_whole_sst_leaves(
+            let (_meta, batches) = read_whole_sst_leaves(
                 &store,
                 &full_path,
                 sst_ref,
@@ -1783,8 +1848,8 @@ impl LsmManifestReader {
                 Some(&self.sst_cache),
             )
             .await?;
-            for page in pages {
-                for (key, pb_bytes) in decode_idx_base_leaf(&page)? {
+            for batch in batches {
+                for (key, pb_bytes) in materialize_idx_base_batch(&batch)? {
                     let mut idx = decode_index_metadata_bytes(&pb_bytes, contract)?;
                     inherit_index_base_id(&mut idx, resolved.effective_base_id);
                     by_key.insert(key, idx);
@@ -1880,7 +1945,7 @@ impl LsmManifestReader {
                 if !key_range_overlaps_prefix(&leaf.min_key, &leaf.max_key, &prefix) {
                     continue;
                 }
-                let page = fetch_leaf_bytes_cached(
+                let batch = fetch_leaf_batch_cached(
                     &store,
                     &full_path,
                     leaf.offset,
@@ -1889,12 +1954,10 @@ impl LsmManifestReader {
                     Some(&self.sst_cache),
                 )
                 .await?;
-                for (key, pb_bytes) in decode_idx_base_leaf(&page)? {
-                    if key.starts_with(&prefix) {
-                        let mut idx = decode_index_metadata_bytes(&pb_bytes, contract)?;
-                        inherit_index_base_id(&mut idx, resolved.effective_base_id);
-                        by_key.insert(key, idx);
-                    }
+                for (key, pb_bytes) in lookup_idx_base_batch_by_prefix(&batch, &prefix)? {
+                    let mut idx = decode_index_metadata_bytes(&pb_bytes, contract)?;
+                    inherit_index_base_id(&mut idx, resolved.effective_base_id);
+                    by_key.insert(key, idx);
                 }
             }
         }
@@ -1965,7 +2028,7 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        let (_meta, pages) = read_whole_sst_leaves(
+        let (_meta, batches) = read_whole_sst_leaves(
             &store,
             &full_path,
             sst_ref,
@@ -1974,8 +2037,8 @@ impl LsmManifestReader {
         )
         .await?;
         let mut actions = Vec::new();
-        for page in pages {
-            actions.extend(decode_idx_delta_leaf(&page)?);
+        for batch in batches {
+            actions.extend(materialize_idx_delta_batch(&batch)?);
         }
         Ok(actions)
     }
@@ -2015,7 +2078,7 @@ impl LsmManifestReader {
             {
                 continue;
             }
-            let page = fetch_leaf_bytes_cached(
+            let batch = fetch_leaf_batch_cached(
                 &store,
                 &full_path,
                 leaf.offset,
@@ -2024,7 +2087,7 @@ impl LsmManifestReader {
                 Some(&self.sst_cache),
             )
             .await?;
-            let actions = decode_idx_delta_leaf(&page)?;
+            let actions = materialize_idx_delta_batch(&batch)?;
             apply_idx_actions_into(
                 &actions,
                 contract,

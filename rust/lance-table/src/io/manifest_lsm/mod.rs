@@ -4,13 +4,14 @@
 //! Disaggregated Metadata LSM engine for Lance table manifests (`FLAG_MANIFEST_LSM`).
 //!
 //! Replaces monolithic flat Protobuf manifests with three orthogonal primitives over
-//! minimal packed Protobuf+Zstd SSTables:
+//! minimal packed Arrow IPC SSTables:
 //! 1. Commit Pointer (`Manifest.manifest_lsm`, field 22, outer `Manifest` remains sole authority);
-//! 2. Packed Protobuf+Zstd SSTables (`_meta/sst/*.sst`, Zstd-compressed leaf pages + per-pack
-//!    `LsmLayoutDict` + self-describing directory + optional `RoaringBitmap` filter);
+//! 2. Packed Arrow IPC SSTables (`_meta/sst/*.sst`, Zstd-compressed Arrow IPC Stream leaf pages
+//!    + per-pack `LsmLayoutDict` + self-describing directory + optional `RoaringBitmap` filter);
 //! 3. Immutable Superblock (`_meta/sb/*.sb`) carrying a flat L2 leaf byte-range directory
 //!    (`l2_packs` + `l2_leaves`) and independent `frag` / `idx` compaction roots.
 
+pub mod arrow_leaf;
 pub mod cdc;
 pub mod codec;
 pub mod sst;
