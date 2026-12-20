@@ -14,22 +14,188 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+/// Immutable copy-on-write overlay of fragment patches, removals, and lazy
+/// dropped-field tombstones shared via `Arc` between [`WorkingFragments`] and
+/// staged [`FragmentSource`](crate::fragment_source::FragmentSource) views.
+#[derive(Clone, Default)]
+pub struct FragmentOverlay {
+    patched: Arc<BTreeMap<u64, Option<Arc<Fragment>>>>,
+    dropped_fields: Arc<BTreeSet<i32>>,
+}
+
+impl FragmentOverlay {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.patched.is_empty() && self.dropped_fields.is_empty()
+    }
+
+    pub(crate) fn has_dropped_fields(&self) -> bool {
+        !self.dropped_fields.is_empty()
+    }
+
+    pub(crate) fn has_patches(&self) -> bool {
+        !self.patched.is_empty()
+    }
+
+    pub(crate) fn patch(&self, fragment_id: u64) -> Option<Option<&Arc<Fragment>>> {
+        self.patched.get(&fragment_id).map(Option::as_ref)
+    }
+
+    pub(crate) fn patched_entries(
+        &self,
+    ) -> impl Iterator<Item = (&u64, &Option<Arc<Fragment>>)> + '_ {
+        self.patched.iter()
+    }
+
+    #[cfg(test)]
+    pub(super) fn patched_ids(&self) -> Vec<u64> {
+        self.patched.keys().copied().collect()
+    }
+
+    pub(crate) fn insert(&mut self, fragment: Fragment) {
+        Arc::make_mut(&mut self.patched).insert(fragment.id, Some(Arc::new(fragment)));
+    }
+
+    pub(crate) fn remove(&mut self, fragment_id: u64) {
+        Arc::make_mut(&mut self.patched).insert(fragment_id, None);
+    }
+
+    pub(crate) fn contains_patch(&self, fragment_id: u64) -> bool {
+        self.patched.contains_key(&fragment_id)
+    }
+
+    pub(crate) fn get_mut_if_patched(&mut self, fragment_id: u64) -> Option<&mut Fragment> {
+        if !self.patched.contains_key(&fragment_id) {
+            return None;
+        }
+        Arc::make_mut(&mut self.patched)
+            .get_mut(&fragment_id)
+            .and_then(Option::as_mut)
+            .map(Arc::make_mut)
+    }
+
+    pub(crate) fn tombstone_dropped_field(
+        &mut self,
+        field_id: i32,
+        live_schema_fields: &HashSet<i32>,
+    ) -> ApplyResult<()> {
+        Arc::make_mut(&mut self.dropped_fields).insert(field_id);
+        if self.patched.is_empty() {
+            return Ok(());
+        }
+        let single = BTreeSet::from([field_id]);
+        for patched in Arc::make_mut(&mut self.patched).values_mut().flatten() {
+            tombstone_fields_in_fragment(Arc::make_mut(patched), &single, live_schema_fields)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.patched = Arc::default();
+        self.dropped_fields = Arc::default();
+    }
+
+    pub(crate) fn mask_base<'a>(
+        &self,
+        base: &'a Fragment,
+        live_schema_fields: Option<&HashSet<i32>>,
+    ) -> ApplyResult<Cow<'a, Fragment>> {
+        if self.dropped_fields.is_empty() || !self.fragment_carries_dropped_field(base) {
+            Ok(Cow::Borrowed(base))
+        } else {
+            let live = live_schema_fields.ok_or_else(|| {
+                ApplyError::Internal(Error::internal(
+                    "live schema field ids are required to apply dropped-field tombstones",
+                ))
+            })?;
+            Ok(Cow::Owned(self.with_dropped_fields_tombstoned(base, live)?))
+        }
+    }
+
+    pub(crate) fn mask_owned(
+        &self,
+        mut fragment: Fragment,
+        live_schema_fields: Option<&HashSet<i32>>,
+    ) -> ApplyResult<Fragment> {
+        if self.dropped_fields.is_empty() || !self.fragment_carries_dropped_field(&fragment) {
+            return Ok(fragment);
+        }
+        let live = live_schema_fields.ok_or_else(|| {
+            ApplyError::Internal(Error::internal(
+                "live schema field ids are required to apply dropped-field tombstones",
+            ))
+        })?;
+        tombstone_fields_in_fragment(&mut fragment, &self.dropped_fields, live)?;
+        Ok(fragment)
+    }
+
+    /// Merge-join this overlay onto sorted `base` fragments.
+    pub(crate) fn apply_to_sorted_base(
+        &self,
+        base: &[Fragment],
+        live_schema_fields: &HashSet<i32>,
+    ) -> ApplyResult<Vec<Fragment>> {
+        let mut fragments = Vec::with_capacity(base.len() + self.patched.len());
+        let mut patches = self.patched.iter().peekable();
+        for base in base {
+            while let Some((_, patch)) = patches.next_if(|(id, _)| **id < base.id) {
+                fragments.extend(patch.as_deref().cloned());
+            }
+            match patches.next_if(|(id, _)| **id == base.id) {
+                Some((_, patch)) => fragments.extend(patch.as_deref().cloned()),
+                None => {
+                    fragments.push(self.with_dropped_fields_tombstoned(base, live_schema_fields)?)
+                }
+            }
+        }
+        fragments.extend(patches.filter_map(|(_, patch)| patch.as_deref().cloned()));
+        Ok(fragments)
+    }
+
+    pub(crate) fn fragment_carries_dropped_field(&self, fragment: &Fragment) -> bool {
+        fragment.files.iter().any(|file| {
+            file.fields
+                .iter()
+                .any(|field_id| self.dropped_fields.contains(field_id))
+        }) || fragment.overlays.iter().any(|overlay| {
+            overlay
+                .data_file
+                .fields
+                .iter()
+                .any(|field_id| self.dropped_fields.contains(field_id))
+        })
+    }
+
+    pub(crate) fn with_dropped_fields_tombstoned(
+        &self,
+        base: &Fragment,
+        live_schema_fields: &HashSet<i32>,
+    ) -> ApplyResult<Fragment> {
+        let mut fragment = base.clone();
+        if !self.dropped_fields.is_empty() {
+            tombstone_fields_in_fragment(&mut fragment, &self.dropped_fields, live_schema_fields)?;
+        }
+        Ok(fragment)
+    }
+}
+
 /// Copy-on-write fragment set over the version applied onto, with lazy masking
 /// of fields dropped by [`DropField`](super::super::DropField).
 #[derive(Clone)]
 pub(super) struct WorkingFragments {
     base: Arc<Vec<Fragment>>,
-    patched: BTreeMap<u64, Option<Arc<Fragment>>>,
-    dropped_fields: Arc<BTreeSet<i32>>,
+    overlay: FragmentOverlay,
 }
 
 impl WorkingFragments {
     pub(super) fn from_manifest(manifest: &Manifest) -> ApplyResult<Self> {
         Ok(Self {
             base: base_fragments_by_id(manifest)?,
-            patched: BTreeMap::new(),
-            dropped_fields: Default::default(),
+            overlay: FragmentOverlay::default(),
         })
+    }
+
+    pub(super) fn overlay(&self) -> &FragmentOverlay {
+        &self.overlay
     }
 
     pub(super) fn max_base_id(&self) -> Option<u64> {
@@ -47,16 +213,16 @@ impl WorkingFragments {
     /// means a step removed it.
     #[cfg(test)]
     pub(super) fn patch(&self, fragment_id: u64) -> Option<Option<&Arc<Fragment>>> {
-        self.patched.get(&fragment_id).map(Option::as_ref)
+        self.overlay.patch(fragment_id)
     }
 
     #[cfg(test)]
     pub(super) fn patched_ids(&self) -> Vec<u64> {
-        self.patched.keys().copied().collect()
+        self.overlay.patched_ids()
     }
 
     pub(super) fn contains(&self, fragment_id: u64) -> bool {
-        match self.patched.get(&fragment_id) {
+        match self.overlay.patch(fragment_id) {
             Some(patch) => patch.is_some(),
             None => self.base_fragment(fragment_id).is_some(),
         }
@@ -64,12 +230,12 @@ impl WorkingFragments {
 
     /// Skips lazy [`DropField`](super::super::DropField) masking on unpatched
     /// base fragments. Use this only where field lists do not matter, or for
-    /// fragments known to live in `patched` that already carry earlier drop
+    /// fragments known to live in `overlay` that already carry earlier drop
     /// masks. Cloning and reinserting an unpatched base fragment would lose
     /// its lazy drop mask.
     pub(super) fn get_unmasked(&self, fragment_id: u64) -> Option<&Fragment> {
-        match self.patched.get(&fragment_id) {
-            Some(patch) => patch.as_deref(),
+        match self.overlay.patch(fragment_id) {
+            Some(patch) => patch.map(Arc::as_ref),
             None => self.base_fragment(fragment_id),
         }
     }
@@ -79,19 +245,19 @@ impl WorkingFragments {
         fragment_id: u64,
         schema: &Schema,
     ) -> ApplyResult<Option<Cow<'_, Fragment>>> {
-        match self.patched.get(&fragment_id) {
-            Some(patch) => Ok(patch.as_deref().map(Cow::Borrowed)),
+        match self.overlay.patch(fragment_id) {
+            Some(patch) => Ok(patch.map(|fragment| Cow::Borrowed(fragment.as_ref()))),
             None => {
                 let Some(base) = self.base_fragment(fragment_id) else {
                     return Ok(None);
                 };
-                if self.dropped_fields.is_empty() || !self.fragment_carries_dropped_field(base) {
+                if !self.overlay.has_dropped_fields()
+                    || !self.overlay.fragment_carries_dropped_field(base)
+                {
                     Ok(Some(Cow::Borrowed(base)))
                 } else {
                     let live = schema_field_ids(schema);
-                    Ok(Some(Cow::Owned(
-                        self.with_dropped_fields_tombstoned(base, &live)?,
-                    )))
+                    Ok(Some(self.overlay.mask_base(base, Some(&live))?))
                 }
             }
         }
@@ -108,29 +274,27 @@ impl WorkingFragments {
                 "{action} targets fragment {fragment_id}, which does not exist"
             ))
         };
-        if !self.patched.contains_key(&fragment_id) {
+        if !self.overlay.contains_patch(fragment_id) {
             let base = self.base_fragment(fragment_id).ok_or_else(missing)?;
-            let masked = if self.dropped_fields.is_empty() {
+            let masked = if !self.overlay.has_dropped_fields() {
                 base.clone()
             } else {
                 let live = schema_field_ids(schema);
-                self.with_dropped_fields_tombstoned(base, &live)?
+                self.overlay.with_dropped_fields_tombstoned(base, &live)?
             };
-            self.patched.insert(fragment_id, Some(Arc::new(masked)));
+            self.overlay.insert(masked);
         }
-        self.patched
-            .get_mut(&fragment_id)
-            .and_then(Option::as_mut)
-            .map(Arc::make_mut)
+        self.overlay
+            .get_mut_if_patched(fragment_id)
             .ok_or_else(missing)
     }
 
     pub(super) fn insert(&mut self, fragment: Fragment) {
-        self.patched.insert(fragment.id, Some(Arc::new(fragment)));
+        self.overlay.insert(fragment);
     }
 
     pub(super) fn remove(&mut self, fragment_id: u64) {
-        self.patched.insert(fragment_id, None);
+        self.overlay.remove(fragment_id);
     }
 
     pub(super) fn live_ids(&self) -> impl Iterator<Item = u64> + '_ {
@@ -138,10 +302,10 @@ impl WorkingFragments {
             .base
             .iter()
             .map(|fragment| fragment.id)
-            .filter(|id| !self.patched.contains_key(id));
+            .filter(|id| !self.overlay.contains_patch(*id));
         let patched = self
-            .patched
-            .iter()
+            .overlay
+            .patched_entries()
             .filter_map(|(id, patch)| patch.as_ref().map(|_| *id));
         unpatched_base.chain(patched)
     }
@@ -151,69 +315,26 @@ impl WorkingFragments {
         field_id: i32,
         schema: &Schema,
     ) -> ApplyResult<()> {
-        Arc::make_mut(&mut self.dropped_fields).insert(field_id);
-        if self.patched.is_empty() {
-            return Ok(());
-        }
-        let single = BTreeSet::from([field_id]);
-        let live = schema_field_ids(schema);
-        for patched in self.patched.values_mut().flatten() {
-            tombstone_fields_in_fragment(Arc::make_mut(patched), &single, &live)?;
-        }
-        Ok(())
+        let live = if self.overlay.has_patches() {
+            schema_field_ids(schema)
+        } else {
+            HashSet::new()
+        };
+        self.overlay.tombstone_dropped_field(field_id, &live)
     }
 
     pub(super) fn clear(&mut self) {
         self.base = Arc::default();
-        self.patched.clear();
-        self.dropped_fields = Arc::default();
+        self.overlay.clear();
     }
 
     pub(super) fn build_fragments(&self, schema: &Schema) -> ApplyResult<Vec<Fragment>> {
-        let live = if self.dropped_fields.is_empty() {
-            HashSet::new()
-        } else {
+        let live = if self.overlay.has_dropped_fields() {
             schema_field_ids(schema)
+        } else {
+            HashSet::new()
         };
-        let mut fragments = Vec::with_capacity(self.base.len() + self.patched.len());
-        let mut patches = self.patched.iter().peekable();
-        for base in self.base.iter() {
-            while let Some((_, patch)) = patches.next_if(|(id, _)| **id < base.id) {
-                fragments.extend(patch.as_deref().cloned());
-            }
-            match patches.next_if(|(id, _)| **id == base.id) {
-                Some((_, patch)) => fragments.extend(patch.as_deref().cloned()),
-                None => fragments.push(self.with_dropped_fields_tombstoned(base, &live)?),
-            }
-        }
-        fragments.extend(patches.filter_map(|(_, patch)| patch.as_deref().cloned()));
-        Ok(fragments)
-    }
-
-    fn fragment_carries_dropped_field(&self, fragment: &Fragment) -> bool {
-        fragment.files.iter().any(|file| {
-            file.fields
-                .iter()
-                .any(|field_id| self.dropped_fields.contains(field_id))
-        }) || fragment.overlays.iter().any(|overlay| {
-            overlay
-                .data_file
-                .fields
-                .iter()
-                .any(|field_id| self.dropped_fields.contains(field_id))
-        })
-    }
-
-    fn with_dropped_fields_tombstoned(
-        &self,
-        base: &Fragment,
-        live_schema_fields: &HashSet<i32>,
-    ) -> ApplyResult<Fragment> {
-        let mut fragment = base.clone();
-        if !self.dropped_fields.is_empty() {
-            tombstone_fields_in_fragment(&mut fragment, &self.dropped_fields, live_schema_fields)?;
-        }
-        Ok(fragment)
+        self.overlay.apply_to_sorted_base(&self.base, &live)
     }
 }
 
@@ -253,7 +374,7 @@ fn base_fragments_by_id(manifest: &Manifest) -> ApplyResult<Arc<Vec<Fragment>>> 
     Ok(base)
 }
 
-fn schema_field_ids(schema: &Schema) -> HashSet<i32> {
+pub(super) fn schema_field_ids(schema: &Schema) -> HashSet<i32> {
     schema.fields_pre_order().map(|field| field.id).collect()
 }
 
@@ -262,6 +383,7 @@ fn tombstone_fields_in_fragment(
     dropped_fields: &BTreeSet<i32>,
     live_schema_fields: &HashSet<i32>,
 ) -> ApplyResult<()> {
+    let mut tombstoned_any = false;
     for file in fragment.files.iter_mut() {
         if !file
             .fields
@@ -279,6 +401,7 @@ fn tombstone_fields_in_fragment(
                 .any(|field_id| live_schema_fields.contains(field_id))
             {
                 file.fields = vec![TOMBSTONED_FIELD; file.fields.len()].into();
+                tombstoned_any = true;
             }
             continue;
         }
@@ -294,6 +417,14 @@ fn tombstone_fields_in_fragment(
             })
             .collect::<Vec<_>>()
             .into();
+        tombstoned_any = true;
+    }
+    if tombstoned_any {
+        fragment.files.retain(|file| {
+            file.fields
+                .iter()
+                .any(|&field_id| field_id != TOMBSTONED_FIELD)
+        });
     }
     let overlaid: Vec<u32> = dropped_fields
         .iter()
@@ -561,5 +692,63 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn test_drop_field_prunes_all_tombstoned_data_files_lazily() {
+        use crate::transaction::action::DropField;
+
+        let mut manifest = backed_manifest();
+        let mut extra = added_field("extra");
+        extra.id = 1;
+        manifest.schema.fields.push(extra);
+        let mut frag = manifest.fragments[0].clone();
+        frag.files = vec![
+            DataFile::new(
+                "data/0.lance",
+                vec![0],
+                vec![0],
+                ConcreteFileVersion::V2_1,
+                None,
+                None,
+            ),
+            DataFile::new(
+                "data/0-extra.lance",
+                vec![1],
+                vec![0],
+                ConcreteFileVersion::V2_1,
+                None,
+                None,
+            ),
+        ];
+        manifest.fragments = Arc::new(vec![frag]);
+        let base = Arc::new(manifest);
+        let config = default_build_config();
+        let mut state =
+            WorkingManifest::at_read_version(base.clone(), Vec::new(), &config).unwrap();
+
+        state
+            .apply_step(&UserStep::new(
+                "drop_extra",
+                vec![Action::DropField(DropField::new(FieldRef::Committed(1)))],
+            ))
+            .unwrap();
+
+        let live = state.live_fragment(0).unwrap().unwrap();
+        assert_eq!(live.files.len(), 1);
+        assert_eq!(live.files[0].path.as_str(), "data/0.lance");
+
+        let live_fields = schema_field_ids(&state.schema);
+        let masked = state
+            .fragments
+            .overlay()
+            .mask_owned(base.fragments[0].clone(), Some(&live_fields))
+            .unwrap();
+        assert_eq!(masked.files.len(), 1);
+        assert_eq!(masked.files[0].path.as_str(), "data/0.lance");
+
+        let (built, _) = state.build_manifest().unwrap();
+        assert_eq!(built.fragments[0].files, live.files);
+        assert_eq!(built.fragments[0].files, masked.files);
     }
 }

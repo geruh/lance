@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use futures::TryStreamExt;
 use lance_core::{Error, Result};
+use roaring::RoaringBitmap;
 
 use super::action::{
     Action, AddDataFile, AddFragment, AddFragmentParts, AssertCellsUnchanged, AssertUniqueKeys,
@@ -19,6 +21,7 @@ use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::{
     DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
 };
+use crate::fragment_source::FragmentSource;
 use crate::rowids::version::SpilledRowLineage;
 
 /// Staged steps and working manifest state for a [`CompositeOperation`] transaction.
@@ -56,6 +59,12 @@ impl StagedChanges {
 
     pub fn working_manifest(&self) -> &WorkingManifest {
         &self.working
+    }
+
+    /// Layer this staged transaction's uncommitted overlay onto `base` in O(1)
+    /// via `Arc` sharing, without building a manifest or cloning untouched fragments.
+    pub fn fragment_source(&self, base: FragmentSource) -> FragmentSource {
+        self.working.fragment_source(base)
     }
 
     /// Fragment IDs currently allocated to local tokens in this staged working manifest.
@@ -149,6 +158,46 @@ impl StagedChanges {
             self.working.base_version() + 1,
             self.working.spilled_row_lineage_ref(),
         )
+    }
+
+    /// Resolve `created_at_version_meta` for rewritten fragments carrying inline row IDs
+    /// through [`Self::fragment_source`], avoiding [`Self::built_manifest`] and avoiding
+    /// cloning untouched fragments.
+    ///
+    /// When `candidate_fragment_ids` is `Some`, only those IDs are fetched via `get_many`.
+    /// When `None`, fragments are streamed in ascending ID order via `scan_batches`.
+    pub async fn resolve_created_at_versions_from_source(
+        &self,
+        base: FragmentSource,
+        candidate_fragment_ids: Option<&RoaringBitmap>,
+        fragments: &mut [Fragment],
+    ) -> Result<()> {
+        if !self.working.uses_stable_row_ids() || fragments.is_empty() {
+            return Ok(());
+        }
+        let source = self.fragment_source(base);
+        let existing = match candidate_fragment_ids {
+            Some(ids) => source.get_many(ids).await?,
+            None => {
+                let mut collected = Vec::new();
+                let mut stream = source.scan_batches(None, 256);
+                while let Some(batch) = stream.try_next().await? {
+                    collected.extend(batch);
+                }
+                collected
+            }
+        };
+        resolve_rewritten_created_at_versions(
+            &existing,
+            fragments,
+            self.working.base_version() + 1,
+            self.working.spilled_row_lineage_ref(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_manifest(&self) -> bool {
+        self.cached_manifest.is_some()
     }
 
     /// Begin composing a single atomic [`UserStep`] against this staged state.
@@ -1291,5 +1340,69 @@ mod tests {
         let outcome = step2.commit().unwrap().unwrap();
         assert!(outcome.pins_base_version);
         assert!(changes.requires_original_version());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_created_at_versions_from_source_avoids_built_manifest() {
+        use crate::rowids::version::{RowDatasetVersionMeta, RowDatasetVersionSequence};
+        use crate::rowids::{RowIdSequence, write_row_ids};
+
+        let mut base = (*sample_manifest(true, 2)).clone();
+        base.next_row_id = 4;
+        for (idx, frag) in Arc::make_mut(&mut base.fragments).iter_mut().enumerate() {
+            let start = (idx * 2) as u64;
+            frag.row_id_meta = Some(crate::format::RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(start..start + 2)).into(),
+            ));
+            let seq = RowDatasetVersionSequence::from_versions(&[(idx + 1) as u64; 2]);
+            frag.created_at_version_meta =
+                Some(RowDatasetVersionMeta::from_sequence(&seq).unwrap());
+        }
+        let base = Arc::new(base);
+        let base_src = FragmentSource::from_flat(Arc::clone(&base.fragments), base.max_fragment_id);
+
+        let changes =
+            StagedChanges::new(base, Vec::new(), &ManifestBuildConfig::default()).unwrap();
+        assert!(!changes.has_cached_manifest());
+
+        let make_rewritten = || {
+            let mut frag = new_fragment("data/rewritten.lance", 2, ConcreteFileVersion::V2_1);
+            frag.row_id_meta = Some(crate::format::RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from([0u64, 3].as_slice())).into(),
+            ));
+            vec![frag]
+        };
+
+        let mut sync_frags = make_rewritten();
+        changes
+            .resolve_created_at_versions(&mut sync_frags)
+            .unwrap();
+
+        let mut sparse_frags = make_rewritten();
+        let candidate_ids = RoaringBitmap::from_iter([0u32, 1]);
+        changes
+            .resolve_created_at_versions_from_source(
+                base_src.clone(),
+                Some(&candidate_ids),
+                &mut sparse_frags,
+            )
+            .await
+            .unwrap();
+        assert!(!changes.has_cached_manifest());
+        assert_eq!(
+            sparse_frags[0].created_at_version_meta,
+            sync_frags[0].created_at_version_meta
+        );
+
+        let mut scan_frags = make_rewritten();
+        changes
+            .resolve_created_at_versions_from_source(base_src, None, &mut scan_frags)
+            .await
+            .unwrap();
+        assert!(!changes.has_cached_manifest());
+        assert_eq!(
+            scan_frags[0].created_at_version_meta,
+            sync_frags[0].created_at_version_meta
+        );
     }
 }

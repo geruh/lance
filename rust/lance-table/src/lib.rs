@@ -3,6 +3,7 @@
 
 pub mod feature_flags;
 pub mod format;
+pub mod fragment_source;
 pub mod io;
 pub mod rowids;
 pub mod system_index;

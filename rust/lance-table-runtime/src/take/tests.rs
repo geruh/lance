@@ -825,3 +825,100 @@ async fn run_cloud_take_concurrency_test(
         }
     }
 }
+
+#[tokio::test]
+async fn test_take_fragment_groups_from_flat_and_staged_sources() {
+    use lance_table::format::ManifestBuildConfig;
+    use lance_table::transaction::StagedChanges;
+
+    let (_dir, table) = number_table(None, &[&[], &[], &[]]).await;
+    let schema = Arc::new(table.schema().clone());
+    let flat_src = table.view().fragment_source();
+    assert!(flat_src.try_as_flat_slice().is_some());
+
+    let sorted_addrs = [
+        u64::from(RowAddress::new_from_parts(0, 1)),
+        u64::from(RowAddress::new_from_parts(2, 0)),
+        u64::from(RowAddress::new_from_parts(2, 3)),
+    ];
+    let flat_batch = table
+        .view()
+        .take_fragment_groups_from_source(
+            &flat_src,
+            &sorted_addrs,
+            schema.clone(),
+            Default::default(),
+            4,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(values(&flat_batch), &[1, 8, 11]);
+
+    let missing_addrs = [u64::from(RowAddress::new_from_parts(99, 0))];
+    let flat_err = table
+        .view()
+        .take_fragment_groups_from_source(
+            &flat_src,
+            &missing_addrs,
+            schema.clone(),
+            Default::default(),
+            4,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(flat_err, Error::InvalidInput { .. }), "{flat_err}");
+
+    let mut changes = StagedChanges::new(
+        table.manifest.clone(),
+        Vec::new(),
+        &ManifestBuildConfig::default(),
+    )
+    .unwrap();
+    let mut step = changes.step("remove_frag_1");
+    step.remove_fragment(1);
+    step.commit().unwrap();
+    let staged_src = changes.fragment_source(flat_src);
+    assert!(staged_src.try_as_flat_slice().is_none());
+
+    let staged_batch = table
+        .view()
+        .take_fragment_groups_from_source(
+            &staged_src,
+            &sorted_addrs,
+            schema.clone(),
+            Default::default(),
+            4,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(values(&staged_batch), &[1, 8, 11]);
+
+    let removed_addrs = [u64::from(RowAddress::new_from_parts(1, 0))];
+    let staged_err = table
+        .view()
+        .take_fragment_groups_from_source(
+            &staged_src,
+            &removed_addrs,
+            schema,
+            Default::default(),
+            4,
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(staged_err, Error::InvalidInput { .. }),
+        "{staged_err}"
+    );
+    assert!(
+        staged_err.to_string().contains("Unknown fragment id 1"),
+        "{staged_err}"
+    );
+}

@@ -40,6 +40,7 @@ use crate::format::{
     BasePath, ClusteringDefinition, DataFile, Fragment, IndexMetadata, Manifest,
     ManifestBuildConfig, RowIdMeta,
 };
+use crate::fragment_source::FragmentSource;
 use crate::rowids::read_row_ids;
 use crate::rowids::version::{LoadedRowLineage, SpilledRowLineage, build_version_meta};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -61,7 +62,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
-use working_fragments::{WorkingFragments, fresh_row_id_count};
+use working_fragments::{WorkingFragments, fresh_row_id_count, schema_field_ids};
 
 mod error;
 mod frag_reuse_history;
@@ -69,6 +70,7 @@ mod working_fragments;
 
 pub use error::ApplyError;
 pub(super) use error::ApplyResult;
+pub use working_fragments::FragmentOverlay;
 
 /// The field id written into a data file's field list once the file no longer
 /// backs that field. A file whose every slot is tombstoned is dropped.
@@ -543,6 +545,16 @@ impl WorkingManifest {
             false,
         )
         .map_err(Error::from)
+    }
+
+    /// Layer this working manifest's staged overlay onto `base` in O(1) via
+    /// `Arc` sharing, without cloning untouched fragments.
+    pub fn fragment_source(&self, base: FragmentSource) -> FragmentSource {
+        let overlay = self.fragments.overlay().clone();
+        let live_schema_fields = overlay
+            .has_dropped_fields()
+            .then(|| Arc::new(schema_field_ids(&self.schema)));
+        FragmentSource::staged(Arc::new(base), overlay, live_schema_fields)
     }
 
     fn new(

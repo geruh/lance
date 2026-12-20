@@ -29,6 +29,7 @@ use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::bitmap_to_ranges;
 use lance_table::format::Fragment;
+use lance_table::fragment_source::FragmentSource;
 use lance_table::rowids::compute_row_offset_array;
 use roaring::RoaringBitmap;
 
@@ -547,29 +548,93 @@ impl<'a> TableView<'a> {
         reorder: bool,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<RecordBatch> {
+        let source = self.fragment_source();
+        self.take_fragment_groups_from_source(
+            &source,
+            sorted_addrs,
+            schema,
+            config,
+            concurrency,
+            reorder,
+            io_stats,
+        )
+        .await
+    }
+
+    /// Resolve `sorted_addrs` through `source` and read the selected rows from
+    /// the matching fragments.
+    ///
+    /// On un-staged flat storage, resolves each fragment run directly via
+    /// [`FragmentSource::find_flat`] (using the precomputed bitmap for O(1)
+    /// miss rejection and rank lookup) without building a bitmap or map. On
+    /// staged sources, issues one batched `get_many` and merges the ascending
+    /// response in lockstep.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn take_fragment_groups_from_source(
+        &self,
+        source: &FragmentSource,
+        sorted_addrs: &[u64],
+        schema: Arc<Schema>,
+        config: FragReadConfig,
+        concurrency: usize,
+        reorder: bool,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<RecordBatch> {
         // Share a single commit-free read context across every fragment read.
         let read_ctx = Arc::new(self.read_context());
+        let missing_fragment = |fragment_id: u32, addr: u64| {
+            if reorder {
+                Error::invalid_input(format!(
+                    "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"
+                ))
+            } else {
+                Error::invalid_input(format!(
+                    "rowaddr {addr} belongs to non-existent fragment: {fragment_id}"
+                ))
+            }
+        };
+
         let mut groups = Vec::new();
-        for addresses in sorted_addrs.chunk_by(|a, b| {
-            RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
-        }) {
-            let fragment_id = RowAddress::from(addresses[0]).fragment_id();
-            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
-                if reorder {
-                    Error::invalid_input(format!(
-                        "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"
-                    ))
-                } else {
-                    Error::invalid_input(format!(
-                        "rowaddr {} belongs to non-existent fragment: {fragment_id}", addresses[0]
-                    ))
+        if source.try_as_flat_slice().is_some() {
+            for addresses in sorted_addrs.chunk_by(|a, b| {
+                RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
+            }) {
+                let fragment_id = RowAddress::from(addresses[0]).fragment_id();
+                let metadata = source
+                    .find_flat(fragment_id)
+                    .ok_or_else(|| missing_fragment(fragment_id, addresses[0]))?;
+                let offsets = addresses
+                    .iter()
+                    .map(|&address| RowAddress::from(address).row_offset())
+                    .collect();
+                groups.push((metadata.clone(), offsets));
+            }
+        } else {
+            let mut unique_ids = RoaringBitmap::new();
+            for addresses in sorted_addrs.chunk_by(|a, b| {
+                RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
+            }) {
+                unique_ids.insert(RowAddress::from(addresses[0]).fragment_id());
+            }
+            let mut resolved = source.get_many(&unique_ids).await?.into_iter().peekable();
+            for addresses in sorted_addrs.chunk_by(|a, b| {
+                RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
+            }) {
+                let fragment_id = RowAddress::from(addresses[0]).fragment_id();
+                let target = u64::from(fragment_id);
+                while resolved.peek().is_some_and(|frag| frag.id < target) {
+                    resolved.next();
                 }
-            })?;
-            let offsets = addresses
-                .iter()
-                .map(|&address| RowAddress::from(address).row_offset())
-                .collect();
-            groups.push((metadata.clone(), offsets));
+                let metadata = resolved
+                    .next_if(|frag| frag.id == target)
+                    .ok_or_else(|| missing_fragment(fragment_id, addresses[0]))?;
+                let offsets = addresses
+                    .iter()
+                    .map(|&address| RowAddress::from(address).row_offset())
+                    .collect();
+                groups.push((metadata, offsets));
+            }
         }
         if let Some(io_stats) = io_stats.as_ref() {
             io_stats.record_fragments_selected(groups.len());

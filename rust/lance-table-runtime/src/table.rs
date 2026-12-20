@@ -20,6 +20,7 @@ use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
+use lance_table::fragment_source::FragmentSource;
 use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
 use lance_table::io::{
     commit::{CommitHandler, ManifestLocation, VersionTagResolver},
@@ -111,6 +112,7 @@ pub struct TableState {
     // Keep the incarnation opened by this handle; the name may later be reused.
     pub branch_identifier: Arc<BranchIdentifier>,
     pub fragment_bitmap: Arc<RoaringBitmap>,
+    pub(crate) fragments_sorted: bool,
     pub metadata_cache: Arc<DSMetadataCache>,
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<ObjectStoreParams>>,
@@ -134,6 +136,22 @@ pub struct CatchUpSnapshot {
     pub indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
+fn index_flat_fragments(fragments: &[Fragment]) -> (Arc<RoaringBitmap>, bool) {
+    let mut bitmap = RoaringBitmap::new();
+    let mut is_sorted = true;
+    let mut prev_id: Option<u64> = None;
+    for fragment in fragments {
+        if let Some(prev) = prev_id
+            && prev >= fragment.id
+        {
+            is_sorted = false;
+        }
+        prev_id = Some(fragment.id);
+        bitmap.insert(fragment.id as u32);
+    }
+    (Arc::new(bitmap), is_sorted)
+}
+
 impl TableState {
     /// Initialize runtime bindings and derived metadata for a loaded snapshot.
     #[allow(clippy::too_many_arguments)]
@@ -152,6 +170,7 @@ impl TableState {
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
+        let (fragment_bitmap, fragments_sorted) = index_flat_fragments(&manifest.fragments);
         Self {
             object_store,
             base,
@@ -167,7 +186,8 @@ impl TableState {
             index_cache,
             commit_handler,
             branch_identifier,
-            fragment_bitmap: Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect()),
+            fragment_bitmap,
+            fragments_sorted,
             metadata_cache,
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
@@ -259,7 +279,9 @@ impl TableState {
         if new.base_paths != current.base_paths {
             self.clear_base_object_stores();
         }
-        self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
+        let (fragment_bitmap, fragments_sorted) = index_flat_fragments(&new.fragments);
+        self.fragment_bitmap = fragment_bitmap;
+        self.fragments_sorted = fragments_sorted;
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
@@ -727,6 +749,17 @@ impl<'a> TableView<'a> {
             )
             .await?;
         Ok(exists)
+    }
+
+    /// Return a unified [`FragmentSource`] over this snapshot's fragments in O(1),
+    /// reusing the precomputed coverage bitmap and sortedness flag.
+    pub fn fragment_source(&self) -> FragmentSource {
+        FragmentSource::from_flat_indexed(
+            Arc::clone(&self.manifest.fragments),
+            self.manifest.max_fragment_id,
+            Arc::clone(&self.state.fragment_bitmap),
+            self.state.fragments_sorted,
+        )
     }
 
     /// Look up the fragment with `id` in the manifest.
