@@ -797,13 +797,35 @@ impl LsmManifestReader {
             Some(acc)
         };
 
-        // Fast path: brand-new Upsert created after L2 base needs 0 L2 base GETs!
-        if let Some(ref act) = coalesced
-            && act.prev_visible_rows.is_none()
-            && !act.prev_had_unknown_rows
-            && act.prev_deletion_digest.is_none()
-        {
-            return apply_frag_action_to_state(None, act.clone());
+        // Fast path: complete post-image UpsertFragment or RemoveFragment needs 0 L2 base GETs!
+        // (Previous-state chain verification against L2 base still runs on full scan & compaction.)
+        if let Some(ref act) = coalesced {
+            match &act.action {
+                Some(pb::lsm_frag_delta_action::Action::UpsertFragment(pb_frag)) => {
+                    let frag = Fragment::try_from(pb_frag.clone())?;
+                    let actual_new_vis = fragment_visible_rows(&frag)?;
+                    let actual_new_del =
+                        super::codec::deletion_file_digest(frag.deletion_file.as_ref())
+                            .map(|d| d.to_vec());
+                    if actual_new_vis != act.new_visible_rows
+                        || actual_new_vis.is_none() != act.new_has_unknown_rows
+                        || actual_new_del != act.new_deletion_digest
+                    {
+                        return Err(Error::corrupt_file_named(
+                            "manifest_lsm",
+                            format!(
+                                "UpsertFragment post-image mismatch for fragment {}",
+                                act.frag_id
+                            ),
+                        ));
+                    }
+                    return Ok(Some(frag));
+                }
+                Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_)) => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
         }
 
         // 2. Locate base record directly in inline_fragments or Superblock flat `l2_leaves`.
