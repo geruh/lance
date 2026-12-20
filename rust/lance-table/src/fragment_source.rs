@@ -6,11 +6,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 
 use crate::format::Fragment;
+use crate::fragment_metadata::FragmentTree;
 use crate::transaction::action::FragmentOverlay;
 
 /// Header-known fragment counts that require no object-store IO.
@@ -155,8 +156,8 @@ impl FlatFragments {
     }
 }
 
-/// Opaque read handle over flat fragments or an immutable staged overlay
-/// layered onto another [`FragmentSource`].
+/// Opaque read handle over flat fragments, a [`FragmentTree`], or an immutable
+/// staged overlay layered onto another [`FragmentSource`].
 ///
 /// Fragment IDs are bounded to `u32` (`u32::MAX`) to match the manifest
 /// high-water mark and [`RoaringBitmap`] coverage bitmaps.
@@ -166,6 +167,7 @@ pub struct FragmentSource(FragmentSourceInner);
 #[derive(Clone)]
 pub(crate) enum FragmentSourceInner {
     Flat(FlatFragments),
+    Tree(Arc<FragmentTree>),
     Staged {
         base: Arc<FragmentSource>,
         overlay: FragmentOverlay,
@@ -198,6 +200,11 @@ impl FragmentSource {
         )))
     }
 
+    /// Wrap an opened [`FragmentTree`] snapshot.
+    pub fn from_tree(tree: Arc<FragmentTree>) -> Self {
+        Self(FragmentSourceInner::Tree(tree))
+    }
+
     pub(crate) fn staged(
         base: Arc<Self>,
         overlay: FragmentOverlay,
@@ -217,7 +224,7 @@ impl FragmentSource {
     pub fn try_as_flat_slice(&self) -> Option<&[Fragment]> {
         match &self.0 {
             FragmentSourceInner::Flat(flat) => Some(flat.fragments.as_slice()),
-            FragmentSourceInner::Staged { .. } => None,
+            FragmentSourceInner::Tree(_) | FragmentSourceInner::Staged { .. } => None,
         }
     }
 
@@ -228,7 +235,7 @@ impl FragmentSource {
     pub fn find_flat(&self, id: u32) -> Option<&Fragment> {
         match &self.0 {
             FragmentSourceInner::Flat(flat) => flat.find(id),
-            FragmentSourceInner::Staged { .. } => None,
+            FragmentSourceInner::Tree(_) | FragmentSourceInner::Staged { .. } => None,
         }
     }
 
@@ -236,6 +243,12 @@ impl FragmentSource {
     pub fn summary(&self) -> FragmentSummary {
         match &self.0 {
             FragmentSourceInner::Flat(flat) => flat.summary(),
+            FragmentSourceInner::Tree(tree) => FragmentSummary {
+                total_fragments: Some(tree.count_fragments()),
+                total_physical_rows: Some(tree.count_physical_rows()),
+                total_visible_rows: Some(tree.count_visible_rows()),
+                next_fragment_id: u32::try_from(tree.next_fragment_id()).ok(),
+            },
             FragmentSourceInner::Staged { base, overlay, .. } => {
                 if !overlay.has_patches() {
                     return base.summary();
@@ -284,6 +297,7 @@ impl FragmentSource {
         }
         match &self.0 {
             FragmentSourceInner::Flat(flat) => Ok(flat.get_many(ids)),
+            FragmentSourceInner::Tree(tree) => tree.resolve_fragments(ids).await,
             FragmentSourceInner::Staged {
                 base,
                 overlay,
@@ -377,6 +391,12 @@ impl FragmentSource {
                 }
                 stream::iter(batches).boxed()
             }
+            FragmentSourceInner::Tree(tree) => tree
+                .clone()
+                .scan(u64::from(lower))
+                .try_chunks(batch_size)
+                .map(|result| result.map_err(|err| err.1))
+                .boxed(),
             FragmentSourceInner::Staged {
                 base,
                 overlay,

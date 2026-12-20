@@ -453,6 +453,9 @@ async fn do_write_manifest(
     indices: Option<Vec<IndexMetadata>>,
     mut transaction: Option<Transaction>,
 ) -> Result<usize> {
+    manifest
+        .validate_stored_fragment_layout()
+        .map_err(|message| Error::invalid_input(format!("Cannot write manifest. {message}")))?;
     for fragment in manifest.fragments.iter() {
         if let Some(deletion_file) = &fragment.deletion_file {
             deletion_file.validate_location()?;

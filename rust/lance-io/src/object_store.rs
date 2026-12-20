@@ -1909,6 +1909,11 @@ impl ObjectStore {
         self.max_iop_size
     }
 
+    /// Retries of a download whose response body fails partway.
+    pub fn download_retry_count(&self) -> usize {
+        self.download_retry_count
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_max_iop_size_for_test(&self, max_iop_size: u64) -> Self {
         let mut cloned = self.clone();

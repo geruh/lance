@@ -329,7 +329,7 @@ impl DataFile {
     }
 
     fn uses_v1_data_file_encoding(&self) -> bool {
-        self.file_major_version == 0 && self.file_minor_version < 3
+        uses_v1_data_file_encoding(self.file_major_version, self.file_minor_version)
     }
 
     /// Decode the exact file version stored in this `DataFile` metadata.
@@ -341,32 +341,65 @@ impl DataFile {
     }
 
     pub fn validate(&self, base_path: &Path) -> Result<()> {
-        if self.uses_v1_data_file_encoding() {
-            // A tombstone marks a field superseded by a later data file. It is
-            // not a field id, so it carries no ordering; the live ids around it
-            // must still be sorted and distinct.
-            let live: Vec<i32> = self
-                .fields
-                .iter()
-                .copied()
-                .filter(|field| *field != TOMBSTONE_FIELD_ID)
-                .collect();
-            if !live.windows(2).all(|w| w[0] < w[1]) {
-                return Err(Error::corrupt_file(
-                    base_path.clone().join(self.path.clone()),
-                    "contained unsorted or duplicate field ids",
-                ));
-            }
-        } else if self.column_indices.len() < self.fields.len() {
-            // Every recorded field id must have a column index, but not every column needs
-            // to be associated with a field id (extra columns are allowed).
+        validate_data_file(
+            &self.path,
+            &self.fields,
+            &self.column_indices,
+            (self.file_major_version, self.file_minor_version),
+            base_path,
+        )
+    }
+}
+
+impl pb::DataFile {
+    /// [`DataFile::validate`] on the encoded entry, so a writer can reject a
+    /// file its readers would reject without decoding the record that holds it.
+    pub(crate) fn validate(&self, base_path: &Path) -> Result<()> {
+        validate_data_file(
+            &self.path,
+            &self.fields,
+            &self.column_indices,
+            (self.file_major_version, self.file_minor_version),
+            base_path,
+        )
+    }
+}
+
+fn uses_v1_data_file_encoding(file_major_version: u32, file_minor_version: u32) -> bool {
+    file_major_version == 0 && file_minor_version < 3
+}
+
+fn validate_data_file(
+    path: &str,
+    fields: &[i32],
+    column_indices: &[i32],
+    (file_major_version, file_minor_version): (u32, u32),
+    base_path: &Path,
+) -> Result<()> {
+    if uses_v1_data_file_encoding(file_major_version, file_minor_version) {
+        // A tombstone marks a field superseded by a later data file. It is
+        // not a field id, so it carries no ordering; the live ids around it
+        // must still be sorted and distinct.
+        let live: Vec<i32> = fields
+            .iter()
+            .copied()
+            .filter(|field| *field != TOMBSTONE_FIELD_ID)
+            .collect();
+        if !live.windows(2).all(|w| w[0] < w[1]) {
             return Err(Error::corrupt_file(
-                base_path.clone().join(self.path.clone()),
-                "contained fewer column_indices than fields",
+                base_path.clone().join(path),
+                "contained unsorted or duplicate field ids",
             ));
         }
-        Ok(())
+    } else if column_indices.len() < fields.len() {
+        // Every recorded field id must have a column index, but not every column needs
+        // to be associated with a field id (extra columns are allowed).
+        return Err(Error::corrupt_file(
+            base_path.clone().join(path),
+            "contained fewer column_indices than fields",
+        ));
     }
+    Ok(())
 }
 
 impl From<&DataFile> for pb::DataFile {
@@ -435,11 +468,11 @@ impl<T: Eq + std::hash::Hash + Clone> Default for InternCache<T> {
 }
 
 impl<T: Eq + std::hash::Hash + Clone> InternCache<T> {
-    fn intern(&mut self, v: Vec<T>) -> Arc<[T]> {
+    fn intern(&mut self, v: &[T]) -> Arc<[T]> {
         match self {
             Self::Small(entries) => {
                 for existing in entries.iter() {
-                    if existing.as_ref() == v.as_slice() {
+                    if existing.as_ref() == v {
                         return existing.clone();
                     }
                 }
@@ -452,7 +485,7 @@ impl<T: Eq + std::hash::Hash + Clone> InternCache<T> {
                 arc
             }
             Self::Large(set) => {
-                if let Some(existing) = set.get(v.as_slice()) {
+                if let Some(existing) = set.get(v) {
                     existing.clone()
                 } else {
                     let arc: Arc<[T]> = Arc::from(v);
@@ -474,7 +507,7 @@ impl DataFileFieldInterner {
     ) -> Result<RowDatasetVersionMeta> {
         match pb {
             pb::data_fragment::LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(data) => {
-                Ok(RowDatasetVersionMeta::Inline(cache.intern(data)))
+                Ok(RowDatasetVersionMeta::Inline(cache.intern(&data)))
             }
             pb::data_fragment::LastUpdatedAtVersionSequence::ColumnLastUpdatedAtVersions(_) => {
                 Ok(RowDatasetVersionMeta::Column)
@@ -489,7 +522,7 @@ impl DataFileFieldInterner {
     ) -> Result<RowDatasetVersionMeta> {
         match pb {
             pb::data_fragment::CreatedAtVersionSequence::InlineCreatedAtVersions(data) => {
-                Ok(RowDatasetVersionMeta::Inline(cache.intern(data)))
+                Ok(RowDatasetVersionMeta::Inline(cache.intern(&data)))
             }
             pb::data_fragment::CreatedAtVersionSequence::ColumnCreatedAtVersions(_) => {
                 Ok(RowDatasetVersionMeta::Column)
@@ -497,12 +530,22 @@ impl DataFileFieldInterner {
         }
     }
 
+    /// Share one allocation for an already-decoded field-id list.
+    pub fn intern_field_ids(&mut self, ids: &[i32]) -> Arc<[i32]> {
+        self.fields.intern(ids)
+    }
+
+    /// Share one allocation for an already-decoded column-index list.
+    pub fn intern_column_indices(&mut self, column_indices: &[i32]) -> Arc<[i32]> {
+        self.column_indices.intern(column_indices)
+    }
+
     /// Convert a protobuf `DataFile`, interning `fields` and `column_indices`.
     pub fn intern_data_file(&mut self, proto: pb::DataFile) -> Result<DataFile> {
         Ok(DataFile {
             path: proto.path,
-            fields: self.fields.intern(proto.fields),
-            column_indices: self.column_indices.intern(proto.column_indices),
+            fields: self.fields.intern(&proto.fields),
+            column_indices: self.column_indices.intern(&proto.column_indices),
             file_major_version: proto.file_major_version,
             file_minor_version: proto.file_minor_version,
             file_size_bytes: CachedFileSize::new(proto.file_size_bytes),

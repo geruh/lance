@@ -14,14 +14,17 @@ use lance_io::traits::{ProtoStruct, Reader};
 use object_store::path::Path;
 use prost::Message;
 use prost_types::Timestamp;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
-use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
+use crate::feature_flags::{
+    COVERING_FLAGS, FLAG_FRAGMENT_TREE, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS,
+    TREE_CARRIED_PAIRED_FLAGS, TREE_CARRIED_WRITER_FLAGS,
+};
 use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -56,9 +59,16 @@ pub struct Manifest {
 
     /// Fragments, the pieces to build the dataset.
     ///
-    /// This list is stored in order, sorted by fragment id.  However, the fragment id
-    /// sequence may have gaps.
+    /// This list is stored in order, sorted by fragment id. However, the fragment id
+    /// sequence may have gaps. For a tree table, [`Self::fragment_tree`] is
+    /// authoritative, and this list only holds the fragments this handle has
+    /// loaded. A written tree manifest leaves the list empty.
     pub fragments: Arc<Vec<Fragment>>,
+
+    /// Experimental fragment tree descriptor. A tree requires [`FLAG_FRAGMENT_TREE`]
+    /// in both feature words. `None` without that bit means [`Self::fragments`] is
+    /// the complete state. `None` with it marks a successor or clone of a tree.
+    pub fragment_tree: Option<Arc<pb::FragmentTree>>,
 
     /// The file position of the version aux data.
     pub version_aux_data: usize,
@@ -160,7 +170,7 @@ fn compute_fragment_offsets(fragments: &[Fragment]) -> Vec<usize> {
         .collect()
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ManifestSummary {
     pub total_fragments: u64,
     pub total_data_files: u64,
@@ -204,6 +214,14 @@ impl From<ManifestSummary> for BTreeMap<String, String> {
 }
 
 impl Manifest {
+    /// Replace resident fragments and rebuild the row offsets read by
+    /// [`Self::fragments_by_offset_range`].
+    pub fn set_fragments(&mut self, fragments: impl Into<Arc<Vec<Fragment>>>) {
+        let fragments = fragments.into();
+        self.fragment_offsets = compute_fragment_offsets(&fragments);
+        self.fragments = fragments;
+    }
+
     /// Whether this table requires independently addressed Managed Blob support.
     pub fn has_managed_blobs(&self) -> bool {
         self.reader_feature_flags & crate::feature_flags::FLAG_MANAGED_BLOBS != 0
@@ -249,6 +267,7 @@ impl Manifest {
             clustering: Vec::new(),
             max_clustering_id: 0,
             encoded_fragments: EncodedFragmentCache::default(),
+            fragment_tree: None,
         }
     }
 
@@ -258,6 +277,7 @@ impl Manifest {
         fragments: Arc<Vec<Fragment>>,
     ) -> Self {
         let fragment_offsets = compute_fragment_offsets(&fragments);
+        let (tree_reader_flags, tree_writer_flags) = previous.carried_tree_flags();
 
         Self {
             schema,
@@ -270,8 +290,10 @@ impl Manifest {
             index_section: None, // Caller should update index if they want to keep them.
             timestamp_nanos: 0,  // This will be set on commit
             tag: None,
-            reader_feature_flags: previous.reader_feature_flags & STICKY_READER_FLAGS,
-            writer_feature_flags: previous.writer_feature_flags & STICKY_WRITER_FLAGS,
+            reader_feature_flags: (previous.reader_feature_flags & STICKY_READER_FLAGS)
+                | tree_reader_flags,
+            writer_feature_flags: (previous.writer_feature_flags & STICKY_WRITER_FLAGS)
+                | tree_writer_flags,
             max_fragment_id: previous.max_fragment_id,
             max_allocated_field_id: previous.max_allocated_field_id,
             transaction_file: None,
@@ -285,6 +307,7 @@ impl Manifest {
             clustering: previous.clustering.clone(),
             max_clustering_id: previous.max_clustering_id,
             encoded_fragments: EncodedFragmentCache::default(),
+            fragment_tree: None,
         }
     }
 
@@ -300,6 +323,7 @@ impl Manifest {
         branch_name: Option<String>,
         transaction_file: String,
     ) -> Self {
+        let (tree_reader_flags, tree_writer_flags) = self.carried_tree_flags();
         let cloned_fragments = self
             .fragments
             .as_ref()
@@ -346,15 +370,18 @@ impl Manifest {
             // they are otherwise derived from the fragments, so a clone of a table
             // whose rows were all deleted would lose them and stop assigning ids
             // from `next_row_id`.
-            reader_feature_flags: self.reader_feature_flags
-                & (COVERING_FLAGS | STICKY_READER_FLAGS | FLAG_STABLE_ROW_IDS),
-            writer_feature_flags: self.writer_feature_flags
-                & (COVERING_FLAGS | STICKY_WRITER_FLAGS | FLAG_STABLE_ROW_IDS),
+            reader_feature_flags: (self.reader_feature_flags
+                & (COVERING_FLAGS | STICKY_READER_FLAGS | FLAG_STABLE_ROW_IDS))
+                | tree_reader_flags,
+            writer_feature_flags: (self.writer_feature_flags
+                & (COVERING_FLAGS | STICKY_WRITER_FLAGS | FLAG_STABLE_ROW_IDS))
+                | tree_writer_flags,
             max_fragment_id: self.max_fragment_id,
             max_allocated_field_id: self.max_allocated_field_id,
             transaction_file: Some(transaction_file),
             transaction_section: None,
             fragment_offsets: self.fragment_offsets.clone(),
+            fragment_tree: None,
             next_row_id: self.next_row_id,
             data_storage_format: self.data_storage_format.clone(),
             config: self.config.clone(),
@@ -696,6 +723,52 @@ impl Manifest {
         self.reader_feature_flags & FLAG_STABLE_ROW_IDS != 0
     }
 
+    /// The next fragment id an append may allocate, one above
+    /// [`Self::max_fragment_id`], or zero when that is `None`.
+    pub fn next_fragment_id(&self) -> u64 {
+        self.max_fragment_id().map_or(0, |id| id + 1)
+    }
+
+    /// Whether this version keeps its fragments in a tree. A successor of a
+    /// tree carries the tree bits before its own descriptor is attached.
+    pub(crate) fn uses_fragment_tree(&self) -> bool {
+        self.fragment_tree.is_some()
+            || (self.reader_feature_flags | self.writer_feature_flags) & FLAG_FRAGMENT_TREE != 0
+    }
+
+    fn carried_tree_flags(&self) -> (u64, u64) {
+        if self.uses_fragment_tree() {
+            (
+                (self.reader_feature_flags & TREE_CARRIED_PAIRED_FLAGS) | FLAG_FRAGMENT_TREE,
+                (self.writer_feature_flags & TREE_CARRIED_WRITER_FLAGS) | FLAG_FRAGMENT_TREE,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Validate stored manifest fragment layout invariants.
+    pub(crate) fn validate_stored_fragment_layout(&self) -> std::result::Result<(), String> {
+        let version = self.version;
+        let descriptor = self.fragment_tree.is_some();
+        let reader_flag = self.reader_feature_flags & FLAG_FRAGMENT_TREE != 0;
+        let writer_flag = self.writer_feature_flags & FLAG_FRAGMENT_TREE != 0;
+        let records = self.fragments.len();
+        if descriptor != reader_flag || descriptor != writer_flag || (descriptor && records > 0) {
+            return Err(format!(
+                "Manifest version {version} has inconsistent fragment metadata: \
+                 descriptor={descriptor}, reader_flag={reader_flag}, \
+                 writer_flag={writer_flag}, records={records}. A stored tree manifest has \
+                 a descriptor, FLAG_FRAGMENT_TREE in both feature words and no records. \
+                 A stored flat manifest has no descriptor and neither bit"
+            ));
+        }
+        match self.fragment_tree.as_deref() {
+            Some(descriptor) => validate_descriptor_root(version, descriptor),
+            None => Ok(()),
+        }
+    }
+
     /// Creates a serialized copy of the manifest, suitable for IPC or temp storage
     /// and can be used to create a dataset
     pub fn serialized(&self) -> Vec<u8> {
@@ -714,42 +787,60 @@ impl Manifest {
     /// - total_deletion_file_rows: Total number of deleted rows in deletion files
     /// - total_rows: Total number of rows in the dataset
     pub fn summary(&self) -> ManifestSummary {
-        // Calculate total fragments
-        let mut summary =
-            self.fragments
-                .iter()
-                .fold(ManifestSummary::default(), |mut summary, f| {
-                    // Count data files in the current fragment
-                    summary.total_data_files += f.files.len() as u64;
-                    // Sum the number of rows for the current fragment (if available)
-                    if let Some(num_rows) = f.num_rows() {
-                        summary.total_rows += num_rows as u64;
-                    }
-                    // Sum file sizes for all data files in the current fragment (if available)
-                    for data_file in &f.files {
-                        if let Some(size_bytes) = data_file.file_size_bytes.get() {
-                            summary.total_files_size += size_bytes.get();
-                        }
-                    }
-                    // Inline vectors are part of the manifest, not deletion files.
-                    if f.deletion_file
-                        .as_ref()
-                        .is_some_and(|file| !file.is_inline())
-                    {
-                        summary.total_deletion_files += 1;
-                    }
-                    // Sum the number of deleted rows from the deletion file (if available)
-                    if let Some(deletion_file) = &f.deletion_file
-                        && let Some(num_deleted) = deletion_file.num_deleted_rows
-                    {
-                        summary.total_deletion_file_rows += num_deleted as u64;
-                    }
-                    summary
-                });
-        summary.total_fragments = self.fragments.len() as u64;
+        ManifestSummary::of_fragments(&self.fragments)
+    }
+}
+
+impl ManifestSummary {
+    /// Summarize a slice of fragments.
+    pub(crate) fn of_fragments(fragments: &[Fragment]) -> Self {
+        let mut summary = fragments.iter().fold(Self::default(), |mut summary, f| {
+            summary.total_data_files += f.files.len() as u64;
+            if let Some(num_rows) = f.num_rows() {
+                summary.total_rows += num_rows as u64;
+            }
+            for data_file in &f.files {
+                if let Some(size_bytes) = data_file.file_size_bytes.get() {
+                    summary.total_files_size += size_bytes.get();
+                }
+            }
+            if f.deletion_file
+                .as_ref()
+                .is_some_and(|file| !file.is_inline())
+            {
+                summary.total_deletion_files += 1;
+            }
+            if let Some(deletion_file) = &f.deletion_file
+                && let Some(num_deleted) = deletion_file.num_deleted_rows
+            {
+                summary.total_deletion_file_rows += num_deleted as u64;
+            }
+            summary
+        });
+        summary.total_fragments = fragments.len() as u64;
         summary.total_data_file_rows = summary.total_rows + summary.total_deletion_file_rows;
 
         summary
+    }
+
+    /// Count fragments disjoint from those this summary already counts.
+    pub(crate) fn add(&mut self, other: &Self) {
+        let Self {
+            total_fragments,
+            total_data_files,
+            total_files_size,
+            total_deletion_files,
+            total_data_file_rows,
+            total_deletion_file_rows,
+            total_rows,
+        } = other;
+        self.total_fragments += total_fragments;
+        self.total_data_files += total_data_files;
+        self.total_files_size += total_files_size;
+        self.total_deletion_files += total_deletion_files;
+        self.total_data_file_rows += total_data_file_rows;
+        self.total_deletion_file_rows += total_deletion_file_rows;
+        self.total_rows += total_rows;
     }
 }
 
@@ -1370,10 +1461,62 @@ impl From<BasePath> for pb::BasePath {
     }
 }
 
+fn validate_descriptor_root(
+    version: u64,
+    descriptor: &pb::FragmentTree,
+) -> std::result::Result<(), String> {
+    use pb::fragment_tree::Root;
+    match &descriptor.root {
+        None => Err(format!(
+            "Manifest version {version} has a fragment tree descriptor with no root"
+        )),
+        Some(Root::InlineRoot(_)) if !descriptor.mutations_since_root.is_empty() => Err(format!(
+            "Manifest version {version} has an inline fragment tree root with {} \
+                 mutations_since_root, but an inline root must have none",
+            descriptor.mutations_since_root.len()
+        )),
+        Some(Root::RootUuid(uuid)) if uuid.len() != 16 => Err(format!(
+            "Manifest version {version} has a fragment tree root_uuid of {} bytes, \
+             but it must be 16",
+            uuid.len()
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+fn validate_tree_manifest(p: &pb::Manifest) -> Result<()> {
+    let Some(metadata) = &p.fragment_tree else {
+        return Ok(());
+    };
+    if metadata.layout.is_none() {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            format!(
+                "Manifest version {} has no recognized fragment tree layout",
+                p.version
+            ),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for base in &p.base_paths {
+        if !ids.insert(base.id) {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                format!(
+                    "Manifest version {} has duplicate base path id {}",
+                    p.version, base.id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl TryFrom<pb::Manifest> for Manifest {
     type Error = Error;
 
     fn try_from(p: pb::Manifest) -> Result<Self> {
+        validate_tree_manifest(&p)?;
         let timestamp_nanos = p.timestamp.map(|ts| {
             let sec = ts.seconds as u128 * 1e9 as u128;
             let nanos = ts.nanos as u128;
@@ -1432,7 +1575,7 @@ impl TryFrom<pb::Manifest> for Manifest {
 
         let schema = Schema::try_from(fields_with_meta)?;
 
-        Ok(Self {
+        let manifest = Self {
             schema,
             table_uuid: p
                 .table_uuid
@@ -1466,6 +1609,12 @@ impl TryFrom<pb::Manifest> for Manifest {
             encoded_fragments: EncodedFragmentCache::default(),
             fragment_offsets,
             next_row_id: p.next_row_id,
+            fragment_tree: p
+                .fragment_tree
+                .and_then(|metadata| metadata.layout)
+                .map(|layout| match layout {
+                    pb::fragment_tree_metadata::Layout::Tree(tree) => Arc::new(tree),
+                }),
             data_storage_format,
             config: p.config,
             table_metadata: p.table_metadata,
@@ -1480,14 +1629,23 @@ impl TryFrom<pb::Manifest> for Manifest {
                 .map(ClusteringDefinition::try_from)
                 .collect::<Result<Vec<_>>>()?,
             max_clustering_id: p.max_clustering_id,
-        })
+        };
+        manifest
+            .validate_stored_fragment_layout()
+            .map_err(|message| Error::corrupt_file_named("manifest", message))?;
+        Ok(manifest)
     }
 }
 
 impl From<&Manifest> for pb::Manifest {
     fn from(m: &Manifest) -> Self {
+        let fragments = if m.uses_fragment_tree() {
+            Vec::new()
+        } else {
+            m.fragments.iter().map(pb::DataFragment::from).collect()
+        };
         Self {
-            fragments: m.fragments.iter().map(pb::DataFragment::from).collect(),
+            fragments,
             ..pb_manifest_without_fragments(m)
         }
     }
@@ -1530,7 +1688,12 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
                 build_metadata: wv.build_metadata.clone(),
             }),
         fragments: vec![],
-        fragment_tree: None,
+        fragment_tree: m
+            .fragment_tree
+            .as_deref()
+            .map(|tree| pb::FragmentTreeMetadata {
+                layout: Some(pb::fragment_tree_metadata::Layout::Tree(tree.clone())),
+            }),
         table_metadata: m.table_metadata.clone(),
         version_aux_data: m.version_aux_data as u64,
         index_section: m.index_section.map(|i| i as u64),

@@ -5495,6 +5495,7 @@ dependencies = [
  "lance-core",
  "lance-datagen",
  "lance-derive",
+ "lance-encoding",
  "lance-file",
  "lance-io",
  "lance-select",

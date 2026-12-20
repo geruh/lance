@@ -255,6 +255,17 @@ pub(crate) const STICKY_WRITER_FLAGS: u64 = STICKY_PAIRED_FLAGS
 pub(crate) const COVERING_FLAGS: u64 =
     FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
 
+/// Bits required in both words that a tree version keeps, because
+/// `apply_feature_flags` cannot see records outside the manifest.
+pub(crate) const TREE_CARRIED_PAIRED_FLAGS: u64 = FLAG_DELETION_FILES
+    | FLAG_INLINE_DELETIONS
+    | FLAG_STABLE_ROW_IDS
+    | FLAG_UNSTABLE_DATA_OVERLAY_FILES
+    | FLAG_SPILLED_ROW_LINEAGE
+    | FLAG_DELETION_FILE_PATHS;
+/// [`TREE_CARRIED_PAIRED_FLAGS`] with the writer-only [`FLAG_OBJECT_METADATA`].
+pub(crate) const TREE_CARRIED_WRITER_FLAGS: u64 = TREE_CARRIED_PAIRED_FLAGS | FLAG_OBJECT_METADATA;
+
 /// How a manifest's index section lays out each index's key and carried
 /// fields. [`FLAG_INDEPENDENT_COVERING_FIELDS`] selects it for every entry at
 /// once, so a reader picks it before it decodes any `IndexMetadata`.
@@ -629,9 +640,18 @@ pub fn apply_feature_flags(
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
     }
     validate_non_reusable_field_id_flags(manifest)?;
+    // Keep tree bits on a successor still waiting for its tree descriptor,
+    // because fragments outside the in-memory list can still need these flags.
+    let tree_flags = if manifest.uses_fragment_tree() {
+        ((manifest.reader_feature_flags | manifest.writer_feature_flags)
+            & TREE_CARRIED_PAIRED_FLAGS)
+            | FLAG_FRAGMENT_TREE
+    } else {
+        0
+    };
     // Reset flags
-    manifest.reader_feature_flags = 0;
-    manifest.writer_feature_flags = 0;
+    manifest.reader_feature_flags = tree_flags;
+    manifest.writer_feature_flags = tree_flags;
 
     let has_deletion_files = manifest
         .fragments
