@@ -2633,3 +2633,108 @@ fn test_merge_aba_deletion_cycle_conflicts() {
         Verdict::Compatible(_)
     ));
 }
+
+#[test]
+fn test_window_manifest_lsm_external_fragments_conflict_detection() {
+    use crate::feature_flags::FLAG_MANIFEST_LSM;
+    use crate::format::manifest_lsm::{LsmSuperblockLocation, ManifestLsmMetadata};
+    use crate::format::pb;
+    use std::collections::HashMap;
+
+    let flat_base = table();
+    let frag0 = flat_base.fragments[0].clone();
+    let frag1 = flat_base.fragments[1].clone();
+
+    let make_lsm_manifest = |version: u64, frag_l0_seq: u64, idx_l0_seq: u64| {
+        let mut m = flat_base.clone();
+        m.version = version;
+        m.reader_feature_flags |= FLAG_MANIFEST_LSM;
+        m.writer_feature_flags |= FLAG_MANIFEST_LSM;
+        m.fragments = Arc::new(Vec::new());
+        m.manifest_lsm = Some(Box::new(ManifestLsmMetadata {
+            format_version: 1,
+            parent_version: Some(version.saturating_sub(1)),
+            tx_uuid: format!("tx-{version}"),
+            tail_order_key: vec![0, 0, 0, 0, 0, 0, 0, 1],
+            total_fragments: 2,
+            total_rows: Some(20),
+            visible_rows: Some(20),
+            schema_ref: None,
+            superblock: LsmSuperblockLocation::Inline(Box::default()),
+            frag_l0_tail: vec![pb::L0Entry {
+                seq: frag_l0_seq,
+                domain: pb::LsmDomain::Frag as i32,
+                tx_uuid: format!("tx-f-{frag_l0_seq}"),
+                payload: None,
+            }],
+            idx_l0_tail: vec![pb::L0Entry {
+                seq: idx_l0_seq,
+                domain: pb::LsmDomain::Idx as i32,
+                tx_uuid: format!("tx-i-{idx_l0_seq}"),
+                payload: None,
+            }],
+        }));
+        m
+    };
+
+    let since = make_lsm_manifest(1, 1, 1);
+    let latest = make_lsm_manifest(2, 2, 1);
+    let pending = Footprint::of(&Transaction::new(1, delete_rows(0), None), &since);
+
+    // 1. Fail-closed: calling Window::new without preloaded external fragments on LSM
+    // manifests MUST report a conflict rather than comparing two empty `fragments` lists.
+    assert!(matches!(
+        pending.check(&Window::new(&since, &latest, vec![])),
+        Verdict::Conflict(_)
+    ));
+
+    // 2. Fragment 0 removed between since and latest -> conflict detected accurately.
+    let since_map = HashMap::from([(0, frag0.clone()), (1, frag1.clone())]);
+    let latest_removed_0 = HashMap::from([(1, frag1.clone())]);
+    let window_removed = Window::with_external_fragments(
+        &since,
+        &latest,
+        vec![],
+        Some(since_map.clone()),
+        Some(latest_removed_0),
+    );
+    let Verdict::Conflict(conflict) = pending.check(&window_removed) else {
+        panic!("expected conflict when fragment 0 was removed in LSM window");
+    };
+    assert_eq!(
+        conflict.cause,
+        ConflictCause::Changed(Part::FragmentExists(0))
+    );
+
+    // 3. Only fragment 1 changed (fragment 0 identical) -> compatible.
+    let mut frag1_updated = frag1;
+    frag1_updated.deletion_file = Some(deletion_file(2));
+    let latest_changed_1 = HashMap::from([(0, frag0), (1, frag1_updated)]);
+    let window_disjoint = Window::with_external_fragments(
+        &since,
+        &latest,
+        vec![],
+        Some(since_map),
+        Some(latest_changed_1),
+    );
+    assert!(matches!(
+        pending.check(&window_disjoint),
+        Verdict::Compatible(_)
+    ));
+
+    // 4. Part::Fragments: detects frag_l0_tail change, ignores idx_l0_tail-only change.
+    let mut all_frags_fp = Footprint::default();
+    all_frags_fp.touch(Part::Fragments);
+    assert!(matches!(
+        all_frags_fp.check(&Window::new(&since, &latest, vec![])),
+        Verdict::Conflict(Conflict {
+            cause: ConflictCause::Changed(Part::Fragments),
+            ..
+        })
+    ));
+    let latest_idx_only = make_lsm_manifest(2, 1, 99);
+    assert!(matches!(
+        all_frags_fp.check(&Window::new(&since, &latest_idx_only, vec![])),
+        Verdict::Compatible(_)
+    ));
+}

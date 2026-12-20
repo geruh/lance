@@ -876,7 +876,60 @@ async fn check_commit_window<'a>(
         .collect();
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.
-    rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
+    let needs_lsm_window_fragments = (checked_since.is_lsm() || dataset.manifest.is_lsm())
+        && (matches!(rebase.operation(), Operation::CompositeOperation(_))
+            || committed
+                .iter()
+                .any(|(_, tx)| matches!(tx.operation, Operation::CompositeOperation(_))));
+    if needs_lsm_window_fragments {
+        use futures::{StreamExt, TryStreamExt};
+        use std::collections::HashMap;
+
+        let mut frag_ids = Footprint::operation_fragment_ids(rebase.operation());
+        for (_, tx) in &committed {
+            frag_ids.extend(Footprint::operation_fragment_ids(&tx.operation));
+        }
+        frag_ids.sort_unstable();
+        frag_ids.dedup();
+        let reader = dataset.lsm_reader();
+        async fn load_lsm_window_fragments(
+            reader: &lance_table::io::manifest_lsm::LsmManifestReader,
+            manifest: &Manifest,
+            frag_ids: &[u64],
+        ) -> Result<Option<HashMap<u64, lance_table::format::Fragment>>> {
+            if !manifest.is_lsm() {
+                return Ok(None);
+            }
+            let mut map = HashMap::with_capacity(frag_ids.len());
+            let resolved: Vec<(u64, Option<lance_table::format::Fragment>)> =
+                futures::stream::iter(frag_ids.iter().copied())
+                    .map(|id| async move {
+                        Ok::<_, Error>((id, reader.lookup_fragment(manifest, id).await?))
+                    })
+                    .buffer_unordered(16)
+                    .try_collect()
+                    .await?;
+            for (id, frag) in resolved {
+                if let Some(frag) = frag {
+                    map.insert(id, frag);
+                }
+            }
+            Ok(Some(map))
+        }
+        let (since_fragments, latest_fragments) = futures::try_join!(
+            load_lsm_window_fragments(&reader, &checked_since, &frag_ids),
+            load_lsm_window_fragments(&reader, &dataset.manifest, &frag_ids)
+        )?;
+        rebase.check_txns_with_fragments(
+            &checked_since,
+            &dataset.manifest,
+            &committed,
+            since_fragments,
+            latest_fragments,
+        )?;
+    } else {
+        rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
+    }
     Ok(CommitWindow {
         dataset,
         rebase,

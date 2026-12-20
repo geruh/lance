@@ -23,11 +23,27 @@ use crate::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use crate::transaction::action::{AddOverlays, ConfigUpdate};
 use crate::transaction::{Operation, RewriteGroup, RewrittenIndex};
 use lance_core::datatypes::Schema;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+fn lookup_read_fragment<'a>(
+    read: &'a Manifest,
+    read_fragments: Option<&'a HashMap<u64, Fragment>>,
+    id: u64,
+) -> Option<&'a Fragment> {
+    if let Some(fragments) = read_fragments {
+        fragments.get(&id)
+    } else {
+        read.fragment_by_id(id)
+    }
+}
 
 impl Footprint {
     /// What the named `operation` reads and writes; see [`Footprint::of`].
-    pub(super) fn of_named(operation: &Operation, read: &Manifest) -> Self {
+    pub(super) fn of_named(
+        operation: &Operation,
+        read: &Manifest,
+        read_fragments: Option<&HashMap<u64, Fragment>>,
+    ) -> Self {
         let mut footprint = Self::default();
         match operation {
             Operation::CompositeOperation(_) => {
@@ -41,7 +57,10 @@ impl Footprint {
             } => {
                 for fragment in updated_fragments {
                     footprint.restate_with_deletions_added(fragment.id);
-                    footprint.record_deletion_change(read.fragment_by_id(fragment.id), fragment);
+                    footprint.record_deletion_change(
+                        lookup_read_fragment(read, read_fragments, fragment.id),
+                        fragment,
+                    );
                 }
                 for fragment in deleted_fragment_ids {
                     footprint.remove_fragment(*fragment);
@@ -67,7 +86,10 @@ impl Footprint {
                 }
                 for fragment in updated_fragments {
                     footprint.restate_with_deletions_added(fragment.id);
-                    footprint.record_deletion_change(read.fragment_by_id(fragment.id), fragment);
+                    footprint.record_deletion_change(
+                        lookup_read_fragment(read, read_fragments, fragment.id),
+                        fragment,
+                    );
                     if moves_rows {
                         footprint.relocate_rows_out_of(fragment.id);
                     }
@@ -193,7 +215,7 @@ impl Footprint {
                 footprint.touch(Part::Fragments);
                 footprint.add_required_column();
                 footprint.tightenings(&read.schema, schema);
-                let (merged, added) = split_merged(fragments, read);
+                let (merged, added) = split_merged(fragments, read, read_fragments);
                 for (fragment, was) in &merged {
                     footprint.record_deletion_change(Some(was), fragment);
                 }
@@ -371,12 +393,13 @@ impl Footprint {
 fn split_merged<'a>(
     fragments: &'a [Fragment],
     read: &'a Manifest,
+    read_fragments: Option<&'a HashMap<u64, Fragment>>,
 ) -> (Vec<(&'a Fragment, &'a Fragment)>, Vec<Fragment>) {
     let mut seen = HashSet::new();
     let mut merged = vec![];
     let mut added = vec![];
     for fragment in fragments {
-        match read.fragment_by_id(fragment.id) {
+        match lookup_read_fragment(read, read_fragments, fragment.id) {
             Some(was) if seen.insert(fragment.id) => merged.push((fragment, was)),
             _ => added.push(fragment.clone()),
         }

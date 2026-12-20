@@ -340,6 +340,20 @@ impl TableState {
                 fragment.metadata.clear();
                 write_bytes(&fragment.encode_to_vec());
             }
+            if let Some(lsm) = manifest.manifest_lsm.as_ref() {
+                // Externalized LSM manifests leave `manifest.fragments` empty; include the
+                // fragment-visibility fields of `manifest_lsm` so distinct snapshots without
+                // ETags never collide while index-only L0 commits preserve cache reuse.
+                let mut pb_lsm = pb::ManifestLsmMetadata::from(lsm.as_ref());
+                pb_lsm.parent_version = None;
+                pb_lsm.tx_uuid.clear();
+                pb_lsm.schema_ref = None;
+                pb_lsm.idx_l0_tail.clear();
+                write_bytes(&[1u8]);
+                write_bytes(&pb_lsm.encode_to_vec());
+            } else {
+                write_bytes(&[0u8]);
+            }
             format!("row-visibility:{}", hash.finalize().to_hex())
         };
         let fingerprint = if is_same_manifest {

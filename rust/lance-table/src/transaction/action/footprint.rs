@@ -37,12 +37,12 @@ pub use window::Window;
 
 use super::{Action, CompositeOperation, FieldRef, Ref};
 use crate::format::key_existence::KeyExistenceFilter;
-use crate::format::{BasePath, Manifest};
+use crate::format::{BasePath, Fragment, Manifest};
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
 use lance_core::datatypes::{Field, Schema};
 use roaring::RoaringTreemap;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -108,6 +108,23 @@ pub enum Part {
     BaseName(String),
     /// Whether a base at this location exists.
     BaseLocation(String),
+}
+
+impl Part {
+    /// Returns the fragment ID referenced by this part, if any.
+    pub fn fragment_id(&self) -> Option<u64> {
+        match self {
+            Self::FragmentExists(id)
+            | Self::DataFiles(id)
+            | Self::Overlays(id)
+            | Self::RowVersions(id)
+            | Self::Deletions(id)
+            | Self::FieldData { fragment: id, .. }
+            | Self::IndexedFieldData { fragment: id, .. }
+            | Self::Cells { fragment: id, .. } => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 /// One of the string maps a manifest carries.
@@ -538,10 +555,20 @@ impl Footprint {
     /// What `transaction` reads and writes. `read` is the manifest it read,
     /// whose field metadata a `Restore` puts back.
     pub fn of(transaction: &Transaction, read: &Manifest) -> Self {
+        Self::of_with_fragments(transaction, read, None)
+    }
+
+    /// Like [`Self::of`], resolving fragment lookups from `read_fragments`
+    /// when `read` externalizes its fragment list (e.g., Manifest LSM).
+    pub fn of_with_fragments(
+        transaction: &Transaction,
+        read: &Manifest,
+        read_fragments: Option<&HashMap<u64, Fragment>>,
+    ) -> Self {
         match &transaction.operation {
             Operation::CompositeOperation(composite_operation) => Self::from(composite_operation),
             operation => {
-                let mut footprint = Self::of_named(operation, read);
+                let mut footprint = Self::of_named(operation, read, read_fragments);
                 footprint.did.has_schema_changes = matches!(
                     operation,
                     Operation::Project { .. }
@@ -556,6 +583,56 @@ impl Footprint {
                 footprint
             }
         }
+    }
+
+    /// Returns the sorted, deduplicated fragment IDs referenced by this footprint's parts.
+    pub fn referenced_fragment_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.parts.keys().filter_map(Part::fragment_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Returns the sorted, deduplicated fragment IDs that `operation` inspects
+    /// in a manifest during conflict resolution.
+    pub fn operation_fragment_ids(operation: &Operation) -> Vec<u64> {
+        let mut ids = Vec::new();
+        match operation {
+            Operation::CompositeOperation(composite) => {
+                ids.extend(Self::from(composite).referenced_fragment_ids());
+            }
+            Operation::Delete {
+                updated_fragments,
+                deleted_fragment_ids,
+                ..
+            } => {
+                ids.extend(updated_fragments.iter().map(|f| f.id));
+                ids.extend(deleted_fragment_ids.iter().copied());
+            }
+            Operation::Update {
+                removed_fragment_ids,
+                updated_fragments,
+                ..
+            } => {
+                ids.extend(removed_fragment_ids.iter().copied());
+                ids.extend(updated_fragments.iter().map(|f| f.id));
+            }
+            Operation::Merge { fragments, .. } => {
+                ids.extend(fragments.iter().map(|f| f.id));
+            }
+            Operation::DataReplacement { replacements, .. } => {
+                ids.extend(replacements.iter().map(|r| r.0));
+            }
+            Operation::Rewrite { groups, .. } => {
+                for group in groups {
+                    ids.extend(group.old_fragments.iter().map(|f| f.id));
+                }
+            }
+            _ => {}
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Whether what this transaction touches cannot be stated, so it

@@ -314,3 +314,92 @@ async fn test_dataset_lsm_compact_metadata_cas_retry_under_concurrent_append() {
     let ids = collect_ids(&final_ds.scan().try_into_batch().await.unwrap());
     assert_eq!(ids, (0..30).collect::<Vec<i32>>());
 }
+
+#[tokio::test]
+async fn test_manifest_lsm_row_visibility_cache_no_collision_without_etag() {
+    use lance_core::cache::LanceCache;
+    use lance_table::format::pb;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let uri = tmp_dir.path().to_str().unwrap().to_string();
+    let batch = make_batch(0, 10);
+    let schema = batch.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.upgrade_manifest_to_lsm(None).await.unwrap();
+
+    // Two distinct LSM manifests with identical timestamp_nanos, transaction_file, and empty
+    // manifest.fragments (and no ETag) must NOT collide in row_visibility_cache.
+    let mut m1 = (*ds.manifest).clone();
+    m1.timestamp_nanos = 1_000_000;
+    m1.transaction_file = Some("same.txn".to_string());
+    let mut m2 = m1.clone();
+    m2.manifest_lsm
+        .as_mut()
+        .unwrap()
+        .frag_l0_tail
+        .push(pb::L0Entry {
+            seq: 99,
+            domain: pb::LsmDomain::Frag as i32,
+            tx_uuid: "tx-frag-99".to_string(),
+            payload: None,
+        });
+
+    // An index-only L0 mutation should preserve the row_visibility_cache key.
+    let mut m1_idx_only = m1.clone();
+    m1_idx_only
+        .manifest_lsm
+        .as_mut()
+        .unwrap()
+        .idx_l0_tail
+        .push(pb::L0Entry {
+            seq: 100,
+            domain: pb::LsmDomain::Idx as i32,
+            tx_uuid: "tx-idx-100".to_string(),
+            payload: None,
+        });
+
+    let base_cache = LanceCache::with_capacity(1024 * 1024);
+    let (c1, e1) = ds.table_state.row_visibility_cache(&m1, &base_cache);
+    let (c2, e2) = ds.table_state.row_visibility_cache(&m2, &base_cache);
+    let (c1_idx, e1_idx) = ds
+        .table_state
+        .row_visibility_cache(&m1_idx_only, &base_cache);
+    assert!(e1.is_none() && e2.is_none() && e1_idx.is_none());
+
+    #[derive(Debug, Clone)]
+    struct DummyVal(u64);
+    impl lance_core::deepsize::DeepSizeOf for DummyVal {
+        fn deep_size_of_children(&self, _: &mut lance_core::deepsize::Context) -> usize {
+            0
+        }
+    }
+    #[derive(Debug, Clone)]
+    struct DummyKey;
+    impl lance_core::cache::CacheKey for DummyKey {
+        type ValueType = DummyVal;
+        fn key(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::Borrowed("k")
+        }
+        fn type_name() -> &'static str {
+            "DummyKey"
+        }
+    }
+
+    c1.insert_with_key(&DummyKey, Arc::new(DummyVal(1))).await;
+    assert_eq!(c1.get_with_key(&DummyKey).await.unwrap().0, 1);
+    assert!(
+        c2.get_with_key(&DummyKey).await.is_none(),
+        "distinct LSM frag snapshots without ETags must not collide in row_visibility_cache"
+    );
+    assert_eq!(
+        c1_idx.get_with_key(&DummyKey).await.unwrap().0,
+        1,
+        "index-only LSM L0 updates should reuse row_visibility_cache"
+    );
+}

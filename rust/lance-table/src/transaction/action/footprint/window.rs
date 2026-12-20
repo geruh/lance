@@ -25,6 +25,10 @@ use std::sync::OnceLock;
 pub struct Window<'a> {
     since: &'a Manifest,
     latest: &'a Manifest,
+    /// Preloaded fragment lookup tables for externalized manifests (Manifest LSM),
+    /// where `Manifest.fragments` is intentionally empty.
+    since_fragments: Option<HashMap<u64, Fragment>>,
+    latest_fragments: Option<HashMap<u64, Fragment>>,
     committed: Vec<Footprint>,
     /// Committed fields any commit in the window removed. One may be back in
     /// the latest schema under the same id, reused by a field added since.
@@ -37,10 +41,30 @@ pub struct Window<'a> {
     fragment_lookups: Cell<usize>,
 }
 
+enum FragmentLookup<'m> {
+    Resolved(Option<&'m Fragment>),
+    /// Manifest externalizes fragments (Manifest LSM) but caller did not supply
+    /// preloaded fragments. Conflict checks must fail closed (`changed = true`)
+    /// rather than comparing two empty `Manifest.fragments` lists as equal.
+    UnresolvedExternal,
+}
+
 impl<'a> Window<'a> {
     /// The change from `since` to `latest`, made by the transactions whose
     /// footprints are `committed`.
-    pub fn new(since: &'a Manifest, latest: &'a Manifest, mut committed: Vec<Footprint>) -> Self {
+    pub fn new(since: &'a Manifest, latest: &'a Manifest, committed: Vec<Footprint>) -> Self {
+        Self::with_external_fragments(since, latest, committed, None, None)
+    }
+
+    /// Like [`Self::new`], supplying preloaded fragment lookups for externalized
+    /// manifests (such as Manifest LSM) whose inline `Manifest.fragments` is empty.
+    pub fn with_external_fragments(
+        since: &'a Manifest,
+        latest: &'a Manifest,
+        mut committed: Vec<Footprint>,
+        since_fragments: Option<HashMap<u64, Fragment>>,
+        latest_fragments: Option<HashMap<u64, Fragment>>,
+    ) -> Self {
         // A committed footprint is stated against `since`, not the manifest
         // it read, so a field an earlier commit removed looks removed by every
         // later one too, and one an earlier commit added looks added. Each
@@ -65,6 +89,8 @@ impl<'a> Window<'a> {
         Self {
             since,
             latest,
+            since_fragments,
+            latest_fragments,
             committed,
             removed_fields: removed_before,
             modified_deletions: OnceLock::new(),
@@ -92,10 +118,29 @@ impl<'a> Window<'a> {
     }
 
     /// Fragment `id` in `manifest`, counted in tests.
-    fn fragment<'m>(&self, manifest: &'m Manifest, id: u64) -> Option<&'m Fragment> {
+    fn fragment_in<'m>(
+        &'m self,
+        manifest: &'m Manifest,
+        external: Option<&'m HashMap<u64, Fragment>>,
+        id: u64,
+    ) -> FragmentLookup<'m> {
         #[cfg(test)]
         self.fragment_lookups.set(self.fragment_lookups.get() + 1);
-        manifest.fragment_by_id(id)
+        if let Some(map) = external {
+            return FragmentLookup::Resolved(map.get(&id));
+        }
+        if manifest.is_lsm() {
+            return FragmentLookup::UnresolvedExternal;
+        }
+        FragmentLookup::Resolved(manifest.fragment_by_id(id))
+    }
+
+    fn since_fragment(&self, id: u64) -> FragmentLookup<'_> {
+        self.fragment_in(self.since, self.since_fragments.as_ref(), id)
+    }
+
+    fn latest_fragment(&self, id: u64) -> FragmentLookup<'_> {
+        self.fragment_in(self.latest, self.latest_fragments.as_ref(), id)
     }
 
     #[cfg(test)]
@@ -107,9 +152,13 @@ impl<'a> Window<'a> {
     fn changed(&self, part: &Part) -> bool {
         let (since, latest) = (self.since, self.latest);
         match part {
-            Part::FragmentExists(id) => {
-                self.fragment(since, *id).is_some() != self.fragment(latest, *id).is_some()
-            }
+            Part::FragmentExists(id) => match (self.since_fragment(*id), self.latest_fragment(*id))
+            {
+                (FragmentLookup::Resolved(a), FragmentLookup::Resolved(b)) => {
+                    a.is_some() != b.is_some()
+                }
+                _ => true,
+            },
             Part::DataFiles(id) | Part::Overlays(id) | Part::RowVersions(id) => {
                 self.piece_changed(*id, part)
             }
@@ -117,22 +166,38 @@ impl<'a> Window<'a> {
                 self.modified_deletions().contains(id) || self.piece_changed(*id, part)
             }
             Part::FieldData { fragment, field } => {
-                self.fragment(since, *fragment).map(|f| backing(f, *field))
-                    != self.fragment(latest, *fragment).map(|f| backing(f, *field))
+                match (
+                    self.since_fragment(*fragment),
+                    self.latest_fragment(*fragment),
+                ) {
+                    (FragmentLookup::Resolved(a), FragmentLookup::Resolved(b)) => {
+                        a.map(|f| backing(f, *field)) != b.map(|f| backing(f, *field))
+                    }
+                    _ => true,
+                }
             }
             Part::Cells { fragment, field } => {
-                self.fragment(since, *fragment)
-                    .map(|f| (backing(f, *field), overlays_over(f, *field)))
-                    != self
-                        .fragment(latest, *fragment)
-                        .map(|f| (backing(f, *field), overlays_over(f, *field)))
+                match (
+                    self.since_fragment(*fragment),
+                    self.latest_fragment(*fragment),
+                ) {
+                    (FragmentLookup::Resolved(a), FragmentLookup::Resolved(b)) => {
+                        a.map(|f| (backing(f, *field), overlays_over(f, *field)))
+                            != b.map(|f| (backing(f, *field), overlays_over(f, *field)))
+                    }
+                    _ => true,
+                }
             }
             Part::IndexedFieldData { fragment, field } => {
-                let (Some(was), Some(now)) = (
-                    self.fragment(since, *fragment).map(|f| self.live(f)),
-                    self.fragment(latest, *fragment).map(|f| self.live(f)),
-                ) else {
-                    return false;
+                let (was, now) = match (
+                    self.since_fragment(*fragment),
+                    self.latest_fragment(*fragment),
+                ) {
+                    (FragmentLookup::Resolved(Some(a)), FragmentLookup::Resolved(Some(b))) => {
+                        (self.live(a), self.live(b))
+                    }
+                    (FragmentLookup::Resolved(_), FragmentLookup::Resolved(_)) => return false,
+                    _ => return true,
                 };
                 [&since.schema, &latest.schema].into_iter().any(|schema| {
                     schema
@@ -178,8 +243,22 @@ impl<'a> Window<'a> {
                 since.schema != latest.schema || since.schema.metadata != latest.schema.metadata
             }
             Part::Fragments => {
-                !std::sync::Arc::ptr_eq(&since.fragments, &latest.fragments)
-                    && since.fragments != latest.fragments
+                if since.is_lsm() || latest.is_lsm() {
+                    match (since.manifest_lsm.as_ref(), latest.manifest_lsm.as_ref()) {
+                        (Some(s), Some(l)) => {
+                            s.superblock != l.superblock
+                                || s.frag_l0_tail != l.frag_l0_tail
+                                || s.tail_order_key != l.tail_order_key
+                                || s.total_fragments != l.total_fragments
+                                || s.total_rows != l.total_rows
+                                || s.visible_rows != l.visible_rows
+                        }
+                        _ => true,
+                    }
+                } else {
+                    !std::sync::Arc::ptr_eq(&since.fragments, &latest.fragments)
+                        && since.fragments != latest.fragments
+                }
             }
             Part::MapEntry { map, key } => {
                 map_of(since, map).and_then(|entries| entries.get(key))
@@ -238,11 +317,13 @@ impl<'a> Window<'a> {
     /// Whether the piece of fragment `id` that `part` names differs between
     /// the `since` and the latest manifest, or the fragment is in only one.
     fn piece_changed(&self, id: u64, part: &Part) -> bool {
-        let live = |manifest: &Manifest| {
-            self.fragment(manifest, id)
-                .map(|fragment| self.live(fragment))
+        let (since, latest) = match (self.since_fragment(id), self.latest_fragment(id)) {
+            (FragmentLookup::Resolved(a), FragmentLookup::Resolved(b)) => (
+                a.map(|fragment| self.live(fragment)),
+                b.map(|fragment| self.live(fragment)),
+            ),
+            _ => return true,
         };
-        let (since, latest) = (live(self.since), live(self.latest));
         let (Some(since), Some(latest)) = (&since, &latest) else {
             return since.is_some() != latest.is_some();
         };
