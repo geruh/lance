@@ -11,7 +11,7 @@
 
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::overlay::DataOverlayFile;
-use crate::format::{BasePath, DataFile, Fragment, IndexFile, IndexMetadata};
+use crate::format::{BasePath, DataFile, Fragment, IndexFile, IndexMetadata, LsmDomain};
 use crate::rowids::version::{
     DEFAULT_ROW_VERSION, SpilledRowLineage,
     refresh_row_latest_update_meta_for_full_frag_rewrite_cols,
@@ -266,6 +266,19 @@ pub enum Operation {
         new_bases: Vec<BasePath>,
     },
 
+    /// Pure metadata-storage compaction for Disaggregated Metadata LSM tables.
+    ///
+    /// Compacts L0/L1 metadata for a single domain without modifying logical
+    /// table data, schema, indices, or monotonic lineage high-water marks.
+    CompactMetadata {
+        domain: LsmDomain,
+        from_seq: u64,
+        to_seq: u64,
+        expected_domain_root_hash: [u8; 32],
+        expected_materialized_seq: u64,
+        expected_l0_digest: [u8; 32],
+    },
+
     /// An operation written by a newer version of Lance that this version does
     /// not recognize. It can be read but never re-encoded or committed, and it
     /// is assumed to conflict with everything.
@@ -403,6 +416,7 @@ impl std::fmt::Display for Operation {
             Self::Clone { .. } => write!(f, "Clone"),
             Self::UpdateMemWalState { .. } => write!(f, "UpdateMemWalState"),
             Self::UpdateBases { .. } => write!(f, "UpdateBases"),
+            Self::CompactMetadata { domain, .. } => write!(f, "CompactMetadata({domain})"),
             Self::CompositeOperation(_) => write!(f, "CompositeOperation"),
         }
     }
@@ -539,6 +553,7 @@ impl Operation {
             Self::UpdateMemWalState { .. } => "UpdateMemWalState",
             Self::Clone { .. } => "Clone",
             Self::UpdateBases { .. } => "UpdateBases",
+            Self::CompactMetadata { .. } => "CompactMetadata",
             Self::CompositeOperation(_) => "CompositeOperation",
         }
     }

@@ -11,7 +11,9 @@
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::pb;
 use crate::format::pb_actions;
-use crate::format::{BasePath, Fragment, IndexFile, IndexMetadata, overlay::DataOverlayFile};
+use crate::format::{
+    BasePath, Fragment, IndexFile, IndexMetadata, LsmDomain, overlay::DataOverlayFile,
+};
 use crate::system_index::mem_wal::CompactedSsTable;
 use crate::transaction::action::{Action, CompositeOperation};
 use crate::transaction::{
@@ -422,6 +424,45 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // than being silently treated as a no-op. Do NOT make this lenient.
                 Operation::CompositeOperation(CompositeOperation::try_from(composite_operation)?)
             }
+            Some(pb::transaction::Operation::CompactMetadata(
+                pb::transaction::CompactMetadata {
+                    domain,
+                    from_seq,
+                    to_seq,
+                    expected_domain_root_hash,
+                    expected_materialized_seq,
+                    expected_l0_digest,
+                },
+            )) => {
+                let expected_domain_root_hash: [u8; 32] =
+                    expected_domain_root_hash.try_into().map_err(|v: Vec<u8>| {
+                        Error::corrupt_file_named(
+                            "transaction",
+                            format!(
+                                "CompactMetadata expected_domain_root_hash length {}, expected 32",
+                                v.len()
+                            ),
+                        )
+                    })?;
+                let expected_l0_digest: [u8; 32] =
+                    expected_l0_digest.try_into().map_err(|v: Vec<u8>| {
+                        Error::corrupt_file_named(
+                            "transaction",
+                            format!(
+                                "CompactMetadata expected_l0_digest length {}, expected 32",
+                                v.len()
+                            ),
+                        )
+                    })?;
+                Operation::CompactMetadata {
+                    domain: LsmDomain::try_from(domain)?,
+                    from_seq,
+                    to_seq,
+                    expected_domain_root_hash,
+                    expected_materialized_seq,
+                    expected_l0_digest,
+                }
+            }
             // prost drops unrecognized oneof fields, so an operation from a
             // newer writer is indistinguishable from a missing one.
             None => Operation::Unknown {},
@@ -772,6 +813,21 @@ impl TryFrom<&Transaction> for pb::Transaction {
                     composite_operation,
                 )?)
             }
+            Operation::CompactMetadata {
+                domain,
+                from_seq,
+                to_seq,
+                expected_domain_root_hash,
+                expected_materialized_seq,
+                expected_l0_digest,
+            } => pb::transaction::Operation::CompactMetadata(pb::transaction::CompactMetadata {
+                domain: (*domain).into(),
+                from_seq: *from_seq,
+                to_seq: *to_seq,
+                expected_domain_root_hash: expected_domain_root_hash.to_vec(),
+                expected_materialized_seq: *expected_materialized_seq,
+                expected_l0_digest: expected_l0_digest.to_vec(),
+            }),
         };
 
         let transaction_properties = value

@@ -10,6 +10,7 @@ import "google/protobuf/timestamp.proto";
 import "file.proto";
 import "clustering.proto";
 import public "fragment_metadata.proto";
+import public "manifest_lsm.proto";
 
 /*
 
@@ -45,10 +46,11 @@ message Manifest {
   // Fragments of the dataset.
   repeated DataFragment fragments = 2;
 
-  /* Tree tables set this, leave fragments empty, and set bit 12 on both flag
-   * fields. Old readers skip unknown fields and would otherwise see an empty table.
+  /* Metadata LSM tables set this, leave fragments empty and index_section
+   * absent, and set bit 12 (`FLAG_MANIFEST_LSM`) on both flag fields. Old
+   * readers skip unknown fields and would otherwise see an empty table.
    */
-  FragmentTreeMetadata fragment_tree = 22;
+  ManifestLsmMetadata manifest_lsm = 22;
 
   // Snapshot version number.
   uint64 version = 3;
@@ -143,8 +145,9 @@ message Manifest {
    *   instead of treating data_format.version as a snapshot-wide identity.
    *   This bit is paired in the reader and writer feature words and is one-way.
    * * 1 << 9: the table uses stable row ids and carries a fragment reuse index.
-   * * 1 << 12: fragment records live in fragment_tree. The fragments list
-   *   must be empty. Readers that do not know this bit must refuse the dataset.
+   * * 1 << 12: table metadata lives in `manifest_lsm` (Disaggregated Metadata LSM).
+   *   The `fragments` list must be empty and `index_section` must be absent.
+   *   Both reader and writer words must set this bit; older clients fail closed.
    * * 1 << 13: IndexMetadata.fields and covering_fields are independent
    *   declarations. This bit requires 1 << 7 in both the reader and writer
    *   flags, and the two bits are retained together: whenever this bit is set,

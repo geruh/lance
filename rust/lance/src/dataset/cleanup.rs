@@ -107,6 +107,8 @@ struct ReferencedFiles {
     /// fragment-reuse-index entries. Resolved from
     /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
     frag_reuse_map_ids: HashSet<String>,
+    /// Disaggregated Metadata LSM objects under `_meta/` (`sb`, `sst`, `schema`, `txidx`).
+    meta_paths: HashSet<Path>,
 }
 
 #[derive(Default)]

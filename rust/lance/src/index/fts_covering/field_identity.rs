@@ -201,7 +201,8 @@ async fn legacy_fields_survived(
             | Operation::Update { .. }
             | Operation::UpdateConfig { .. }
             | Operation::UpdateMemWalState { .. }
-            | Operation::UpdateBases { .. } => cursor - 1,
+            | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. } => cursor - 1,
             // Overwrite replaces every field, even with an identical legacy schema.
             _ => return Ok(false),
         };

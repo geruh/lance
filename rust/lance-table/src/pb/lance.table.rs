@@ -492,306 +492,828 @@ impl ::prost::Name for ExternalFile {
         "/lance.table.ExternalFile".into()
     }
 }
-/// Fragment storage layout for this version.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FragmentTreeMetadata {
-    #[prost(oneof = "fragment_tree_metadata::Layout", tags = "1")]
-    pub layout: ::core::option::Option<fragment_tree_metadata::Layout>,
-}
-/// Nested message and enum types in `FragmentTreeMetadata`.
-pub mod fragment_tree_metadata {
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Layout {
-        #[prost(message, tag = "1")]
-        Tree(super::FragmentTree),
-    }
-}
-impl ::prost::Name for FragmentTreeMetadata {
-    const NAME: &'static str = "FragmentTreeMetadata";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.FragmentTreeMetadata".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.FragmentTreeMetadata".into()
-    }
-}
-/// Fragment state for one Version Manifest.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FragmentTree {
-    /// Mutations not represented by the selected root.
-    #[prost(message, repeated, tag = "3")]
-    pub mutations_since_root: ::prost::alloc::vec::Vec<FragmentTreeMutation>,
-    /// Next unused action sequence for this version.
-    #[prost(uint64, tag = "4")]
-    pub next_action_sequence: u64,
-    #[prost(oneof = "fragment_tree::Root", tags = "1, 2")]
-    pub root: ::core::option::Option<fragment_tree::Root>,
-}
-/// Nested message and enum types in `FragmentTree`.
-pub mod fragment_tree {
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Root {
-        #[prost(message, tag = "1")]
-        InlineRoot(super::FragmentTreeRoot),
-        /// Exactly 16 UUID bytes in display order. Resolves under this dataset as
-        /// _bt/root/{lowercase hyphenated UUID}.root.
-        #[prost(bytes, tag = "2")]
-        RootUuid(::prost::alloc::vec::Vec<u8>),
-    }
-}
-impl ::prost::Name for FragmentTree {
-    const NAME: &'static str = "FragmentTree";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.FragmentTree".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.FragmentTree".into()
-    }
-}
-/// Inline or external root state.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FragmentTreeRoot {
-    #[prost(message, repeated, tag = "1")]
-    pub children: ::prost::alloc::vec::Vec<FragmentTreeChild>,
-    #[prost(message, repeated, tag = "2")]
-    pub buffer: ::prost::alloc::vec::Vec<FragmentTreeMutation>,
-    /// First action sequence not represented by this root.
-    #[prost(uint64, tag = "3")]
-    pub next_action_sequence: u64,
-}
-impl ::prost::Name for FragmentTreeRoot {
-    const NAME: &'static str = "FragmentTreeRoot";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.FragmentTreeRoot".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.FragmentTreeRoot".into()
-    }
-}
-/// Children are ordered by min_key. A child owns [min_key, next min_key);
-/// the last child inherits its parent's upper bound.
+/// Reference to an immutable object under `_meta/` relative to a resolved dataset base.
+///
+/// Nested base_id resolution invariant: when an object O is reached through a
+/// reference whose resolved dataset root is B, any nested RelativeObjectRef or
+/// DataFile/DeletionFile/IndexMetadata inside O with `base_id` absent resolves
+/// relative to B; an explicit `base_id` resolves through the outer Manifest's
+/// `base_paths\[base_id\]`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct FragmentTreeChild {
-    /// Tree object path relative to its resolved dataset.
+pub struct RelativeObjectRef {
+    /// Normalized relative path under the resolved dataset root (e.g. `_meta/sst/{uuid}.lance`).
     #[prost(string, tag = "1")]
-    pub path: ::prost::alloc::string::String,
-    /// Absent inherits the containing object's dataset. Otherwise matches BasePath.id
-    /// in Manifest.base_paths; zero is a valid ID.
+    pub relative_path: ::prost::alloc::string::String,
+    /// Absent inherits the containing object's resolved dataset root.
+    /// Present matches `BasePath.id` in the outer `Manifest.base_paths`; zero is a valid ID.
     #[prost(uint32, optional, tag = "2")]
     pub base_id: ::core::option::Option<u32>,
-    /// Inclusive lower bound of this child's fragment-ID range. It need not
-    /// equal an ID currently stored in the child.
-    #[prost(uint64, tag = "3")]
-    pub min_key: u64,
-    /// Fragment count in this subtree, including this object's buffer.
-    #[prost(uint64, tag = "4")]
-    pub num_keys: u64,
-    /// Edges from this object to its leaves. Zero for a leaf.
-    #[prost(uint32, tag = "5")]
-    pub height: u32,
-    /// Direct child count. Zero for a leaf.
-    #[prost(uint32, tag = "6")]
-    pub num_children: u32,
-    /// Physical rows in this subtree, including this object's buffer.
-    #[prost(uint64, tag = "7")]
-    pub total_rows: u64,
-    /// Stored byte length of the child object.
-    #[prost(uint64, tag = "8")]
-    pub object_size: u64,
-    /// Every mutation for this leaf's range at or below this value has been
-    /// applied, and none remain buffered above it. Zero means none. Must be 0
-    /// for interiors.
-    #[prost(uint64, tag = "9")]
-    pub materialized_through_action_sequence: u64,
-    /// Visible rows in this subtree, including this object's buffer.
-    #[prost(uint64, tag = "10")]
-    pub visible_rows: u64,
-}
-impl ::prost::Name for FragmentTreeChild {
-    const NAME: &'static str = "FragmentTreeChild";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.FragmentTreeChild".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.FragmentTreeChild".into()
-    }
-}
-/// Interior routing node.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FragmentTreeNode {
-    #[prost(message, repeated, tag = "1")]
-    pub children: ::prost::alloc::vec::Vec<FragmentTreeChild>,
-    #[prost(message, repeated, tag = "2")]
-    pub buffer: ::prost::alloc::vec::Vec<FragmentTreeMutation>,
-}
-impl ::prost::Name for FragmentTreeNode {
-    const NAME: &'static str = "FragmentTreeNode";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.FragmentTreeNode".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.FragmentTreeNode".into()
-    }
-}
-/// Validated mutation with exact after-minus-before aggregate deltas.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FragmentTreeMutation {
-    #[prost(uint64, tag = "1")]
-    pub action_sequence: u64,
-    #[prost(message, optional, tag = "2")]
-    pub action: ::core::option::Option<FragmentAction>,
-    #[prost(sint64, tag = "3")]
-    pub fragment_count_delta: i64,
-    #[prost(sint64, tag = "4")]
-    pub total_rows_delta: i64,
-    #[prost(sint64, tag = "5")]
-    pub visible_rows_delta: i64,
-}
-impl ::prost::Name for FragmentTreeMutation {
-    const NAME: &'static str = "FragmentTreeMutation";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.FragmentTreeMutation".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.FragmentTreeMutation".into()
-    }
-}
-/// upsert_fragment replaces the complete record. Use it for changes that other
-/// actions cannot express, including overlays, version sequences, and row IDs.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FragmentAction {
-    #[prost(oneof = "fragment_action::Action", tags = "1, 2, 3, 4, 5, 6, 7")]
-    pub action: ::core::option::Option<fragment_action::Action>,
-}
-/// Nested message and enum types in `FragmentAction`.
-pub mod fragment_action {
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Action {
-        #[prost(message, tag = "1")]
-        UpsertFragment(super::DataFragment),
-        #[prost(uint64, tag = "2")]
-        RemoveFragment(u64),
-        #[prost(message, tag = "3")]
-        AddDataFile(super::AddDataFile),
-        #[prost(message, tag = "4")]
-        RemoveDataFile(super::RemoveDataFile),
-        #[prost(message, tag = "5")]
-        AddDeletionFile(super::AddDeletionFile),
-        #[prost(message, tag = "6")]
-        ClearDeletionFile(super::ClearDeletionFile),
-        #[prost(message, tag = "7")]
-        ReplaceDataFile(super::ReplaceDataFile),
-    }
-}
-impl ::prost::Name for FragmentAction {
-    const NAME: &'static str = "FragmentAction";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.FragmentAction".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.FragmentAction".into()
-    }
-}
-/// Append to the ordered file list.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct AddDataFile {
-    #[prost(uint64, tag = "1")]
-    pub frag_id: u64,
-    #[prost(message, optional, tag = "2")]
-    pub file: ::core::option::Option<DataFile>,
-}
-impl ::prost::Name for AddDataFile {
-    const NAME: &'static str = "AddDataFile";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.AddDataFile".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.AddDataFile".into()
-    }
-}
-/// Remove every matching path, preserving order.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct RemoveDataFile {
-    #[prost(uint64, tag = "1")]
-    pub frag_id: u64,
-    #[prost(string, tag = "2")]
-    pub path: ::prost::alloc::string::String,
-}
-impl ::prost::Name for RemoveDataFile {
-    const NAME: &'static str = "RemoveDataFile";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.RemoveDataFile".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.RemoveDataFile".into()
-    }
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct AddDeletionFile {
-    #[prost(uint64, tag = "1")]
-    pub frag_id: u64,
-    #[prost(message, optional, tag = "2")]
-    pub deletion_file: ::core::option::Option<DeletionFile>,
-}
-impl ::prost::Name for AddDeletionFile {
-    const NAME: &'static str = "AddDeletionFile";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.AddDeletionFile".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.AddDeletionFile".into()
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct ClearDeletionFile {
-    #[prost(uint64, tag = "1")]
-    pub frag_id: u64,
-}
-impl ::prost::Name for ClearDeletionFile {
-    const NAME: &'static str = "ClearDeletionFile";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.ClearDeletionFile".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.ClearDeletionFile".into()
-    }
-}
-/// On the first expected_path match, replace path, file_size_bytes, and base_id.
-/// Preserve its column mapping and file version.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct ReplaceDataFile {
-    #[prost(uint64, tag = "1")]
-    pub frag_id: u64,
-    #[prost(string, tag = "2")]
-    pub expected_path: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub path: ::prost::alloc::string::String,
+    /// 32-byte BLAKE3 digest of the raw file bytes, used for integrity checks and CDC/GC dedup.
+    #[prost(bytes = "vec", tag = "3")]
+    pub content_hash: ::prost::alloc::vec::Vec<u8>,
+    /// Exact file length in bytes.
     #[prost(uint64, tag = "4")]
     pub file_size_bytes: u64,
-    /// Absent inherits the resolved dataset of the tree object or Version Manifest
-    /// containing this mutation. Otherwise matches BasePath.id in Manifest.base_paths.
+}
+impl ::prost::Name for RelativeObjectRef {
+    const NAME: &'static str = "RelativeObjectRef";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.RelativeObjectRef".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.RelativeObjectRef".into()
+    }
+}
+/// Reference to an immutable native Lance File v2.2 Metadata LSM SSTable (`_meta/sst/{uuid}.lance`).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SstRef {
+    /// Relative object location, content hash, and exact size.
+    #[prost(message, optional, tag = "1")]
+    pub object: ::core::option::Option<RelativeObjectRef>,
+    /// Minimum commit sequence number represented in this SST.
+    #[prost(uint64, tag = "2")]
+    pub min_seq: u64,
+    /// Maximum commit sequence number represented in this SST.
+    #[prost(uint64, tag = "3")]
+    pub max_seq: u64,
+    /// Inclusive minimum unsigned lexicographic sort key in this SST.
+    /// For `LSM_DOMAIN_FRAG` this is the variable-length byte `order_key` (len >= 4).
+    /// For `LSM_DOMAIN_IDX` this is the index key (`name\0` + 16-byte UUID).
+    #[prost(bytes = "vec", tag = "4")]
+    pub min_order_key: ::prost::alloc::vec::Vec<u8>,
+    /// Inclusive maximum unsigned lexicographic sort key in this SST.
+    #[prost(bytes = "vec", tag = "5")]
+    pub max_order_key: ::prost::alloc::vec::Vec<u8>,
+    /// Number of live entries (L2 base) or delta action entries (L0/L1 delta) in this SST.
+    #[prost(uint64, tag = "6")]
+    pub num_entries: u64,
+    /// Exact sum of visible rows across all live fragments in an L2 base SST.
+    /// Absent for delta SSTs or whenever any fragment in the SST has an unknown row count.
+    #[prost(uint64, optional, tag = "7")]
+    pub visible_rows: ::core::option::Option<u64>,
+    /// Signed net visible-row delta across entries in an L0/L1 delta SST.
+    #[prost(sint64, tag = "8")]
+    pub visible_rows_delta: i64,
+    /// True when any fragment entry in this SST has an unknown visible-row count
+    /// (e.g. legacy fragments without physical_rows). Forces exact fallback during `take(offset)`.
+    #[prost(bool, tag = "9")]
+    pub has_unknown_visible_rows: bool,
+    /// Advisory size in bytes of the Lance v2.2 metadata suffix (from global buffer 0 to EOF).
+    /// Absent if unknown; when present, enables single-tail-read cold SST open.
+    #[prost(uint64, optional, tag = "10")]
+    pub file_metadata_size_bytes: ::core::option::Option<u64>,
+    /// Commit-time starting row ID when resolving commit-position-independent spilled L0 SSTs.
+    /// Absent for materialized L1/L2 SSTs or when not applicable.
+    #[prost(uint64, optional, tag = "11")]
+    pub row_id_base: ::core::option::Option<u64>,
+    /// Commit-time base order key when resolving commit-position-independent spilled append SSTs.
+    /// Absent for materialized L1/L2 SSTs or when explicit order keys are stored per entry.
+    #[prost(bytes = "vec", optional, tag = "12")]
+    pub order_key_base: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+impl ::prost::Name for SstRef {
+    const NAME: &'static str = "SstRef";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.SstRef".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.SstRef".into()
+    }
+}
+/// One L1 delta run, partitioned along active L2 SST boundaries so no delta partition
+/// straddles two L2 base SSTs.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct L1Run {
+    /// Minimum commit sequence included in this run.
+    #[prost(uint64, tag = "1")]
+    pub min_seq: u64,
+    /// Maximum commit sequence included in this run.
+    #[prost(uint64, tag = "2")]
+    pub max_seq: u64,
+    /// Non-overlapping delta SSTs sorted by `min_order_key`.
+    #[prost(message, repeated, tag = "3")]
+    pub partitions: ::prost::alloc::vec::Vec<SstRef>,
+}
+impl ::prost::Name for L1Run {
+    const NAME: &'static str = "L1Run";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.L1Run".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.L1Run".into()
+    }
+}
+/// Sparse secondary index entry mapping a fragment ID to its non-default `order_key`.
+/// Only fragments whose `order_key` differs from `u32::to_be_bytes(frag_id)` need an entry.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FidxEntry {
+    #[prost(uint64, tag = "1")]
+    pub frag_id: u64,
+    /// Present gives the live fragment's `order_key` (len >= 4).
+    /// Absent is a tombstone indicating the fragment was removed or reverted to default key.
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub order_key: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+impl ::prost::Name for FidxEntry {
+    const NAME: &'static str = "FidxEntry";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.FidxEntry".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.FidxEntry".into()
+    }
+}
+/// Independent compaction root for the fragment metadata domain (`LSM_DOMAIN_FRAG`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FragDomainRoot {
+    /// Highest commit sequence materialized into `l1_runs` / `l2_base`.
+    #[prost(uint64, tag = "1")]
+    pub materialized_seq: u64,
+    /// Bounded L1 delta runs (newest last), each partitioned along L2 boundaries.
+    #[prost(message, repeated, tag = "2")]
+    pub l1_runs: ::prost::alloc::vec::Vec<L1Run>,
+    /// Non-overlapping L2 base SSTs sorted by `min_order_key`.
+    #[prost(message, repeated, tag = "3")]
+    pub l2_base: ::prost::alloc::vec::Vec<SstRef>,
+    /// Inline sparse `frag_id -> order_key` redirects when count is small (<= 256).
+    #[prost(message, repeated, tag = "4")]
+    pub inline_fidx: ::prost::alloc::vec::Vec<FidxEntry>,
+    /// External sorted `fidx` SSTs when redirect count exceeds the inline threshold.
+    #[prost(message, repeated, tag = "5")]
+    pub fidx_ssts: ::prost::alloc::vec::Vec<SstRef>,
+}
+impl ::prost::Name for FragDomainRoot {
+    const NAME: &'static str = "FragDomainRoot";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.FragDomainRoot".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.FragDomainRoot".into()
+    }
+}
+/// Independent compaction root for the index metadata domain (`LSM_DOMAIN_IDX`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IdxDomainRoot {
+    /// Highest commit sequence materialized into `l1_runs` / `l2_base`.
+    #[prost(uint64, tag = "1")]
+    pub materialized_seq: u64,
+    /// Bounded L1 index delta runs (newest last).
+    #[prost(message, repeated, tag = "2")]
+    pub l1_runs: ::prost::alloc::vec::Vec<L1Run>,
+    /// Non-overlapping L2 index base SSTs sorted by `min_order_key`.
+    #[prost(message, repeated, tag = "3")]
+    pub l2_base: ::prost::alloc::vec::Vec<SstRef>,
+}
+impl ::prost::Name for IdxDomainRoot {
+    const NAME: &'static str = "IdxDomainRoot";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.IdxDomainRoot".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.IdxDomainRoot".into()
+    }
+}
+/// Immutable Superblock persisted at `_meta/sb/{uuid}.sb` (or embedded in InlineLsmSuperblock
+/// for micro-tables <= 4 KiB).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmSuperblock {
+    #[prost(message, optional, tag = "1")]
+    pub frag_root: ::core::option::Option<FragDomainRoot>,
+    #[prost(message, optional, tag = "2")]
+    pub idx_root: ::core::option::Option<IdxDomainRoot>,
+    /// Optional lazy-loaded immutable recent transaction index (`_meta/txidx/{uuid}.pb`).
+    /// Excluded from the normal Superblock size budget; survives Compaction, Restore, and Overwrite.
+    #[prost(message, optional, tag = "3")]
+    pub recent_tx_index_ref: ::core::option::Option<RelativeObjectRef>,
+}
+impl ::prost::Name for LsmSuperblock {
+    const NAME: &'static str = "LsmSuperblock";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmSuperblock".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmSuperblock".into()
+    }
+}
+/// Micro-table inline representation (`<= 4 KiB`, zero `_meta/` SST objects).
+/// When `inline_fragments` is non-empty, `superblock.frag_root.l2_base` MUST be empty.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InlineLsmSuperblock {
+    #[prost(message, optional, tag = "1")]
+    pub superblock: ::core::option::Option<LsmSuperblock>,
+    #[prost(message, repeated, tag = "2")]
+    pub inline_fragments: ::prost::alloc::vec::Vec<DataFragment>,
+    /// Parallel to `inline_fragments`: exact `order_key` of each inline fragment.
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    pub inline_order_keys: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// Serialized `pb::IndexMetadata` bytes for inline indices (avoids circular import with table.proto).
+    #[prost(bytes = "vec", repeated, tag = "4")]
+    pub inline_indices_pb: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+}
+impl ::prost::Name for InlineLsmSuperblock {
+    const NAME: &'static str = "InlineLsmSuperblock";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.InlineLsmSuperblock".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.InlineLsmSuperblock".into()
+    }
+}
+/// SST-local column layout shape stored in Global Buffer 1 (`LsmLayoutDict`).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmLayoutShape {
+    #[prost(int32, repeated, tag = "1")]
+    pub fields: ::prost::alloc::vec::Vec<i32>,
+    #[prost(int32, repeated, tag = "2")]
+    pub column_indices: ::prost::alloc::vec::Vec<i32>,
+    #[prost(uint32, tag = "3")]
+    pub file_major_version: u32,
+    #[prost(uint32, tag = "4")]
+    pub file_minor_version: u32,
+}
+impl ::prost::Name for LsmLayoutShape {
+    const NAME: &'static str = "LsmLayoutShape";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmLayoutShape".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmLayoutShape".into()
+    }
+}
+/// SST-local Global Buffer 1 dictionary mapping `layout_shape_id` (0-based index) to column shape.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmLayoutDict {
+    #[prost(message, repeated, tag = "1")]
+    pub shapes: ::prost::alloc::vec::Vec<LsmLayoutShape>,
+}
+impl ::prost::Name for LsmLayoutDict {
+    const NAME: &'static str = "LsmLayoutDict";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmLayoutDict".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmLayoutDict".into()
+    }
+}
+/// Lossless compact representation of `DataFile` inside an SST leaf page.
+/// References `layout_shape_id` in the enclosing SST's Global Buffer 1 (`LsmLayoutDict`).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmCompactDataFile {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub layout_shape_id: u32,
+    #[prost(uint64, tag = "3")]
+    pub file_size_bytes: u64,
+    #[prost(uint64, tag = "4")]
+    pub file_metadata_size_bytes: u64,
     #[prost(uint32, optional, tag = "5")]
     pub base_id: ::core::option::Option<u32>,
 }
-impl ::prost::Name for ReplaceDataFile {
-    const NAME: &'static str = "ReplaceDataFile";
+impl ::prost::Name for LsmCompactDataFile {
+    const NAME: &'static str = "LsmCompactDataFile";
     const PACKAGE: &'static str = "lance.table";
     fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.ReplaceDataFile".into()
+        "lance.table.LsmCompactDataFile".into()
     }
     fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.ReplaceDataFile".into()
+        "/lance.table.LsmCompactDataFile".into()
+    }
+}
+/// Lossless compact representation of `DataFragment` inside an SST leaf page.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmCompactFragment {
+    #[prost(bytes = "vec", tag = "1")]
+    pub order_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub id: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub files: ::prost::alloc::vec::Vec<LsmCompactDataFile>,
+    #[prost(message, repeated, tag = "4")]
+    pub overlays: ::prost::alloc::vec::Vec<DataOverlayFile>,
+    #[prost(message, optional, tag = "5")]
+    pub deletion_file: ::core::option::Option<DeletionFile>,
+    #[prost(uint64, tag = "12")]
+    pub physical_rows: u64,
+    #[prost(uint32, optional, tag = "13")]
+    pub clustering_id: ::core::option::Option<u32>,
+    #[prost(map = "string, string", tag = "14")]
+    pub metadata:
+        ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    #[prost(oneof = "lsm_compact_fragment::RowIdSequence", tags = "6, 7")]
+    pub row_id_sequence: ::core::option::Option<lsm_compact_fragment::RowIdSequence>,
+    #[prost(
+        oneof = "lsm_compact_fragment::LastUpdatedAtVersionSequence",
+        tags = "8, 9"
+    )]
+    pub last_updated_at_version_sequence:
+        ::core::option::Option<lsm_compact_fragment::LastUpdatedAtVersionSequence>,
+    #[prost(
+        oneof = "lsm_compact_fragment::CreatedAtVersionSequence",
+        tags = "10, 11"
+    )]
+    pub created_at_version_sequence:
+        ::core::option::Option<lsm_compact_fragment::CreatedAtVersionSequence>,
+}
+/// Nested message and enum types in `LsmCompactFragment`.
+pub mod lsm_compact_fragment {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum RowIdSequence {
+        #[prost(bytes, tag = "6")]
+        InlineRowIds(::prost::alloc::vec::Vec<u8>),
+        #[prost(message, tag = "7")]
+        ColumnRowIds(super::RowLineageColumn),
+    }
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum LastUpdatedAtVersionSequence {
+        #[prost(bytes, tag = "8")]
+        InlineLastUpdatedAtVersions(::prost::alloc::vec::Vec<u8>),
+        #[prost(message, tag = "9")]
+        ColumnLastUpdatedAtVersions(super::RowLineageColumn),
+    }
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum CreatedAtVersionSequence {
+        #[prost(bytes, tag = "10")]
+        InlineCreatedAtVersions(::prost::alloc::vec::Vec<u8>),
+        #[prost(message, tag = "11")]
+        ColumnCreatedAtVersions(super::RowLineageColumn),
+    }
+}
+impl ::prost::Name for LsmCompactFragment {
+    const NAME: &'static str = "LsmCompactFragment";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmCompactFragment".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmCompactFragment".into()
+    }
+}
+/// One logical leaf row stored in the `leaf_page: Binary` column of a fragment L2 base SST.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmFragLeafPage {
+    #[prost(message, repeated, tag = "1")]
+    pub fragments: ::prost::alloc::vec::Vec<LsmCompactFragment>,
+}
+impl ::prost::Name for LsmFragLeafPage {
+    const NAME: &'static str = "LsmFragLeafPage";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmFragLeafPage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmFragLeafPage".into()
+    }
+}
+/// One logical leaf row stored in the `leaf_page: Binary` column of a fragment L0/L1 delta SST.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmFragDeltaLeafPage {
+    #[prost(message, repeated, tag = "1")]
+    pub actions: ::prost::alloc::vec::Vec<LsmFragDeltaAction>,
+}
+impl ::prost::Name for LsmFragDeltaLeafPage {
+    const NAME: &'static str = "LsmFragDeltaLeafPage";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmFragDeltaLeafPage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmFragDeltaLeafPage".into()
+    }
+}
+/// One logical leaf row stored in the `leaf_page: Binary` column of an index L2 base SST.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmIdxLeafPage {
+    /// Index sort keys (`name\0` + 16-byte UUID), parallel to `indices_pb`.
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub keys: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// Serialized `pb::IndexMetadata` messages, parallel to `keys`.
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub indices_pb: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+}
+impl ::prost::Name for LsmIdxLeafPage {
+    const NAME: &'static str = "LsmIdxLeafPage";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmIdxLeafPage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmIdxLeafPage".into()
+    }
+}
+/// One logical leaf row stored in the `leaf_page: Binary` column of an index L0/L1 delta SST.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmIdxDeltaLeafPage {
+    #[prost(message, repeated, tag = "1")]
+    pub actions: ::prost::alloc::vec::Vec<LsmIdxDeltaAction>,
+}
+impl ::prost::Name for LsmIdxDeltaLeafPage {
+    const NAME: &'static str = "LsmIdxDeltaLeafPage";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmIdxDeltaLeafPage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmIdxDeltaLeafPage".into()
+    }
+}
+/// One entry in Global Buffer 2 (`LsmLeafDirectory`) of a Metadata LSM SST.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmLeafDirEntry {
+    #[prost(uint32, tag = "1")]
+    pub row_idx: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub min_order_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub max_order_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub min_frag_id: u64,
+    #[prost(uint64, tag = "5")]
+    pub max_frag_id: u64,
+    #[prost(uint32, tag = "6")]
+    pub num_entries: u32,
+    /// Prefix sum of visible rows strictly before this leaf (L2 base SSTs; 0 if unknown).
+    #[prost(uint64, tag = "7")]
+    pub visible_rows_prefix_sum: u64,
+    /// Visible rows inside this leaf (L2 base SSTs).
+    #[prost(uint64, tag = "8")]
+    pub leaf_visible_rows: u64,
+    /// Signed net visible-row delta across actions in this leaf (L0/L1 delta SSTs).
+    #[prost(sint64, tag = "9")]
+    pub visible_rows_delta: i64,
+    /// True if any entry in this leaf has an unknown visible-row count.
+    #[prost(bool, tag = "10")]
+    pub has_unknown_visible_rows: bool,
+}
+impl ::prost::Name for LsmLeafDirEntry {
+    const NAME: &'static str = "LsmLeafDirEntry";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmLeafDirEntry".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmLeafDirEntry".into()
+    }
+}
+/// Global Buffer 2 of a Metadata LSM SST: directory routing each row in `leaf_page`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmLeafDirectory {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<LsmLeafDirEntry>,
+}
+impl ::prost::Name for LsmLeafDirectory {
+    const NAME: &'static str = "LsmLeafDirectory";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmLeafDirectory".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmLeafDirectory".into()
+    }
+}
+/// Authoritative post-image fragment delta action with strict previous-state chain verification.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmFragDeltaAction {
+    #[prost(uint64, tag = "1")]
+    pub frag_id: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub order_key: ::prost::alloc::vec::Vec<u8>,
+    /// Exact visible-row count before this action (`None` for brand-new fragment or legacy unknown).
+    /// Compaction verifies this matches the prior state and rejects mismatches as corruption.
+    #[prost(uint64, optional, tag = "3")]
+    pub prev_visible_rows: ::core::option::Option<u64>,
+    /// Exact visible-row count after this action (`None` for removal or legacy unknown).
+    #[prost(uint64, optional, tag = "4")]
+    pub new_visible_rows: ::core::option::Option<u64>,
+    /// True if the prior fragment existed with an unknown visible-row count.
+    #[prost(bool, tag = "5")]
+    pub prev_had_unknown_rows: bool,
+    /// True if the resulting fragment has an unknown visible-row count.
+    #[prost(bool, tag = "6")]
+    pub new_has_unknown_rows: bool,
+    /// 32-byte BLAKE3 digest of canonical serialized prior `DeletionFile`.
+    /// Absent when the fragment did not exist or had no deletion file prior to this action.
+    #[prost(bytes = "vec", optional, tag = "7")]
+    pub prev_deletion_digest: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// 32-byte BLAKE3 digest of canonical serialized resulting `DeletionFile`.
+    /// Absent when the fragment is removed or has no deletion file after this action.
+    #[prost(bytes = "vec", optional, tag = "8")]
+    pub new_deletion_digest: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(oneof = "lsm_frag_delta_action::Action", tags = "9, 10, 11, 12")]
+    pub action: ::core::option::Option<lsm_frag_delta_action::Action>,
+}
+/// Nested message and enum types in `LsmFragDeltaAction`.
+pub mod lsm_frag_delta_action {
+    /// Replace or clear only the fragment's deletion file.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct ReplaceDeletionFile {
+        /// Absent clears the deletion file; present installs the authoritative merged deletion file.
+        #[prost(message, optional, tag = "1")]
+        pub deletion_file: ::core::option::Option<super::DeletionFile>,
+    }
+    impl ::prost::Name for ReplaceDeletionFile {
+        const NAME: &'static str = "ReplaceDeletionFile";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.LsmFragDeltaAction.ReplaceDeletionFile".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.LsmFragDeltaAction.ReplaceDeletionFile".into()
+        }
+    }
+    /// Remove the fragment entirely.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct RemoveFragment {}
+    impl ::prost::Name for RemoveFragment {
+        const NAME: &'static str = "RemoveFragment";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.LsmFragDeltaAction.RemoveFragment".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.LsmFragDeltaAction.RemoveFragment".into()
+        }
+    }
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Action {
+        /// Complete post-image fragment record (self-contained; uses `DataFragment`).
+        #[prost(message, tag = "9")]
+        UpsertFragment(super::DataFragment),
+        /// Update or clear the deletion file on an existing fragment.
+        #[prost(message, tag = "10")]
+        ReplaceDeletionFile(ReplaceDeletionFile),
+        /// Remove an existing fragment.
+        #[prost(message, tag = "11")]
+        RemoveFragment(RemoveFragment),
+        /// Compact fragment record (used inside delta SSTs referencing the SST's GB1 `LsmLayoutDict`).
+        #[prost(message, tag = "12")]
+        UpsertCompactFragment(super::LsmCompactFragment),
+    }
+}
+impl ::prost::Name for LsmFragDeltaAction {
+    const NAME: &'static str = "LsmFragDeltaAction";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmFragDeltaAction".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmFragDeltaAction".into()
+    }
+}
+/// Index metadata delta action for `LSM_DOMAIN_IDX`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmIdxDeltaAction {
+    /// Deterministic index key (`name\0` + 16-byte UUID).
+    #[prost(bytes = "vec", tag = "1")]
+    pub index_key: ::prost::alloc::vec::Vec<u8>,
+    /// 16-byte index UUID.
+    #[prost(bytes = "vec", tag = "2")]
+    pub index_uuid: ::prost::alloc::vec::Vec<u8>,
+    /// Logical index name.
+    #[prost(string, tag = "3")]
+    pub index_name: ::prost::alloc::string::String,
+    #[prost(oneof = "lsm_idx_delta_action::Action", tags = "4, 5")]
+    pub action: ::core::option::Option<lsm_idx_delta_action::Action>,
+}
+/// Nested message and enum types in `LsmIdxDeltaAction`.
+pub mod lsm_idx_delta_action {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Action {
+        /// Serialized `pb::IndexMetadata` to insert or replace.
+        #[prost(bytes, tag = "4")]
+        UpsertIndexPb(::prost::alloc::vec::Vec<u8>),
+        /// True removes the index segment identified by `index_key`.
+        #[prost(bool, tag = "5")]
+        RemoveIndex(bool),
+    }
+}
+impl ::prost::Name for LsmIdxDeltaAction {
+    const NAME: &'static str = "LsmIdxDeltaAction";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmIdxDeltaAction".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmIdxDeltaAction".into()
+    }
+}
+/// Inline L0 delta payload embedded directly inside a Commit Pointer (`<= 16 KiB`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct L0InlineDelta {
+    #[prost(message, repeated, tag = "1")]
+    pub frag_actions: ::prost::alloc::vec::Vec<LsmFragDeltaAction>,
+    #[prost(message, repeated, tag = "2")]
+    pub idx_actions: ::prost::alloc::vec::Vec<LsmIdxDeltaAction>,
+    #[prost(message, repeated, tag = "3")]
+    pub fidx_updates: ::prost::alloc::vec::Vec<FidxEntry>,
+}
+impl ::prost::Name for L0InlineDelta {
+    const NAME: &'static str = "L0InlineDelta";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.L0InlineDelta".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.L0InlineDelta".into()
+    }
+}
+/// One commit's L0 entry carried in `ManifestLsmMetadata`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct L0Entry {
+    /// Commit version number; strictly increasing within `(materialized_seq, manifest.version]`.
+    #[prost(uint64, tag = "1")]
+    pub seq: u64,
+    #[prost(enumeration = "LsmDomain", tag = "2")]
+    pub domain: i32,
+    /// Equals `Transaction.uuid` (branch-scoped) for idempotency and compaction digest.
+    #[prost(string, tag = "3")]
+    pub tx_uuid: ::prost::alloc::string::String,
+    #[prost(oneof = "l0_entry::Payload", tags = "4, 5")]
+    pub payload: ::core::option::Option<l0_entry::Payload>,
+}
+/// Nested message and enum types in `L0Entry`.
+pub mod l0_entry {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Payload {
+        #[prost(message, tag = "4")]
+        InlineDelta(super::L0InlineDelta),
+        #[prost(message, tag = "5")]
+        SpilledSst(super::SstRef),
+    }
+}
+impl ::prost::Name for L0Entry {
+    const NAME: &'static str = "L0Entry";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.L0Entry".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.L0Entry".into()
+    }
+}
+/// Immutable external schema snapshot stored at `_meta/schema/{uuid}.pb` when schema > 4 KiB.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmSchemaSnapshot {
+    #[prost(message, repeated, tag = "1")]
+    pub fields: ::prost::alloc::vec::Vec<::lance_file::format::pb::Field>,
+    #[prost(map = "string, bytes", tag = "2")]
+    pub schema_metadata:
+        ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::vec::Vec<u8>>,
+}
+impl ::prost::Name for LsmSchemaSnapshot {
+    const NAME: &'static str = "LsmSchemaSnapshot";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmSchemaSnapshot".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmSchemaSnapshot".into()
+    }
+}
+/// One idempotency mapping entry inside `_meta/txidx/{uuid}.pb`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmRecentTxEntry {
+    #[prost(string, tag = "1")]
+    pub tx_uuid: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+}
+impl ::prost::Name for LsmRecentTxEntry {
+    const NAME: &'static str = "LsmRecentTxEntry";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmRecentTxEntry".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmRecentTxEntry".into()
+    }
+}
+/// Lazy-loaded immutable recent transaction idempotency window (`_meta/txidx/{uuid}.pb`).
+/// Preserved across Compaction, Restore, and Overwrite; excluded from the Superblock size budget.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LsmRecentTxIndex {
+    /// Inclusive lowest version covered by this index without relying on `_versions/` history.
+    #[prost(uint64, tag = "1")]
+    pub min_covered_version: u64,
+    /// Inclusive highest version covered by this index.
+    #[prost(uint64, tag = "2")]
+    pub max_covered_version: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub entries: ::prost::alloc::vec::Vec<LsmRecentTxEntry>,
+}
+impl ::prost::Name for LsmRecentTxIndex {
+    const NAME: &'static str = "LsmRecentTxIndex";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmRecentTxIndex".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmRecentTxIndex".into()
+    }
+}
+/// Commit Pointer extension embedded at field 22 of `Manifest` when `FLAG_MANIFEST_LSM` is set.
+/// Contains ONLY LSM-specific state; all scalar Manifest fields live on the outer `Manifest`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ManifestLsmMetadata {
+    /// Wire format version of this LSM extension (current = 1; unknown versions fail closed).
+    #[prost(uint32, tag = "1")]
+    pub format_version: u32,
+    /// Parent version number on this branch (`None` for initial version 1).
+    #[prost(uint64, optional, tag = "2")]
+    pub parent_version: ::core::option::Option<u64>,
+    /// Equals `Transaction.uuid` (branch-scoped). Retained here even when
+    /// `FLAG_DISABLE_TRANSACTION_FILE` is set so lost-ACK recovery stays exact.
+    #[prost(string, tag = "3")]
+    pub tx_uuid: ::prost::alloc::string::String,
+    /// Monotonic highest `order_key` ever assigned in this lineage.
+    /// Empty only before the first fragment is committed; Restore takes `max(current, target)`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub tail_order_key: ::prost::alloc::vec::Vec<u8>,
+    /// Exact count of live fragments in this snapshot.
+    #[prost(uint64, tag = "5")]
+    pub total_fragments: u64,
+    /// Exact sum of physical rows across all live fragments (`None` if any fragment has unknown count).
+    #[prost(uint64, optional, tag = "6")]
+    pub total_rows: ::core::option::Option<u64>,
+    /// Exact sum of visible rows across all live fragments (`None` if any fragment has unknown count).
+    #[prost(uint64, optional, tag = "7")]
+    pub visible_rows: ::core::option::Option<u64>,
+    /// Optional external schema snapshot (`_meta/schema/{uuid}.pb`).
+    /// Absent means schema lives inline in outer `Manifest.fields` / `Manifest.schema_metadata`.
+    /// Present means outer `Manifest.fields` MUST be empty.
+    #[prost(message, optional, tag = "8")]
+    pub schema_ref: ::core::option::Option<RelativeObjectRef>,
+    /// Pending fragment L0 entries with `seq` strictly increasing in `(frag_root.materialized_seq, version]`.
+    #[prost(message, repeated, tag = "11")]
+    pub frag_l0_tail: ::prost::alloc::vec::Vec<L0Entry>,
+    /// Pending index L0 entries with `seq` strictly increasing in `(idx_root.materialized_seq, version]`.
+    #[prost(message, repeated, tag = "12")]
+    pub idx_l0_tail: ::prost::alloc::vec::Vec<L0Entry>,
+    /// Unified Superblock: inline for micro-tables (`<= 4 KiB`), external ref otherwise.
+    #[prost(oneof = "manifest_lsm_metadata::Superblock", tags = "9, 10")]
+    pub superblock: ::core::option::Option<manifest_lsm_metadata::Superblock>,
+}
+/// Nested message and enum types in `ManifestLsmMetadata`.
+pub mod manifest_lsm_metadata {
+    /// Unified Superblock: inline for micro-tables (`<= 4 KiB`), external ref otherwise.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Superblock {
+        #[prost(message, tag = "9")]
+        InlineSuperblock(super::InlineLsmSuperblock),
+        #[prost(message, tag = "10")]
+        ExternalSuperblock(super::RelativeObjectRef),
+    }
+}
+impl ::prost::Name for ManifestLsmMetadata {
+    const NAME: &'static str = "ManifestLsmMetadata";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.ManifestLsmMetadata".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.ManifestLsmMetadata".into()
+    }
+}
+/// Logical metadata domain compacted independently under the same atomic Commit Pointer CAS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum LsmDomain {
+    Unspecified = 0,
+    /// Fragment metadata domain (fragments, data files, overlays, deletions, row lineage, fidx).
+    Frag = 1,
+    /// Index metadata domain (secondary indices, FRI, and MemWAL system index entries).
+    Idx = 2,
+}
+impl LsmDomain {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "LSM_DOMAIN_UNSPECIFIED",
+            Self::Frag => "LSM_DOMAIN_FRAG",
+            Self::Idx => "LSM_DOMAIN_IDX",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "LSM_DOMAIN_UNSPECIFIED" => Some(Self::Unspecified),
+            "LSM_DOMAIN_FRAG" => Some(Self::Frag),
+            "LSM_DOMAIN_IDX" => Some(Self::Idx),
+            _ => None,
+        }
     }
 }
 /// UUID type. encoded as 16 bytes.
@@ -823,10 +1345,11 @@ pub struct Manifest {
     /// Fragments of the dataset.
     #[prost(message, repeated, tag = "2")]
     pub fragments: ::prost::alloc::vec::Vec<DataFragment>,
-    /// Tree tables set this, leave fragments empty, and set bit 12 on both flag
-    /// fields. Old readers skip unknown fields and would otherwise see an empty table.
+    /// Metadata LSM tables set this, leave fragments empty and index_section
+    /// absent, and set bit 12 (`FLAG_MANIFEST_LSM`) on both flag fields. Old
+    /// readers skip unknown fields and would otherwise see an empty table.
     #[prost(message, optional, tag = "22")]
-    pub fragment_tree: ::core::option::Option<FragmentTreeMetadata>,
+    pub manifest_lsm: ::core::option::Option<ManifestLsmMetadata>,
     /// Snapshot version number.
     #[prost(uint64, tag = "3")]
     pub version: u64,
@@ -879,8 +1402,9 @@ pub struct Manifest {
     ///    instead of treating data_format.version as a snapshot-wide identity.
     ///    This bit is paired in the reader and writer feature words and is one-way.
     /// * 1 << 9: the table uses stable row ids and carries a fragment reuse index.
-    /// * 1 << 12: fragment records live in fragment_tree. The fragments list
-    ///    must be empty. Readers that do not know this bit must refuse the dataset.
+    /// * 1 << 12: table metadata lives in `manifest_lsm` (Disaggregated Metadata LSM).
+    ///    The `fragments` list must be empty and `index_section` must be absent.
+    ///    Both reader and writer words must set this bit; older clients fail closed.
     /// * 1 << 13: IndexMetadata.fields and covering_fields are independent
     ///    declarations. This bit requires 1 << 7 in both the reader and writer
     ///    flags, and the two bits are retained together: whenever this bit is set,
@@ -2032,7 +2556,7 @@ pub struct Transaction {
     /// a newer writer, and must treat it as unknown rather than fail.
     #[prost(
         oneof = "transaction::Operation",
-        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116"
+        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117"
     )]
     pub operation: ::core::option::Option<transaction::Operation>,
 }
@@ -2628,6 +3152,40 @@ pub mod transaction {
             "/lance.table.Transaction.UpdateBases".into()
         }
     }
+    /// A pure metadata-storage compaction operation for Disaggregated Metadata LSM
+    /// tables. Compacts L0/L1 metadata for a single domain without modifying logical
+    /// table data, schema, indices, or monotonic lineage high-water marks.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct CompactMetadata {
+        /// Which metadata domain (`LSM_DOMAIN_FRAG` or `LSM_DOMAIN_IDX`) was compacted.
+        #[prost(enumeration = "super::LsmDomain", tag = "1")]
+        pub domain: i32,
+        /// Previous materialized sequence for `domain` that this compaction built on.
+        #[prost(uint64, tag = "2")]
+        pub from_seq: u64,
+        /// New materialized sequence for `domain` after applying L0 prefix `(from_seq, to_seq]`.
+        #[prost(uint64, tag = "3")]
+        pub to_seq: u64,
+        /// 32-byte BLAKE3 hash of the expected parent domain root inside the Superblock.
+        #[prost(bytes = "vec", tag = "4")]
+        pub expected_domain_root_hash: ::prost::alloc::vec::Vec<u8>,
+        /// Expected `materialized_seq` of `domain` on the parent Superblock.
+        #[prost(uint64, tag = "5")]
+        pub expected_materialized_seq: u64,
+        /// 32-byte BLAKE3 digest over the deterministic ordered L0 entries in `(from_seq, to_seq]`.
+        #[prost(bytes = "vec", tag = "6")]
+        pub expected_l0_digest: ::prost::alloc::vec::Vec<u8>,
+    }
+    impl ::prost::Name for CompactMetadata {
+        const NAME: &'static str = "CompactMetadata";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.Transaction.CompactMetadata".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.Transaction.CompactMetadata".into()
+        }
+    }
     /// The mode of update operation
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
     #[repr(i32)]
@@ -2708,6 +3266,9 @@ pub mod transaction {
         /// manifest field it ignores (#9482).
         #[prost(message, tag = "116")]
         CompositeOperation(crate::format::pb_actions::CompositeOperation),
+        /// Pure metadata-storage compaction for Disaggregated Metadata LSM tables.
+        #[prost(message, tag = "117")]
+        CompactMetadata(CompactMetadata),
     }
 }
 impl ::prost::Name for Transaction {

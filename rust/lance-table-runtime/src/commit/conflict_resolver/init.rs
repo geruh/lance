@@ -67,6 +67,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Clone { .. }
             | Operation::Restore { .. }
             | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. }
             // An action set can modify fragments, but conflicts against it are
             // settled by checking its footprint against the manifests, not
             // from collected rebase state.

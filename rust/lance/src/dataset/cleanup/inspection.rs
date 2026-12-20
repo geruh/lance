@@ -97,17 +97,22 @@ impl ManifestBudget {
     }
 }
 
-/// The data, sidecar owner, deletion and transaction files `manifest` references,
+/// The data, sidecar owner, deletion, transaction, and LSM `_meta/` files `manifest` references,
 /// split by shard. Duplicates are left for the shards to drop.
 fn manifest_references(
     manifest: &Manifest,
+    lsm_reachable: Option<lance_table::io::manifest_lsm::LsmReachableFiles>,
     base_data: &BaseDataReferences,
     base: &Path,
     store: &ObjectStore,
 ) -> Result<Vec<ShardFiles>> {
     let mut files = ShardedFiles::default();
     let primary_data_dir = Path::from("data");
-    for fragment in manifest.fragments.iter() {
+    let fragments_slice: &[lance_table::format::Fragment] = match &lsm_reachable {
+        Some(reachable) => &reachable.fragments,
+        None => manifest.fragments.as_slice(),
+    };
+    for fragment in fragments_slice {
         for file in fragment.referenced_lance_files() {
             let directory = match file.base_id {
                 None => Some(&primary_data_dir),
@@ -127,6 +132,14 @@ fn manifest_references(
             files.shard(&path).delete_paths.push(path);
         }
     }
+    if let Some(reachable) = lsm_reachable {
+        for (effective_base_id, rel_path) in reachable.meta_objects {
+            if effective_base_id.is_none() {
+                let path = Path::parse(rel_path)?;
+                files.shard(&path).meta_paths.push(path);
+            }
+        }
+    }
     if let Some(relative_tx_path) = &manifest.transaction_file {
         let path = Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str());
         files.shard(&path).tx_paths.push(path);
@@ -141,6 +154,7 @@ struct ShardFiles {
     sidecar_owners: Vec<Path>,
     delete_paths: Vec<Path>,
     tx_paths: Vec<Path>,
+    meta_paths: Vec<Path>,
 }
 
 impl ShardFiles {
@@ -149,6 +163,7 @@ impl ShardFiles {
             + self.sidecar_owners.len()
             + self.delete_paths.len()
             + self.tx_paths.len()
+            + self.meta_paths.len()
     }
 
     fn merge_into(self, files: &mut ReferencedFiles) {
@@ -159,6 +174,7 @@ impl ShardFiles {
         files.sidecar_owners.extend(self.sidecar_owners);
         files.delete_paths.extend(self.delete_paths);
         files.tx_paths.extend(self.tx_paths);
+        files.meta_paths.extend(self.meta_paths);
     }
 }
 
@@ -300,6 +316,7 @@ impl ReferencedFiles {
             tx_paths,
             index_uuids,
             frag_reuse_map_ids,
+            meta_paths,
         } = other;
         union_max(&mut self.data_paths, data_paths);
         union(&mut self.sidecar_owners, sidecar_owners);
@@ -307,6 +324,7 @@ impl ReferencedFiles {
         union(&mut self.tx_paths, tx_paths);
         union(&mut self.index_uuids, index_uuids);
         union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
+        union(&mut self.meta_paths, meta_paths);
     }
 }
 
@@ -719,11 +737,26 @@ impl<'a> CleanupTask<'a> {
         let is_detached = is_detached_version(manifest.version);
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
+        let base = self.dataset.table_state.base.clone();
+        let store = Arc::clone(&self.dataset.table_state.object_store);
+        let lsm_reachable = if manifest.is_lsm() {
+            let lsm_reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                Arc::clone(&store),
+                base.clone(),
+            );
+            Some(lsm_reader.collect_reachable_files(&manifest).await?)
+        } else {
+            None
+        };
         if manifest.has_managed_blobs() {
             if self.fast_path {
-                inspection.lock().unwrap().column_plan.add(
+                let fragments_slice = lsm_reachable
+                    .as_ref()
+                    .map_or(manifest.fragments.as_slice(), |r| r.fragments.as_slice());
+                inspection.lock().unwrap().column_plan.add_with_fragments(
                     &self.dataset.table_state.base,
                     &manifest,
+                    fragments_slice,
                     &location,
                     in_working_set,
                     None,
@@ -738,14 +771,14 @@ impl<'a> CleanupTask<'a> {
         let local_external_data = std::mem::take(&mut base_data.local_external_data);
         let version = manifest.version;
         let commit_ts = manifest.timestamp();
-        let base = self.dataset.table_state.base.clone();
-        let store = Arc::clone(&self.dataset.table_state.object_store);
+        let frag_count = lsm_reachable
+            .as_ref()
+            .map_or(manifest.fragments.len(), |r| r.fragments.len());
         // The closure holds the last reference, so the CPU pool also pays for
         // dropping the manifest, which is not cheap for a large one.
-        let parts = on_cpu_if(
-            manifest.fragments.len() >= MIN_FRAGMENTS_ON_CPU,
-            move || manifest_references(&manifest, &base_data, &base, &store),
-        )
+        let parts = on_cpu_if(frag_count >= MIN_FRAGMENTS_ON_CPU, move || {
+            manifest_references(&manifest, lsm_reachable, &base_data, &base, &store)
+        })
         .await?;
         recorded
             .shards(in_working_set)
@@ -1036,8 +1069,14 @@ mod tests {
         let store = ObjectStore::memory();
 
         let mut files = ReferencedFiles::default();
-        let shards =
-            manifest_references(&manifest, &BaseDataReferences::default(), &base, &store).unwrap();
+        let shards = manifest_references(
+            &manifest,
+            None,
+            &BaseDataReferences::default(),
+            &base,
+            &store,
+        )
+        .unwrap();
         for shard in shards {
             shard.merge_into(&mut files);
         }

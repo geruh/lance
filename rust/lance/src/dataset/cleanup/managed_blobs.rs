@@ -196,10 +196,30 @@ impl ColumnPlan {
         buckets * (size_of::<(BoundColumn, Representatives)>() + 1) + 16
     }
 
+    #[cfg(test)]
     pub(super) fn add(
         &mut self,
         root: &Path,
         manifest: &Manifest,
+        location: &ManifestLocation,
+        retained: bool,
+        lineage_source: Option<u64>,
+    ) -> Result<()> {
+        self.add_with_fragments(
+            root,
+            manifest,
+            &manifest.fragments,
+            location,
+            retained,
+            lineage_source,
+        )
+    }
+
+    pub(super) fn add_with_fragments(
+        &mut self,
+        root: &Path,
+        manifest: &Manifest,
+        fragments: &[Fragment],
         location: &ManifestLocation,
         retained: bool,
         lineage_source: Option<u64>,
@@ -237,7 +257,7 @@ impl ColumnPlan {
         let bases = base_bindings(manifest);
         let location = Arc::new(location.clone());
         let detached = is_detached_version(location.version);
-        for fragment in manifest.fragments.iter() {
+        for fragment in fragments.iter() {
             let split = detached
                 && fragment
                     .referenced_lance_files()
@@ -584,7 +604,15 @@ impl<'a> CleanupTask<'a> {
             };
             // The read context needs the schema and base mappings. Keep only
             // selected fragments alive while regrouping by physical file.
-            let fragments = std::mem::take(&mut manifest.fragments);
+            let fragments = if manifest.is_lsm() {
+                let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                    Arc::clone(&self.dataset.table_state.object_store),
+                    first.key.root.as_ref().clone(),
+                );
+                Arc::new(reader.resolve_all_fragments(&manifest).await?)
+            } else {
+                std::mem::take(&mut manifest.fragments)
+            };
             charge(manifest.deep_size_of() + size_of::<ScanSnapshot>() + ARC_HEADER)?;
             let table = self
                 .dataset
@@ -764,7 +792,21 @@ impl<'a> CleanupTask<'a> {
         let snapshot =
             Arc::new(self.scan_snapshot(dataset.clone(), base_bindings(&dataset.manifest)));
         let table = dataset.table_view().to_table();
-        let columns = table.get_fragments().into_iter().flat_map(|fragment| {
+        let file_fragments = if dataset.manifest.is_lsm() {
+            let table = Arc::new(table);
+            dataset
+                .lsm_reader()
+                .resolve_all_fragments(&dataset.manifest)
+                .await?
+                .into_iter()
+                .map(|frag| {
+                    lance_table_runtime::fragment::FileFragment::new(Arc::clone(&table), frag)
+                })
+                .collect()
+        } else {
+            table.get_fragments()
+        };
+        let columns = file_fragments.into_iter().flat_map(|fragment| {
             let fragment = Arc::new(fragment);
             let mut columns = Vec::new();
             for file in fragment.metadata().referenced_lance_files() {

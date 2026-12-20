@@ -176,6 +176,8 @@ impl Footprint {
             // Ids are counters a reservation only advances; whatever later
             // claims a reserved id claims it as a part of its own.
             Operation::ReserveFragments { .. } => {}
+            // Metadata-storage compaction never changes logical data, schema, or indices.
+            Operation::CompactMetadata { .. } => {}
             // A clone commits into a dataset of its own, and legacy finds it
             // compatible with every operation.
             Operation::Clone { .. } => {}

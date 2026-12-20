@@ -919,6 +919,30 @@ impl Table {
             None
         };
         ensure_can_read_manifest(&manifest)?;
+        // Resolve external `_meta/schema/` snapshot if this LSM manifest stores schema out-of-line.
+        if manifest
+            .manifest_lsm
+            .as_ref()
+            .is_some_and(|lsm| lsm.schema_ref.is_some())
+        {
+            let parts: Vec<_> = manifest_location.path.parts().collect();
+            let base = if parts.len() >= 2
+                && parts[parts.len() - 2].as_ref() == lance_table::io::commit::VERSIONS_DIR
+            {
+                let mut b = object_store::path::Path::default();
+                for part in &parts[..parts.len() - 2] {
+                    b = b.join(part.as_ref());
+                }
+                b
+            } else {
+                object_store::path::Path::default()
+            };
+            let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                Arc::new(object_store.clone()),
+                base,
+            );
+            manifest.schema = reader.load_schema(&manifest).await?;
+        }
         check_manifest_storage_version(&mut manifest)?;
 
         // If indices were also in the last block, we can take the opportunity to

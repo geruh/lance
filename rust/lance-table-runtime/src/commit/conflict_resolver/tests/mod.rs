@@ -128,6 +128,7 @@ fn modified_fragment_ids(operation: &Operation) -> Box<dyn Iterator<Item = u64> 
         | Operation::Project { .. }
         | Operation::UpdateConfig { .. }
         | Operation::UpdateBases { .. }
+        | Operation::CompactMetadata { .. }
         | Operation::Restore { .. }
         | Operation::UpdateMemWalState { .. }
         | Operation::CompositeOperation(_) => Box::new(std::iter::empty()),

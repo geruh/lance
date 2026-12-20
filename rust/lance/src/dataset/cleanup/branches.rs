@@ -289,13 +289,26 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
+        let lsm_reachable = if manifest.is_lsm() {
+            let lsm_reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                Arc::clone(&self.dataset.table_state.object_store),
+                branch_root.clone(),
+            );
+            Some(lsm_reader.collect_reachable_files(&manifest).await?)
+        } else {
+            None
+        };
         // Even an untagged branch can register a new base inside the parent's
         // _blobs directory after the fork, independently of source expiry.
         let managed_referenced = if manifest.has_managed_blobs() {
             if self.fast_path {
-                inspection.lock().unwrap().column_plan.add(
+                let fragments_slice = lsm_reachable
+                    .as_ref()
+                    .map_or(manifest.fragments.as_slice(), |r| r.fragments.as_slice());
+                inspection.lock().unwrap().column_plan.add_with_fragments(
                     branch_root,
                     &manifest,
+                    fragments_slice,
                     &location,
                     true,
                     inspect_lineage.then_some(referenced_version),
@@ -368,7 +381,23 @@ impl<'a> CleanupTask<'a> {
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
         inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
 
-        for fragment in manifest.fragments.iter() {
+        let fragments_slice: &[lance_table::format::Fragment] = match &lsm_reachable {
+            Some(reachable) => &reachable.fragments,
+            None => manifest.fragments.as_slice(),
+        };
+        if let Some(reachable) = &lsm_reachable {
+            for (effective_base_id, rel_path) in &reachable.meta_objects {
+                if parent_base_ids.contains(effective_base_id) {
+                    inspection
+                        .referenced_files
+                        .meta_paths
+                        .insert(Path::parse(rel_path)?);
+                    is_referenced = true;
+                }
+            }
+        }
+
+        for fragment in fragments_slice {
             for file in fragment.referenced_lance_files() {
                 let directory = file
                     .base_id

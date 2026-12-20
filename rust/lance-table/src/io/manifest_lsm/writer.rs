@@ -1,0 +1,1906 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Write, Cutover, Incremental Commit, Restore, Idempotency, and Independent
+//! Per-Domain Watermark Compaction for Disaggregated Metadata LSM manifests.
+
+use std::collections::{BTreeMap, HashMap};
+
+use futures::stream::{self, StreamExt, TryStreamExt};
+use lance_core::datatypes::Schema;
+use lance_core::{Error, Result};
+use lance_file::datatypes::FieldsWithMeta;
+use lance_io::object_store::ObjectStore;
+use object_store::path::Path;
+use prost::Message;
+
+use crate::feature_flags::{
+    CoveringContract, FLAG_DELETION_FILE_PATHS, FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS,
+    FLAG_MANIFEST_LSM, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_SPILLED_ROW_LINEAGE,
+    FLAG_UNSTABLE_DATA_OVERLAY_FILES, ensure_can_read_manifest, ensure_can_write_manifest,
+    inherit_sticky_feature_flags, tracks_index_minor_versions,
+};
+use crate::format::manifest_lsm::{
+    LsmDomain, LsmSuperblockLocation, MANIFEST_LSM_FORMAT_VERSION, ManifestLsmMetadata,
+};
+use crate::format::{Fragment, IndexMetadata, Manifest, ManifestBuildConfig, pb};
+use crate::io::commit::CommitHandler;
+use crate::io::manifest::read_manifest;
+use crate::system_index::frag_reuse::metadata::validate_flags;
+use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
+use crate::transaction::Operation;
+
+use super::codec::{
+    action_visible_rows_delta, apply_frag_action_to_state, compute_domain_root_hash,
+    compute_l0_prefix_digest, encode_index_metadata, fragment_visible_rows, index_sort_key,
+};
+use super::order_key::{assign_cutover_order_keys, is_default_order_key};
+use super::sst::{
+    DEFAULT_LEAF_ENTRIES, DEFAULT_SST_LEAVES, write_fidx_sst, write_frag_base_ssts,
+    write_frag_delta_sst, write_idx_base_ssts, write_idx_delta_sst,
+};
+use super::store::{
+    LSM_READ_CONCURRENCY, LoadedSuperblock, LsmManifestReader, coalesce_action_list,
+    write_recent_tx_index, write_schema_snapshot, write_superblock,
+};
+
+/// Tuning parameters for Metadata LSM materialization, L0 spilling, and compaction.
+#[derive(Debug, Clone)]
+pub struct LsmConfig {
+    /// Max serialized bytes to embed directly in `InlineLsmSuperblock` (0 `_meta/` SSTs).
+    pub inline_micro_table_bytes: usize,
+    /// Max serialized schema bytes to embed inline on outer `Manifest.fields`.
+    pub inline_schema_bytes: usize,
+    /// Max serialized bytes for an `L0InlineDelta` before spilling an L0 delta SST.
+    pub inline_l0_bytes: usize,
+    /// Hard cap on pending `l0_tail` entries per domain before foreground `L0 -> L1` flush.
+    pub max_l0_entries: usize,
+    /// Max L1 delta runs before merging overlapping L1 partitions.
+    pub max_l1_runs: usize,
+    /// Overlapping L1 delta bytes / L2 base SST bytes ratio that triggers selective L2 rewrite.
+    pub l2_rewrite_ratio: f64,
+    /// Max sparse `fidx` redirects kept inline in `FragDomainRoot.inline_fidx`.
+    pub inline_fidx_limit: usize,
+    /// Target entries per native Lance v2.2 SST leaf row.
+    pub leaf_entries: usize,
+    /// Target leaves per L2 SSTable.
+    pub sst_leaves: usize,
+    /// Maximum recent `(tx_uuid -> version)` entries retained in `_meta/txidx/`.
+    pub recent_tx_window: usize,
+}
+
+impl Default for LsmConfig {
+    fn default() -> Self {
+        Self {
+            inline_micro_table_bytes: 32 * 1024,
+            inline_schema_bytes: 4 * 1024,
+            inline_l0_bytes: 16 * 1024,
+            max_l0_entries: 16,
+            max_l1_runs: 4,
+            l2_rewrite_ratio: 0.25,
+            inline_fidx_limit: 256,
+            leaf_entries: DEFAULT_LEAF_ENTRIES,
+            sst_leaves: DEFAULT_SST_LEAVES,
+            recent_tx_window: 10_000,
+        }
+    }
+}
+
+/// Incremental delta input for building the next LSM Commit Pointer on top of `parent`.
+#[derive(Debug, Clone)]
+pub struct LsmCommitDelta {
+    /// Transaction UUID (`Transaction.uuid`, branch-scoped).
+    pub tx_uuid: String,
+    /// New commit version (`parent.version + 1`).
+    pub version: u64,
+    /// Wall-clock timestamp in nanoseconds (clamped to `max(parent.timestamp_nanos, timestamp_nanos)`).
+    pub timestamp_nanos: u128,
+    /// Fragment delta actions produced by this commit (already assigned exact `order_key`s).
+    pub frag_actions: Vec<pb::LsmFragDeltaAction>,
+    /// Sparse `fidx` updates (`frag_id -> Some(order_key)` or `None` tombstone).
+    pub fidx_updates: Vec<pb::FidxEntry>,
+    /// Index delta actions produced by this commit (secondary indices, FRI, MemWAL).
+    pub idx_actions: Vec<pb::LsmIdxDeltaAction>,
+    /// Updated monotonic `tail_order_key` (clamped to `max(parent.tail_order_key, new_tail_order_key)`).
+    pub new_tail_order_key: Vec<u8>,
+    /// Updated schema if this commit altered schema (`None` preserves parent's schema/schema_ref).
+    pub updated_schema: Option<Schema>,
+    /// Optional updated outer manifest scalars (high-water marks, config, base_paths, etc.).
+    pub next_max_fragment_id: Option<u32>,
+    pub next_row_id: u64,
+    pub next_max_allocated_field_id: Option<i32>,
+    pub next_max_clustering_id: u32,
+    pub transaction_file: Option<String>,
+    /// Additional fragment-derived reader/writer feature flags required by newly written fragments.
+    pub extra_reader_flags: u64,
+    pub extra_writer_flags: u64,
+}
+
+/// Compute exact `(total_fragments, total_rows, visible_rows)` across an ordered slice of fragments.
+fn summarize_fragments(
+    fragments: &[(Vec<u8>, Fragment)],
+) -> Result<(u64, Option<u64>, Option<u64>)> {
+    let mut total_rows = 0u64;
+    let mut total_rows_known = true;
+    let mut visible_rows = 0u64;
+    let mut visible_rows_known = true;
+
+    for (_, frag) in fragments {
+        match frag.physical_rows {
+            Some(p) => {
+                total_rows = total_rows.checked_add(p as u64).ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", "total_rows overflowed u64")
+                })?;
+            }
+            None => total_rows_known = false,
+        }
+        match fragment_visible_rows(frag)? {
+            Some(v) => {
+                visible_rows = visible_rows.checked_add(v).ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", "visible_rows overflowed u64")
+                })?;
+            }
+            None => visible_rows_known = false,
+        }
+    }
+
+    Ok((
+        fragments.len() as u64,
+        total_rows_known.then_some(total_rows),
+        visible_rows_known.then_some(visible_rows),
+    ))
+}
+
+fn schema_encoded_size(schema: &Schema) -> usize {
+    let fwm: FieldsWithMeta = schema.into();
+    let snap = pb::LsmSchemaSnapshot {
+        fields: fwm.fields.0,
+        schema_metadata: schema
+            .metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
+            .collect(),
+    };
+    snap.encoded_len()
+}
+
+fn fragment_derived_feature_flags(fragments: &[(Vec<u8>, Fragment)]) -> (u64, u64) {
+    let mut r = 0u64;
+    let mut w = 0u64;
+    for (_, frag) in fragments {
+        if let Some(del) = &frag.deletion_file {
+            r |= FLAG_DELETION_FILES;
+            w |= FLAG_DELETION_FILES;
+            if del.is_inline() {
+                r |= FLAG_INLINE_DELETIONS;
+                w |= FLAG_INLINE_DELETIONS;
+            }
+            if del.path.is_some() {
+                r |= FLAG_DELETION_FILE_PATHS;
+                w |= FLAG_DELETION_FILE_PATHS;
+            }
+        }
+        if !frag.overlays.is_empty() {
+            r |= FLAG_UNSTABLE_DATA_OVERLAY_FILES;
+            w |= FLAG_UNSTABLE_DATA_OVERLAY_FILES;
+        }
+        if frag.has_spilled_row_lineage() {
+            r |= FLAG_SPILLED_ROW_LINEAGE;
+            w |= FLAG_SPILLED_ROW_LINEAGE;
+        }
+    }
+    (r, w)
+}
+
+/// Materialize an ordered fragment list and index list into a clean LSM root
+/// (`materialized_seq = version`, empty `frag_l0_tail` and `idx_l0_tail`).
+#[allow(clippy::too_many_arguments)]
+async fn materialize_clean_lsm_manifest(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    mut shell: Manifest,
+    parent_version: Option<u64>,
+    tx_uuid: String,
+    ordered_fragments: &[(Vec<u8>, Fragment)],
+    tail_order_key: Vec<u8>,
+    fidx_entries: Vec<pb::FidxEntry>,
+    indices: &[IndexMetadata],
+    recent_tx_index_ref: Option<pb::RelativeObjectRef>,
+    config: &LsmConfig,
+) -> Result<Manifest> {
+    let contract = CoveringContract::of(&shell);
+    let track_minor = tracks_index_minor_versions(&shell);
+
+    let mut ordered_indices: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let key = index_sort_key(&idx.name, &idx.uuid);
+        let bytes = encode_index_metadata(idx, contract, track_minor)?;
+        ordered_indices.push((key, bytes));
+    }
+    ordered_indices.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let (total_fragments, total_rows, visible_rows) = summarize_fragments(ordered_fragments)?;
+
+    // Decide inline vs external schema.
+    let schema_ref = if schema_encoded_size(&shell.schema) > config.inline_schema_bytes {
+        Some(write_schema_snapshot(object_store, base_path, &shell.schema).await?)
+    } else {
+        None
+    };
+
+    // Check micro-table inline fast path (<= inline_micro_table_bytes, 0 _meta/ SSTs).
+    let pb_frags: Vec<pb::DataFragment> = ordered_fragments
+        .iter()
+        .map(|(_, f)| pb::DataFragment::from(f))
+        .collect();
+    let inline_bytes: usize = pb_frags.iter().map(Message::encoded_len).sum::<usize>()
+        + ordered_indices
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>();
+
+    let version = shell.version;
+    let superblock = if inline_bytes <= config.inline_micro_table_bytes {
+        let sb = pb::LsmSuperblock {
+            frag_root: Some(pb::FragDomainRoot {
+                materialized_seq: version,
+                l1_runs: vec![],
+                l2_base: vec![],
+                inline_fidx: fidx_entries,
+                fidx_ssts: vec![],
+            }),
+            idx_root: Some(pb::IdxDomainRoot {
+                materialized_seq: version,
+                l1_runs: vec![],
+                l2_base: vec![],
+            }),
+            recent_tx_index_ref,
+        };
+        LsmSuperblockLocation::Inline(Box::new(pb::InlineLsmSuperblock {
+            superblock: Some(sb),
+            inline_fragments: pb_frags,
+            inline_order_keys: ordered_fragments.iter().map(|(k, _)| k.clone()).collect(),
+            inline_indices_pb: ordered_indices.into_iter().map(|(_, v)| v).collect(),
+        }))
+    } else {
+        let l2_base = write_frag_base_ssts(
+            object_store,
+            base_path,
+            version,
+            ordered_fragments,
+            config.leaf_entries,
+            config.sst_leaves,
+        )
+        .await?;
+        let idx_l2_base = write_idx_base_ssts(
+            object_store,
+            base_path,
+            version,
+            &ordered_indices,
+            config.leaf_entries,
+            config.sst_leaves,
+        )
+        .await?;
+        let (inline_fidx, fidx_ssts) = if fidx_entries.len() <= config.inline_fidx_limit {
+            (fidx_entries, vec![])
+        } else {
+            let mut sorted_fidx = fidx_entries;
+            sorted_fidx.sort_by_key(|e| e.frag_id);
+            let sst = write_fidx_sst(
+                object_store,
+                base_path,
+                version,
+                &sorted_fidx,
+                config.leaf_entries,
+            )
+            .await?;
+            (vec![], vec![sst])
+        };
+        let sb = pb::LsmSuperblock {
+            frag_root: Some(pb::FragDomainRoot {
+                materialized_seq: version,
+                l1_runs: vec![],
+                l2_base,
+                inline_fidx,
+                fidx_ssts,
+            }),
+            idx_root: Some(pb::IdxDomainRoot {
+                materialized_seq: version,
+                l1_runs: vec![],
+                l2_base: idx_l2_base,
+            }),
+            recent_tx_index_ref,
+        };
+        let sb_ref = write_superblock(object_store, base_path, &sb).await?;
+        LsmSuperblockLocation::External(sb_ref)
+    };
+
+    let (frag_r_flags, frag_w_flags) = fragment_derived_feature_flags(ordered_fragments);
+    shell.reader_feature_flags |= FLAG_MANIFEST_LSM | frag_r_flags;
+    shell.writer_feature_flags |= FLAG_MANIFEST_LSM | frag_w_flags;
+    shell.fragments = std::sync::Arc::new(Vec::new());
+    shell.index_section = None;
+    shell.manifest_lsm = Some(Box::new(ManifestLsmMetadata {
+        format_version: MANIFEST_LSM_FORMAT_VERSION,
+        parent_version,
+        tx_uuid,
+        tail_order_key,
+        total_fragments,
+        total_rows,
+        visible_rows,
+        schema_ref,
+        superblock,
+        frag_l0_tail: vec![],
+        idx_l0_tail: vec![],
+    }));
+    if let Some(lsm) = &shell.manifest_lsm {
+        lsm.validate(shell.version, lsm.schema_ref.is_some())?;
+    }
+    Ok(shell)
+}
+
+/// Lossless in-place Cutover from a Flat `Manifest` (at version `v`) to a Metadata LSM
+/// `Manifest` (at version `v + 1`, or `target_version`).
+///
+/// Preserves 100% of outer Manifest fields, feature flags, monotonic high-water marks,
+/// exact `Manifest.fragments` scan order, and all `IndexMetadata` entries.
+#[allow(clippy::too_many_arguments)]
+pub async fn cutover_flat_to_lsm(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    flat_manifest: &Manifest,
+    flat_indices: &[IndexMetadata],
+    tx_uuid: String,
+    target_version: u64,
+    timestamp_nanos: u128,
+    config: &LsmConfig,
+) -> Result<Manifest> {
+    if flat_manifest.is_lsm() {
+        return Err(Error::invalid_input(
+            "Cannot run flat-to-LSM cutover on a manifest that is already in LSM format",
+        ));
+    }
+    let frag_ids: Vec<u64> = flat_manifest.fragments.iter().map(|f| f.id).collect();
+    let (assigned_keys, tail_order_key) = assign_cutover_order_keys(&frag_ids)?;
+    let mut ordered_fragments = Vec::with_capacity(flat_manifest.fragments.len());
+    let mut fidx_entries = Vec::new();
+    for (frag, (_, key, needs_fidx)) in flat_manifest.fragments.iter().zip(assigned_keys) {
+        if needs_fidx {
+            fidx_entries.push(pb::FidxEntry {
+                frag_id: frag.id,
+                order_key: Some(key.clone()),
+            });
+        }
+        ordered_fragments.push((key, frag.clone()));
+    }
+
+    let mut shell = flat_manifest.clone();
+    shell.version = target_version;
+    shell.timestamp_nanos = flat_manifest.timestamp_nanos.max(timestamp_nanos);
+
+    materialize_clean_lsm_manifest(
+        object_store,
+        base_path,
+        shell,
+        Some(flat_manifest.version),
+        tx_uuid,
+        &ordered_fragments,
+        tail_order_key,
+        fidx_entries,
+        flat_indices,
+        None,
+        config,
+    )
+    .await
+}
+
+/// Build the next incremental LSM Commit Pointer from `parent_manifest` + [`LsmCommitDelta`].
+///
+/// - Normal small commits (`<= config.inline_l0_bytes`) embed `L0InlineDelta` directly (0 SST writes).
+/// - Giant commits spill 1 immutable delta SST (`_meta/sst/fd-...lance` / `id-...lance`).
+/// - If pending `l0_tail` reaches `config.max_l0_entries`, performs a bounded `O(tail)` `L0 -> L1`
+///   flush into a new Superblock so foreground reads stay strictly bounded.
+pub async fn build_lsm_commit_manifest(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    parent_manifest: &Manifest,
+    delta: LsmCommitDelta,
+    config: &LsmConfig,
+) -> Result<Manifest> {
+    let parent_lsm = parent_manifest
+        .manifest_lsm
+        .as_ref()
+        .ok_or_else(|| Error::invalid_input("Parent manifest is not in LSM format"))?;
+
+    // Compute exact new summary counters by applying delta counts onto parent's counters.
+    let mut frag_count_delta: i128 = 0;
+    let mut visible_delta: i128 = 0;
+    let mut any_unknown_visible = parent_lsm.visible_rows.is_none();
+    let mut total_rows_delta: i128 = 0;
+    let mut any_unknown_total = parent_lsm.total_rows.is_none();
+
+    for act in &delta.frag_actions {
+        let was_present = act.prev_visible_rows.is_some()
+            || act.prev_had_unknown_rows
+            || act.prev_deletion_digest.is_some();
+        let is_present = !matches!(
+            act.action,
+            Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_))
+        );
+        match (was_present, is_present) {
+            (false, true) => frag_count_delta += 1,
+            (true, false) => frag_count_delta -= 1,
+            _ => {}
+        }
+        let (vd, unk) = action_visible_rows_delta(act)?;
+        if unk {
+            any_unknown_visible = true;
+        } else {
+            visible_delta += i128::from(vd);
+        }
+        // Track physical rows delta cleanly where known.
+        if let Some(pb::lsm_frag_delta_action::Action::UpsertFragment(pb_frag)) = &act.action {
+            if pb_frag.physical_rows == 0 {
+                any_unknown_total = true;
+            } else if !was_present {
+                total_rows_delta += i128::from(pb_frag.physical_rows);
+            } else {
+                // Upsert replacing existing fragment: mark total_rows unknown unless unchanged
+                // or recomputed on compaction.
+                if act.prev_visible_rows.is_none() {
+                    any_unknown_total = true;
+                } else {
+                    total_rows_delta += i128::from(vd);
+                }
+            }
+        } else if matches!(
+            act.action,
+            Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_))
+        ) {
+            if act.prev_deletion_digest.is_some() || act.prev_visible_rows.is_none() {
+                any_unknown_total = true;
+            } else {
+                total_rows_delta -= i128::from(act.prev_visible_rows.unwrap_or(0));
+            }
+        }
+    }
+
+    let new_total_fragments = i128::from(parent_lsm.total_fragments)
+        .checked_add(frag_count_delta)
+        .and_then(|v| u64::try_from(v).ok())
+        .ok_or_else(|| {
+            Error::corrupt_file_named("manifest_lsm", "total_fragments underflow/overflow")
+        })?;
+    let new_visible_rows = if any_unknown_visible {
+        None
+    } else {
+        let base_vis = i128::from(parent_lsm.visible_rows.unwrap_or(0));
+        let sum = base_vis
+            .checked_add(visible_delta)
+            .ok_or_else(|| Error::corrupt_file_named("manifest_lsm", "visible_rows overflow"))?;
+        if sum < 0 {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!("visible_rows became negative ({sum})"),
+            ));
+        }
+        Some(sum as u64)
+    };
+    let new_total_rows = if any_unknown_total {
+        None
+    } else {
+        let base_tot = i128::from(parent_lsm.total_rows.unwrap_or(0));
+        let sum = base_tot
+            .checked_add(total_rows_delta)
+            .ok_or_else(|| Error::corrupt_file_named("manifest_lsm", "total_rows overflow"))?;
+        u64::try_from(sum).ok()
+    };
+
+    let mut next_frag_l0 = parent_lsm.frag_l0_tail.clone();
+    let mut next_idx_l0 = parent_lsm.idx_l0_tail.clone();
+
+    if !delta.frag_actions.is_empty() || !delta.fidx_updates.is_empty() {
+        let inline_delta = pb::L0InlineDelta {
+            frag_actions: delta.frag_actions.clone(),
+            idx_actions: vec![],
+            fidx_updates: delta.fidx_updates.clone(),
+        };
+        let payload = if inline_delta.encoded_len() <= config.inline_l0_bytes {
+            pb::l0_entry::Payload::InlineDelta(inline_delta)
+        } else {
+            let mut sorted_actions = delta.frag_actions.clone();
+            sorted_actions.sort_by(|a, b| a.order_key.cmp(&b.order_key));
+            let sst = write_frag_delta_sst(
+                object_store,
+                base_path,
+                delta.version,
+                delta.version,
+                &sorted_actions,
+                config.leaf_entries,
+            )
+            .await?;
+            pb::l0_entry::Payload::SpilledSst(sst)
+        };
+        next_frag_l0.push(pb::L0Entry {
+            seq: delta.version,
+            domain: LsmDomain::Frag.into(),
+            tx_uuid: delta.tx_uuid.clone(),
+            payload: Some(payload),
+        });
+    }
+
+    if !delta.idx_actions.is_empty() {
+        let inline_delta = pb::L0InlineDelta {
+            frag_actions: vec![],
+            idx_actions: delta.idx_actions.clone(),
+            fidx_updates: vec![],
+        };
+        let payload = if inline_delta.encoded_len() <= config.inline_l0_bytes {
+            pb::l0_entry::Payload::InlineDelta(inline_delta)
+        } else {
+            let mut sorted = delta.idx_actions.clone();
+            sorted.sort_by(|a, b| a.index_key.cmp(&b.index_key));
+            let sst = write_idx_delta_sst(
+                object_store,
+                base_path,
+                delta.version,
+                delta.version,
+                &sorted,
+                config.leaf_entries,
+            )
+            .await?;
+            pb::l0_entry::Payload::SpilledSst(sst)
+        };
+        next_idx_l0.push(pb::L0Entry {
+            seq: delta.version,
+            domain: LsmDomain::Idx.into(),
+            tx_uuid: delta.tx_uuid.clone(),
+            payload: Some(payload),
+        });
+    }
+
+    let (schema, schema_ref) = match delta.updated_schema {
+        Some(new_schema) => {
+            let sref = if schema_encoded_size(&new_schema) > config.inline_schema_bytes {
+                Some(write_schema_snapshot(object_store, base_path, &new_schema).await?)
+            } else {
+                None
+            };
+            (new_schema, sref)
+        }
+        None => (
+            parent_manifest.schema.clone(),
+            parent_lsm.schema_ref.clone(),
+        ),
+    };
+
+    let new_tail_order_key =
+        if delta.new_tail_order_key.as_slice() > parent_lsm.tail_order_key.as_slice() {
+            delta.new_tail_order_key
+        } else {
+            parent_lsm.tail_order_key.clone()
+        };
+
+    let mut next_manifest = parent_manifest.clone();
+    next_manifest.schema = schema;
+    next_manifest.version = delta.version;
+    next_manifest.timestamp_nanos = parent_manifest.timestamp_nanos.max(delta.timestamp_nanos);
+    next_manifest.max_fragment_id = parent_manifest
+        .max_fragment_id
+        .max(delta.next_max_fragment_id);
+    next_manifest.next_row_id = parent_manifest.next_row_id.max(delta.next_row_id);
+    next_manifest.max_allocated_field_id = parent_manifest
+        .max_allocated_field_id
+        .max(delta.next_max_allocated_field_id);
+    next_manifest.max_clustering_id = parent_manifest
+        .max_clustering_id
+        .max(delta.next_max_clustering_id);
+    next_manifest.transaction_file = delta.transaction_file;
+    next_manifest.transaction_section = None;
+    next_manifest.reader_feature_flags |= FLAG_MANIFEST_LSM | delta.extra_reader_flags;
+    next_manifest.writer_feature_flags |= FLAG_MANIFEST_LSM | delta.extra_writer_flags;
+    next_manifest.fragments = std::sync::Arc::new(Vec::new());
+    next_manifest.index_section = None;
+
+    next_manifest.manifest_lsm = Some(Box::new(ManifestLsmMetadata {
+        format_version: MANIFEST_LSM_FORMAT_VERSION,
+        parent_version: Some(parent_manifest.version),
+        tx_uuid: delta.tx_uuid.clone(),
+        tail_order_key: new_tail_order_key,
+        total_fragments: new_total_fragments,
+        total_rows: new_total_rows,
+        visible_rows: new_visible_rows,
+        schema_ref,
+        superblock: parent_lsm.superblock.clone(),
+        frag_l0_tail: next_frag_l0,
+        idx_l0_tail: next_idx_l0,
+    }));
+
+    // Foreground backpressure: if either L0 tail hit the hard ceiling, flush L0 -> L1 in O(tail).
+    let need_frag_flush = next_manifest
+        .manifest_lsm
+        .as_ref()
+        .is_some_and(|l| l.frag_l0_tail.len() >= config.max_l0_entries);
+    if need_frag_flush
+        && let Some(plan) = plan_domain_compaction(
+            object_store,
+            base_path,
+            reader,
+            &next_manifest,
+            LsmDomain::Frag,
+            config,
+        )
+        .await?
+    {
+        let loaded_sb = reader.load_superblock(&next_manifest).await?;
+        if let Some(flushed) =
+            apply_compaction_in_place(object_store, base_path, &next_manifest, &loaded_sb, &plan)
+                .await?
+        {
+            next_manifest = flushed;
+        }
+    }
+
+    let need_idx_flush = next_manifest
+        .manifest_lsm
+        .as_ref()
+        .is_some_and(|l| l.idx_l0_tail.len() >= config.max_l0_entries);
+    if need_idx_flush
+        && let Some(plan) = plan_domain_compaction(
+            object_store,
+            base_path,
+            reader,
+            &next_manifest,
+            LsmDomain::Idx,
+            config,
+        )
+        .await?
+    {
+        let loaded_sb = reader.load_superblock(&next_manifest).await?;
+        if let Some(flushed) =
+            apply_compaction_in_place(object_store, base_path, &next_manifest, &loaded_sb, &plan)
+                .await?
+        {
+            next_manifest = flushed;
+        }
+    }
+
+    Ok(next_manifest)
+}
+
+/// Build an Overwrite base-reset LSM `Manifest` preserving monotonic high-water marks,
+/// sticky flags, `table_uuid`, and `recent_tx_index_ref`.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_lsm_overwrite_manifest(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    current_manifest: Option<&Manifest>,
+    new_schema: Schema,
+    new_fragments: &[Fragment],
+    tx_uuid: String,
+    timestamp_nanos: u128,
+    config: &LsmConfig,
+) -> Result<Manifest> {
+    let prev_tail = current_manifest
+        .and_then(|m| m.manifest_lsm.as_ref())
+        .map(|l| l.tail_order_key.clone())
+        .unwrap_or_default();
+    let mut tail_order_key = prev_tail;
+    let mut ordered = Vec::with_capacity(new_fragments.len());
+    let mut fidx_entries = Vec::new();
+    for frag in new_fragments {
+        let (key, needs_fidx) =
+            super::order_key::assign_append_order_key(frag.id, &mut tail_order_key)?;
+        if needs_fidx {
+            fidx_entries.push(pb::FidxEntry {
+                frag_id: frag.id,
+                order_key: Some(key.clone()),
+            });
+        }
+        ordered.push((key, frag.clone()));
+    }
+
+    let (shell, parent_version, tx_index_ref) = match current_manifest {
+        Some(curr) => {
+            let mut m = Manifest::new_from_previous(curr, new_schema, std::sync::Arc::new(vec![]));
+            m.timestamp_nanos = curr.timestamp_nanos.max(timestamp_nanos);
+            let max_new_fid = new_fragments.iter().map(|f| f.id as u32).max();
+            m.max_fragment_id = curr.max_fragment_id.max(max_new_fid);
+            let tx_ref = if curr.is_lsm() {
+                let sb = reader.load_superblock(curr).await?;
+                update_recent_tx_index(
+                    object_store,
+                    base_path,
+                    reader,
+                    curr,
+                    &sb,
+                    &[(tx_uuid.clone(), m.version)],
+                    config,
+                )
+                .await?
+            } else {
+                None
+            };
+            (m, Some(curr.version), tx_ref)
+        }
+        None => {
+            let mut m = Manifest::new(
+                new_schema,
+                std::sync::Arc::new(vec![]),
+                Default::default(),
+                HashMap::new(),
+            );
+            m.timestamp_nanos = timestamp_nanos;
+            m.max_fragment_id = new_fragments.iter().map(|f| f.id as u32).max();
+            (m, None, None)
+        }
+    };
+
+    materialize_clean_lsm_manifest(
+        object_store,
+        base_path,
+        shell,
+        parent_version,
+        tx_uuid,
+        &ordered,
+        tail_order_key,
+        fidx_entries,
+        &[],
+        tx_index_ref,
+        config,
+    )
+    .await
+}
+
+/// Build a Restore base-reset LSM `Manifest` targeting `target_manifest` (which may be either
+/// a historical LSM snapshot OR a pre-Cutover Flat snapshot).
+///
+/// Enforces ALL 6 existing `restore_old_manifest` rejection rules:
+/// 1. Rejects supplied `clustering_definitions` on `build_config`;
+/// 2. Rejects unsupported target reader/writer feature flags;
+/// 3. Rejects `table_uuid` mismatch;
+/// 4. Rejects Restore when either current or target has MemWAL (`__lance_mem_wal`);
+/// 5. Rejects Restore when `FLAG_NON_REUSABLE_FIELD_IDS` was activated after target;
+/// 6. Rejects Restore when `FLAG_STABLE_ROW_IDS` was enabled after target;
+///
+/// Always materializes a fresh LSM root at `materialized_seq = current.version + 1` with empty
+/// `l0_tail`, preserves all 5 monotonic high-water marks (`max_fragment_id`, `next_row_id`,
+/// `max_allocated_field_id`, `max_clustering_id`, `tail_order_key`), preserves `table_uuid` and
+/// sticky feature flags, carries forward `recent_tx_index_ref`, and NEVER downgrades an LSM table
+/// back to Flat.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_lsm_restore_manifest(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    current_manifest: &Manifest,
+    target_manifest: &Manifest,
+    target_indices: &[IndexMetadata],
+    build_config: &ManifestBuildConfig,
+    tx_uuid: String,
+    tx_path: &str,
+    config: &LsmConfig,
+) -> Result<Manifest> {
+    // Rule 1: reject clustering definitions list on Restore.
+    if build_config.clustering_definitions().is_some() {
+        return Err(Error::invalid_input(
+            "a complete clustering definitions list can only be committed with UpdateConfig",
+        ));
+    }
+
+    // Rule 2: refuse unsupported target feature flags.
+    ensure_can_read_manifest(target_manifest)?;
+    ensure_can_write_manifest(target_manifest)?;
+
+    // Rule 3: refuse mismatched table_uuid.
+    if let Some(target_uuid) = target_manifest.table_uuid
+        && current_manifest.table_uuid != Some(target_uuid)
+    {
+        return Err(Error::invalid_input(format!(
+            "Cannot restore version {} with table_uuid {target_uuid} into a table with table_uuid {:?}",
+            target_manifest.version, current_manifest.table_uuid
+        )));
+    }
+
+    validate_flags(target_manifest, target_indices)?;
+
+    // Rule 4: refuse Restore when either target OR current has MemWAL enabled.
+    let has_mem_wal =
+        |indices: &[IndexMetadata]| indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME);
+    if has_mem_wal(target_indices) {
+        return Err(Error::not_supported(format!(
+            "Cannot restore version {}: the target version (current is {}) has a \
+             MemWAL, and restore cannot roll back MemWAL shard state",
+            target_manifest.version, current_manifest.version
+        )));
+    }
+    let current_indices = reader.resolve_all_indices(current_manifest).await?;
+    if has_mem_wal(&current_indices) {
+        return Err(Error::not_supported(format!(
+            "Cannot restore version {}: the current version (current is {}) has a \
+             MemWAL, and restore cannot roll back MemWAL shard state",
+            target_manifest.version, current_manifest.version
+        )));
+    }
+
+    // Rule 5: refuse Restore before non-reusable field ID activation.
+    if current_manifest.uses_non_reusable_field_ids()
+        && target_manifest.max_allocated_field_id.is_none()
+    {
+        return Err(Error::invalid_input(format!(
+            "Cannot restore version {}: non-reusable field IDs were activated after that version",
+            target_manifest.version
+        )));
+    }
+
+    // Rule 6: refuse Restore that would turn off stable row IDs.
+    if current_manifest.uses_stable_row_ids() && !target_manifest.uses_stable_row_ids() {
+        return Err(Error::invalid_input(format!(
+            "Cannot restore version {}: stable row ids were enabled after it, and turning \
+             them back off would let row addresses collide with ids this table has already used",
+            target_manifest.version
+        )));
+    }
+
+    // Materialize target fragments and schema (supports both LSM target and pre-Cutover Flat target!).
+    let target_schema = reader.load_schema(target_manifest).await?;
+    let (ordered_fragments, fidx_entries, target_tail_key) = if target_manifest.is_lsm() {
+        let ordered = reader
+            .resolve_all_ordered_fragments(target_manifest)
+            .await?;
+        let mut fidx = Vec::new();
+        for (key, frag) in &ordered {
+            if !is_default_order_key(frag.id, key) {
+                fidx.push(pb::FidxEntry {
+                    frag_id: frag.id,
+                    order_key: Some(key.clone()),
+                });
+            }
+        }
+        let t_tail = target_manifest
+            .manifest_lsm
+            .as_ref()
+            .map(|l| l.tail_order_key.clone())
+            .unwrap_or_default();
+        (ordered, fidx, t_tail)
+    } else {
+        let frag_ids: Vec<u64> = target_manifest.fragments.iter().map(|f| f.id).collect();
+        let (assigned, t_tail) = assign_cutover_order_keys(&frag_ids)?;
+        let mut ordered = Vec::with_capacity(target_manifest.fragments.len());
+        let mut fidx = Vec::new();
+        for (frag, (_, key, needs_fidx)) in target_manifest.fragments.iter().zip(assigned) {
+            if needs_fidx {
+                fidx.push(pb::FidxEntry {
+                    frag_id: frag.id,
+                    order_key: Some(key.clone()),
+                });
+            }
+            ordered.push((key, frag.clone()));
+        }
+        (ordered, fidx, t_tail)
+    };
+
+    let current_tail_key = current_manifest
+        .manifest_lsm
+        .as_ref()
+        .map(|l| l.tail_order_key.clone())
+        .unwrap_or_default();
+    let new_tail_order_key = if target_tail_key > current_tail_key {
+        target_tail_key
+    } else {
+        current_tail_key
+    };
+
+    let mut shell = target_manifest.clone();
+    shell.schema = target_schema;
+    shell.version = current_manifest.version + 1;
+    shell.set_timestamp(
+        current_manifest
+            .timestamp_nanos
+            .max(build_config.timestamp_nanos().unwrap_or(0)),
+    );
+    shell.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
+    shell.transaction_section = None;
+    shell.max_fragment_id = target_manifest
+        .max_fragment_id
+        .max(current_manifest.max_fragment_id);
+    if current_manifest.uses_non_reusable_field_ids() {
+        let restored_max = target_manifest
+            .max_allocated_field_id
+            .expect("checked above");
+        shell.max_allocated_field_id = Some(restored_max.max(current_manifest.max_field_id()));
+        shell.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+    }
+    shell.next_row_id = target_manifest
+        .next_row_id
+        .max(current_manifest.next_row_id);
+    shell.max_clustering_id = target_manifest
+        .max_clustering_id
+        .max(current_manifest.max_clustering_id);
+    shell.table_uuid = current_manifest.table_uuid;
+    inherit_sticky_feature_flags(&mut shell, current_manifest)?;
+
+    // Carry forward idempotency coverage from current_manifest so Restore never loses recent_tx_index.
+    let tx_index_ref = if current_manifest.is_lsm() {
+        let curr_sb = reader.load_superblock(current_manifest).await?;
+        let mut extra = vec![(tx_uuid.clone(), shell.version)];
+        if let Some(curr_lsm) = &current_manifest.manifest_lsm {
+            for e in curr_lsm
+                .frag_l0_tail
+                .iter()
+                .chain(curr_lsm.idx_l0_tail.iter())
+            {
+                if !e.tx_uuid.is_empty() {
+                    extra.push((e.tx_uuid.clone(), e.seq));
+                }
+            }
+        }
+        update_recent_tx_index(
+            object_store,
+            base_path,
+            reader,
+            current_manifest,
+            &curr_sb,
+            &extra,
+            config,
+        )
+        .await?
+    } else {
+        None
+    };
+
+    materialize_clean_lsm_manifest(
+        object_store,
+        base_path,
+        shell,
+        Some(current_manifest.version),
+        tx_uuid,
+        &ordered_fragments,
+        new_tail_order_key,
+        fidx_entries,
+        target_indices,
+        tx_index_ref,
+        config,
+    )
+    .await
+}
+
+/// Output of planning a single-domain Watermark Compaction (`frag` or `idx`).
+#[derive(Debug, Clone)]
+pub struct PlannedCompaction {
+    pub domain: LsmDomain,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    pub expected_domain_root_hash: [u8; 32],
+    pub expected_materialized_seq: u64,
+    pub expected_l0_digest: [u8; 32],
+    pub new_frag_root: Option<pb::FragDomainRoot>,
+    pub new_idx_root: Option<pb::IdxDomainRoot>,
+    pub new_tx_index_ref: Option<pb::RelativeObjectRef>,
+    /// Staged `_meta/` paths written during planning (safe to delete ONLY if proven `NotPublished`).
+    pub staged_paths: Vec<String>,
+}
+
+impl PlannedCompaction {
+    /// Convert this plan into the durable [`Operation::CompactMetadata`] transaction operation.
+    pub fn to_operation(&self) -> Operation {
+        Operation::CompactMetadata {
+            domain: self.domain,
+            from_seq: self.from_seq,
+            to_seq: self.to_seq,
+            expected_domain_root_hash: self.expected_domain_root_hash,
+            expected_materialized_seq: self.expected_materialized_seq,
+            expected_l0_digest: self.expected_l0_digest,
+        }
+    }
+}
+
+/// Validate ALL THREE Compaction parent-state preconditions against `latest_manifest` and its
+/// decoded `latest_sb`:
+/// 1. `compute_domain_root_hash(plan.domain, latest_sb) == plan.expected_domain_root_hash`
+/// 2. `latest_domain_materialized_seq == plan.expected_materialized_seq`
+/// 3. `compute_l0_prefix_digest(latest_l0_tail[seq <= plan.to_seq]) == plan.expected_l0_digest`
+pub fn validate_compaction_preconditions(
+    latest_manifest: &Manifest,
+    latest_sb: &pb::LsmSuperblock,
+    plan: &PlannedCompaction,
+) -> bool {
+    let Some(lsm) = &latest_manifest.manifest_lsm else {
+        return false;
+    };
+    let actual_root_hash = compute_domain_root_hash(plan.domain, latest_sb);
+    if actual_root_hash != plan.expected_domain_root_hash {
+        return false;
+    }
+    let (actual_mat_seq, tail) = match plan.domain {
+        LsmDomain::Frag => (
+            latest_sb
+                .frag_root
+                .as_ref()
+                .map_or(0, |r| r.materialized_seq),
+            &lsm.frag_l0_tail,
+        ),
+        LsmDomain::Idx => (
+            latest_sb
+                .idx_root
+                .as_ref()
+                .map_or(0, |r| r.materialized_seq),
+            &lsm.idx_l0_tail,
+        ),
+    };
+    if actual_mat_seq != plan.expected_materialized_seq {
+        return false;
+    }
+    let prefix: Vec<pb::L0Entry> = tail
+        .iter()
+        .filter(|e| e.seq <= plan.to_seq)
+        .cloned()
+        .collect();
+    compute_l0_prefix_digest(&prefix) == plan.expected_l0_digest
+}
+
+/// Plan a single-domain Watermark Compaction (`LsmDomain::Frag` or `LsmDomain::Idx`).
+///
+/// - Partitions flushed L0/L1 deltas strictly along active L2 SST boundaries (no straddling!).
+/// - Rewrites an L2 SST ONLY when overlapping L1 delta bytes / base SST bytes `>= config.l2_rewrite_ratio`.
+/// - Leaves the other domain, all high-water marks, and outer `Manifest` scalars completely untouched.
+/// - Returns `Ok(None)` if there is nothing to compact for `domain`.
+pub async fn plan_domain_compaction(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    snapshot_manifest: &Manifest,
+    domain: LsmDomain,
+    config: &LsmConfig,
+) -> Result<Option<PlannedCompaction>> {
+    let Some(lsm) = &snapshot_manifest.manifest_lsm else {
+        return Ok(None);
+    };
+    let loaded_sb = reader.load_superblock(snapshot_manifest).await?;
+    let sb = &loaded_sb.superblock;
+
+    match domain {
+        LsmDomain::Frag => {
+            let root = sb.frag_root.clone().unwrap_or_default();
+            let has_l0 = !lsm.frag_l0_tail.is_empty();
+            let need_l1_merge = root.l1_runs.len() >= config.max_l1_runs;
+            if !has_l0 && !need_l1_merge {
+                return Ok(None);
+            }
+
+            let expected_domain_root_hash = compute_domain_root_hash(LsmDomain::Frag, sb);
+            let expected_materialized_seq = root.materialized_seq;
+            let to_seq = lsm
+                .frag_l0_tail
+                .last()
+                .map_or(expected_materialized_seq, |e| e.seq);
+            let expected_l0_digest = compute_l0_prefix_digest(&lsm.frag_l0_tail);
+
+            let mut staged_paths = Vec::new();
+            let mut tx_entries: Vec<(String, u64)> = Vec::new();
+
+            // Gather all actions and fidx updates from L0 tail concurrently while preserving order.
+            let mut l0_actions = Vec::new();
+            let mut fidx_map: BTreeMap<u64, Option<Vec<u8>>> = root
+                .inline_fidx
+                .iter()
+                .map(|e| (e.frag_id, e.order_key.clone()))
+                .collect();
+
+            for entry in &lsm.frag_l0_tail {
+                if !entry.tx_uuid.is_empty() {
+                    tx_entries.push((entry.tx_uuid.clone(), entry.seq));
+                }
+            }
+
+            let l0_futs: Vec<_> = lsm
+                .frag_l0_tail
+                .iter()
+                .map(|entry| async move {
+                    let out = match &entry.payload {
+                        Some(pb::l0_entry::Payload::InlineDelta(delta)) => (
+                            delta.frag_actions.clone(),
+                            delta.fidx_updates.clone(),
+                            false,
+                        ),
+                        Some(pb::l0_entry::Payload::SpilledSst(sst)) => {
+                            let acts = reader
+                                .read_all_frag_delta_sst(snapshot_manifest, None, sst)
+                                .await?;
+                            (acts, Vec::new(), true)
+                        }
+                        None => (Vec::new(), Vec::new(), false),
+                    };
+                    Ok::<_, Error>(out)
+                })
+                .collect();
+            let l0_batches: Vec<(Vec<pb::LsmFragDeltaAction>, Vec<pb::FidxEntry>, bool)> =
+                stream::iter(l0_futs)
+                    .buffered(LSM_READ_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+
+            for (acts, fidx_updates, is_spilled) in l0_batches {
+                if is_spilled {
+                    for a in &acts {
+                        if matches!(
+                            a.action,
+                            Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_))
+                        ) {
+                            fidx_map.remove(&a.frag_id);
+                        } else if !is_default_order_key(a.frag_id, &a.order_key) {
+                            fidx_map.insert(a.frag_id, Some(a.order_key.clone()));
+                        }
+                    }
+                } else {
+                    for fe in fidx_updates {
+                        fidx_map.insert(fe.frag_id, fe.order_key);
+                    }
+                }
+                l0_actions.extend(acts);
+            }
+            // Also materialize inline_fragments if micro-table outgrew inline threshold.
+            let mut l2_base = root.l2_base.clone();
+            if !loaded_sb.inline_fragments.is_empty() && l2_base.is_empty() {
+                let new_base = write_frag_base_ssts(
+                    object_store,
+                    base_path,
+                    to_seq,
+                    &loaded_sb.inline_fragments,
+                    config.leaf_entries,
+                    config.sst_leaves,
+                )
+                .await?;
+                for s in &new_base {
+                    if let Some(o) = &s.object {
+                        staged_paths.push(o.relative_path.clone());
+                    }
+                }
+                l2_base = new_base;
+            }
+
+            let mut l1_runs = root.l1_runs.clone();
+
+            // Flush L0 -> 1 new partitioned L1 run aligned strictly to active L2 boundaries!
+            if !l0_actions.is_empty() {
+                let coalesced = coalesce_action_list(l0_actions)?;
+                let min_seq = lsm.frag_l0_tail.first().map_or(to_seq, |e| e.seq);
+                let partitions = write_partitioned_frag_l1(
+                    object_store,
+                    base_path,
+                    min_seq,
+                    to_seq,
+                    &coalesced,
+                    &l2_base,
+                    config.leaf_entries,
+                    &mut staged_paths,
+                )
+                .await?;
+                if !partitions.is_empty() {
+                    l1_runs.push(pb::L1Run {
+                        min_seq,
+                        max_seq: to_seq,
+                        partitions,
+                    });
+                }
+            }
+
+            // If L1 runs reached cap, merge L1 runs into 1 partitioned run (parallel delta reads).
+            if l1_runs.len() >= config.max_l1_runs {
+                let mut min_seq = u64::MAX;
+                let mut max_seq = 0u64;
+                let mut all_parts = Vec::new();
+                for run in &l1_runs {
+                    min_seq = min_seq.min(run.min_seq);
+                    max_seq = max_seq.max(run.max_seq);
+                    for part in &run.partitions {
+                        all_parts.push(part);
+                    }
+                }
+                let part_futs: Vec<_> = all_parts
+                    .into_iter()
+                    .map(|part| {
+                        reader.read_all_frag_delta_sst(
+                            snapshot_manifest,
+                            loaded_sb.effective_base_id,
+                            part,
+                        )
+                    })
+                    .collect();
+                let batches: Vec<Vec<pb::LsmFragDeltaAction>> = stream::iter(part_futs)
+                    .buffered(LSM_READ_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+                let mut merged_actions = Vec::new();
+                for batch in batches {
+                    merged_actions.extend(batch);
+                }
+                let coalesced = coalesce_action_list(merged_actions)?;
+                let partitions = write_partitioned_frag_l1(
+                    object_store,
+                    base_path,
+                    min_seq,
+                    max_seq,
+                    &coalesced,
+                    &l2_base,
+                    config.leaf_entries,
+                    &mut staged_paths,
+                )
+                .await?;
+                l1_runs = if partitions.is_empty() {
+                    vec![]
+                } else {
+                    vec![pb::L1Run {
+                        min_seq,
+                        max_seq,
+                        partitions,
+                    }]
+                };
+            }
+
+            // Selective L2 rewrite: rewrite an L2 base SST ONLY when overlapping L1 bytes / base bytes >= ratio.
+            let (new_l2_base, new_l1_runs) = selective_l2_frag_compaction(
+                object_store,
+                base_path,
+                reader,
+                snapshot_manifest,
+                loaded_sb.effective_base_id,
+                to_seq,
+                l2_base,
+                l1_runs,
+                config,
+                &mut staged_paths,
+            )
+            .await?;
+
+            // Clean up fidx tombstones for removed fragments.
+            let live_fidx: Vec<pb::FidxEntry> = fidx_map
+                .into_iter()
+                .filter_map(|(fid, ok)| {
+                    ok.map(|order_key| pb::FidxEntry {
+                        frag_id: fid,
+                        order_key: Some(order_key),
+                    })
+                })
+                .collect();
+            let (inline_fidx, fidx_ssts) = if live_fidx.len() <= config.inline_fidx_limit {
+                (live_fidx, vec![])
+            } else {
+                let sst = write_fidx_sst(
+                    object_store,
+                    base_path,
+                    to_seq,
+                    &live_fidx,
+                    config.leaf_entries,
+                )
+                .await?;
+                if let Some(o) = &sst.object {
+                    staged_paths.push(o.relative_path.clone());
+                }
+                (vec![], vec![sst])
+            };
+
+            let new_tx_index_ref = update_recent_tx_index(
+                object_store,
+                base_path,
+                reader,
+                snapshot_manifest,
+                &loaded_sb,
+                &tx_entries,
+                config,
+            )
+            .await?;
+            if let Some(r) = &new_tx_index_ref {
+                staged_paths.push(r.relative_path.clone());
+            }
+
+            let new_frag_root = pb::FragDomainRoot {
+                materialized_seq: to_seq,
+                l1_runs: new_l1_runs,
+                l2_base: new_l2_base,
+                inline_fidx,
+                fidx_ssts,
+            };
+
+            Ok(Some(PlannedCompaction {
+                domain: LsmDomain::Frag,
+                from_seq: expected_materialized_seq,
+                to_seq,
+                expected_domain_root_hash,
+                expected_materialized_seq,
+                expected_l0_digest,
+                new_frag_root: Some(new_frag_root),
+                new_idx_root: None,
+                new_tx_index_ref,
+                staged_paths,
+            }))
+        }
+        LsmDomain::Idx => {
+            let root = sb.idx_root.clone().unwrap_or_default();
+            let has_l0 = !lsm.idx_l0_tail.is_empty();
+            let need_l1_merge = root.l1_runs.len() >= config.max_l1_runs;
+            if !has_l0 && !need_l1_merge {
+                return Ok(None);
+            }
+
+            let expected_domain_root_hash = compute_domain_root_hash(LsmDomain::Idx, sb);
+            let expected_materialized_seq = root.materialized_seq;
+            let to_seq = lsm
+                .idx_l0_tail
+                .last()
+                .map_or(expected_materialized_seq, |e| e.seq);
+            let expected_l0_digest = compute_l0_prefix_digest(&lsm.idx_l0_tail);
+
+            let mut staged_paths = Vec::new();
+            let mut tx_entries: Vec<(String, u64)> = Vec::new();
+
+            // Resolve full current index map and materialize cleanly into L2 idx SSTs.
+            let contract = CoveringContract::of(snapshot_manifest);
+            let track_minor = tracks_index_minor_versions(snapshot_manifest);
+            for entry in &lsm.idx_l0_tail {
+                if !entry.tx_uuid.is_empty() {
+                    tx_entries.push((entry.tx_uuid.clone(), entry.seq));
+                }
+            }
+            let all_indices = reader.resolve_all_indices(snapshot_manifest).await?;
+            let mut ordered: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(all_indices.len());
+            for idx in &all_indices {
+                ordered.push((
+                    index_sort_key(&idx.name, &idx.uuid),
+                    encode_index_metadata(idx, contract, track_minor)?,
+                ));
+            }
+            ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let new_l2 = write_idx_base_ssts(
+                object_store,
+                base_path,
+                to_seq,
+                &ordered,
+                config.leaf_entries,
+                config.sst_leaves,
+            )
+            .await?;
+            for s in &new_l2 {
+                if let Some(o) = &s.object {
+                    staged_paths.push(o.relative_path.clone());
+                }
+            }
+
+            let new_tx_index_ref = update_recent_tx_index(
+                object_store,
+                base_path,
+                reader,
+                snapshot_manifest,
+                &loaded_sb,
+                &tx_entries,
+                config,
+            )
+            .await?;
+            if let Some(r) = &new_tx_index_ref {
+                staged_paths.push(r.relative_path.clone());
+            }
+
+            let new_idx_root = pb::IdxDomainRoot {
+                materialized_seq: to_seq,
+                l1_runs: vec![],
+                l2_base: new_l2,
+            };
+
+            Ok(Some(PlannedCompaction {
+                domain: LsmDomain::Idx,
+                from_seq: expected_materialized_seq,
+                to_seq,
+                expected_domain_root_hash,
+                expected_materialized_seq,
+                expected_l0_digest,
+                new_frag_root: None,
+                new_idx_root: Some(new_idx_root),
+                new_tx_index_ref,
+                staged_paths,
+            }))
+        }
+    }
+}
+
+/// Partition coalesced fragment delta actions strictly along active L2 SST boundaries so no
+/// L1 delta SST ever straddles two L2 base SSTs.
+#[allow(clippy::too_many_arguments)]
+async fn write_partitioned_frag_l1(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    min_seq: u64,
+    max_seq: u64,
+    coalesced: &[pb::LsmFragDeltaAction],
+    l2_base: &[pb::SstRef],
+    leaf_entries: usize,
+    staged_paths: &mut Vec<String>,
+) -> Result<Vec<pb::SstRef>> {
+    if coalesced.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Bucket index: 2*i = gap before L2[i], 2*i+1 = L2[i], 2*M = gap after last L2.
+    let mut buckets: BTreeMap<usize, Vec<pb::LsmFragDeltaAction>> = BTreeMap::new();
+    for act in coalesced {
+        let k = act.order_key.as_slice();
+        let pos = l2_base.partition_point(|s| s.max_order_key.as_slice() < k);
+        let bucket_id = if pos < l2_base.len() && k >= l2_base[pos].min_order_key.as_slice() {
+            pos * 2 + 1
+        } else {
+            pos * 2
+        };
+        buckets.entry(bucket_id).or_default().push(act.clone());
+    }
+
+    let bucket_list: Vec<Vec<pb::LsmFragDeltaAction>> = buckets
+        .into_values()
+        .map(|mut acts| {
+            acts.sort_by(|a, b| a.order_key.cmp(&b.order_key));
+            acts
+        })
+        .collect();
+    let part_futs: Vec<_> = bucket_list
+        .into_iter()
+        .map(|acts| async move {
+            write_frag_delta_sst(
+                object_store,
+                base_path,
+                min_seq,
+                max_seq,
+                &acts,
+                leaf_entries,
+            )
+            .await
+        })
+        .collect();
+    let partitions: Vec<pb::SstRef> = stream::iter(part_futs).buffered(8).try_collect().await?;
+    for sst in &partitions {
+        if let Some(o) = &sst.object {
+            staged_paths.push(o.relative_path.clone());
+        }
+    }
+    Ok(partitions)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn selective_l2_frag_compaction(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    snapshot_manifest: &Manifest,
+    sb_base_id: Option<u32>,
+    seq: u64,
+    l2_base: Vec<pb::SstRef>,
+    l1_runs: Vec<pb::L1Run>,
+    config: &LsmConfig,
+    staged_paths: &mut Vec<String>,
+) -> Result<(Vec<pb::SstRef>, Vec<pb::L1Run>)> {
+    if l1_runs.is_empty() {
+        return Ok((l2_base, l1_runs));
+    }
+
+    // Measure overlapping L1 delta bytes for each L2 base SST.
+    let mut overlap_bytes = vec![0u64; l2_base.len()];
+    for run in &l1_runs {
+        for part in &run.partitions {
+            let pbytes = part.object.as_ref().map_or(0, |o| o.file_size_bytes);
+            for (i, base) in l2_base.iter().enumerate() {
+                if part.min_order_key.as_slice() <= base.max_order_key.as_slice()
+                    && part.max_order_key.as_slice() >= base.min_order_key.as_slice()
+                {
+                    overlap_bytes[i] = overlap_bytes[i].saturating_add(pbytes);
+                }
+            }
+        }
+    }
+
+    let mut rewrite_mask = vec![false; l2_base.len()];
+    let mut any_rewrite = false;
+    for (i, base) in l2_base.iter().enumerate() {
+        let base_bytes = base.object.as_ref().map_or(1, |o| o.file_size_bytes).max(1);
+        if (overlap_bytes[i] as f64) / (base_bytes as f64) >= config.l2_rewrite_ratio {
+            rewrite_mask[i] = true;
+            any_rewrite = true;
+        }
+    }
+
+    // Also promote pure-append tail L1 partitions into new L2 SSTs when L2 is empty or
+    // tail L1 reaches a full leaf so pure-append workloads never accumulate unbounded L1.
+    let mut promote_tail = l2_base.is_empty();
+    let tail_min_key = l2_base.last().map(|s| s.max_order_key.as_slice());
+    let mut tail_entries = 0u64;
+    for run in &l1_runs {
+        for part in &run.partitions {
+            if tail_min_key.is_none_or(|tk| part.min_order_key.as_slice() > tk) {
+                tail_entries += part.num_entries;
+            }
+        }
+    }
+    if tail_entries >= config.leaf_entries as u64 {
+        promote_tail = true;
+    }
+
+    if !any_rewrite && !promote_tail {
+        return Ok((l2_base, l1_runs));
+    }
+
+    let mut new_l2 = Vec::with_capacity(l2_base.len() + 1);
+    let mut consumed_part_paths: HashMap<String, bool> = HashMap::new();
+
+    // Pre-collect overlapping L1 partitions per rewritten L2 base SST so all rewritten SSTs
+    // execute base read + delta reads + L2 rebuild concurrently!
+    let mut rewrite_jobs: Vec<(usize, &pb::SstRef, Vec<&pb::SstRef>)> = Vec::new();
+    for (i, base) in l2_base.iter().enumerate() {
+        if !rewrite_mask[i] {
+            continue;
+        }
+        let mut parts = Vec::new();
+        for run in &l1_runs {
+            for part in &run.partitions {
+                if part.min_order_key.as_slice() <= base.max_order_key.as_slice()
+                    && part.max_order_key.as_slice() >= base.min_order_key.as_slice()
+                {
+                    if let Some(o) = &part.object {
+                        consumed_part_paths.insert(o.relative_path.clone(), true);
+                    }
+                    parts.push(part);
+                }
+            }
+        }
+        rewrite_jobs.push((i, base, parts));
+    }
+
+    let job_futs: Vec<_> = rewrite_jobs
+        .into_iter()
+        .map(|(i, base, parts)| async move {
+            let base_fut = reader.read_all_frag_base_sst(snapshot_manifest, sb_base_id, base);
+            let delta_futs: Vec<_> = parts
+                .into_iter()
+                .map(|part| reader.read_all_frag_delta_sst(snapshot_manifest, sb_base_id, part))
+                .collect();
+            let deltas_fut = stream::iter(delta_futs)
+                .buffered(LSM_READ_CONCURRENCY)
+                .try_collect::<Vec<_>>();
+            let (base_entries, delta_batches) = tokio::try_join!(base_fut, deltas_fut)?;
+
+            let mut by_id: HashMap<u64, (Vec<u8>, Fragment)> = base_entries
+                .into_iter()
+                .map(|(k, f)| (f.id, (k, f)))
+                .collect();
+            for batch in delta_batches {
+                for act in batch {
+                    let fid = act.frag_id;
+                    let prev = by_id.remove(&fid);
+                    if let Some(next) = apply_frag_action_to_state(prev, act)? {
+                        by_id.insert(fid, next);
+                    }
+                }
+            }
+            let mut ordered: Vec<(Vec<u8>, Fragment)> = by_id.into_values().collect();
+            ordered.sort_by(|a, b| a.0.cmp(&b.0));
+            let rebuilt = write_frag_base_ssts(
+                object_store,
+                base_path,
+                seq,
+                &ordered,
+                config.leaf_entries,
+                config.sst_leaves,
+            )
+            .await?;
+            Ok::<(usize, Vec<pb::SstRef>), Error>((i, rebuilt))
+        })
+        .collect();
+    let rebuilt_by_idx: Vec<(usize, Vec<pb::SstRef>)> =
+        stream::iter(job_futs).buffered(8).try_collect().await?;
+
+    let mut rebuilt_map: HashMap<usize, Vec<pb::SstRef>> = rebuilt_by_idx.into_iter().collect();
+    for (i, base) in l2_base.iter().enumerate() {
+        if let Some(rebuilt) = rebuilt_map.remove(&i) {
+            for s in &rebuilt {
+                if let Some(o) = &s.object {
+                    staged_paths.push(o.relative_path.clone());
+                }
+            }
+            new_l2.extend(rebuilt);
+        } else {
+            new_l2.push(base.clone());
+        }
+    }
+
+    if promote_tail {
+        let mut tail_parts = Vec::new();
+        for run in &l1_runs {
+            for part in &run.partitions {
+                if tail_min_key.is_none_or(|tk| part.min_order_key.as_slice() > tk) {
+                    if let Some(o) = &part.object {
+                        consumed_part_paths.insert(o.relative_path.clone(), true);
+                    }
+                    tail_parts.push(part);
+                }
+            }
+        }
+        let tail_futs: Vec<_> = tail_parts
+            .into_iter()
+            .map(|part| reader.read_all_frag_delta_sst(snapshot_manifest, sb_base_id, part))
+            .collect();
+        let tail_batches: Vec<Vec<pb::LsmFragDeltaAction>> = stream::iter(tail_futs)
+            .buffered(LSM_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let mut by_id: HashMap<u64, (Vec<u8>, Fragment)> = HashMap::new();
+        for batch in tail_batches {
+            for act in batch {
+                let fid = act.frag_id;
+                let prev = by_id.remove(&fid);
+                if let Some(next) = apply_frag_action_to_state(prev, act)? {
+                    by_id.insert(fid, next);
+                }
+            }
+        }
+        let mut ordered: Vec<(Vec<u8>, Fragment)> = by_id.into_values().collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        let tail_ssts = write_frag_base_ssts(
+            object_store,
+            base_path,
+            seq,
+            &ordered,
+            config.leaf_entries,
+            config.sst_leaves,
+        )
+        .await?;
+        for s in &tail_ssts {
+            if let Some(o) = &s.object {
+                staged_paths.push(o.relative_path.clone());
+            }
+        }
+        new_l2.extend(tail_ssts);
+    }
+
+    // Retain only unconsumed L1 partitions.
+    let mut remaining_l1 = Vec::new();
+    for mut run in l1_runs {
+        run.partitions.retain(|p| {
+            p.object
+                .as_ref()
+                .is_none_or(|o| !consumed_part_paths.contains_key(&o.relative_path))
+        });
+        if !run.partitions.is_empty() {
+            remaining_l1.push(run);
+        }
+    }
+
+    new_l2.sort_by(|a, b| a.min_order_key.cmp(&b.min_order_key));
+    Ok((new_l2, remaining_l1))
+}
+
+/// Apply a [`PlannedCompaction`] to the latest Commit Pointer after re-validating ALL THREE
+/// parent-state preconditions.
+///
+/// Returns:
+/// - `Ok(Some(compacted_manifest))` at `latest_manifest.version + 1` if all 3 preconditions hold
+///   (preserving all concurrent L0 entries with `seq > plan.to_seq`, the other domain's latest root,
+///   and all monotonic high-water marks);
+/// - `Ok(None)` if ANY precondition fails (caller MUST discard stale compaction artifacts!).
+pub async fn build_compacted_manifest(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    latest_manifest: &Manifest,
+    latest_sb: &LoadedSuperblock,
+    plan: &PlannedCompaction,
+    tx_uuid: String,
+    timestamp_nanos: u128,
+) -> Result<Option<Manifest>> {
+    if !validate_compaction_preconditions(latest_manifest, &latest_sb.superblock, plan) {
+        return Ok(None);
+    }
+    let Some(mut updated) =
+        apply_compaction_in_place(object_store, base_path, latest_manifest, latest_sb, plan)
+            .await?
+    else {
+        return Ok(None);
+    };
+    updated.version = latest_manifest.version + 1;
+    updated.timestamp_nanos = latest_manifest.timestamp_nanos.max(timestamp_nanos);
+    if let Some(lsm) = &mut updated.manifest_lsm {
+        lsm.parent_version = Some(latest_manifest.version);
+        lsm.tx_uuid = tx_uuid;
+    }
+    Ok(Some(updated))
+}
+
+async fn apply_compaction_in_place(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    latest_manifest: &Manifest,
+    latest_sb: &LoadedSuperblock,
+    plan: &PlannedCompaction,
+) -> Result<Option<Manifest>> {
+    if !validate_compaction_preconditions(latest_manifest, &latest_sb.superblock, plan) {
+        return Ok(None);
+    }
+    let latest_lsm = latest_manifest
+        .manifest_lsm
+        .as_ref()
+        .ok_or_else(|| Error::invalid_input("Latest manifest is not an LSM manifest"))?;
+
+    let mut new_sb = latest_sb.superblock.clone();
+    match plan.domain {
+        LsmDomain::Frag => {
+            if let Some(frag_root) = &plan.new_frag_root {
+                new_sb.frag_root = Some(frag_root.clone());
+            }
+        }
+        LsmDomain::Idx => {
+            if let Some(idx_root) = &plan.new_idx_root {
+                new_sb.idx_root = Some(idx_root.clone());
+            }
+        }
+    }
+    if let Some(tx_ref) = &plan.new_tx_index_ref {
+        new_sb.recent_tx_index_ref = Some(tx_ref.clone());
+    }
+
+    let sb_ref = write_superblock(object_store, base_path, &new_sb).await?;
+
+    let mut next_lsm = latest_lsm.clone();
+    next_lsm.superblock = LsmSuperblockLocation::External(sb_ref);
+    match plan.domain {
+        LsmDomain::Frag => {
+            next_lsm.frag_l0_tail.retain(|e| e.seq > plan.to_seq);
+        }
+        LsmDomain::Idx => {
+            next_lsm.idx_l0_tail.retain(|e| e.seq > plan.to_seq);
+        }
+    }
+
+    let mut next_manifest = latest_manifest.clone();
+    next_manifest.manifest_lsm = Some(next_lsm);
+    Ok(Some(next_manifest))
+}
+
+/// Update the immutable lazy-loaded `LsmRecentTxIndex` with newly compacted `(tx_uuid, version)` pairs.
+async fn update_recent_tx_index(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    manifest: &Manifest,
+    loaded_sb: &LoadedSuperblock,
+    new_entries: &[(String, u64)],
+    config: &LsmConfig,
+) -> Result<Option<pb::RelativeObjectRef>> {
+    if new_entries.is_empty() {
+        return Ok(loaded_sb.superblock.recent_tx_index_ref.clone());
+    }
+    let mut existing = reader
+        .load_recent_tx_index(manifest, loaded_sb)
+        .await?
+        .unwrap_or(pb::LsmRecentTxIndex {
+            min_covered_version: u64::MAX,
+            max_covered_version: 0,
+            entries: vec![],
+        });
+
+    let mut by_uuid: HashMap<String, u64> = existing
+        .entries
+        .into_iter()
+        .map(|e| (e.tx_uuid, e.version))
+        .collect();
+    for (uuid, ver) in new_entries {
+        by_uuid.insert(uuid.clone(), *ver);
+        existing.min_covered_version = existing.min_covered_version.min(*ver);
+        existing.max_covered_version = existing.max_covered_version.max(*ver);
+    }
+
+    let mut pairs: Vec<(u64, String)> = by_uuid.into_iter().map(|(u, v)| (v, u)).collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    if pairs.len() > config.recent_tx_window {
+        let drop_count = pairs.len() - config.recent_tx_window;
+        pairs.drain(0..drop_count);
+        if let Some((min_v, _)) = pairs.first() {
+            existing.min_covered_version = *min_v;
+        }
+    }
+    if existing.min_covered_version == u64::MAX {
+        existing.min_covered_version = pairs.first().map_or(0, |(v, _)| *v);
+    }
+    let index = pb::LsmRecentTxIndex {
+        min_covered_version: existing.min_covered_version,
+        max_covered_version: existing.max_covered_version,
+        entries: pairs
+            .into_iter()
+            .map(|(version, tx_uuid)| pb::LsmRecentTxEntry { tx_uuid, version })
+            .collect(),
+    };
+    let obj_ref = write_recent_tx_index(object_store, base_path, &index).await?;
+    Ok(Some(obj_ref))
+}
+
+/// Result of checking whether a transaction UUID already committed across `(initial_read_version, latest]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxIdempotencyCheck {
+    /// Transaction already committed at `version` (safe to return immediately).
+    AlreadyCommitted { version: u64 },
+    /// Every version in `(initial_read_version, latest]` was verified and did NOT contain `tx_uuid`.
+    NotCommitted,
+    /// At least one intervening version was GC'd and falls outside `recent_tx_index` coverage;
+    /// callers MUST return `Error::CommitStatusUnknown` and NEVER double-commit.
+    GapAmbiguous { missing_version: u64 },
+}
+
+/// Exact lost-ACK idempotency check spanning `Superblock.recent_tx_index_ref`, `latest`'s L0 tail,
+/// and intervening Commit Pointers from `(initial_read_version, latest_manifest.version]`.
+pub async fn check_tx_idempotency(
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    latest_manifest: &Manifest,
+    initial_read_version: u64,
+    tx_uuid: &str,
+) -> Result<TxIdempotencyCheck> {
+    if let Some(lsm) = &latest_manifest.manifest_lsm {
+        if lsm.tx_uuid == tx_uuid {
+            return Ok(TxIdempotencyCheck::AlreadyCommitted {
+                version: latest_manifest.version,
+            });
+        }
+        for e in lsm.frag_l0_tail.iter().chain(lsm.idx_l0_tail.iter()) {
+            if e.tx_uuid == tx_uuid {
+                return Ok(TxIdempotencyCheck::AlreadyCommitted { version: e.seq });
+            }
+        }
+        let loaded_sb = reader.load_superblock(latest_manifest).await?;
+        let tx_index = reader
+            .load_recent_tx_index(latest_manifest, &loaded_sb)
+            .await?;
+        if let Some(idx) = &tx_index
+            && let Some(found) = idx.entries.iter().find(|e| e.tx_uuid == tx_uuid)
+        {
+            return Ok(TxIdempotencyCheck::AlreadyCommitted {
+                version: found.version,
+            });
+        }
+
+        // Verify every version in (initial_read_version, latest_manifest.version) not covered
+        // by recent_tx_index.
+        let mut v = initial_read_version.saturating_add(1);
+        while v < latest_manifest.version {
+            if let Some(idx) = &tx_index
+                && idx.min_covered_version <= v
+                && v <= idx.max_covered_version
+            {
+                v += 1;
+                continue;
+            }
+            match commit_handler
+                .resolve_version_location(base_path, v, object_store.inner.as_ref())
+                .await
+            {
+                Ok(loc) => match read_manifest(object_store, &loc.path, loc.size).await {
+                    Ok(m) => {
+                        if m.manifest_lsm
+                            .as_ref()
+                            .is_some_and(|m_lsm| m_lsm.tx_uuid == tx_uuid)
+                        {
+                            return Ok(TxIdempotencyCheck::AlreadyCommitted { version: v });
+                        }
+                    }
+                    Err(e) if e.is_not_found() => {
+                        return Ok(TxIdempotencyCheck::GapAmbiguous { missing_version: v });
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(e) if e.is_not_found() => {
+                    return Ok(TxIdempotencyCheck::GapAmbiguous { missing_version: v });
+                }
+                Err(e) => return Err(e),
+            }
+            v += 1;
+        }
+        return Ok(TxIdempotencyCheck::NotCommitted);
+    }
+    Ok(TxIdempotencyCheck::NotCommitted)
+}

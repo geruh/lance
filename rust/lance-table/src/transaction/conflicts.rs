@@ -874,6 +874,32 @@ impl PartialEq for Operation {
             (Self::DataOverlay { groups: a }, Self::DataOverlay { groups: b }) => compare_vec(a, b),
             (Self::CompositeOperation(a), Self::CompositeOperation(b)) => a == b,
             (Self::CompositeOperation(_), _) | (_, Self::CompositeOperation(_)) => false,
+            (
+                Self::CompactMetadata {
+                    domain: a_domain,
+                    from_seq: a_from,
+                    to_seq: a_to,
+                    expected_domain_root_hash: a_root,
+                    expected_materialized_seq: a_mat,
+                    expected_l0_digest: a_digest,
+                },
+                Self::CompactMetadata {
+                    domain: b_domain,
+                    from_seq: b_from,
+                    to_seq: b_to,
+                    expected_domain_root_hash: b_root,
+                    expected_materialized_seq: b_mat,
+                    expected_l0_digest: b_digest,
+                },
+            ) => {
+                a_domain == b_domain
+                    && a_from == b_from
+                    && a_to == b_to
+                    && a_root == b_root
+                    && a_mat == b_mat
+                    && a_digest == b_digest
+            }
+            (Self::CompactMetadata { .. }, _) | (_, Self::CompactMetadata { .. }) => false,
             (Self::DataOverlay { .. }, _) | (_, Self::DataOverlay { .. }) => false,
             (Self::Unknown {}, Self::Unknown {}) => true,
             (Self::Unknown {}, _) | (_, Self::Unknown {}) => false,

@@ -11,6 +11,7 @@ mod index;
 pub mod index_seed;
 pub mod key_existence;
 mod manifest;
+pub mod manifest_lsm;
 pub mod overlay;
 mod row_ids;
 mod schema_evolution;
@@ -36,6 +37,9 @@ pub use manifest::{
     BasePath, DETACHED_VERSION_MASK, DataStorageFormat, Manifest, ManifestBuildConfig,
     STAGED_VERSION, SelfDescribingFileReader, WriterVersion, is_detached_version,
     populate_manifest_schema_dictionaries,
+};
+pub use manifest_lsm::{
+    LsmDomain, LsmSuperblockLocation, MANIFEST_LSM_FORMAT_VERSION, ManifestLsmMetadata,
 };
 pub use row_ids::{
     ExternalFile, InlineRowIds, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,

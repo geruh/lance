@@ -1193,3 +1193,121 @@ fn cleanup_records_phase_metrics() {
     );
     assert!(counter(telemetry::METRIC_DELETE_PATHS) >= counter(telemetry::METRIC_DELETE_REQUESTS));
 }
+
+#[tokio::test]
+async fn test_cleanup_protects_lsm_meta_and_data_files() {
+    use crate::dataset::cleanup::CleanupPolicyBuilder;
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_table::io::manifest_lsm::LsmConfig;
+
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.to_string();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int64,
+        false,
+    )]));
+    let batch1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values(0..10))],
+    )
+    .unwrap();
+    let batch2 = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values(10..20))],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch1), Ok(batch2)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let pre_upgrade_frags = dataset.manifest.fragments.as_ref().clone();
+    assert_eq!(pre_upgrade_frags.len(), 2);
+
+    // Upgrade in place to Disaggregated Metadata LSM with external Superblock + SSTs.
+    let cfg = LsmConfig {
+        inline_micro_table_bytes: 0,
+        ..LsmConfig::default()
+    };
+    dataset.upgrade_manifest_to_lsm(Some(cfg)).await.unwrap();
+    assert!(dataset.is_manifest_lsm());
+    assert_eq!(dataset.manifest.version, 2);
+
+    // Reopen from storage and verify LSM metadata + fragments survive intact.
+    let reopened = Dataset::open(uri.as_str()).await.unwrap();
+    assert!(reopened.is_manifest_lsm());
+    assert_eq!(reopened.manifest.summary().total_fragments, 2);
+    assert_eq!(reopened.manifest.summary().total_rows, 20);
+    let lsm_frags = reopened
+        .lsm_reader()
+        .resolve_all_fragments(&reopened.manifest)
+        .await
+        .unwrap();
+    assert_eq!(lsm_frags, pre_upgrade_frags);
+
+    // Plant an unreferenced orphan `_meta/sst/` file to confirm GC cleans dead `_meta/` objects.
+    let orphan_path = reopened
+        .table_state
+        .base
+        .clone()
+        .join("_meta")
+        .join("sst")
+        .join("orphan-dead.lance");
+    reopened
+        .table_state
+        .object_store
+        .put(&orphan_path, b"dead-sst")
+        .await
+        .unwrap();
+
+    // Run cleanup expiring pre-cutover Flat v1 and deleting unverified orphans.
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(Utc::now() + TimeDelta::hours(1))
+        .delete_unverified(true)
+        .build();
+    let stats = reopened.cleanup_with_policy(policy).await.unwrap();
+    assert_eq!(
+        stats.old_versions, 1,
+        "expired flat v1 manifest must be removed"
+    );
+    assert_eq!(
+        stats.data_files_removed, 0,
+        "live data files referenced via LSM SSTs must be protected"
+    );
+    assert!(
+        !reopened
+            .table_state
+            .object_store
+            .exists(&orphan_path)
+            .await
+            .unwrap(),
+        "unreferenced orphan _meta/sst/ object must be deleted"
+    );
+
+    // Reopen again after GC and verify live LSM SSTs & data files are completely intact!
+    let after_gc = Dataset::open(uri.as_str()).await.unwrap();
+    let after_gc_frags = after_gc
+        .lsm_reader()
+        .resolve_all_fragments(&after_gc.manifest)
+        .await
+        .unwrap();
+    assert_eq!(after_gc_frags, pre_upgrade_frags);
+    for frag in &after_gc_frags {
+        for df in &frag.files {
+            let p = after_gc.data_dir().join(df.path.as_str());
+            assert!(
+                after_gc.table_state.object_store.exists(&p).await.unwrap(),
+                "live data file {p} must survive cleanup"
+            );
+        }
+    }
+}

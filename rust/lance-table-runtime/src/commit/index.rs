@@ -48,6 +48,14 @@ impl TableState {
         &self,
         manifest: &Arc<Manifest>,
     ) -> Result<(Vec<IndexMetadata>, bool)> {
+        if manifest.is_lsm() {
+            let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                Arc::clone(&self.object_store),
+                self.base.clone(),
+            );
+            let indices = reader.resolve_all_indices(manifest).await?;
+            return Ok((indices, true));
+        }
         let Some(pos) = manifest.index_section else {
             return Ok((vec![], true));
         };
@@ -404,6 +412,7 @@ pub(super) async fn load_attempt_indices(
                 | Operation::ReserveFragments { .. }
                 | Operation::UpdateConfig { .. }
                 | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. }
                 | Operation::UpdateMemWalState { .. }
         )
     {

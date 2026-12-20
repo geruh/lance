@@ -1113,6 +1113,55 @@ impl Dataset {
         self.table_state.commit_handler.clone()
     }
 
+    /// Returns true if this dataset snapshot uses the Disaggregated Metadata LSM format.
+    pub fn is_manifest_lsm(&self) -> bool {
+        self.manifest.is_lsm()
+    }
+
+    /// Create an [`LsmManifestReader`](lance_table::io::manifest_lsm::LsmManifestReader)
+    /// bound to this dataset's object store and base path.
+    pub fn lsm_reader(&self) -> lance_table::io::manifest_lsm::LsmManifestReader {
+        lance_table::io::manifest_lsm::LsmManifestReader::new(
+            Arc::clone(&self.table_state.object_store),
+            self.table_state.base.clone(),
+        )
+    }
+
+    /// Upgrade this dataset in place from Flat manifest to Disaggregated Metadata LSM
+    /// (`v -> v + 1`) via its configured [`CommitHandler`].
+    ///
+    /// Returns `Ok(())` without writing if the dataset is already in LSM format.
+    pub async fn upgrade_manifest_to_lsm(
+        &mut self,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<()> {
+        let mut table = self.table_view().to_table();
+        table.upgrade_manifest_to_lsm(config).await?;
+        let new_loc = table.manifest_location().clone();
+        self.table_state
+            .set_manifest(&mut self.manifest, table.manifest, new_loc);
+        Ok(())
+    }
+
+    /// Run single-domain Watermark Compaction (`Frag` or `Idx`) on a Metadata LSM dataset.
+    ///
+    /// Returns `Ok(true)` if a `CompactMetadata` version was committed, or `Ok(false)` if
+    /// there was nothing to compact or a concurrent writer invalidated preconditions.
+    pub async fn compact_metadata(
+        &mut self,
+        domain: lance_table::format::LsmDomain,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<bool> {
+        let mut table = self.table_view().to_table();
+        let compacted = table.compact_metadata(domain, config).await?;
+        if compacted {
+            let new_loc = table.manifest_location().clone();
+            self.table_state
+                .set_manifest(&mut self.manifest, table.manifest, new_loc);
+        }
+        Ok(compacted)
+    }
+
     pub fn branch_location(&self) -> BranchLocation {
         self.table_view().branch_location()
     }

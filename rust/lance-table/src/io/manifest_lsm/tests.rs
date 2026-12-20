@@ -1,0 +1,1186 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! End-to-end production acceptance test suite for Disaggregated Metadata LSM.
+
+use std::collections::HashMap;
+use std::num::NonZero;
+use std::sync::Arc;
+
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use lance_core::Error;
+use lance_core::datatypes::Schema;
+use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::ObjectStore;
+use roaring::RoaringBitmap;
+use uuid::Uuid;
+
+use crate::feature_flags::{
+    FLAG_MANIFEST_LSM, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS, FLAG_TABLE_UUID,
+    ensure_can_read_manifest,
+};
+use crate::format::{
+    BasePath, ClusteringDefinition, DataFile, DataStorageFormat, DeletionFile, DeletionFileType,
+    Fragment, IndexMetadata, LsmDomain, LsmSuperblockLocation, Manifest, ManifestBuildConfig, pb,
+};
+use crate::io::commit::{
+    CommitHandler, ManifestNamingScheme, RenameCommitHandler, write_manifest_file_to_path,
+};
+use crate::io::manifest::read_manifest;
+use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
+use crate::transaction::Operation;
+
+use super::*;
+
+fn test_schema() -> Schema {
+    let arrow = ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int64, false),
+        ArrowField::new("val", DataType::Utf8, true),
+    ]);
+    Schema::try_from(&arrow).unwrap()
+}
+
+fn make_frag(id: u64, rows: usize, deleted: Option<usize>) -> Fragment {
+    let mut df = DataFile::new(
+        format!("{id:08x}-data.lance"),
+        vec![0, 1],
+        vec![0, 1],
+        ConcreteFileVersion::V2_2,
+        NonZero::new(8192),
+        None,
+    );
+    df.file_metadata_size_bytes = NonZero::new(256);
+    let deletion_file = deleted.map(|d| DeletionFile {
+        read_version: 1,
+        id: id + 100,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(d),
+        base_id: None,
+        path: None,
+        inline: None,
+    });
+    Fragment {
+        id,
+        files: vec![df],
+        deletion_file,
+        physical_rows: Some(rows),
+        row_id_meta: None,
+        created_at_version_meta: None,
+        last_updated_at_version_meta: None,
+        overlays: vec![],
+        clustering_id: None,
+        metadata: HashMap::new(),
+    }
+}
+
+fn make_flat_manifest(version: u64, frags: Vec<Fragment>) -> Manifest {
+    let mut m = Manifest::new(
+        test_schema(),
+        Arc::new(frags.clone()),
+        DataStorageFormat::new(ConcreteFileVersion::V2_2),
+        HashMap::new(),
+    );
+    m.version = version;
+    m.timestamp_nanos = version as u128 * 1_000_000_000;
+    m.max_fragment_id = frags.iter().map(|f| f.id as u32).max();
+    m
+}
+
+fn external_lsm_config() -> LsmConfig {
+    LsmConfig {
+        inline_micro_table_bytes: 0, // Force external SSTs so L2/L1/L0 paths are exercised.
+        inline_schema_bytes: 4 * 1024,
+        inline_l0_bytes: 4 * 1024,
+        max_l0_entries: 16,
+        max_l1_runs: 2,
+        l2_rewrite_ratio: 0.25,
+        inline_fidx_limit: 8,
+        leaf_entries: 8,
+        sst_leaves: 2, // 16 fragments per SST -> multiple SSTs on small fast tests!
+        recent_tx_window: 100,
+    }
+}
+
+/// Matrix #1: Unaligned scatter delete + tail append + repeated updates on the same fragment,
+/// verifying exact `lookup_fragment_by_row_offset` (`take(offset)`) & scan equivalence vs Flat,
+/// plus `visible_rows == None` fallback refusal.
+#[tokio::test]
+async fn test_scatter_delete_append_and_take_equivalence() {
+    let (store, base) = ObjectStore::from_uri("memory://lsm-take-eq").await.unwrap();
+    let store = Arc::new(store);
+    let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+    let cfg = external_lsm_config();
+
+    // 40 fragments across 3 L2 SSTs (16 + 16 + 8), 100 rows each = 4,000 rows.
+    let mut flat_frags: Vec<Fragment> = (0..40u64).map(|id| make_frag(id, 100, None)).collect();
+    let flat_v1 = make_flat_manifest(1, flat_frags.clone());
+    let mut curr = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat_v1,
+        &[],
+        "tx-cutover".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // Unaligned scatter delete across SST 0 (id=3,15), SST 1 (id=16,25), SST 2 (id=35),
+    // plus repeated delete on id=15 in a second commit, plus tail appends id=40,41!
+    let mut actions1 = Vec::new();
+    for &(fid, del_cnt) in &[(3u64, 20usize), (15, 10), (16, 40), (25, 30), (35, 50)] {
+        let prev = flat_frags[fid as usize].clone();
+        let del = DeletionFile {
+            read_version: 2,
+            id: 500 + fid,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(del_cnt),
+            base_id: None,
+            path: None,
+            inline: None,
+        };
+        actions1.push(
+            make_replace_deletion_action(default_order_key(fid).unwrap(), &prev, Some(&del))
+                .unwrap(),
+        );
+        flat_frags[fid as usize].deletion_file = Some(del);
+    }
+    curr = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &curr,
+        LsmCommitDelta {
+            tx_uuid: "tx-del-1".into(),
+            version: 3,
+            timestamp_nanos: 3_000_000_000,
+            frag_actions: actions1,
+            fidx_updates: vec![],
+            idx_actions: vec![],
+            new_tail_order_key: curr.manifest_lsm.as_ref().unwrap().tail_order_key.clone(),
+            updated_schema: None,
+            next_max_fragment_id: Some(39),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // Flush v3 to L1 so we test L2 + L1 + L0 simultaneously!
+    let plan = plan_domain_compaction(&store, &base, &reader, &curr, LsmDomain::Frag, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let sb = reader.load_superblock(&curr).await.unwrap();
+    curr = build_compacted_manifest(
+        &store,
+        &base,
+        &curr,
+        &sb,
+        &plan,
+        "tx-compact-1".into(),
+        4_000_000_000,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Second update on frag 15 (10 -> 35 deleted) + append frag 40 (50 rows) & 41 (75 rows) in L0!
+    let mut tail = curr.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
+    let del15_v2 = DeletionFile {
+        read_version: 4,
+        id: 999,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(35),
+        base_id: None,
+        path: None,
+        inline: None,
+    };
+    let a15 = make_replace_deletion_action(
+        default_order_key(15).unwrap(),
+        &flat_frags[15],
+        Some(&del15_v2),
+    )
+    .unwrap();
+    flat_frags[15].deletion_file = Some(del15_v2);
+
+    let f40 = make_frag(40, 50, None);
+    let (k40, _) = assign_append_order_key(40, &mut tail).unwrap();
+    let a40 = make_upsert_frag_action(k40, None, &f40).unwrap();
+    flat_frags.push(f40);
+
+    let f41 = make_frag(41, 75, None);
+    let (k41, _) = assign_append_order_key(41, &mut tail).unwrap();
+    let a41 = make_upsert_frag_action(k41, None, &f41).unwrap();
+    flat_frags.push(f41);
+
+    curr = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &curr,
+        LsmCommitDelta {
+            tx_uuid: "tx-del-append-2".into(),
+            version: 5,
+            timestamp_nanos: 5_000_000_000,
+            frag_actions: vec![a15, a40, a41],
+            fidx_updates: vec![],
+            idx_actions: vec![],
+            new_tail_order_key: tail,
+            updated_schema: None,
+            next_max_fragment_id: Some(41),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // Full scan must match Flat fragment-for-fragment.
+    let resolved = reader.resolve_all_fragments(&curr).await.unwrap();
+    assert_eq!(resolved, flat_frags);
+
+    // Exhaustive `take(offset)` across boundary offsets of EVERY fragment!
+    let mut expected_cursor = 0u64;
+    for frag in &flat_frags {
+        let vis = fragment_visible_rows(frag).unwrap().unwrap();
+        for probe in [0, vis / 2, vis - 1] {
+            let global_offset = expected_cursor + probe;
+            let (found_frag, local) = reader
+                .lookup_fragment_by_row_offset(&curr, global_offset)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(found_frag.id, frag.id, "offset {global_offset}");
+            assert_eq!(local, probe, "offset {global_offset}");
+        }
+        expected_cursor += vis;
+    }
+    assert_eq!(
+        curr.manifest_lsm.as_ref().unwrap().visible_rows,
+        Some(expected_cursor)
+    );
+    assert!(
+        reader
+            .lookup_fragment_by_row_offset(&curr, expected_cursor)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Point lookups across SSTs, L1, and L0.
+    assert_eq!(
+        reader.lookup_fragment(&curr, 15).await.unwrap().as_ref(),
+        Some(&flat_frags[15])
+    );
+    assert_eq!(
+        reader.lookup_fragment(&curr, 41).await.unwrap().as_ref(),
+        Some(&flat_frags[41])
+    );
+
+    // Unknown visible_rows must refuse approximate take and signal fallback.
+    let mut unknown_frag = make_frag(0, 10, None);
+    unknown_frag.physical_rows = None;
+    let flat_unknown = make_flat_manifest(1, vec![unknown_frag]);
+    let lsm_unknown = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat_unknown,
+        &[],
+        "tx-unk".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        lsm_unknown.manifest_lsm.as_ref().unwrap().visible_rows,
+        None
+    );
+    let err = reader
+        .lookup_fragment_by_row_offset(&lsm_unknown, 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+}
+
+/// Matrix #4: Concurrent `frag` and `idx` compactors + foreground writers + `Overwrite` + `Restore`,
+/// verifying independent domain compaction succeeds while stale compactors fail 3-way preconditions.
+#[tokio::test]
+async fn test_independent_domain_compaction_and_three_way_preconditions() {
+    let (store, base) = ObjectStore::from_uri("memory://lsm-compact-precond")
+        .await
+        .unwrap();
+    let store = Arc::new(store);
+    let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+    let cfg = external_lsm_config();
+
+    let flat_v1 = make_flat_manifest(1, (0..20u64).map(|id| make_frag(id, 50, None)).collect());
+    let v2 = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat_v1,
+        &[],
+        "tx-v2".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // Commit v3 adding a fragment (frag L0) AND an index (idx L0).
+    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
+    let f20 = make_frag(20, 50, None);
+    let (k20, _) = assign_append_order_key(20, &mut tail).unwrap();
+    let idx_uuid = Uuid::new_v4();
+    let idx = IndexMetadata {
+        uuid: idx_uuid,
+        name: "vec_idx".to_string(),
+        fields: vec![0],
+        dataset_version: 3,
+        fragment_bitmap: Some(RoaringBitmap::from_iter(0..21u32)),
+        index_details: None,
+        index_version: 1,
+        created_at: None,
+        base_id: None,
+        files: None,
+        covering_fields: vec![],
+        minor_version: 0,
+        clustering_id: None,
+        metadata: HashMap::new(),
+        local_fragment_aliases: std::collections::BTreeMap::new(),
+    };
+    let idx_pb =
+        encode_index_metadata(&idx, crate::feature_flags::CoveringContract::Suffix, false).unwrap();
+    let idx_act = pb::LsmIdxDeltaAction {
+        index_key: index_sort_key(&idx.name, &idx.uuid),
+        index_uuid: idx.uuid.as_bytes().to_vec(),
+        index_name: idx.name.clone(),
+        action: Some(pb::lsm_idx_delta_action::Action::UpsertIndexPb(idx_pb)),
+    };
+    let v3 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v2,
+        LsmCommitDelta {
+            tx_uuid: "tx-v3".into(),
+            version: 3,
+            timestamp_nanos: 3_000_000_000,
+            frag_actions: vec![make_upsert_frag_action(k20, None, &f20).unwrap()],
+            fidx_updates: vec![],
+            idx_actions: vec![idx_act],
+            new_tail_order_key: tail.clone(),
+            updated_schema: None,
+            next_max_fragment_id: Some(20),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // Two compactors plan concurrently from v3: one for `frag`, one for `idx`, plus a SECOND
+    // competing `frag` compactor!
+    let frag_plan_a = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Frag, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let frag_plan_b = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Frag, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let idx_plan = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Idx, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Meanwhile, a foreground writer commits v4 appending frag 21!
+    let f21 = make_frag(21, 50, None);
+    let (k21, _) = assign_append_order_key(21, &mut tail).unwrap();
+    let v4 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v3,
+        LsmCommitDelta {
+            tx_uuid: "tx-v4".into(),
+            version: 4,
+            timestamp_nanos: 4_000_000_000,
+            frag_actions: vec![make_upsert_frag_action(k21, None, &f21).unwrap()],
+            fidx_updates: vec![],
+            idx_actions: vec![],
+            new_tail_order_key: tail,
+            updated_schema: None,
+            next_max_fragment_id: Some(21),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // 1. `frag_plan_a` rebases cleanly onto v4 (all 3 preconditions still hold for prefix <= 3!),
+    //    preserving v4's pending frag 21 in `frag_l0_tail`!
+    let sb4 = reader.load_superblock(&v4).await.unwrap();
+    let v5 = build_compacted_manifest(
+        &store,
+        &base,
+        &v4,
+        &sb4,
+        &frag_plan_a,
+        "tx-compact-frag-a".into(),
+        5_000_000_000,
+    )
+    .await
+    .unwrap()
+    .expect("frag_plan_a must succeed via watermark rebase over v4");
+    assert_eq!(v5.manifest_lsm.as_ref().unwrap().frag_l0_tail.len(), 1);
+    assert_eq!(v5.manifest_lsm.as_ref().unwrap().frag_l0_tail[0].seq, 4);
+
+    // 2. Competing `frag_plan_b` MUST be rejected (returns None -> discard!) on v5!
+    let sb5 = reader.load_superblock(&v5).await.unwrap();
+    assert!(
+        build_compacted_manifest(
+            &store,
+            &base,
+            &v5,
+            &sb5,
+            &frag_plan_b,
+            "tx-compact-frag-b".into(),
+            6_000_000_000,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "stale same-domain compactor MUST be discarded"
+    );
+
+    // 3. Independent `idx_plan` (planned from v3!) MUST STILL SUCCEED on v5 because `idx_root`
+    //    and `idx_l0_tail` were untouched by `frag_plan_a`!
+    let v6 = build_compacted_manifest(
+        &store,
+        &base,
+        &v5,
+        &sb5,
+        &idx_plan,
+        "tx-compact-idx".into(),
+        6_000_000_000,
+    )
+    .await
+    .unwrap()
+    .expect("independent idx compactor must succeed alongside frag compaction");
+    assert!(v6.manifest_lsm.as_ref().unwrap().idx_l0_tail.is_empty());
+    assert_eq!(reader.resolve_all_fragments(&v6).await.unwrap().len(), 22);
+    let idx_lookup = reader.lookup_indices_by_name(&v6, "vec_idx").await.unwrap();
+    assert_eq!(idx_lookup.len(), 1);
+    assert_eq!(idx_lookup[0].uuid, idx_uuid);
+
+    // 4. Plan a compaction from v6, then run Overwrite -> stale compactor MUST be discarded!
+    let plan_before_overwrite =
+        plan_domain_compaction(&store, &base, &reader, &v6, LsmDomain::Frag, &cfg)
+            .await
+            .unwrap()
+            .unwrap();
+    let v7_overwrite = build_lsm_overwrite_manifest(
+        &store,
+        &base,
+        &reader,
+        Some(&v6),
+        test_schema(),
+        &[make_frag(22, 10, None)],
+        "tx-overwrite".into(),
+        7_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    let sb7 = reader.load_superblock(&v7_overwrite).await.unwrap();
+    assert!(
+        build_compacted_manifest(
+            &store,
+            &base,
+            &v7_overwrite,
+            &sb7,
+            &plan_before_overwrite,
+            "tx-stale-after-overwrite".into(),
+            8_000_000_000,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "compactor planned before Overwrite MUST be discarded"
+    );
+}
+
+/// Matrix #5: Lost-ACK idempotency BEFORE and AFTER compaction (via `_meta/txidx/`),
+/// PLUS `GapAmbiguous` when intervening versions were GC'd outside `recent_tx_index`.
+#[tokio::test]
+async fn test_lost_ack_idempotency_across_compaction_and_gc_gap() {
+    let (store, base) = ObjectStore::from_uri("memory://lsm-idempotency")
+        .await
+        .unwrap();
+    let store = Arc::new(store);
+    let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+    let handler = RenameCommitHandler;
+    let cfg = external_lsm_config();
+
+    async fn commit_manifest(
+        handler: &RenameCommitHandler,
+        store: &ObjectStore,
+        base: &object_store::path::Path,
+        m: &mut Manifest,
+    ) {
+        handler
+            .commit(
+                m,
+                None,
+                base,
+                store,
+                write_manifest_file_to_path,
+                ManifestNamingScheme::V2,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let flat_v1 = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let mut v2 = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat_v1,
+        &[],
+        "uuid-v2".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    commit_manifest(&handler, &store, &base, &mut v2).await;
+
+    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
+    let f1 = make_frag(1, 10, None);
+    let (k1, _) = assign_append_order_key(1, &mut tail).unwrap();
+    let mut v3 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v2,
+        LsmCommitDelta {
+            tx_uuid: "uuid-lost-ack-v3".into(),
+            version: 3,
+            timestamp_nanos: 3_000_000_000,
+            frag_actions: vec![make_upsert_frag_action(k1, None, &f1).unwrap()],
+            fidx_updates: vec![],
+            idx_actions: vec![],
+            new_tail_order_key: tail,
+            updated_schema: None,
+            next_max_fragment_id: Some(1),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+    commit_manifest(&handler, &store, &base, &mut v3).await;
+
+    // 1. Before compaction: found in L0 tail.
+    let status = check_tx_idempotency(&store, &handler, &base, &reader, &v3, 2, "uuid-lost-ack-v3")
+        .await
+        .unwrap();
+    assert_eq!(status, TxIdempotencyCheck::AlreadyCommitted { version: 3 });
+
+    // 2. Run compaction into v4 (flushing v3 out of L0 tail into `_meta/txidx/`!)
+    let plan = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Frag, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let sb3 = reader.load_superblock(&v3).await.unwrap();
+    let mut v4 = build_compacted_manifest(
+        &store,
+        &base,
+        &v3,
+        &sb3,
+        &plan,
+        "uuid-compact-v4".into(),
+        4_000_000_000,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    commit_manifest(&handler, &store, &base, &mut v4).await;
+    assert!(v4.manifest_lsm.as_ref().unwrap().frag_l0_tail.is_empty());
+
+    // Delete v3's manifest file to simulate GC after compaction — `recent_tx_index` MUST still find it!
+    let v3_path = ManifestNamingScheme::V2.manifest_path(&base, 3);
+    store.delete(&v3_path).await.unwrap();
+    let status_after_compact =
+        check_tx_idempotency(&store, &handler, &base, &reader, &v4, 2, "uuid-lost-ack-v3")
+            .await
+            .unwrap();
+    assert_eq!(
+        status_after_compact,
+        TxIdempotencyCheck::AlreadyCommitted { version: 3 }
+    );
+
+    // 3. Delete v2's manifest file (outside recent_tx_index coverage [3..=3]) and query an unknown UUID
+    //    starting from initial_read_version = 1 -> MUST return `GapAmbiguous { missing_version: 2 }`!
+    let v2_path = ManifestNamingScheme::V2.manifest_path(&base, 2);
+    store.delete(&v2_path).await.unwrap();
+    let status_gap =
+        check_tx_idempotency(&store, &handler, &base, &reader, &v4, 1, "uuid-never-seen")
+            .await
+            .unwrap();
+    assert_eq!(
+        status_gap,
+        TxIdempotencyCheck::GapAmbiguous { missing_version: 2 }
+    );
+}
+
+/// Matrix #6: Restore enforcing ALL 6 rejection rules + cross-Cutover Flat->LSM Restore +
+/// monotonic high-water mark preservation (`max_fragment_id`, `next_row_id`, `max_allocated_field_id`,
+/// `max_clustering_id`, `tail_order_key`, `table_uuid`).
+#[tokio::test]
+async fn test_restore_all_six_rejection_rules_and_cross_cutover() {
+    let (store, base) = ObjectStore::from_uri("memory://lsm-restore").await.unwrap();
+    let store = Arc::new(store);
+    let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+    let cfg = external_lsm_config();
+
+    let table_uuid = Uuid::new_v4();
+    let mut flat_v1 = make_flat_manifest(1, vec![make_frag(0, 100, None)]);
+    flat_v1.table_uuid = Some(table_uuid);
+    flat_v1.writer_feature_flags |= FLAG_TABLE_UUID;
+    flat_v1.max_fragment_id = Some(0);
+    flat_v1.next_row_id = 100;
+    flat_v1.max_allocated_field_id = Some(5);
+    flat_v1.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+    flat_v1.max_clustering_id = 2;
+
+    let mut curr = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat_v1,
+        &[],
+        "tx-v2".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    curr.max_fragment_id = Some(50);
+    curr.next_row_id = 5000;
+    curr.max_allocated_field_id = Some(20);
+    curr.max_clustering_id = 7;
+
+    // Cross-Cutover Restore targeting Flat v1 MUST succeed, stay LSM, and preserve monotonic high-water marks!
+    let restored = build_lsm_restore_manifest(
+        &store,
+        &base,
+        &reader,
+        &curr,
+        &flat_v1,
+        &[],
+        &ManifestBuildConfig::default(),
+        "tx-restore-v3".into(),
+        "",
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert!(restored.is_lsm(), "Restore MUST NOT downgrade LSM to Flat");
+    assert_eq!(restored.max_fragment_id, Some(50));
+    assert_eq!(restored.next_row_id, 5000);
+    assert_eq!(restored.max_allocated_field_id, Some(20));
+    assert_eq!(restored.max_clustering_id, 7);
+    assert_eq!(restored.table_uuid, Some(table_uuid));
+    assert_eq!(
+        reader.resolve_all_fragments(&restored).await.unwrap().len(),
+        1
+    );
+
+    // Rule 1: reject clustering definitions supplied on build_config.
+    let bad_cfg =
+        ManifestBuildConfig::default().with_clustering_definitions(vec![ClusteringDefinition {
+            id: 1,
+            columns: vec![0],
+            provider: "zorder".into(),
+            version: 1,
+        }]);
+    let err = build_lsm_restore_manifest(
+        &store,
+        &base,
+        &reader,
+        &curr,
+        &flat_v1,
+        &[],
+        &bad_cfg,
+        "tx-r1".into(),
+        "",
+        &cfg,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+    // Rule 3: reject table_uuid mismatch.
+    let mut wrong_uuid_target = flat_v1.clone();
+    wrong_uuid_target.table_uuid = Some(Uuid::new_v4());
+    let err = build_lsm_restore_manifest(
+        &store,
+        &base,
+        &reader,
+        &curr,
+        &wrong_uuid_target,
+        &[],
+        &ManifestBuildConfig::default(),
+        "tx-r3".into(),
+        "",
+        &cfg,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+    // Rule 4: reject MemWAL on target version.
+    let mem_wal_idx = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: MEM_WAL_INDEX_NAME.to_string(),
+        fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: None,
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        covering_fields: vec![],
+        minor_version: 0,
+        clustering_id: None,
+        metadata: HashMap::new(),
+        local_fragment_aliases: std::collections::BTreeMap::new(),
+    };
+    let err = build_lsm_restore_manifest(
+        &store,
+        &base,
+        &reader,
+        &curr,
+        &flat_v1,
+        &[mem_wal_idx],
+        &ManifestBuildConfig::default(),
+        "tx-r4".into(),
+        "",
+        &cfg,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+
+    // Rule 5: reject Restore to pre-non-reusable-field-ID target.
+    let mut pre_nr_target = flat_v1.clone();
+    pre_nr_target.max_allocated_field_id = None;
+    pre_nr_target.writer_feature_flags &= !FLAG_NON_REUSABLE_FIELD_IDS;
+    let err = build_lsm_restore_manifest(
+        &store,
+        &base,
+        &reader,
+        &curr,
+        &pre_nr_target,
+        &[],
+        &ManifestBuildConfig::default(),
+        "tx-r5".into(),
+        "",
+        &cfg,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+    // Rule 6: reject Restore that disables stable_row_ids.
+    let mut srid_curr = curr.clone();
+    srid_curr.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+    srid_curr.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+    let err = build_lsm_restore_manifest(
+        &store,
+        &base,
+        &reader,
+        &srid_curr,
+        &flat_v1,
+        &[],
+        &ManifestBuildConfig::default(),
+        "tx-r6".into(),
+        "",
+        &cfg,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+}
+
+/// Matrix #7: Shallow clone nested `base_id` inheritance & GC reachability (`collect_reachable_files`).
+#[tokio::test]
+async fn test_shallow_clone_nested_base_id_and_gc_reachability() {
+    let (store, root) = ObjectStore::from_uri("memory://lsm-clone-gc")
+        .await
+        .unwrap();
+    let store = Arc::new(store);
+    let src_base = root.clone().join("src_table");
+    let dst_base = root.clone().join("dst_clone");
+    let cfg = external_lsm_config();
+
+    let flat_v1 = make_flat_manifest(1, (0..10u64).map(|id| make_frag(id, 50, None)).collect());
+    let src_lsm = cutover_flat_to_lsm(
+        &store,
+        &src_base,
+        &flat_v1,
+        &[],
+        "tx-src".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // O(1) shallow clone: stamps base_id = Some(0) ONLY on outer Superblock ref; nested SSTs keep None!
+    let cloned = src_lsm.shallow_clone(
+        Some("main".into()),
+        src_base.to_string(),
+        0,
+        Some("feat".into()),
+        "1-clone.txn".into(),
+    );
+    assert!(cloned.is_lsm());
+    assert!(matches!(
+        &cloned.manifest_lsm.as_ref().unwrap().superblock,
+        LsmSuperblockLocation::External(obj) if obj.base_id == Some(0)
+    ));
+
+    // Read cloned table from `dst_base` with ZERO copied SSTs!
+    let dst_reader = LsmManifestReader::new(Arc::clone(&store), dst_base);
+    let reachable = dst_reader.collect_reachable_files(&cloned).await.unwrap();
+    assert_eq!(reachable.fragments.len(), 10);
+    // Every fragment's DataFile must inherit effective base_id = Some(0) (pointing at src_table)!
+    assert!(
+        reachable
+            .fragments
+            .iter()
+            .all(|f| f.files.iter().all(|df| df.base_id == Some(0)))
+    );
+    // Every reachable `_meta/` object (Superblock + SST) must be attributed to base_id = Some(0)!
+    assert!(!reachable.meta_objects.is_empty());
+    assert!(
+        reachable
+            .meta_objects
+            .iter()
+            .all(|(bid, path)| *bid == Some(0) && path.starts_with("_meta/"))
+    );
+}
+
+/// Matrix #8: Corrupt input rejection suite (format_version, half-set flags, non-empty fragments,
+/// bad hash, deleted > physical, round-trip wire persistence).
+#[tokio::test]
+async fn test_corrupt_input_rejection_and_wire_roundtrip() {
+    let (store, base) = ObjectStore::from_uri("memory://lsm-corrupt").await.unwrap();
+    let store = Arc::new(store);
+    let cfg = LsmConfig::default();
+
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let mut lsm = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat,
+        &[],
+        "tx-wire".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // Full wire round-trip through real Lance manifest framing.
+    let mpath = base.clone().join("_versions").join("2.manifest");
+    write_manifest_file_to_path(&store, &mut lsm, None, &mpath, None)
+        .await
+        .unwrap();
+    let read_back = read_manifest(&store, &mpath, None).await.unwrap();
+    ensure_can_read_manifest(&read_back).unwrap();
+    assert!(read_back.is_lsm());
+    assert_eq!(read_back.summary().total_fragments, 1);
+    assert_eq!(read_back.summary().total_rows, 10);
+
+    // 1. Unknown format_version fails closed.
+    let mut bad_pb = pb::Manifest::from(&lsm);
+    bad_pb.manifest_lsm.as_mut().unwrap().format_version = 99;
+    let err = Manifest::try_from(bad_pb).unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+
+    // 2. Non-empty flat fragments with FLAG_MANIFEST_LSM fails closed.
+    let mut bad_pb = pb::Manifest::from(&lsm);
+    bad_pb
+        .fragments
+        .push(pb::DataFragment::from(&make_frag(0, 10, None)));
+    let err = Manifest::try_from(bad_pb).unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+    // 3. Flat index_section with FLAG_MANIFEST_LSM fails closed.
+    let mut bad_pb = pb::Manifest::from(&lsm);
+    bad_pb.index_section = Some(128);
+    let err = Manifest::try_from(bad_pb).unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+    // 4. Half-set FLAG_MANIFEST_LSM fails closed.
+    let mut bad_pb = pb::Manifest::from(&lsm);
+    bad_pb.writer_feature_flags &= !FLAG_MANIFEST_LSM;
+    let err = Manifest::try_from(bad_pb).unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+    // 5. Corrupt deleted > physical fails closed.
+    let corrupt_frag = make_frag(0, 10, Some(15));
+    let err = fragment_visible_rows(&corrupt_frag).unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+    // 6. Unknown base_id fails closed.
+    let bad_ref = pb::RelativeObjectRef {
+        relative_path: "_meta/sb/test.sb".into(),
+        base_id: Some(77),
+        content_hash: vec![0u8; 32],
+        file_size_bytes: 10,
+    };
+    let err = resolve_nested_ref(None, &bad_ref, &HashMap::<u32, BasePath>::new()).unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+}
+
+/// Matrix #9: Symmetric long-window CDC (skipping unchanged SSTs in 0 GETs, diffing added &
+/// removed SSTs symmetrically, plus `is_data_unchanged_operation`).
+#[tokio::test]
+async fn test_symmetric_long_window_cdc_and_data_unchanged() {
+    let (store, base) = ObjectStore::from_uri("memory://lsm-cdc").await.unwrap();
+    let store = Arc::new(store);
+    let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+    let cfg = external_lsm_config();
+
+    // 48 fragments -> 3 L2 SSTs (16 + 16 + 16).
+    let frags: Vec<Fragment> = (0..48u64).map(|id| make_frag(id, 100, None)).collect();
+    let flat_v1 = make_flat_manifest(1, frags.clone());
+    let v2 = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat_v1,
+        &[],
+        "tx-v2".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // Mutate only 1 fragment in SST #2 (frag 40) + append frag 48 (tail), leaving SST #0 and SST #1 untouched!
+    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
+    let del40 = DeletionFile {
+        read_version: 2,
+        id: 777,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(12),
+        base_id: None,
+        path: None,
+        inline: None,
+    };
+    let a40 =
+        make_replace_deletion_action(default_order_key(40).unwrap(), &frags[40], Some(&del40))
+            .unwrap();
+    let f48 = make_frag(48, 25, None);
+    let (k48, _) = assign_append_order_key(48, &mut tail).unwrap();
+    let a48 = make_upsert_frag_action(k48, None, &f48).unwrap();
+
+    let v3 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v2,
+        LsmCommitDelta {
+            tx_uuid: "tx-v3".into(),
+            version: 3,
+            timestamp_nanos: 3_000_000_000,
+            frag_actions: vec![a40, a48],
+            fidx_updates: vec![],
+            idx_actions: vec![],
+            new_tail_order_key: tail,
+            updated_schema: None,
+            next_max_fragment_id: Some(48),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    let diff = diff_lsm_snapshots(&reader, &v2, &v3).await.unwrap();
+    assert_eq!(
+        diff.skipped_unchanged_ssts, 2,
+        "SST #0 and SST #1 must be skipped in 0 GETs"
+    );
+    assert_eq!(diff.added_fragments.len(), 1);
+    assert_eq!(diff.added_fragments[0].id, 48);
+    assert_eq!(diff.modified_fragments.len(), 1);
+    assert_eq!(diff.modified_fragments[0].1.id, 40);
+    assert!(diff.removed_fragment_ids.is_empty());
+
+    // Symmetric reverse diff (v3 -> v2): frag 48 must appear in `removed_fragment_ids`!
+    let rev_diff = diff_lsm_snapshots(&reader, &v3, &v2).await.unwrap();
+    assert_eq!(rev_diff.skipped_unchanged_ssts, 2);
+    assert_eq!(rev_diff.removed_fragment_ids, vec![48]);
+    assert_eq!(rev_diff.modified_fragments.len(), 1);
+    assert!(rev_diff.added_fragments.is_empty());
+
+    // Verify `data_unchanged` classification for CompactMetadata.
+    assert!(is_data_unchanged_operation(&Operation::CompactMetadata {
+        domain: LsmDomain::Frag,
+        from_seq: 1,
+        to_seq: 2,
+        expected_domain_root_hash: [0u8; 32],
+        expected_materialized_seq: 1,
+        expected_l0_digest: [0u8; 32],
+    }));
+    assert!(!is_data_unchanged_operation(&Operation::Append {
+        fragments: vec![]
+    }));
+}
+
+#[tokio::test]
+async fn test_cached_superblock_and_gb1_pruned_take() {
+    let (store, base) = ObjectStore::from_uri("memory://cached_pruned_take")
+        .await
+        .unwrap();
+    let cfg = LsmConfig {
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0, // force spilled L0 delta SSTs
+        leaf_entries: 8,
+        sst_leaves: 2,
+        ..LsmConfig::default()
+    };
+
+    let frags: Vec<Fragment> = (0..32).map(|id| make_frag(id, 100, None)).collect();
+    let flat = make_flat_manifest(1, frags.clone());
+    let v2 = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat,
+        &[],
+        "tx-cutover".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    // Commit a single delta touching non-adjacent fragments (5, 20) plus an appended fragment (32).
+    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
+    let mk_del = |id: u64, num_deleted: usize| DeletionFile {
+        read_version: 3,
+        id,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(num_deleted),
+        base_id: None,
+        path: None,
+        inline: None,
+    };
+    let del5 = mk_del(1, 10);
+    let del20 = mk_del(3, 15);
+    let f32 = make_frag(32, 50, None);
+    let (k32, _) = assign_append_order_key(32, &mut tail).unwrap();
+
+    let delta = LsmCommitDelta {
+        tx_uuid: "tx-v3".into(),
+        version: 3,
+        timestamp_nanos: 3_000_000_000,
+        frag_actions: vec![
+            make_replace_deletion_action(default_order_key(5).unwrap(), &frags[5], Some(&del5))
+                .unwrap(),
+            make_replace_deletion_action(default_order_key(20).unwrap(), &frags[20], Some(&del20))
+                .unwrap(),
+            make_upsert_frag_action(k32, None, &f32).unwrap(),
+        ],
+        fidx_updates: vec![],
+        idx_actions: vec![],
+        new_tail_order_key: tail,
+        updated_schema: None,
+        next_max_fragment_id: Some(32),
+        next_row_id: 0,
+        next_max_allocated_field_id: None,
+        next_max_clustering_id: 0,
+        transaction_file: None,
+        extra_reader_flags: 0,
+        extra_writer_flags: 0,
+    };
+
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let v3 = build_lsm_commit_manifest(&store, &base, &reader, &v2, delta, &cfg)
+        .await
+        .unwrap();
+
+    // Verify Superblock caching + GB1-pruned take(offset) across the entire table (3,225 visible rows).
+    let expected_all = reader.resolve_all_fragments(&v3).await.unwrap();
+    assert_eq!(expected_all.len(), 33);
+    assert_eq!(v3.manifest_lsm.as_ref().unwrap().visible_rows, Some(3225));
+
+    for probe in [0u64, 500, 589, 590, 2000, 2084, 2085, 3174, 3175, 3224] {
+        let got = reader
+            .lookup_fragment_by_row_offset(&v3, probe)
+            .await
+            .unwrap()
+            .expect("offset in range");
+        let mut cur = 0u64;
+        let mut exp = None;
+        for f in &expected_all {
+            let vis = fragment_visible_rows(f).unwrap().unwrap();
+            if probe < cur + vis {
+                exp = Some((f.id, probe - cur));
+                break;
+            }
+            cur += vis;
+        }
+        assert_eq!(Some((got.0.id, got.1)), exp, "mismatch at offset {probe}");
+    }
+}

@@ -228,6 +228,14 @@ impl<'a> CleanupTask<'a> {
                 self.dataset.table_state.base.clone().join("_fri"),
                 CleanupFileKind::Index,
             ),
+            (
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join(lance_table::io::manifest_lsm::META_DIR),
+                CleanupFileKind::TemporaryManifest,
+            ),
             // Refs do not have a dedicated cleanup accounting kind.
             (
                 self.dataset.table_state.base.clone().join(REFS_DIR),
@@ -484,6 +492,14 @@ impl<'a> CleanupTask<'a> {
             // the proof when the old manifests are removed by this cleanup pass.
             build_listing_stream(self.dataset.indices_dir(), None),
             build_listing_stream(self.dataset.deletions_dir(), unmodified_since),
+            build_listing_stream(
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join(lance_table::io::manifest_lsm::META_DIR),
+                None,
+            ),
         ];
         if collect_frag_reuse_maps {
             // Stable-partition row maps, referenced by map id from tagged FRI

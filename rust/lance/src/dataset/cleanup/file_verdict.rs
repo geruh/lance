@@ -37,6 +37,8 @@ pub(super) enum FileReference {
     TransactionFile(Path),
     IndexUuid(String),
     RowMapId(String),
+    /// Disaggregated Metadata LSM object under `_meta/` (`sb`, `sst`, `schema`, `txidx`).
+    MetaObject(Path),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +76,25 @@ impl ListedFile {
                 Kind::Index,
                 Ref::IndexUuid(parts.next()?.as_ref().to_string()),
             );
+        }
+        if top_dir == lance_table::io::manifest_lsm::META_DIR {
+            let subdir = parts.next()?;
+            let subdir = subdir.as_ref();
+            let ext = relative_path.extension();
+            let valid = matches!(
+                (subdir, ext),
+                ("sb", Some("sb"))
+                    | ("sst", Some("lance"))
+                    | ("schema", Some("pb"))
+                    | ("txidx", Some("pb"))
+            );
+            if valid {
+                return listed(
+                    Kind::TemporaryManifest,
+                    Ref::MetaObject(relative_path.clone()),
+                );
+            }
+            return None;
         }
 
         match relative_path.extension() {
@@ -150,6 +171,7 @@ impl ReferencedFiles {
             Ref::TransactionFile(path) => self.tx_paths.contains(path),
             Ref::IndexUuid(uuid) => self.index_uuids.contains(uuid),
             Ref::RowMapId(map_id) => self.frag_reuse_map_ids.contains(map_id),
+            Ref::MetaObject(path) => self.meta_paths.contains(path),
         }
     }
 }
@@ -246,6 +268,35 @@ mod tests {
         listed(Kind::Data, Ref::ManagedBlob(path("_blobs/a/b/0001.blob")))
     )]
     #[case::blob_outside_managed_dirs("images/clip.blob", None)]
+    #[case::lsm_superblock(
+        "_meta/sb/0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.sb",
+        listed(
+            Kind::TemporaryManifest,
+            Ref::MetaObject(path("_meta/sb/0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.sb"))
+        )
+    )]
+    #[case::lsm_sst(
+        "_meta/sst/fb-0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.lance",
+        listed(
+            Kind::TemporaryManifest,
+            Ref::MetaObject(path("_meta/sst/fb-0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.lance"))
+        )
+    )]
+    #[case::lsm_schema(
+        "_meta/schema/0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.pb",
+        listed(
+            Kind::TemporaryManifest,
+            Ref::MetaObject(path("_meta/schema/0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.pb"))
+        )
+    )]
+    #[case::lsm_txidx(
+        "_meta/txidx/0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.pb",
+        listed(
+            Kind::TemporaryManifest,
+            Ref::MetaObject(path("_meta/txidx/0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.pb"))
+        )
+    )]
+    #[case::lsm_unknown_meta_file("_meta/other/foo.txt", None)]
     #[case::managed_payload(
         "_blobs/functions/attempt-1/value.payload",
         listed(
@@ -332,6 +383,7 @@ mod tests {
             tx_paths: [path("_transactions/1-abc.txn")].into(),
             index_uuids: [UUID.to_string()].into(),
             frag_reuse_map_ids: ["map-1".to_string()].into(),
+            meta_paths: [path("_meta/sst/fb-1.lance")].into(),
         }
     }
 
@@ -343,6 +395,7 @@ mod tests {
     #[case::transaction_file("_transactions/1-abc.txn")]
     #[case::index_file(&format!("_indices/{UUID}/index.idx"))]
     #[case::row_map_file("_fri/map-1/part-0.lance")]
+    #[case::lsm_meta_file("_meta/sst/fb-1.lance")]
     fn manifests_reference_files_by_their_key(#[case] relative_path: &str) {
         let file = ListedFile::classify(&path(relative_path)).unwrap();
         assert!(manifests_naming_one_of_each().contains(&file.reference));

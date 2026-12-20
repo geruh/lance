@@ -364,6 +364,25 @@ message Transaction {
     repeated BasePath new_bases = 1;
   }
 
+  /* A pure metadata-storage compaction operation for Disaggregated Metadata LSM
+   * tables. Compacts L0/L1 metadata for a single domain without modifying logical
+   * table data, schema, indices, or monotonic lineage high-water marks.
+   */
+  message CompactMetadata {
+    // Which metadata domain (`LSM_DOMAIN_FRAG` or `LSM_DOMAIN_IDX`) was compacted.
+    LsmDomain domain = 1;
+    // Previous materialized sequence for `domain` that this compaction built on.
+    uint64 from_seq = 2;
+    // New materialized sequence for `domain` after applying L0 prefix `(from_seq, to_seq]`.
+    uint64 to_seq = 3;
+    // 32-byte BLAKE3 hash of the expected parent domain root inside the Superblock.
+    bytes expected_domain_root_hash = 4;
+    // Expected `materialized_seq` of `domain` on the parent Superblock.
+    uint64 expected_materialized_seq = 5;
+    // 32-byte BLAKE3 digest over the deterministic ordered L0 entries in `(from_seq, to_seq]`.
+    bytes expected_l0_digest = 6;
+  }
+
   /* The operation of this transaction.
    *
    * Field numbers 100-199 are reserved for operations. A reader that sees a
@@ -395,6 +414,8 @@ message Transaction {
      * manifest field it ignores (#9482).
      */
     lance.transaction.CompositeOperation composite_operation = 116;
+    // Pure metadata-storage compaction for Disaggregated Metadata LSM tables.
+    CompactMetadata compact_metadata = 117;
   }
 
   // Fields 200/202 (`blob_append` / `blob_overwrite`) previously represented blob dataset ops.

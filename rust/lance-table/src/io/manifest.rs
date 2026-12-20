@@ -348,12 +348,31 @@ pub struct ManifestIndex {
     pub metadata: Option<IndexMetadata>,
 }
 
+fn dataset_base_from_manifest_path(manifest_path: &Path) -> Path {
+    let parts: Vec<_> = manifest_path.parts().collect();
+    if parts.len() >= 2 && parts[parts.len() - 2].as_ref() == super::commit::VERSIONS_DIR {
+        let mut base = Path::default();
+        for part in &parts[..parts.len() - 2] {
+            base = base.join(part.as_ref());
+        }
+        base
+    } else {
+        Path::default()
+    }
+}
+
 #[instrument(level = "debug", skip(object_store, manifest))]
 pub async fn read_manifest_indexes(
     object_store: &ObjectStore,
     location: &ManifestLocation,
     manifest: &Manifest,
 ) -> Result<Vec<IndexMetadata>> {
+    if manifest.is_lsm() {
+        let base = dataset_base_from_manifest_path(&location.path);
+        let reader =
+            super::manifest_lsm::LsmManifestReader::new(Arc::new(object_store.clone()), base);
+        return reader.resolve_all_indices(manifest).await;
+    }
     let Some(section) = read_manifest_index_section(object_store, location, manifest).await? else {
         return Ok(vec![]);
     };
@@ -378,6 +397,21 @@ pub async fn read_manifest_indexes_selective(
     manifest: &Manifest,
     full: impl Fn(&IndexSummary) -> bool,
 ) -> Result<Vec<ManifestIndex>> {
+    if manifest.is_lsm() {
+        let indices = read_manifest_indexes(object_store, location, manifest).await?;
+        let mut entries = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let summary = IndexSummary {
+                uuid: idx.uuid,
+                name: idx.name.clone(),
+                index_version: idx.index_version,
+                base_id: idx.base_id,
+            };
+            let metadata = full(&summary).then_some(idx);
+            entries.push(ManifestIndex { summary, metadata });
+        }
+        return Ok(entries);
+    }
     let Some(section) = read_manifest_index_section(object_store, location, manifest).await? else {
         return Ok(vec![]);
     };

@@ -28,7 +28,8 @@ impl<'a> TransactionRebase<'a> {
                 // the index; the query path excludes its covered cells via the
                 // version gate, so the build does not conflict.
                 | Operation::DataOverlay { .. }
-                | Operation::UpdateBases { .. } => Ok(()),
+                | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. } => Ok(()),
                 Operation::CreateIndex {
                     new_indices: created_indices,
                     removed_indices: committed_removed_indices,

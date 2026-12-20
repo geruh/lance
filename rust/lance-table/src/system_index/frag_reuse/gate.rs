@@ -319,7 +319,8 @@ pub fn classify(
         | Operation::Project { .. }
         | Operation::Merge { .. }
         | Operation::DataReplacement { .. }
-        | Operation::UpdateBases { .. } => Ok(Admission::MovesNoRows),
+        | Operation::UpdateBases { .. }
+        | Operation::CompactMetadata { .. } => Ok(Admission::MovesNoRows),
         Operation::Restore { .. } => Ok(Admission::RestoresManifest),
         // Replaces only the MemWAL entry; fragments, user segments and the
         // history are carried through unchanged.

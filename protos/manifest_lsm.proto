@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+syntax = "proto3";
+
+package lance.table;
+
+import "file.proto";
+import "fragment_metadata.proto";
+
+/* Disaggregated Metadata LSM wire definitions.
+ *
+ * When FLAG_MANIFEST_LSM (1 << 12) is set in both reader_feature_flags and
+ * writer_feature_flags on the outer Manifest, Manifest.fragments MUST be empty,
+ * Manifest.index_section MUST be absent, and Manifest.manifest_lsm (field 22)
+ * carries the Commit Pointer state. The outer Manifest remains the sole
+ * authority for all table-level scalar fields and monotonic lineage high-water
+ * marks (version, timestamp, writer_version, tag, branch, feature flags,
+ * max_fragment_id, next_row_id, max_allocated_field_id, max_clustering_id,
+ * table_uuid, data_format, config, table_metadata, base_paths, clustering,
+ * version_aux_data, transaction_file, and transaction_section).
+ */
+
+/* Reference to an immutable object under `_meta/` relative to a resolved dataset base.
+ *
+ * Nested base_id resolution invariant: when an object O is reached through a
+ * reference whose resolved dataset root is B, any nested RelativeObjectRef or
+ * DataFile/DeletionFile/IndexMetadata inside O with `base_id` absent resolves
+ * relative to B; an explicit `base_id` resolves through the outer Manifest's
+ * `base_paths[base_id]`.
+ */
+message RelativeObjectRef {
+  // Normalized relative path under the resolved dataset root (e.g. `_meta/sst/{uuid}.lance`).
+  string relative_path = 1;
+
+  /* Absent inherits the containing object's resolved dataset root.
+   * Present matches `BasePath.id` in the outer `Manifest.base_paths`; zero is a valid ID.
+   */
+  optional uint32 base_id = 2;
+
+  // 32-byte BLAKE3 digest of the raw file bytes, used for integrity checks and CDC/GC dedup.
+  bytes content_hash = 3;
+
+  // Exact file length in bytes.
+  uint64 file_size_bytes = 4;
+}
+
+// Logical metadata domain compacted independently under the same atomic Commit Pointer CAS.
+enum LsmDomain {
+  LSM_DOMAIN_UNSPECIFIED = 0;
+  // Fragment metadata domain (fragments, data files, overlays, deletions, row lineage, fidx).
+  LSM_DOMAIN_FRAG = 1;
+  // Index metadata domain (secondary indices, FRI, and MemWAL system index entries).
+  LSM_DOMAIN_IDX = 2;
+}
+
+// Reference to an immutable native Lance File v2.2 Metadata LSM SSTable (`_meta/sst/{uuid}.lance`).
+message SstRef {
+  // Relative object location, content hash, and exact size.
+  RelativeObjectRef object = 1;
+
+  // Minimum commit sequence number represented in this SST.
+  uint64 min_seq = 2;
+
+  // Maximum commit sequence number represented in this SST.
+  uint64 max_seq = 3;
+
+  /* Inclusive minimum unsigned lexicographic sort key in this SST.
+   * For `LSM_DOMAIN_FRAG` this is the variable-length byte `order_key` (len >= 4).
+   * For `LSM_DOMAIN_IDX` this is the index key (`name\0` + 16-byte UUID).
+   */
+  bytes min_order_key = 4;
+
+  // Inclusive maximum unsigned lexicographic sort key in this SST.
+  bytes max_order_key = 5;
+
+  // Number of live entries (L2 base) or delta action entries (L0/L1 delta) in this SST.
+  uint64 num_entries = 6;
+
+  /* Exact sum of visible rows across all live fragments in an L2 base SST.
+   * Absent for delta SSTs or whenever any fragment in the SST has an unknown row count.
+   */
+  optional uint64 visible_rows = 7;
+
+  // Signed net visible-row delta across entries in an L0/L1 delta SST.
+  sint64 visible_rows_delta = 8;
+
+  /* True when any fragment entry in this SST has an unknown visible-row count
+   * (e.g. legacy fragments without physical_rows). Forces exact fallback during `take(offset)`.
+   */
+  bool has_unknown_visible_rows = 9;
+
+  /* Advisory size in bytes of the Lance v2.2 metadata suffix (from global buffer 0 to EOF).
+   * Absent if unknown; when present, enables single-tail-read cold SST open.
+   */
+  optional uint64 file_metadata_size_bytes = 10;
+
+  /* Commit-time starting row ID when resolving commit-position-independent spilled L0 SSTs.
+   * Absent for materialized L1/L2 SSTs or when not applicable.
+   */
+  optional uint64 row_id_base = 11;
+
+  /* Commit-time base order key when resolving commit-position-independent spilled append SSTs.
+   * Absent for materialized L1/L2 SSTs or when explicit order keys are stored per entry.
+   */
+  optional bytes order_key_base = 12;
+}
+
+/* One L1 delta run, partitioned along active L2 SST boundaries so no delta partition
+ * straddles two L2 base SSTs.
+ */
+message L1Run {
+  // Minimum commit sequence included in this run.
+  uint64 min_seq = 1;
+
+  // Maximum commit sequence included in this run.
+  uint64 max_seq = 2;
+
+  // Non-overlapping delta SSTs sorted by `min_order_key`.
+  repeated SstRef partitions = 3;
+}
+
+/* Sparse secondary index entry mapping a fragment ID to its non-default `order_key`.
+ * Only fragments whose `order_key` differs from `u32::to_be_bytes(frag_id)` need an entry.
+ */
+message FidxEntry {
+  uint64 frag_id = 1;
+
+  /* Present gives the live fragment's `order_key` (len >= 4).
+   * Absent is a tombstone indicating the fragment was removed or reverted to default key.
+   */
+  optional bytes order_key = 2;
+}
+
+// Independent compaction root for the fragment metadata domain (`LSM_DOMAIN_FRAG`).
+message FragDomainRoot {
+  // Highest commit sequence materialized into `l1_runs` / `l2_base`.
+  uint64 materialized_seq = 1;
+
+  // Bounded L1 delta runs (newest last), each partitioned along L2 boundaries.
+  repeated L1Run l1_runs = 2;
+
+  // Non-overlapping L2 base SSTs sorted by `min_order_key`.
+  repeated SstRef l2_base = 3;
+
+  // Inline sparse `frag_id -> order_key` redirects when count is small (<= 256).
+  repeated FidxEntry inline_fidx = 4;
+
+  // External sorted `fidx` SSTs when redirect count exceeds the inline threshold.
+  repeated SstRef fidx_ssts = 5;
+}
+
+// Independent compaction root for the index metadata domain (`LSM_DOMAIN_IDX`).
+message IdxDomainRoot {
+  // Highest commit sequence materialized into `l1_runs` / `l2_base`.
+  uint64 materialized_seq = 1;
+
+  // Bounded L1 index delta runs (newest last).
+  repeated L1Run l1_runs = 2;
+
+  // Non-overlapping L2 index base SSTs sorted by `min_order_key`.
+  repeated SstRef l2_base = 3;
+}
+
+/* Immutable Superblock persisted at `_meta/sb/{uuid}.sb` (or embedded in InlineLsmSuperblock
+ * for micro-tables <= 4 KiB).
+ */
+message LsmSuperblock {
+  FragDomainRoot frag_root = 1;
+  IdxDomainRoot idx_root = 2;
+
+  /* Optional lazy-loaded immutable recent transaction index (`_meta/txidx/{uuid}.pb`).
+   * Excluded from the normal Superblock size budget; survives Compaction, Restore, and Overwrite.
+   */
+  optional RelativeObjectRef recent_tx_index_ref = 3;
+}
+
+/* Micro-table inline representation (`<= 4 KiB`, zero `_meta/` SST objects).
+ * When `inline_fragments` is non-empty, `superblock.frag_root.l2_base` MUST be empty.
+ */
+message InlineLsmSuperblock {
+  LsmSuperblock superblock = 1;
+  repeated DataFragment inline_fragments = 2;
+  // Parallel to `inline_fragments`: exact `order_key` of each inline fragment.
+  repeated bytes inline_order_keys = 3;
+  // Serialized `pb::IndexMetadata` bytes for inline indices (avoids circular import with table.proto).
+  repeated bytes inline_indices_pb = 4;
+}
+
+// SST-local column layout shape stored in Global Buffer 1 (`LsmLayoutDict`).
+message LsmLayoutShape {
+  repeated int32 fields = 1;
+  repeated int32 column_indices = 2;
+  uint32 file_major_version = 3;
+  uint32 file_minor_version = 4;
+}
+
+// SST-local Global Buffer 1 dictionary mapping `layout_shape_id` (0-based index) to column shape.
+message LsmLayoutDict {
+  repeated LsmLayoutShape shapes = 1;
+}
+
+/* Lossless compact representation of `DataFile` inside an SST leaf page.
+ * References `layout_shape_id` in the enclosing SST's Global Buffer 1 (`LsmLayoutDict`).
+ */
+message LsmCompactDataFile {
+  string path = 1;
+  uint32 layout_shape_id = 2;
+  uint64 file_size_bytes = 3;
+  uint64 file_metadata_size_bytes = 4;
+  optional uint32 base_id = 5;
+}
+
+// Lossless compact representation of `DataFragment` inside an SST leaf page.
+message LsmCompactFragment {
+  bytes order_key = 1;
+  uint64 id = 2;
+  repeated LsmCompactDataFile files = 3;
+  repeated DataOverlayFile overlays = 4;
+  DeletionFile deletion_file = 5;
+  oneof row_id_sequence {
+    bytes inline_row_ids = 6;
+    RowLineageColumn column_row_ids = 7;
+  }
+  oneof last_updated_at_version_sequence {
+    bytes inline_last_updated_at_versions = 8;
+    RowLineageColumn column_last_updated_at_versions = 9;
+  }
+  oneof created_at_version_sequence {
+    bytes inline_created_at_versions = 10;
+    RowLineageColumn column_created_at_versions = 11;
+  }
+  uint64 physical_rows = 12;
+  optional uint32 clustering_id = 13;
+  map<string, string> metadata = 14;
+}
+
+// One logical leaf row stored in the `leaf_page: Binary` column of a fragment L2 base SST.
+message LsmFragLeafPage {
+  repeated LsmCompactFragment fragments = 1;
+}
+
+// One logical leaf row stored in the `leaf_page: Binary` column of a fragment L0/L1 delta SST.
+message LsmFragDeltaLeafPage {
+  repeated LsmFragDeltaAction actions = 1;
+}
+
+// One logical leaf row stored in the `leaf_page: Binary` column of an index L2 base SST.
+message LsmIdxLeafPage {
+  // Index sort keys (`name\0` + 16-byte UUID), parallel to `indices_pb`.
+  repeated bytes keys = 1;
+  // Serialized `pb::IndexMetadata` messages, parallel to `keys`.
+  repeated bytes indices_pb = 2;
+}
+
+// One logical leaf row stored in the `leaf_page: Binary` column of an index L0/L1 delta SST.
+message LsmIdxDeltaLeafPage {
+  repeated LsmIdxDeltaAction actions = 1;
+}
+
+// One entry in Global Buffer 2 (`LsmLeafDirectory`) of a Metadata LSM SST.
+message LsmLeafDirEntry {
+  uint32 row_idx = 1;
+  bytes min_order_key = 2;
+  bytes max_order_key = 3;
+  uint64 min_frag_id = 4;
+  uint64 max_frag_id = 5;
+  uint32 num_entries = 6;
+  // Prefix sum of visible rows strictly before this leaf (L2 base SSTs; 0 if unknown).
+  uint64 visible_rows_prefix_sum = 7;
+  // Visible rows inside this leaf (L2 base SSTs).
+  uint64 leaf_visible_rows = 8;
+  // Signed net visible-row delta across actions in this leaf (L0/L1 delta SSTs).
+  sint64 visible_rows_delta = 9;
+  // True if any entry in this leaf has an unknown visible-row count.
+  bool has_unknown_visible_rows = 10;
+}
+
+// Global Buffer 2 of a Metadata LSM SST: directory routing each row in `leaf_page`.
+message LsmLeafDirectory {
+  repeated LsmLeafDirEntry entries = 1;
+}
+
+// Authoritative post-image fragment delta action with strict previous-state chain verification.
+message LsmFragDeltaAction {
+  uint64 frag_id = 1;
+  bytes order_key = 2;
+
+  /* Exact visible-row count before this action (`None` for brand-new fragment or legacy unknown).
+   * Compaction verifies this matches the prior state and rejects mismatches as corruption.
+   */
+  optional uint64 prev_visible_rows = 3;
+
+  // Exact visible-row count after this action (`None` for removal or legacy unknown).
+  optional uint64 new_visible_rows = 4;
+
+  // True if the prior fragment existed with an unknown visible-row count.
+  bool prev_had_unknown_rows = 5;
+
+  // True if the resulting fragment has an unknown visible-row count.
+  bool new_has_unknown_rows = 6;
+
+  /* 32-byte BLAKE3 digest of canonical serialized prior `DeletionFile`.
+   * Absent when the fragment did not exist or had no deletion file prior to this action.
+   */
+  optional bytes prev_deletion_digest = 7;
+
+  /* 32-byte BLAKE3 digest of canonical serialized resulting `DeletionFile`.
+   * Absent when the fragment is removed or has no deletion file after this action.
+   */
+  optional bytes new_deletion_digest = 8;
+
+  // Replace or clear only the fragment's deletion file.
+  message ReplaceDeletionFile {
+    // Absent clears the deletion file; present installs the authoritative merged deletion file.
+    DeletionFile deletion_file = 1;
+  }
+
+  // Remove the fragment entirely.
+  message RemoveFragment {}
+
+  oneof action {
+    // Complete post-image fragment record (self-contained; uses `DataFragment`).
+    DataFragment upsert_fragment = 9;
+    // Update or clear the deletion file on an existing fragment.
+    ReplaceDeletionFile replace_deletion_file = 10;
+    // Remove an existing fragment.
+    RemoveFragment remove_fragment = 11;
+    // Compact fragment record (used inside delta SSTs referencing the SST's GB1 `LsmLayoutDict`).
+    LsmCompactFragment upsert_compact_fragment = 12;
+  }
+}
+
+// Index metadata delta action for `LSM_DOMAIN_IDX`.
+message LsmIdxDeltaAction {
+  // Deterministic index key (`name\0` + 16-byte UUID).
+  bytes index_key = 1;
+  // 16-byte index UUID.
+  bytes index_uuid = 2;
+  // Logical index name.
+  string index_name = 3;
+
+  oneof action {
+    // Serialized `pb::IndexMetadata` to insert or replace.
+    bytes upsert_index_pb = 4;
+    // True removes the index segment identified by `index_key`.
+    bool remove_index = 5;
+  }
+}
+
+// Inline L0 delta payload embedded directly inside a Commit Pointer (`<= 16 KiB`).
+message L0InlineDelta {
+  repeated LsmFragDeltaAction frag_actions = 1;
+  repeated LsmIdxDeltaAction idx_actions = 2;
+  repeated FidxEntry fidx_updates = 3;
+}
+
+// One commit's L0 entry carried in `ManifestLsmMetadata`.
+message L0Entry {
+  // Commit version number; strictly increasing within `(materialized_seq, manifest.version]`.
+  uint64 seq = 1;
+  LsmDomain domain = 2;
+  // Equals `Transaction.uuid` (branch-scoped) for idempotency and compaction digest.
+  string tx_uuid = 3;
+
+  oneof payload {
+    L0InlineDelta inline_delta = 4;
+    SstRef spilled_sst = 5;
+  }
+}
+
+// Immutable external schema snapshot stored at `_meta/schema/{uuid}.pb` when schema > 4 KiB.
+message LsmSchemaSnapshot {
+  repeated lance.file.Field fields = 1;
+  map<string, bytes> schema_metadata = 2;
+}
+
+// One idempotency mapping entry inside `_meta/txidx/{uuid}.pb`.
+message LsmRecentTxEntry {
+  string tx_uuid = 1;
+  uint64 version = 2;
+}
+
+/* Lazy-loaded immutable recent transaction idempotency window (`_meta/txidx/{uuid}.pb`).
+ * Preserved across Compaction, Restore, and Overwrite; excluded from the Superblock size budget.
+ */
+message LsmRecentTxIndex {
+  // Inclusive lowest version covered by this index without relying on `_versions/` history.
+  uint64 min_covered_version = 1;
+  // Inclusive highest version covered by this index.
+  uint64 max_covered_version = 2;
+  repeated LsmRecentTxEntry entries = 3;
+}
+
+/* Commit Pointer extension embedded at field 22 of `Manifest` when `FLAG_MANIFEST_LSM` is set.
+ * Contains ONLY LSM-specific state; all scalar Manifest fields live on the outer `Manifest`.
+ */
+message ManifestLsmMetadata {
+  // Wire format version of this LSM extension (current = 1; unknown versions fail closed).
+  uint32 format_version = 1;
+
+  // Parent version number on this branch (`None` for initial version 1).
+  optional uint64 parent_version = 2;
+
+  /* Equals `Transaction.uuid` (branch-scoped). Retained here even when
+   * `FLAG_DISABLE_TRANSACTION_FILE` is set so lost-ACK recovery stays exact.
+   */
+  string tx_uuid = 3;
+
+  /* Monotonic highest `order_key` ever assigned in this lineage.
+   * Empty only before the first fragment is committed; Restore takes `max(current, target)`.
+   */
+  bytes tail_order_key = 4;
+
+  // Exact count of live fragments in this snapshot.
+  uint64 total_fragments = 5;
+
+  // Exact sum of physical rows across all live fragments (`None` if any fragment has unknown count).
+  optional uint64 total_rows = 6;
+
+  // Exact sum of visible rows across all live fragments (`None` if any fragment has unknown count).
+  optional uint64 visible_rows = 7;
+
+  /* Optional external schema snapshot (`_meta/schema/{uuid}.pb`).
+   * Absent means schema lives inline in outer `Manifest.fields` / `Manifest.schema_metadata`.
+   * Present means outer `Manifest.fields` MUST be empty.
+   */
+  optional RelativeObjectRef schema_ref = 8;
+
+  // Unified Superblock: inline for micro-tables (`<= 4 KiB`), external ref otherwise.
+  oneof superblock {
+    InlineLsmSuperblock inline_superblock = 9;
+    RelativeObjectRef external_superblock = 10;
+  }
+
+  // Pending fragment L0 entries with `seq` strictly increasing in `(frag_root.materialized_seq, version]`.
+  repeated L0Entry frag_l0_tail = 11;
+
+  // Pending index L0 entries with `seq` strictly increasing in `(idx_root.materialized_seq, version]`.
+  repeated L0Entry idx_l0_tail = 12;
+}

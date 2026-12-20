@@ -1811,4 +1811,146 @@ impl Table {
     pub fn commit_handler(&self) -> Arc<dyn CommitHandler> {
         self.state.commit_handler.clone()
     }
+
+    /// Returns true if this snapshot uses the Disaggregated Metadata LSM format.
+    pub fn is_manifest_lsm(&self) -> bool {
+        self.manifest.is_lsm()
+    }
+
+    /// Create an [`LsmManifestReader`](lance_table::io::manifest_lsm::LsmManifestReader)
+    /// bound to this table's object store and base path.
+    pub fn lsm_reader(&self) -> lance_table::io::manifest_lsm::LsmManifestReader {
+        lance_table::io::manifest_lsm::LsmManifestReader::new(
+            Arc::clone(&self.state.object_store),
+            self.state.base.clone(),
+        )
+    }
+
+    /// Upgrade a Flat manifest snapshot in place to Disaggregated Metadata LSM (`v -> v + 1`),
+    /// preserving the table's existing manifest naming scheme and committing via its
+    /// configured [`CommitHandler`].
+    ///
+    /// Returns `Ok(())` without writing if the table is already in LSM format.
+    pub async fn upgrade_manifest_to_lsm(
+        &mut self,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<()> {
+        if self.manifest.is_lsm() {
+            return Ok(());
+        }
+        let cfg = config.unwrap_or_default();
+        let indices = self.load_index_metadata().await?;
+        let tx_uuid = uuid::Uuid::new_v4().to_string();
+        let now_nanos = chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .and_then(|n| u128::try_from(n).ok())
+            .unwrap_or(0);
+        let mut next_manifest = lance_table::io::manifest_lsm::cutover_flat_to_lsm(
+            &self.state.object_store,
+            &self.state.base,
+            &self.manifest,
+            indices.as_ref(),
+            tx_uuid,
+            self.manifest.version + 1,
+            now_nanos,
+            &cfg,
+        )
+        .await?;
+        let naming_scheme = self.state.manifest_location.naming_scheme;
+        let committed_loc = self
+            .state
+            .commit_handler
+            .commit(
+                &mut next_manifest,
+                None,
+                &self.state.base,
+                &self.state.object_store,
+                lance_table::io::commit::write_manifest_file_to_path,
+                naming_scheme,
+                None,
+            )
+            .await
+            .map_err(|e| Error::io(format!("Failed to commit flat-to-LSM cutover: {e:?}")))?;
+        // Failure atomicity: update cached in-memory state ONLY after CommitHandler returns Ok.
+        self.state
+            .set_manifest(&mut self.manifest, Arc::new(next_manifest), committed_loc);
+        Ok(())
+    }
+
+    /// Run single-domain Watermark Compaction (`Frag` or `Idx`) on an LSM table, validating all
+    /// three parent-state preconditions before publishing `Operation::CompactMetadata` through
+    /// the configured [`CommitHandler`].
+    ///
+    /// Returns `Ok(true)` if a compaction commit was published, or `Ok(false)` if there was
+    /// nothing to compact or a concurrent writer/compactor invalidated the preconditions.
+    pub async fn compact_metadata(
+        &mut self,
+        domain: lance_table::format::LsmDomain,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<bool> {
+        if !self.manifest.is_lsm() {
+            return Err(Error::invalid_input(
+                "compact_metadata requires a Disaggregated Metadata LSM table (FLAG_MANIFEST_LSM)",
+            ));
+        }
+        let cfg = config.unwrap_or_default();
+        let reader = self.lsm_reader();
+        let Some(plan) = lance_table::io::manifest_lsm::plan_domain_compaction(
+            &self.state.object_store,
+            &self.state.base,
+            &reader,
+            &self.manifest,
+            domain,
+            &cfg,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+
+        let tx_uuid = uuid::Uuid::new_v4().to_string();
+        let now_nanos = chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .and_then(|n| u128::try_from(n).ok())
+            .unwrap_or(0);
+        let latest_sb = reader.load_superblock(&self.manifest).await?;
+        let Some(mut compacted) = lance_table::io::manifest_lsm::build_compacted_manifest(
+            &self.state.object_store,
+            &self.state.base,
+            &self.manifest,
+            &latest_sb,
+            &plan,
+            tx_uuid.clone(),
+            now_nanos,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+
+        let tx = lance_table::transaction::Transaction::new(
+            self.manifest.version,
+            plan.to_operation(),
+            None,
+        );
+        let pb_tx = pb::Transaction::try_from(&tx)?;
+        let naming_scheme = self.state.manifest_location.naming_scheme;
+        let committed_loc = self
+            .state
+            .commit_handler
+            .commit(
+                &mut compacted,
+                None,
+                &self.state.base,
+                &self.state.object_store,
+                lance_table::io::commit::write_manifest_file_to_path,
+                naming_scheme,
+                Some(pb_tx.into()),
+            )
+            .await
+            .map_err(|e| Error::io(format!("Failed to commit CompactMetadata: {e:?}")))?;
+        self.state
+            .set_manifest(&mut self.manifest, Arc::new(compacted), committed_loc);
+        Ok(true)
+    }
 }
