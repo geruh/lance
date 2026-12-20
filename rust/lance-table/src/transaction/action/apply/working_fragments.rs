@@ -5,7 +5,8 @@
 //! [`WorkingManifest`](super::WorkingManifest).
 
 use super::{ApplyError, ApplyResult, MAX_FRAGMENT_ID, TOMBSTONED_FIELD};
-use crate::format::{Fragment, Manifest, RowIdMeta};
+use crate::format::{Fragment, Manifest, RowIdMeta, pb};
+use crate::fragment_metadata::{TouchedFragments, action};
 use crate::rowids::read_row_ids;
 use lance_core::Error;
 use lance_core::datatypes::Schema;
@@ -15,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// Immutable copy-on-write overlay of fragment patches, removals, and lazy
-/// dropped-field tombstones shared via `Arc` between [`WorkingFragments`] and
+/// dropped-field tombstones. Shared via `Arc` between [`WorkingFragments`] and
 /// staged [`FragmentSource`](crate::fragment_source::FragmentSource) views.
 #[derive(Clone, Default)]
 pub struct FragmentOverlay {
@@ -32,10 +33,6 @@ impl FragmentOverlay {
         !self.dropped_fields.is_empty()
     }
 
-    pub(crate) fn has_patches(&self) -> bool {
-        !self.patched.is_empty()
-    }
-
     pub(crate) fn patch(&self, fragment_id: u64) -> Option<Option<&Arc<Fragment>>> {
         self.patched.get(&fragment_id).map(Option::as_ref)
     }
@@ -44,6 +41,10 @@ impl FragmentOverlay {
         &self,
     ) -> impl Iterator<Item = (&u64, &Option<Arc<Fragment>>)> + '_ {
         self.patched.iter()
+    }
+
+    pub(crate) fn has_patches(&self) -> bool {
+        !self.patched.is_empty()
     }
 
     #[cfg(test)]
@@ -178,35 +179,96 @@ impl FragmentOverlay {
     }
 }
 
+/// Base fragment inventory backing [`WorkingFragments`].
+#[derive(Clone)]
+pub(super) enum FragmentBase {
+    Complete(Arc<Vec<Fragment>>),
+    Sparse(Arc<TouchedFragments>),
+}
+
 /// Copy-on-write fragment set over the version applied onto, with lazy masking
 /// of fields dropped by [`DropField`](super::super::DropField).
 #[derive(Clone)]
 pub(super) struct WorkingFragments {
-    base: Arc<Vec<Fragment>>,
+    base: FragmentBase,
     overlay: FragmentOverlay,
 }
 
 impl WorkingFragments {
     pub(super) fn from_manifest(manifest: &Manifest) -> ApplyResult<Self> {
         Ok(Self {
-            base: base_fragments_by_id(manifest)?,
+            base: FragmentBase::Complete(base_fragments_by_id(manifest)?),
             overlay: FragmentOverlay::default(),
         })
+    }
+
+    pub(super) fn from_sparse(touched: Arc<TouchedFragments>) -> ApplyResult<Self> {
+        if let Some(&last_id) = touched.fragments.keys().next_back()
+            && last_id > MAX_FRAGMENT_ID
+        {
+            return Err(ApplyError::Internal(Error::invalid_input(format!(
+                "sparse fragment set contains fragment id {last_id}, above the maximum fragment id {MAX_FRAGMENT_ID}"
+            ))));
+        }
+        if let Some(&last_id) = touched.ids.last()
+            && last_id > MAX_FRAGMENT_ID
+        {
+            return Err(ApplyError::Internal(Error::invalid_input(format!(
+                "sparse fragment set marks fragment id {last_id} resolved, above the maximum fragment id {MAX_FRAGMENT_ID}"
+            ))));
+        }
+        Ok(Self {
+            base: FragmentBase::Sparse(touched),
+            overlay: FragmentOverlay::default(),
+        })
+    }
+
+    pub(super) fn is_sparse(&self) -> bool {
+        matches!(self.base, FragmentBase::Sparse(_))
     }
 
     pub(super) fn overlay(&self) -> &FragmentOverlay {
         &self.overlay
     }
 
+    pub(super) fn touched_fragments(&self) -> Option<&TouchedFragments> {
+        match &self.base {
+            FragmentBase::Complete(_) => None,
+            FragmentBase::Sparse(touched) => Some(touched),
+        }
+    }
+
+    pub(super) fn base_has_resolved(&self, fragment_id: u64) -> bool {
+        match &self.base {
+            FragmentBase::Complete(_) => true,
+            FragmentBase::Sparse(touched) => touched.ids.contains(&fragment_id),
+        }
+    }
+
+    pub(super) fn ensure_resolved(&self, fragment_id: u64, action: &str) -> ApplyResult<()> {
+        if !self.base_has_resolved(fragment_id) {
+            return Err(ApplyError::Internal(Error::invalid_input(format!(
+                "{action} requires fragment {fragment_id} to be resolved in TouchedFragments before sparse apply"
+            ))));
+        }
+        Ok(())
+    }
+
     pub(super) fn max_base_id(&self) -> Option<u64> {
-        self.base.last().map(|fragment| fragment.id)
+        match &self.base {
+            FragmentBase::Complete(base) => base.last().map(|fragment| fragment.id),
+            FragmentBase::Sparse(touched) => touched.fragments.keys().next_back().copied(),
+        }
     }
 
     pub(super) fn base_fragment(&self, fragment_id: u64) -> Option<&Fragment> {
-        self.base
-            .binary_search_by_key(&fragment_id, |fragment| fragment.id)
-            .ok()
-            .map(|position| &self.base[position])
+        match &self.base {
+            FragmentBase::Complete(base) => base
+                .binary_search_by_key(&fragment_id, |fragment| fragment.id)
+                .ok()
+                .map(|position| &base[position]),
+            FragmentBase::Sparse(touched) => touched.get(fragment_id),
+        }
     }
 
     /// The step's own copy of `fragment_id`, if any step touched it. `Some(None)`
@@ -230,7 +292,7 @@ impl WorkingFragments {
 
     /// Skips lazy [`DropField`](super::super::DropField) masking on unpatched
     /// base fragments. Use this only where field lists do not matter, or for
-    /// fragments known to live in `overlay` that already carry earlier drop
+    /// fragments known to live in `patched` that already carry earlier drop
     /// masks. Cloning and reinserting an unpatched base fragment would lose
     /// its lazy drop mask.
     pub(super) fn get_unmasked(&self, fragment_id: u64) -> Option<&Fragment> {
@@ -246,19 +308,17 @@ impl WorkingFragments {
         schema: &Schema,
     ) -> ApplyResult<Option<Cow<'_, Fragment>>> {
         match self.overlay.patch(fragment_id) {
-            Some(patch) => Ok(patch.map(|fragment| Cow::Borrowed(fragment.as_ref()))),
+            Some(patch) => Ok(patch.map(|frag| Cow::Borrowed(frag.as_ref()))),
             None => {
+                self.ensure_resolved(fragment_id, "lookup")?;
                 let Some(base) = self.base_fragment(fragment_id) else {
                     return Ok(None);
                 };
-                if !self.overlay.has_dropped_fields()
-                    || !self.overlay.fragment_carries_dropped_field(base)
-                {
-                    Ok(Some(Cow::Borrowed(base)))
-                } else {
-                    let live = schema_field_ids(schema);
-                    Ok(Some(self.overlay.mask_base(base, Some(&live))?))
+                if !self.overlay.has_dropped_fields() {
+                    return Ok(Some(Cow::Borrowed(base)));
                 }
+                let live = schema_field_ids(schema);
+                Ok(Some(self.overlay.mask_base(base, Some(&live))?))
             }
         }
     }
@@ -275,6 +335,7 @@ impl WorkingFragments {
             ))
         };
         if !self.overlay.contains_patch(fragment_id) {
+            self.ensure_resolved(fragment_id, action)?;
             let base = self.base_fragment(fragment_id).ok_or_else(missing)?;
             let masked = if !self.overlay.has_dropped_fields() {
                 base.clone()
@@ -297,17 +358,32 @@ impl WorkingFragments {
         self.overlay.remove(fragment_id);
     }
 
-    pub(super) fn live_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        let unpatched_base = self
-            .base
-            .iter()
-            .map(|fragment| fragment.id)
-            .filter(|id| !self.overlay.contains_patch(*id));
-        let patched = self
-            .overlay
-            .patched_entries()
-            .filter_map(|(id, patch)| patch.as_ref().map(|_| *id));
-        unpatched_base.chain(patched)
+    pub(super) fn live_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        match &self.base {
+            FragmentBase::Complete(base) => {
+                ids.extend(
+                    base.iter()
+                        .map(|fragment| fragment.id)
+                        .filter(|id| !self.overlay.contains_patch(*id)),
+                );
+            }
+            FragmentBase::Sparse(touched) => {
+                ids.extend(
+                    touched
+                        .fragments
+                        .keys()
+                        .copied()
+                        .filter(|id| !self.overlay.contains_patch(*id)),
+                );
+            }
+        }
+        ids.extend(
+            self.overlay
+                .patched_entries()
+                .filter_map(|(id, patch)| patch.as_ref().map(|_| *id)),
+        );
+        ids
     }
 
     pub(super) fn tombstone_dropped_field(
@@ -315,26 +391,63 @@ impl WorkingFragments {
         field_id: i32,
         schema: &Schema,
     ) -> ApplyResult<()> {
-        let live = if self.overlay.has_patches() {
-            schema_field_ids(schema)
-        } else {
-            HashSet::new()
-        };
+        let live = schema_field_ids(schema);
         self.overlay.tombstone_dropped_field(field_id, &live)
     }
 
     pub(super) fn clear(&mut self) {
-        self.base = Arc::default();
+        self.base = FragmentBase::Complete(Arc::default());
         self.overlay.clear();
     }
 
     pub(super) fn build_fragments(&self, schema: &Schema) -> ApplyResult<Vec<Fragment>> {
-        let live = if self.overlay.has_dropped_fields() {
-            schema_field_ids(schema)
-        } else {
+        let live = if !self.overlay.has_dropped_fields() {
             HashSet::new()
+        } else {
+            schema_field_ids(schema)
         };
-        self.overlay.apply_to_sorted_base(&self.base, &live)
+        match &self.base {
+            FragmentBase::Complete(base) => self.overlay.apply_to_sorted_base(base, &live),
+            FragmentBase::Sparse(_) => Err(ApplyError::Internal(Error::invalid_input(
+                "cannot materialize complete fragment list from sparse WorkingFragments",
+            ))),
+        }
+    }
+
+    /// Collect the dirty (patched or added) live fragments in ascending ID order.
+    pub(super) fn dirty_live_fragments(&self) -> Vec<Fragment> {
+        self.overlay
+            .patched_entries()
+            .filter_map(|(_, patch)| patch.as_deref().cloned())
+            .collect()
+    }
+
+    /// Convert patched/removed entries into `#9726` storage actions.
+    pub(super) fn to_fragment_actions(&self) -> ApplyResult<Vec<pb::FragmentAction>> {
+        let mut actions = Vec::new();
+        for (&id, patch) in self.overlay.patched_entries() {
+            match patch {
+                Some(fragment) => {
+                    actions.push(action::upsert_fragment(fragment).map_err(ApplyError::rejection)?);
+                }
+                None => {
+                    if self.base_fragment(id).is_some() {
+                        actions.push(action::remove_fragment(id));
+                    }
+                }
+            }
+        }
+        Ok(actions)
+    }
+
+    /// IDs removed from the committed base by this operation.
+    pub(super) fn removed_committed_ids(&self) -> Vec<u64> {
+        self.overlay
+            .patched_entries()
+            .filter_map(|(&id, patch)| {
+                (patch.is_none() && self.base_fragment(id).is_some()).then_some(id)
+            })
+            .collect()
     }
 }
 
@@ -374,7 +487,7 @@ fn base_fragments_by_id(manifest: &Manifest) -> ApplyResult<Arc<Vec<Fragment>>> 
     Ok(base)
 }
 
-pub(super) fn schema_field_ids(schema: &Schema) -> HashSet<i32> {
+pub fn schema_field_ids(schema: &Schema) -> HashSet<i32> {
     schema.fields_pre_order().map(|field| field.id).collect()
 }
 
@@ -477,7 +590,12 @@ mod tests {
         let base = Arc::new(frag_reuse::table(4, false));
         let config = default_build_config();
         let working = WorkingManifest::at_read_version(base.clone(), Vec::new(), &config).unwrap();
-        assert!(Arc::ptr_eq(&working.fragments.base, &base.fragments));
+        let assert_base_ptr = |wf: &WorkingFragments, expected: &Arc<Vec<Fragment>>| match &wf.base
+        {
+            FragmentBase::Complete(base) => assert!(Arc::ptr_eq(base, expected)),
+            FragmentBase::Sparse(_) => panic!("expected complete base"),
+        };
+        assert_base_ptr(&working.fragments, &base.fragments);
 
         let mut stepped = working.clone();
         let mut actions = whole_fragment(0);
@@ -485,7 +603,7 @@ mod tests {
         stepped.apply_step(&UserStep::new("step", actions)).unwrap();
 
         assert!(working.fragments.patched_ids().is_empty());
-        assert!(Arc::ptr_eq(&stepped.fragments.base, &base.fragments));
+        assert_base_ptr(&stepped.fragments, &base.fragments);
         assert_eq!(stepped.fragments.patched_ids(), vec![0, 4]);
         assert_eq!(stepped.fragments.patch(0), Some(None));
 

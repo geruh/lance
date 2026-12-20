@@ -56,6 +56,10 @@ impl FragReuseChanges {
     fn is_empty(&self) -> bool {
         self.transitions.is_empty() && !self.trim
     }
+
+    pub(super) fn has_trim(&self) -> bool {
+        self.trim
+    }
 }
 
 /// Mark a manifest that publishes a fragment reuse history: the tagged form
@@ -209,6 +213,7 @@ impl WorkingManifest {
             let live: RoaringBitmap = self
                 .fragments
                 .live_ids()
+                .into_iter()
                 .filter_map(|id| u32::try_from(id).ok())
                 .collect();
             let is_usable = self.frag_reuse_inputs.index_is_usable;

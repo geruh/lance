@@ -96,7 +96,7 @@ use uuid::Uuid;
 /// upgrades before enabling it.
 pub const RANGE_SEGMENTS_CONFIG_KEY: &str = "lance.row_ids.range_segments";
 
-fn range_segments_enabled(manifest: &Manifest) -> bool {
+pub(super) fn range_segments_enabled(manifest: &Manifest) -> bool {
     manifest
         .config
         .get(RANGE_SEGMENTS_CONFIG_KEY)

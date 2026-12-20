@@ -25,10 +25,16 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
-    FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    apply_index_minor_versions, apply_index_object_metadata_flag,
-    apply_zone_write_seeds_version_config, inherit_sticky_feature_flags, managed_blobs_enabled,
-    settings_with_prefix, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    COVERING_FLAGS, FLAG_BASE_PATHS, FLAG_COVERED_INDEX_METADATA, FLAG_DELETION_FILE_PATHS,
+    FLAG_DELETION_FILES, FLAG_DISABLE_TRANSACTION_FILE, FLAG_INDEPENDENT_COVERING_FIELDS,
+    FLAG_INLINE_DELETIONS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA,
+    FLAG_SPILLED_ROW_LINEAGE, FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG, FLAG_TABLE_UUID,
+    FLAG_UNSTABLE_DATA_OVERLAY_FILES, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
+    apply_decimal32_and_decimal64_feature_flag, apply_index_minor_versions,
+    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
+    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
+    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
+    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
     validate_paired_feature_flags, validate_written_auto_cleanup_interval,
     validate_zone_write_seeds_config,
 };
@@ -40,6 +46,7 @@ use crate::format::{
     BasePath, ClusteringDefinition, DataFile, Fragment, IndexMetadata, Manifest,
     ManifestBuildConfig, RowIdMeta,
 };
+use crate::fragment_metadata::{FragmentChanges, TouchedFragments};
 use crate::fragment_source::FragmentSource;
 use crate::rowids::read_row_ids;
 use crate::rowids::version::{LoadedRowLineage, SpilledRowLineage, build_version_meta};
@@ -51,7 +58,9 @@ use crate::system_index::mem_wal::{
     advance_compacted_sstables, check_distinct_compacted_shards, load_mem_wal_index_details,
     mem_wal_index_position_for_progress, new_mem_wal_index_meta,
 };
-use crate::transaction::manifest_build::{apply_range_segments, check_blob_nesting};
+use crate::transaction::manifest_build::{
+    apply_range_segments, check_blob_nesting, range_segments_enabled,
+};
 use crate::transaction::row_version::advance_row_id_counter;
 use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
 use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState, Transaction};
@@ -62,15 +71,17 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
-use working_fragments::{WorkingFragments, fresh_row_id_count, schema_field_ids};
+pub use working_fragments::{FragmentOverlay, schema_field_ids};
+use working_fragments::{WorkingFragments, fresh_row_id_count};
 
 mod error;
 mod frag_reuse_history;
+#[cfg(test)]
+mod sparse_tests;
 mod working_fragments;
 
 pub use error::ApplyError;
 pub(super) use error::ApplyResult;
-pub use working_fragments::FragmentOverlay;
 
 /// The field id written into a data file's field list once the file no longer
 /// backs that field. A file whose every slot is tombstoned is dropped.
@@ -526,6 +537,46 @@ struct RemovedFragment {
     modified: bool,
 }
 
+/// Output of [`WorkingManifest::finish_sparse`]: updated manifest header with
+/// empty `fragments` for tree commits, pruned index metadata, and storage
+/// actions ready for [`TreeCommit::prepare`](crate::fragment_metadata::TreeCommit::prepare).
+#[derive(Debug, Clone)]
+pub struct SparseCommitResult {
+    /// Updated manifest header with `fragments` left empty (for tree storage)
+    /// and header/watermark/feature flags preserved and extended.
+    pub manifest: Manifest,
+    /// Index metadata after applying actions and witness-verified pruning.
+    pub indices: Vec<IndexMetadata>,
+    /// Fragment-level storage actions and `next_fragment_id` for the tree commit.
+    pub fragment_changes: FragmentChanges,
+}
+
+enum FinalizationMode<'a> {
+    Complete {
+        read_version_state: Option<ReadVersionState<'a>>,
+    },
+    Sparse,
+}
+
+struct SparseFinalizationState {
+    working_fragments: WorkingFragments,
+    touched: TouchedFragments,
+    removed_committed_ids: Vec<u64>,
+    live_in_working: RoaringBitmap,
+    next_fragment_id: u64,
+    base_was_empty: bool,
+}
+
+enum FinalizedInventory {
+    Complete,
+    Sparse(SparseFinalizationState),
+}
+
+enum FinalizedOutput {
+    Complete(Manifest, Vec<IndexMetadata>),
+    Sparse(SparseCommitResult),
+}
+
 impl WorkingManifest {
     /// Start a state on `base`, the version the transaction read. The read
     /// marks come from that same manifest.
@@ -542,6 +593,72 @@ impl WorkingManifest {
             config,
             read_version,
             &base,
+            false,
+        )
+        .map_err(Error::from)
+    }
+
+    /// Start a sparse state on `base` backed only by `touched` fragments.
+    ///
+    /// This supports O(|touched|) staging, lookup via [`Self::fragment_source`],
+    /// and sparse commits via [`Self::finish_sparse`] without materializing the
+    /// complete fragment inventory.
+    pub fn at_read_version_sparse(
+        base: Arc<Manifest>,
+        touched: Arc<TouchedFragments>,
+        indices: Vec<IndexMetadata>,
+        config: &ManifestBuildConfig,
+    ) -> Result<Self> {
+        reject_unsupported_build_config(config, &base)?;
+        let read_version = base.version;
+        Self::new_with_fragments(
+            Arc::clone(&base),
+            WorkingFragments::from_sparse(touched)?,
+            indices,
+            config,
+            read_version,
+            &base,
+            false,
+        )
+        .map_err(Error::from)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test_rebase(
+        current_manifest: Arc<Manifest>,
+        indices: Vec<IndexMetadata>,
+        config: &ManifestBuildConfig,
+        read_manifest: &Manifest,
+    ) -> Self {
+        Self::new(
+            current_manifest,
+            indices,
+            config,
+            read_manifest.version,
+            read_manifest,
+            false,
+        )
+        .unwrap()
+    }
+
+    /// Start a sparse state for replaying actions that read `read_manifest`
+    /// onto a newer `current_manifest` with `touched` resolved from `current_manifest`.
+    pub fn for_rebase_sparse(
+        current_manifest: Arc<Manifest>,
+        touched: Arc<TouchedFragments>,
+        indices: Vec<IndexMetadata>,
+        config: &ManifestBuildConfig,
+        read_manifest: &Manifest,
+    ) -> Result<Self> {
+        reject_unsupported_build_config(config, &current_manifest)?;
+        let read_version = read_manifest.version;
+        Self::new_with_fragments(
+            current_manifest,
+            WorkingFragments::from_sparse(touched)?,
+            indices,
+            config,
+            read_version,
+            read_manifest,
             false,
         )
         .map_err(Error::from)
@@ -566,6 +683,26 @@ impl WorkingManifest {
         has_committed_clustering_keys: bool,
     ) -> ApplyResult<Self> {
         let fragments = WorkingFragments::from_manifest(&manifest)?;
+        Self::new_with_fragments(
+            manifest,
+            fragments,
+            indices,
+            build_config,
+            read_version,
+            read_manifest,
+            has_committed_clustering_keys,
+        )
+    }
+
+    fn new_with_fragments(
+        manifest: Arc<Manifest>,
+        fragments: WorkingFragments,
+        indices: Vec<IndexMetadata>,
+        build_config: &ManifestBuildConfig,
+        read_version: u64,
+        read_manifest: &Manifest,
+        has_committed_clustering_keys: bool,
+    ) -> ApplyResult<Self> {
         let fragment_high_water = match (manifest.max_fragment_id(), fragments.max_base_id()) {
             (Some(mark), Some(base_max)) => Some(mark.max(base_max)),
             (mark, base_max) => mark.or(base_max),
@@ -740,18 +877,24 @@ impl WorkingManifest {
             &dirty_fragments,
             newly_promoted_blobs.as_ref().ok(),
         );
-        let built_manifest =
+        let built_manifest = if self.fragments.is_sparse() {
             if needs_build || self.check_step_incrementally(dirty_fragments).is_err() {
-                Some(self.build_manifest()?)
-            } else {
-                None
-            };
-        let promoted_legacy_blob = match newly_promoted_blobs {
-            Ok(promoted) if !promoted.is_empty() => {
-                Arc::make_mut(&mut self.promoted_blob_fields).extend(promoted);
-                true
+                self.clone()
+                    .finish_sparse(None, None)
+                    .map_err(Error::from)?;
             }
-            _ => false,
+            None
+        } else if needs_build || self.check_step_incrementally(dirty_fragments).is_err() {
+            Some(self.build_manifest()?)
+        } else {
+            None
+        };
+        let promoted = newly_promoted_blobs?;
+        let promoted_legacy_blob = if !promoted.is_empty() {
+            Arc::make_mut(&mut self.promoted_blob_fields).extend(promoted);
+            true
+        } else {
+            false
         };
         let outcome = StepOutcome {
             schema_changed: self.unvalidated.changed_schema || promoted_legacy_blob,
@@ -800,6 +943,9 @@ impl WorkingManifest {
             || self.touched_index_names.contains(MEM_WAL_INDEX_NAME)
             || may_promote_a_blob
             || self.added_row_ids_without_counter
+            // Sparse removals must re-run witness-based index retention so
+            // apply_step_checked agrees with finish_sparse.
+            || (self.fragments.is_sparse() && !self.removed_fragments.is_empty())
             // Every snapshot repeats activation while the base has reusable
             // ids, so later fragment edits must also be safe to activate.
             || (!self.new_clustering.is_empty()
@@ -823,14 +969,73 @@ impl WorkingManifest {
 
     /// Assemble the next manifest from the state the actions left behind.
     fn finish(
-        mut self,
+        self,
         tag: Option<&str>,
         transaction_file_path: Option<&str>,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> ApplyResult<(Manifest, Vec<IndexMetadata>)> {
+        match self.finish_common(
+            tag,
+            transaction_file_path,
+            FinalizationMode::Complete { read_version_state },
+        )? {
+            FinalizedOutput::Complete(manifest, indices) => Ok((manifest, indices)),
+            FinalizedOutput::Sparse(_) => Err(ApplyError::Internal(Error::internal(
+                "complete finalization produced sparse output",
+            ))),
+        }
+    }
+
+    /// Finish a sparse working manifest into a header [`Manifest`] (with empty
+    /// `fragments` for tree publication), witness-pruned [`IndexMetadata`], and
+    /// [`FragmentChanges`] ready for [`TreeCommit::prepare`](crate::fragment_metadata::TreeCommit::prepare).
+    ///
+    /// Operations that require the full fragment inventory return
+    /// [`ApplyError::Unsupported`] rather than silently skipping an invariant.
+    /// Existing fragment-derived feature flags on `current_manifest` are
+    /// preserved and ORed with flags required by dirty/added fragments; clearing
+    /// a fragment-derived flag on removal requires a full scan or tree refcounts
+    /// and is intentionally never done by running `apply_feature_flags` on an
+    /// empty `manifest.fragments`.
+    pub fn finish_sparse(
+        self,
+        tag: Option<&str>,
+        transaction_file_path: Option<&str>,
+    ) -> ApplyResult<SparseCommitResult> {
+        match self.finish_common(tag, transaction_file_path, FinalizationMode::Sparse)? {
+            FinalizedOutput::Sparse(result) => Ok(result),
+            FinalizedOutput::Complete(_, _) => Err(ApplyError::Internal(Error::internal(
+                "sparse finalization produced complete output",
+            ))),
+        }
+    }
+
+    /// Shared 3-stage transaction finalization for both flat (`Complete`) and
+    /// tree (`Sparse`) commits:
+    /// 1. Obtain validation facts and enforce mode-specific capability gates.
+    /// 2. Validate changes and assemble/check the manifest header (shared).
+    /// 3. Materialize either `(Manifest, Vec<IndexMetadata>)` or [`SparseCommitResult`].
+    fn finish_common(
+        mut self,
+        tag: Option<&str>,
+        transaction_file_path: Option<&str>,
+        mode: FinalizationMode<'_>,
+    ) -> ApplyResult<FinalizedOutput> {
+        // Stage 1: Obtain validation facts & enforce sparse capability gates.
+        let is_sparse = matches!(mode, FinalizationMode::Sparse);
+        if is_sparse && !self.fragments.is_sparse() {
+            return Err(ApplyError::Internal(Error::invalid_input(
+                "finish_sparse requires a WorkingManifest created with at_read_version_sparse or for_rebase_sparse",
+            )));
+        }
+
         let current_manifest = Arc::clone(&self.current_manifest);
         let current_manifest = current_manifest.as_ref();
         let new_version = current_manifest.version + 1;
+
+        if is_sparse {
+            self.check_sparse_gates(current_manifest)?;
+        }
 
         self.check_spilled_lineage_is_bound()?;
         self.check_reencodes_are_rebound()?;
@@ -849,7 +1054,58 @@ impl WorkingManifest {
         }
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
-        let mut fragments = self.build_fragments()?;
+
+        let (mut fragments, mut inventory) = match mode {
+            FinalizationMode::Complete { .. } => {
+                (self.build_fragments()?, FinalizedInventory::Complete)
+            }
+            FinalizationMode::Sparse => {
+                let dirty_fragments = self.fragments.dirty_live_fragments();
+                let removed_committed_ids = self.fragments.removed_committed_ids();
+                let touched = self
+                    .fragments
+                    .touched_fragments()
+                    .ok_or_else(|| {
+                        ApplyError::Internal(Error::internal(
+                            "sparse working fragments missing base",
+                        ))
+                    })?
+                    .clone();
+                let live_in_working: RoaringBitmap = self
+                    .fragments
+                    .live_ids()
+                    .into_iter()
+                    .filter_map(|id| u32::try_from(id).ok())
+                    .collect();
+                let next_fragment_id = self
+                    .fragment_high_water
+                    .map_or(Some(0), |mark| mark.checked_add(1))
+                    .filter(|next| *next <= MAX_FRAGMENT_ID + 1)
+                    .ok_or_else(|| exhausted_err("fragment id", MAX_FRAGMENT_ID))?;
+                let base_was_empty = if current_manifest.uses_fragment_tree() {
+                    current_manifest.max_fragment_id.is_none()
+                } else {
+                    current_manifest.max_fragment_id.is_none()
+                        && current_manifest.fragments.is_empty()
+                };
+                (
+                    dirty_fragments,
+                    FinalizedInventory::Sparse(SparseFinalizationState {
+                        working_fragments: self.fragments.clone(),
+                        touched,
+                        removed_committed_ids,
+                        live_in_working,
+                        next_fragment_id,
+                        base_was_empty,
+                    }),
+                )
+            }
+        };
+
+        let read_version_state = match mode {
+            FinalizationMode::Complete { read_version_state } => read_version_state,
+            FinalizationMode::Sparse => None,
+        };
 
         let Self {
             mut schema,
@@ -874,6 +1130,9 @@ impl WorkingManifest {
             ..
         } = self;
 
+        // Stage 2: Validate changes & assemble header (shared by FLAT and TREE).
+        // Add new transaction-level invariants inside this stage so both paths inherit them.
+        //
         // Actions build the schema one field at a time, so nothing guarantees
         // what building it from Arrow would. Checked before anything reads a
         // field's data type, which panics on a list with no child. A table
@@ -883,80 +1142,105 @@ impl WorkingManifest {
         }
 
         let mut indices = Arc::unwrap_or_clone(indices);
-        Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
+        match &inventory {
+            FinalizedInventory::Complete => {
+                Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
+            }
+            FinalizedInventory::Sparse(sparse) => {
+                retain_relevant_indices_sparse(
+                    &mut indices,
+                    &schema,
+                    &sparse.removed_committed_ids,
+                    &sparse.touched,
+                    &sparse.live_in_working,
+                )?;
+            }
+        }
         validate_index_segment_sets(&indices, &touched_index_names)?;
 
         Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::rejection)?;
         Transaction::check_row_lineage_carriers(&fragments).map_err(|(fragment_id, error)| {
-            // The check also fails on a committed fragment that lost its carrier
-            // before this set ran, which no replay can fix.
-            let committed_lost_it = current_manifest
-                .fragments
-                .iter()
-                .find(|fragment| fragment.id == fragment_id)
-                .is_some_and(|fragment| fragment.validate_row_lineage_carriers().is_err());
+            let committed_lost_it = match &inventory {
+                FinalizedInventory::Complete => current_manifest
+                    .fragments
+                    .iter()
+                    .find(|fragment| fragment.id == fragment_id)
+                    .is_some_and(|fragment| fragment.validate_row_lineage_carriers().is_err()),
+                FinalizedInventory::Sparse(sparse) => sparse
+                    .touched
+                    .get(fragment_id)
+                    .is_some_and(|fragment| fragment.validate_row_lineage_carriers().is_err()),
+            };
             if committed_lost_it {
                 ApplyError::Internal(error)
             } else {
                 ApplyError::rejection(error)
             }
         })?;
-        check_required_fields_are_stored(current_manifest, &schema, &fragments)?;
-
-        // Applied once the final index list is known, so it sees exactly the
-        // indices this commit publishes rather than what any one action
-        // intended. Same position as on the legacy path: after the index list
-        // has been pruned, before the manifest is assembled.
-        let publishes_mem_wal = touched_index_names.contains(MEM_WAL_INDEX_NAME);
-        if (mem_wal_segments_before.is_some() || publishes_mem_wal)
-            && let Some(pos) = indices
-                .iter()
-                .position(|index| index.name == MEM_WAL_INDEX_NAME)
-        {
-            let details = load_mem_wal_details(&indices[pos], &added_index_segments)?;
-            if publishes_mem_wal || unvalidated.changed_schema {
-                let preserves_sharding = if let Some(removed) = removed_mem_wal {
-                    let previous = load_mem_wal_index_details(Arc::unwrap_or_clone(removed))
-                        .map_err(ApplyError::Internal)?;
-                    details.preserves_sharding(&previous)
-                } else {
-                    !publishes_mem_wal
-                };
-                let before = preserves_sharding.then_some(&current_manifest.schema);
-                details
-                    .check_sharding_sources(before, &schema)
-                    .map_err(ApplyError::rejection)?;
+        match &inventory {
+            FinalizedInventory::Complete => {
+                check_required_fields_are_stored(current_manifest, &schema, &fragments)?;
             }
-            if let Some(segments_before) = mem_wal_segments_before.as_deref()
-                && details.tracks_coverage()
+            FinalizedInventory::Sparse(sparse) => {
+                check_required_fields_are_stored_sparse(
+                    current_manifest,
+                    &schema,
+                    &sparse.touched,
+                    &fragments,
+                )?;
+            }
+        }
+
+        // MemWAL is rejected in Stage 1 for Sparse; only Complete runs coverage rederivation.
+        if !is_sparse {
+            let publishes_mem_wal = touched_index_names.contains(MEM_WAL_INDEX_NAME);
+            if (mem_wal_segments_before.is_some() || publishes_mem_wal)
+                && let Some(pos) = indices
+                    .iter()
+                    .position(|index| index.name == MEM_WAL_INDEX_NAME)
             {
-                let read_details = read_version_state
-                    .and_then(|read| {
-                        read.indices
-                            .iter()
-                            .find(|index| index.name == MEM_WAL_INDEX_NAME)
-                    })
-                    .map(|index| load_mem_wal_index_details(index.clone()))
-                    .transpose()
+                let details = load_mem_wal_details(&indices[pos], &added_index_segments)?;
+                if publishes_mem_wal || unvalidated.changed_schema {
+                    let preserves_sharding = if let Some(removed) = removed_mem_wal {
+                        let previous = load_mem_wal_index_details(Arc::unwrap_or_clone(removed))
+                            .map_err(ApplyError::Internal)?;
+                        details.preserves_sharding(&previous)
+                    } else {
+                        !publishes_mem_wal
+                    };
+                    let before = preserves_sharding.then_some(&current_manifest.schema);
+                    details
+                        .check_sharding_sources(before, &schema)
+                        .map_err(ApplyError::rejection)?;
+                }
+                if let Some(segments_before) = mem_wal_segments_before.as_deref()
+                    && details.tracks_coverage()
+                {
+                    let read_details = read_version_state
+                        .and_then(|read| {
+                            read.indices
+                                .iter()
+                                .find(|index| index.name == MEM_WAL_INDEX_NAME)
+                        })
+                        .map(|index| load_mem_wal_index_details(index.clone()))
+                        .transpose()
+                        .map_err(ApplyError::Internal)?;
+                    Transaction::rederive_mem_wal_coverage(
+                        &mut indices,
+                        pos,
+                        details,
+                        segments_before,
+                        read_version_state.map(|read| read.manifest),
+                        read_details,
+                        new_version,
+                    )
                     .map_err(ApplyError::Internal)?;
-                Transaction::rederive_mem_wal_coverage(
-                    &mut indices,
-                    pos,
-                    details,
-                    segments_before,
-                    read_version_state.map(|read| read.manifest),
-                    read_details,
-                    new_version,
-                )
-                // Encoding details that just decoded cannot fail on valid input.
-                .map_err(ApplyError::Internal)?;
+                }
             }
         }
 
         // Compared before blob promotion, which changes a promoted field on its own,
-        // and raised after the blob nesting check, which has the more specific
-        // error. Against the current manifest, so a field that was empty when
-        // the edit began but that a concurrent append filled is still covered.
+        // and raised after the blob nesting check, which has the more specific error.
         let decoding_check = if updates_field_metadata {
             check_field_decoding_unchanged(&current_manifest.schema, &schema)
         } else {
@@ -969,21 +1253,78 @@ impl WorkingManifest {
         // in this operation. Promotion must allocate above those ids too.
         Transaction::promote_blobs_to_v2(&mut schema, blob_v2_fields, field_high_water)
             .map_err(ApplyError::rejection)?;
-        // With the committed flags checked above, only what the set produced
-        // can fail here.
-        let mut manifest = Transaction::assemble_manifest(
-            tag,
-            Some(current_manifest),
-            schema,
-            fragments,
-            &indices,
-            HashMap::new(),
-            false,
-            // The actions do not yet say which fragments they leave untouched.
-            None,
-            &build_config,
-        )
-        .map_err(ApplyError::rejection)?;
+
+        let (mut manifest, sparse_fragments_back) = match &inventory {
+            FinalizedInventory::Complete => {
+                let assembled = Transaction::assemble_manifest(
+                    tag,
+                    Some(current_manifest),
+                    schema,
+                    fragments,
+                    &indices,
+                    HashMap::new(),
+                    false,
+                    None,
+                    &build_config,
+                )
+                .map_err(ApplyError::rejection)?;
+                (assembled, None)
+            }
+            FinalizedInventory::Sparse(sparse) => {
+                // Build header manifest WITHOUT calling apply_feature_flags on an empty
+                // fragment list (which would silently clear fragment-derived flags).
+                let mut header =
+                    Manifest::new_from_previous(current_manifest, schema, Arc::new(Vec::new()));
+                header.tag = tag.map(str::to_owned);
+                header.reader_feature_flags |= current_manifest.reader_feature_flags;
+                header.writer_feature_flags |= current_manifest.writer_feature_flags;
+                header.reader_feature_flags &= !COVERING_FLAGS;
+                header.writer_feature_flags &= !COVERING_FLAGS;
+                apply_dirty_fragment_feature_flags(&mut header, &fragments);
+                check_and_apply_stable_row_id_flag(
+                    &mut header,
+                    current_manifest,
+                    &fragments,
+                    sparse.base_was_empty,
+                )?;
+                apply_decimal32_and_decimal64_feature_flag(&mut header);
+                if build_config.disable_transaction_file() {
+                    header.writer_feature_flags |= FLAG_DISABLE_TRANSACTION_FILE;
+                }
+                apply_index_section_feature_flags(&mut header, &indices)
+                    .map_err(ApplyError::rejection)?;
+                (header, Some(fragments))
+            }
+        };
+
+        // Shared header fields, feature-flag rules, timestamp, and config validators.
+        manifest.config = Arc::unwrap_or_clone(dataset_config);
+        manifest.table_metadata = Arc::unwrap_or_clone(table_metadata);
+        for base in Arc::unwrap_or_clone(new_bases) {
+            manifest.base_paths.insert(base.id, base);
+        }
+        if is_sparse {
+            if !manifest.config.is_empty() {
+                manifest.writer_feature_flags |= FLAG_TABLE_CONFIG;
+            } else {
+                manifest.writer_feature_flags &= !FLAG_TABLE_CONFIG;
+            }
+            if !manifest.base_paths.is_empty() {
+                manifest.reader_feature_flags |= FLAG_BASE_PATHS;
+                manifest.writer_feature_flags |= FLAG_BASE_PATHS;
+            }
+            if manifest.max_allocated_field_id.is_some() {
+                manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+            }
+            if manifest.table_uuid.is_some() {
+                manifest.writer_feature_flags |= FLAG_TABLE_UUID;
+            }
+        }
+        if let Some(next_row_id) = next_row_id {
+            manifest.next_row_id = next_row_id;
+        }
+        manifest.set_timestamp(build_config.timestamp_nanos().unwrap_or(0));
+
         // After assembly, which may promote a blob to v2.
         check_blob_nesting(&manifest, Some(current_manifest)).map_err(ApplyError::rejection)?;
         decoding_check.map_err(ApplyError::rejection)?;
@@ -997,8 +1338,6 @@ impl WorkingManifest {
                 .verify_primary_key()
                 .map_err(ApplyError::rejection)?;
         }
-        // Fails only on the committed flags, validated above, so a failure is
-        // a bug.
         inherit_sticky_feature_flags(&mut manifest, current_manifest)
             .map_err(ApplyError::Internal)?;
         if !new_clustering.is_empty() {
@@ -1010,25 +1349,14 @@ impl WorkingManifest {
             manifest.max_clustering_id = clustering_high_water;
             manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
         }
-        // References have already resolved at apply. The definition set still
-        // needs its uniqueness and watermark checks, including inherited entries.
         validate_clustering_of(&manifest, &ChangedReferences::default())
             .map_err(ApplyError::rejection)?;
         apply_index_object_metadata_flag(&mut manifest, &indices);
-        // Before the minor versions: a ConfigUpdate here may opt in.
-        manifest.config = Arc::unwrap_or_clone(dataset_config);
         apply_index_minor_versions(&mut manifest, &mut indices, index_minor_versions_written);
         if publishes_frag_reuse {
             frag_reuse_history::set_feature_flags(&mut manifest, &indices);
         }
 
-        for base in Arc::unwrap_or_clone(new_bases) {
-            manifest.base_paths.insert(base.id, base);
-        }
-
-        manifest.table_metadata = Arc::unwrap_or_clone(table_metadata);
-        // Only a change is validated: settings inherited as they were, even
-        // invalid ones, must not block an unrelated commit.
         if settings_with_prefix(&current_manifest.config, AUTO_CLEANUP_CONFIG_PREFIX)
             != settings_with_prefix(&manifest.config, AUTO_CLEANUP_CONFIG_PREFIX)
         {
@@ -1041,12 +1369,35 @@ impl WorkingManifest {
         }
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)
             .map_err(ApplyError::rejection)?;
-        // Both read the final schema and config, so they come after those land.
-        // The set's inline row ids were decoded when their AddFragment applied,
-        // so a decode failure here is a committed sequence's.
-        apply_range_segments(&mut manifest, Some(current_manifest))
-            .map_err(ApplyError::Internal)?;
-        // A value the set wrote was checked when its ConfigUpdate applied.
+
+        let dirty_fragments = match &mut inventory {
+            FinalizedInventory::Complete => {
+                apply_range_segments(&mut manifest, Some(current_manifest))
+                    .map_err(ApplyError::Internal)?;
+                None
+            }
+            FinalizedInventory::Sparse(sparse) => {
+                let mut dirty_fragments = sparse_fragments_back.expect("sparse branch sets this");
+                if range_segments_enabled(&manifest) {
+                    if !range_segments_enabled(current_manifest) {
+                        return Err(ApplyError::Unsupported(Error::not_supported(
+                            "enabling range-encoded row IDs requires rewriting inline row IDs across all fragments",
+                        )));
+                    }
+                    let mut dirty_manifest = manifest.clone();
+                    dirty_manifest.set_fragments(Arc::new(dirty_fragments));
+                    let mut base_touched_manifest = current_manifest.clone();
+                    base_touched_manifest.set_fragments(Arc::new(
+                        sparse.touched.fragments.values().cloned().collect(),
+                    ));
+                    apply_range_segments(&mut dirty_manifest, Some(&base_touched_manifest))
+                        .map_err(ApplyError::Internal)?;
+                    dirty_fragments = Arc::unwrap_or_clone(dirty_manifest.fragments);
+                }
+                Some(dirty_fragments)
+            }
+        };
+
         if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Internal)? {
             manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
             manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
@@ -1054,11 +1405,9 @@ impl WorkingManifest {
         apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)
             .map_err(ApplyError::rejection)?;
 
-        // The assembly derives the marks from what the manifest still holds,
-        // which misses ids this operation reserved or minted and then
-        // discarded (a reset), and ids the version being committed on top of
-        // handed out before a reset emptied it. Raise them to cover every id
-        // handed out, so none is handed out twice.
+        validate_paired_feature_flags(&manifest).map_err(ApplyError::Internal)?;
+        validate_non_reusable_field_id_flags(&manifest).map_err(ApplyError::Internal)?;
+
         if let Some(high_water) = fragment_high_water {
             let high_water = u32::try_from(high_water)
                 .map_err(|_| exhausted_err("fragment id", MAX_FRAGMENT_ID))?;
@@ -1068,19 +1417,63 @@ impl WorkingManifest {
                     .map_or(high_water, |current| current.max(high_water)),
             );
         }
-        // Only a table under the non-reusable field id contract records a
-        // field mark; elsewhere field ids are derived from the schema and
-        // files and are reusable by that table's own rules.
         if let Some(current) = manifest.max_allocated_field_id.as_mut() {
             *current = (*current).max(field_high_water);
         }
-
         manifest.transaction_file = transaction_file_path.map(str::to_owned);
-        if let Some(next_row_id) = next_row_id {
-            manifest.next_row_id = next_row_id;
-        }
 
-        Ok((manifest, indices))
+        // Stage 3: Materialize storage representation.
+        match inventory {
+            FinalizedInventory::Complete => Ok(FinalizedOutput::Complete(manifest, indices)),
+            FinalizedInventory::Sparse(mut sparse) => {
+                for fragment in dirty_fragments.expect("sparse branch sets dirty_fragments") {
+                    sparse.working_fragments.insert(fragment);
+                }
+                let fragment_changes =
+                    FragmentChanges::new(sparse.working_fragments.to_fragment_actions()?)
+                        .with_next_fragment_id(sparse.next_fragment_id);
+                Ok(FinalizedOutput::Sparse(SparseCommitResult {
+                    manifest,
+                    indices,
+                    fragment_changes,
+                }))
+            }
+        }
+    }
+
+    fn check_sparse_gates(&self, current_manifest: &Manifest) -> ApplyResult<()> {
+        if current_manifest.max_allocated_field_id.is_none() {
+            return Err(ApplyError::Unsupported(Error::not_supported(
+                "sparse commit requires non-reusable field IDs (max_allocated_field_id must be set); \
+                 legacy reusable-field-ID tables require a full fragment scan",
+            )));
+        }
+        if self.fragments.overlay().has_dropped_fields() {
+            return Err(ApplyError::Unsupported(Error::not_supported(
+                "DropField eager physical tombstoned-file removal requires the full fragment inventory; \
+                 use read-time masking via FragmentSource or the full-manifest commit path",
+            )));
+        }
+        if self.mem_wal_segments_before.is_some()
+            || self.touched_index_names.contains(MEM_WAL_INDEX_NAME)
+        {
+            return Err(ApplyError::Unsupported(Error::not_supported(
+                "MemWAL index maintenance requires the full live fragment bitmap for coverage derivation",
+            )));
+        }
+        if self.frag_reuse.has_trim() {
+            return Err(ApplyError::Unsupported(Error::not_supported(
+                "TrimFragReuse requires the full live fragment bitmap",
+            )));
+        }
+        if !required_field_ids(&self.schema)
+            .is_subset(&required_field_ids(&current_manifest.schema))
+        {
+            return Err(ApplyError::Unsupported(Error::not_supported(
+                "making or adding required (non-nullable) fields requires checking every fragment in the table",
+            )));
+        }
+        Ok(())
     }
 
     pub fn uses_stable_row_ids(&self) -> bool {
@@ -1372,7 +1765,7 @@ impl WorkingManifest {
     }
 
     pub(super) fn live_fragment_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.fragments.live_ids()
+        self.fragments.live_ids().into_iter()
     }
 
     fn added_fragments(&self) -> impl Iterator<Item = &Fragment> {
@@ -1576,6 +1969,7 @@ impl WorkingManifest {
                 display_mark(self.read_marks.fragment)
             )));
         }
+        self.fragments.ensure_resolved(id, "AddFragment")?;
         if self.has_live_fragment(id) {
             return Err(ApplyError::rejected(format!(
                 "AddFragment adds a fragment at id {id}, which already exists"
@@ -2212,6 +2606,236 @@ fn check_required_fields_are_stored(
         .cloned()
         .collect();
     schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::rejection)
+}
+
+fn check_required_fields_are_stored_sparse(
+    current_manifest: &Manifest,
+    schema: &Schema,
+    touched: &TouchedFragments,
+    dirty_fragments: &[Fragment],
+) -> ApplyResult<()> {
+    let written: Vec<Fragment> = dirty_fragments
+        .iter()
+        .filter(|fragment| {
+            touched
+                .get(fragment.id)
+                .map(|before| before.files.as_slice())
+                != Some(fragment.files.as_slice())
+        })
+        .cloned()
+        .collect();
+    schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::rejection)
+}
+
+fn apply_dirty_fragment_feature_flags(manifest: &mut Manifest, dirty_fragments: &[Fragment]) {
+    for frag in dirty_fragments {
+        if let Some(deletion_file) = &frag.deletion_file {
+            manifest.reader_feature_flags |= FLAG_DELETION_FILES;
+            manifest.writer_feature_flags |= FLAG_DELETION_FILES;
+            if deletion_file.is_inline() {
+                manifest.reader_feature_flags |= FLAG_INLINE_DELETIONS;
+                manifest.writer_feature_flags |= FLAG_INLINE_DELETIONS;
+            }
+            if deletion_file.path.is_some() {
+                manifest.reader_feature_flags |= FLAG_DELETION_FILE_PATHS;
+                manifest.writer_feature_flags |= FLAG_DELETION_FILE_PATHS;
+            }
+        }
+        if !frag.overlays.is_empty() {
+            manifest.reader_feature_flags |= FLAG_UNSTABLE_DATA_OVERLAY_FILES;
+            manifest.writer_feature_flags |= FLAG_UNSTABLE_DATA_OVERLAY_FILES;
+        }
+        if frag.has_spilled_row_lineage() {
+            manifest.reader_feature_flags |= FLAG_SPILLED_ROW_LINEAGE;
+            manifest.writer_feature_flags |= FLAG_SPILLED_ROW_LINEAGE;
+        }
+        if frag.clustering_id.is_some() || !frag.metadata.is_empty() {
+            manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
+        }
+    }
+}
+
+/// Mirror `apply_feature_flags`'s all-or-nothing stable row ID invariant for sparse commits.
+fn check_and_apply_stable_row_id_flag(
+    manifest: &mut Manifest,
+    current_manifest: &Manifest,
+    dirty_fragments: &[Fragment],
+    base_was_empty: bool,
+) -> ApplyResult<()> {
+    let base_uses_stable = current_manifest.uses_stable_row_ids();
+    let any_has_row_ids = dirty_fragments
+        .iter()
+        .any(|frag| frag.row_id_meta.is_some());
+    let all_have_row_ids = dirty_fragments
+        .iter()
+        .all(|frag| frag.row_id_meta.is_some());
+
+    if base_uses_stable || any_has_row_ids {
+        if !all_have_row_ids {
+            return Err(ApplyError::rejection(Error::invalid_input(
+                "All fragments must have row ids",
+            )));
+        }
+        if !base_uses_stable && !base_was_empty {
+            return Err(ApplyError::Unsupported(Error::not_supported(
+                "enabling stable row IDs requires checking that all fragments carry row IDs",
+            )));
+        }
+        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+    }
+    Ok(())
+}
+
+/// Derive index-section feature flags matching `Transaction::assemble_manifest`.
+fn apply_index_section_feature_flags(
+    manifest: &mut Manifest,
+    indices: &[IndexMetadata],
+) -> Result<()> {
+    if indices
+        .iter()
+        .any(|index| !index.covering_fields.is_empty())
+    {
+        manifest.reader_feature_flags |= FLAG_COVERED_INDEX_METADATA;
+        manifest.writer_feature_flags |= FLAG_COVERED_INDEX_METADATA;
+    }
+    if indices
+        .iter()
+        .any(IndexMetadata::requires_independent_contract)
+    {
+        manifest.reader_feature_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
+        manifest.writer_feature_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
+    }
+    let uses_stable_row_ids = manifest.uses_stable_row_ids();
+    for index in indices {
+        index.validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)?;
+    }
+    apply_row_addr_index_feature_flag(manifest, indices);
+    apply_local_fragment_alias_flag(manifest, indices);
+    Ok(())
+}
+
+/// Witness-based equivalent of [`Transaction::retain_relevant_indices`] for
+/// sparse commits.
+///
+/// When no fragments are removed, or for single-segment / unknown-coverage /
+/// tagged-history indices, zero witness reads are required. When fragments are
+/// removed and an untagged multi-segment index is pruned, every known-bitmap
+/// segment in that group must either be empty after removal, contain a live
+/// witness fragment in `touched` / `live_in_working`, or have all remaining IDs
+/// resolved in `touched.ids` (proving it is empty — including pre-existing
+/// stale-empty segments). Otherwise [`ApplyError::Unsupported`] is returned
+/// instead of guessing.
+fn retain_relevant_indices_sparse(
+    indices: &mut Vec<IndexMetadata>,
+    schema: &Schema,
+    removed_committed_ids: &[u64],
+    touched: &TouchedFragments,
+    live_in_working: &RoaringBitmap,
+) -> ApplyResult<()> {
+    let field_ids: HashSet<i32> = schema.fields_pre_order().map(|f| f.id).collect();
+    indices.retain(|existing_index| {
+        existing_index
+            .dependency_fields()
+            .iter()
+            .all(|field_id| *field_id < 0 || field_ids.contains(field_id))
+            || is_system_index(existing_index)
+    });
+
+    if removed_committed_ids.is_empty() {
+        return Ok(());
+    }
+    let removed_bitmap: RoaringBitmap = removed_committed_ids
+        .iter()
+        .filter_map(|id| u32::try_from(*id).ok())
+        .collect();
+    if removed_bitmap.is_empty() {
+        return Ok(());
+    }
+
+    let tagged = indices
+        .iter()
+        .any(crate::system_index::frag_reuse::metadata::is_tagged);
+    if tagged {
+        return Ok(());
+    }
+
+    let mut indices_by_name: HashMap<String, Vec<&IndexMetadata>> = HashMap::new();
+    for index in indices.iter() {
+        if index.name != FRAG_REUSE_INDEX_NAME {
+            indices_by_name
+                .entry(index.name.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+
+    let mut uuids_to_keep = HashSet::new();
+    for (name, same_name_indices) in indices_by_name {
+        let (unknown_coverage, known): (Vec<_>, Vec<_>) = same_name_indices
+            .into_iter()
+            .partition(|index| index.fragment_bitmap.is_none());
+        for index in unknown_coverage {
+            uuids_to_keep.insert(index.uuid);
+        }
+        if known.len() <= 1 {
+            if let Some(only) = known.first() {
+                uuids_to_keep.insert(only.uuid);
+            }
+            continue;
+        }
+
+        let mut empty_indices = Vec::new();
+        let mut non_empty_indices = Vec::new();
+        for index in known {
+            let bitmap = index
+                .fragment_bitmap
+                .as_ref()
+                .expect("partitioned to known coverage");
+            let remaining = bitmap - &removed_bitmap;
+            if remaining.is_empty() {
+                empty_indices.push(index);
+                continue;
+            }
+            if !(&remaining & live_in_working).is_empty() {
+                non_empty_indices.push(index);
+                continue;
+            }
+            let all_resolved = remaining
+                .iter()
+                .all(|id| touched.ids.contains(&u64::from(id)));
+            if all_resolved {
+                empty_indices.push(index);
+            } else {
+                return Err(ApplyError::Unsupported(Error::not_supported(format!(
+                    "sparse commit pruning multi-segment index '{name}' segment {} requires \
+                     resolving a live witness fragment (or all remaining IDs) in TouchedFragments",
+                    index.uuid
+                ))));
+            }
+        }
+
+        if non_empty_indices.is_empty() {
+            empty_indices.sort_by_key(|index: &&IndexMetadata| {
+                (
+                    index.created_at.is_none(),
+                    index.created_at,
+                    index.dataset_version,
+                )
+            });
+            if let Some(oldest) = empty_indices.first() {
+                uuids_to_keep.insert(oldest.uuid);
+            }
+        } else {
+            for index in non_empty_indices {
+                uuids_to_keep.insert(index.uuid);
+            }
+        }
+    }
+
+    indices
+        .retain(|index| index.name == FRAG_REUSE_INDEX_NAME || uuids_to_keep.contains(&index.uuid));
+    Ok(())
 }
 
 /// The ids of the fields that can never be null: non-nullable, under
