@@ -104,6 +104,7 @@ pub struct TableState {
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
+    pub(crate) lsm_fragments: Arc<tokio::sync::OnceCell<Arc<Vec<Fragment>>>>,
     row_visibility_fingerprint: Arc<OnceLock<String>>,
     is_manifest_view: bool,
     pub(crate) session: Arc<TableSession>,
@@ -161,6 +162,7 @@ impl TableState {
             tagged_manifest: None,
             catch_up_snapshot: None,
             loaded_index_metadata: Default::default(),
+            lsm_fragments: Arc::new(tokio::sync::OnceCell::new()),
             row_visibility_fingerprint: Default::default(),
             is_manifest_view: false,
             session,
@@ -264,6 +266,7 @@ impl TableState {
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
         self.clear_loaded_index_metadata();
+        self.lsm_fragments = Arc::new(tokio::sync::OnceCell::new());
         self.row_visibility_fingerprint = Default::default();
     }
 
@@ -757,12 +760,74 @@ impl<'a> TableView<'a> {
         })
     }
 
+    /// Create an [`LsmManifestReader`](lance_table::io::manifest_lsm::LsmManifestReader)
+    /// bound to this snapshot's object store, base path, and session-level bounded [`SstCache`].
+    pub fn lsm_reader(&self) -> lance_table::io::manifest_lsm::LsmManifestReader {
+        lance_table::io::manifest_lsm::LsmManifestReader::with_cache(
+            Arc::clone(&self.state.object_store),
+            self.state.base.clone(),
+            Arc::clone(self.state.session.lsm_sst_cache()),
+        )
+    }
+
+    /// Resolve all live fragments in scan order.
+    ///
+    /// For Flat manifests this returns the manifest's fragment list immediately with zero I/O.
+    /// For Manifest LSM snapshots this lazily materializes and caches the fragment list on demand.
+    pub async fn resolve_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        if !self.manifest.is_lsm() {
+            return Ok(Arc::clone(&self.manifest.fragments));
+        }
+        let manifest = self.manifest;
+        let reader = self.lsm_reader();
+        self.state
+            .lsm_fragments
+            .get_or_try_init(|| async move {
+                let frags = reader.resolve_all_fragments(manifest).await?;
+                Ok::<_, Error>(Arc::new(frags))
+            })
+            .await
+            .cloned()
+    }
+
+    /// Resolve a single fragment by persisted `id`.
+    ///
+    /// For Manifest LSM snapshots without a materialized fragment list, performs an `O(log N)`
+    /// point lookup without downloading the full table fragment set.
+    pub async fn resolve_fragment(&self, id: u64) -> Result<Option<Fragment>> {
+        if !self.manifest.is_lsm() {
+            return Ok(self.find_fragment(id).cloned());
+        }
+        if let Some(cached) = self.state.lsm_fragments.get() {
+            return Ok(cached.iter().find(|f| f.id == id).cloned());
+        }
+        self.lsm_reader().lookup_fragment(self.manifest, id).await
+    }
+
+    /// Resolve readable [`FileFragment`] handles in scan order, supporting both Flat and LSM tables.
+    pub async fn resolve_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        let fragments = self.resolve_fragments().await?;
+        let table = Arc::new(self.to_table());
+        Ok(fragments
+            .iter()
+            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
+            .collect())
+    }
+
     /// Count live rows in this snapshot.
     pub async fn count_rows(&self) -> Result<usize> {
+        if let Some(lsm) = &self.manifest.manifest_lsm
+            && let Some(visible_rows) = lsm.visible_rows
+        {
+            return usize::try_from(visible_rows).map_err(|_| {
+                Error::internal(format!("visible_rows {visible_rows} overflows usize"))
+            });
+        }
+        let fragments = self.resolve_fragments().await?;
         let trust_metadata = self.manifest.writer_version.is_some();
         let mut num_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             if trust_metadata
                 && !fragment.files.is_empty()
                 && let Some(rows) = fragment.num_rows()
@@ -790,9 +855,10 @@ impl<'a> TableView<'a> {
 
     /// Count deleted rows in this snapshot.
     pub async fn count_deleted_rows(&self) -> Result<usize> {
+        let fragments = self.resolve_fragments().await?;
         let mut deleted_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             match &fragment.deletion_file {
                 None => {}
                 Some(DeletionFile {
@@ -902,6 +968,9 @@ impl<'a> TableView<'a> {
     }
 
     pub fn count_fragments(&self) -> usize {
+        if let Some(lsm) = &self.manifest.manifest_lsm {
+            return lsm.total_fragments as usize;
+        }
         self.manifest.fragments.len()
     }
 
@@ -1812,21 +1881,33 @@ impl Table {
         self.state.commit_handler.clone()
     }
 
-    /// Returns true if this snapshot uses the Disaggregated Metadata LSM format.
+    /// Returns true if this snapshot uses the Manifest LSM format.
     pub fn is_manifest_lsm(&self) -> bool {
         self.manifest.is_lsm()
     }
 
     /// Create an [`LsmManifestReader`](lance_table::io::manifest_lsm::LsmManifestReader)
-    /// bound to this table's object store and base path.
+    /// bound to this table's object store, base path, and session-level bounded [`SstCache`].
     pub fn lsm_reader(&self) -> lance_table::io::manifest_lsm::LsmManifestReader {
-        lance_table::io::manifest_lsm::LsmManifestReader::new(
-            Arc::clone(&self.state.object_store),
-            self.state.base.clone(),
-        )
+        self.view().lsm_reader()
     }
 
-    /// Upgrade a Flat manifest snapshot in place to Disaggregated Metadata LSM (`v -> v + 1`),
+    /// Resolve all live fragments in scan order (O(1) for Flat, lazy on-demand for Manifest LSM).
+    pub async fn resolve_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        self.view().resolve_fragments().await
+    }
+
+    /// Resolve a single fragment by persisted `id` (`O(log N)` point lookup on Manifest LSM).
+    pub async fn resolve_fragment(&self, id: u64) -> Result<Option<Fragment>> {
+        self.view().resolve_fragment(id).await
+    }
+
+    /// Resolve readable [`FileFragment`] handles in scan order, supporting both Flat and LSM tables.
+    pub async fn resolve_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        self.view().resolve_file_fragments().await
+    }
+
+    /// Upgrade a Flat manifest snapshot in place to Manifest LSM (`v -> v + 1`),
     /// preserving the table's existing manifest naming scheme and committing via its
     /// configured [`CommitHandler`].
     ///
@@ -1870,27 +1951,36 @@ impl Table {
                 None,
             )
             .await
-            .map_err(|e| Error::io(format!("Failed to commit flat-to-LSM cutover: {e:?}")))?;
+            .map_err(|e| match e {
+                lance_table::io::commit::CommitError::CommitConflict => {
+                    Error::commit_conflict_source(
+                        next_manifest.version,
+                        "concurrent commit conflicted with flat-to-LSM cutover".into(),
+                    )
+                }
+                lance_table::io::commit::CommitError::OtherError(err) => err,
+            })?;
         // Failure atomicity: update cached in-memory state ONLY after CommitHandler returns Ok.
         self.state
             .set_manifest(&mut self.manifest, Arc::new(next_manifest), committed_loc);
         Ok(())
     }
 
-    /// Run single-domain Watermark Compaction (`Frag` or `Idx`) on an LSM table, validating all
-    /// three parent-state preconditions before publishing `Operation::CompactMetadata` through
-    /// the configured [`CommitHandler`].
+    /// Run single-domain Watermark Compaction (`Frag` or `Idx`) on a Manifest LSM table,
+    /// retrying CAS publication against concurrent appends/deletes without recomputing SSTs
+    /// and preserving post-watermark `l0_tail` deltas.
     ///
     /// Returns `Ok(true)` if a compaction commit was published, or `Ok(false)` if there was
-    /// nothing to compact or a concurrent writer/compactor invalidated the preconditions.
+    /// nothing to compact or a concurrent compactor/reset invalidated preconditions.
     pub async fn compact_metadata(
         &mut self,
         domain: lance_table::format::LsmDomain,
         config: Option<lance_table::io::manifest_lsm::LsmConfig>,
     ) -> Result<bool> {
+        const MAX_COMPACT_CAS_RETRIES: usize = 16;
         if !self.manifest.is_lsm() {
             return Err(Error::invalid_input(
-                "compact_metadata requires a Disaggregated Metadata LSM table (FLAG_MANIFEST_LSM)",
+                "compact_metadata requires a Manifest LSM table (FLAG_MANIFEST_LSM)",
             ));
         }
         let cfg = config.unwrap_or_default();
@@ -1909,48 +1999,71 @@ impl Table {
         };
 
         let tx_uuid = uuid::Uuid::new_v4().to_string();
-        let now_nanos = chrono::Utc::now()
-            .timestamp_nanos_opt()
-            .and_then(|n| u128::try_from(n).ok())
-            .unwrap_or(0);
-        let latest_sb = reader.load_superblock(&self.manifest).await?;
-        let Some(mut compacted) = lance_table::io::manifest_lsm::build_compacted_manifest(
-            &self.state.object_store,
-            &self.state.base,
-            &self.manifest,
-            &latest_sb,
-            &plan,
-            tx_uuid.clone(),
-            now_nanos,
-        )
-        .await?
-        else {
-            return Ok(false);
-        };
-
-        let tx = lance_table::transaction::Transaction::new(
-            self.manifest.version,
-            plan.to_operation(),
-            None,
-        );
-        let pb_tx = pb::Transaction::try_from(&tx)?;
-        let naming_scheme = self.state.manifest_location.naming_scheme;
-        let committed_loc = self
-            .state
-            .commit_handler
-            .commit(
-                &mut compacted,
-                None,
-                &self.state.base,
+        for attempt in 0..MAX_COMPACT_CAS_RETRIES {
+            let now_nanos = chrono::Utc::now()
+                .timestamp_nanos_opt()
+                .and_then(|n| u128::try_from(n).ok())
+                .unwrap_or(0);
+            let latest_sb = reader.load_superblock(&self.manifest).await?;
+            let Some(mut compacted) = lance_table::io::manifest_lsm::build_compacted_manifest(
                 &self.state.object_store,
-                lance_table::io::commit::write_manifest_file_to_path,
-                naming_scheme,
-                Some(pb_tx.into()),
+                &self.state.base,
+                &self.manifest,
+                &latest_sb,
+                &plan,
+                tx_uuid.clone(),
+                now_nanos,
             )
-            .await
-            .map_err(|e| Error::io(format!("Failed to commit CompactMetadata: {e:?}")))?;
-        self.state
-            .set_manifest(&mut self.manifest, Arc::new(compacted), committed_loc);
-        Ok(true)
+            .await?
+            else {
+                return Ok(false);
+            };
+
+            let tx = lance_table::transaction::Transaction::new(
+                self.manifest.version,
+                plan.to_operation(),
+                None,
+            );
+            let pb_tx = pb::Transaction::try_from(&tx)?;
+            let naming_scheme = self.state.manifest_location.naming_scheme;
+            match self
+                .state
+                .commit_handler
+                .commit(
+                    &mut compacted,
+                    None,
+                    &self.state.base,
+                    &self.state.object_store,
+                    lance_table::io::commit::write_manifest_file_to_path,
+                    naming_scheme,
+                    Some(pb_tx.into()),
+                )
+                .await
+            {
+                Ok(committed_loc) => {
+                    self.state
+                        .set_manifest(&mut self.manifest, Arc::new(compacted), committed_loc);
+                    return Ok(true);
+                }
+                Err(lance_table::io::commit::CommitError::CommitConflict)
+                    if attempt + 1 < MAX_COMPACT_CAS_RETRIES =>
+                {
+                    // Reload latest snapshot and re-apply the pre-built compaction plan with
+                    // zero SST recomputation while preserving post-watermark concurrent deltas.
+                    self.checkout_latest().await?;
+                }
+                Err(lance_table::io::commit::CommitError::CommitConflict) => {
+                    return Err(Error::commit_conflict_source(
+                        compacted.version,
+                        format!(
+                            "CompactMetadata exceeded {MAX_COMPACT_CAS_RETRIES} CAS retry attempts"
+                        )
+                        .into(),
+                    ));
+                }
+                Err(lance_table::io::commit::CommitError::OtherError(err)) => return Err(err),
+            }
+        }
+        Ok(false)
     }
 }

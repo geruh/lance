@@ -70,6 +70,11 @@ async fn do_commit_detached_transaction(
              on the main version chain",
         ));
     }
+    if dataset.manifest.is_lsm() {
+        return Err(Error::not_supported(
+            "Detached commits are not yet supported on Manifest LSM tables",
+        ));
+    }
     let mut transaction = transaction.clone();
     canonicalize_non_reusable_field_ids(Some(&dataset.manifest), &mut transaction.operation, None)?;
     let transaction = &transaction;

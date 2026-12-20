@@ -11,10 +11,11 @@
 //! - Global Buffer 3 (frag delta SSTs only): serialized `RoaringBitmap` of touched
 //!   `frag_id`s so point lookups skip non-matching delta SSTs in 0 leaf Range GETs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use arrow_array::builder::BinaryBuilder;
@@ -55,6 +56,78 @@ pub const DEFAULT_LEAF_ENTRIES: usize = 2_048;
 pub const DEFAULT_SST_LEAVES: usize = 32;
 /// Default `LanceCache` capacity (64 MiB) for SST `fullzip` `rep_index` caching.
 pub const DEFAULT_SST_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum cached SST metadata entries (directories, layout dicts, Roaring filters).
+pub const DEFAULT_SST_META_CACHE_ENTRIES: usize = 4_096;
+/// Default maximum cached verified Superblock entries.
+pub const DEFAULT_SUPERBLOCK_CACHE_ENTRIES: usize = 1_024;
+/// Default maximum cached external Schema entries.
+pub const DEFAULT_SCHEMA_CACHE_ENTRIES: usize = 1_024;
+/// Default maximum cached decoded `fidx` table entries.
+pub const DEFAULT_FIDX_CACHE_ENTRIES: usize = 1_024;
+
+/// Bounded LRU map with deterministic entry-count eviction and zero external dependencies.
+struct BoundedLru<K, V> {
+    max_entries: usize,
+    tick: u64,
+    entries: HashMap<K, (V, u64)>,
+    order: BTreeMap<u64, K>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            tick: 0,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let (val, old_tick) = self.entries.get(key)?.clone();
+        self.order.remove(&old_tick);
+        let new_tick = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.1 = new_tick;
+        }
+        self.order.insert(new_tick, key.clone());
+        Some(val)
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some((_, old_tick)) = self.entries.remove(&key) {
+            self.order.remove(&old_tick);
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some((oldest_tick, oldest_key)) = self.order.pop_first() {
+                let _ = oldest_tick;
+                self.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        let tick = self.next_tick();
+        self.order.insert(tick, key.clone());
+        self.entries.insert(key, (val, tick));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 /// Cached metadata for one immutable SSTable.
 #[derive(Clone)]
@@ -71,14 +144,14 @@ pub type CachedFidxMap = HashMap<u64, Option<Vec<u8>>>;
 /// Key for immutable `_meta/` metadata objects cached in [`SstCache`]: `(full_path, blake3_hash)`.
 type MetaCacheKey = (String, [u8; 32]);
 
-/// Shared cache for immutable SST metadata, Lance File `fullzip` `rep_index` buffers,
+/// Shared bounded cache for immutable SST metadata, Lance File `fullzip` `rep_index` buffers,
 /// verified Superblocks, external Schemas, and decoded `fidx` tables.
 pub struct SstCache {
     pub lance_cache: Arc<LanceCache>,
-    ssts: RwLock<HashMap<String, CachedSstMeta>>,
-    superblocks: RwLock<HashMap<MetaCacheKey, Arc<pb::LsmSuperblock>>>,
-    schemas: RwLock<HashMap<MetaCacheKey, Arc<LanceSchema>>>,
-    fidx_maps: RwLock<HashMap<MetaCacheKey, Arc<CachedFidxMap>>>,
+    ssts: Mutex<BoundedLru<String, CachedSstMeta>>,
+    superblocks: Mutex<BoundedLru<MetaCacheKey, Arc<pb::LsmSuperblock>>>,
+    schemas: Mutex<BoundedLru<MetaCacheKey, Arc<LanceSchema>>>,
+    fidx_maps: Mutex<BoundedLru<MetaCacheKey, Arc<CachedFidxMap>>>,
 }
 
 impl Default for SstCache {
@@ -88,89 +161,125 @@ impl Default for SstCache {
 }
 
 impl SstCache {
-    /// Create a cache with the given byte capacity for Lance File page/rep_index metadata.
+    /// Create a cache with the given byte capacity for Lance File page/rep_index metadata
+    /// and default bounded entry limits for SST metadata, Superblocks, Schemas, and `fidx` maps.
     pub fn with_capacity(capacity_bytes: usize) -> Self {
+        Self::with_limits(
+            capacity_bytes,
+            DEFAULT_SST_META_CACHE_ENTRIES,
+            DEFAULT_SUPERBLOCK_CACHE_ENTRIES,
+            DEFAULT_SCHEMA_CACHE_ENTRIES,
+            DEFAULT_FIDX_CACHE_ENTRIES,
+        )
+    }
+
+    /// Create a cache with explicit byte capacity and per-table entry limits.
+    pub fn with_limits(
+        capacity_bytes: usize,
+        max_ssts: usize,
+        max_superblocks: usize,
+        max_schemas: usize,
+        max_fidx_maps: usize,
+    ) -> Self {
         Self {
             lance_cache: Arc::new(LanceCache::with_capacity(capacity_bytes)),
-            ssts: RwLock::new(HashMap::new()),
-            superblocks: RwLock::new(HashMap::new()),
-            schemas: RwLock::new(HashMap::new()),
-            fidx_maps: RwLock::new(HashMap::new()),
+            ssts: Mutex::new(BoundedLru::new(max_ssts)),
+            superblocks: Mutex::new(BoundedLru::new(max_superblocks)),
+            schemas: Mutex::new(BoundedLru::new(max_schemas)),
+            fidx_maps: Mutex::new(BoundedLru::new(max_fidx_maps)),
         }
     }
 
     pub fn get(&self, key: &str) -> Option<CachedSstMeta> {
         self.ssts
-            .read()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
+            .get(&key.to_string())
     }
 
     pub fn insert(&self, key: String, meta: CachedSstMeta) {
         self.ssts
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, meta);
     }
 
     pub fn get_superblock(&self, path: &str, hash: [u8; 32]) -> Option<Arc<pb::LsmSuperblock>> {
         self.superblocks
-            .read()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(path.to_string(), hash))
-            .cloned()
     }
 
     pub fn insert_superblock(&self, path: String, hash: [u8; 32], sb: Arc<pb::LsmSuperblock>) {
         self.superblocks
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((path, hash), sb);
     }
 
     pub fn get_schema(&self, path: &str, hash: [u8; 32]) -> Option<Arc<LanceSchema>> {
         self.schemas
-            .read()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(path.to_string(), hash))
-            .cloned()
     }
 
     pub fn insert_schema(&self, path: String, hash: [u8; 32], schema: Arc<LanceSchema>) {
         self.schemas
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((path, hash), schema);
     }
 
     pub fn get_fidx_map(&self, path: &str, hash: [u8; 32]) -> Option<Arc<CachedFidxMap>> {
         self.fidx_maps
-            .read()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(path.to_string(), hash))
-            .cloned()
     }
 
     pub fn insert_fidx_map(&self, path: String, hash: [u8; 32], map: Arc<CachedFidxMap>) {
         self.fidx_maps
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((path, hash), map);
     }
 
-    pub fn clear(&self) {
-        self.ssts.write().unwrap_or_else(|e| e.into_inner()).clear();
+    pub fn sst_len(&self) -> usize {
+        self.ssts.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn superblock_len(&self) -> usize {
         self.superblocks
-            .write()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn schema_len(&self) -> usize {
+        self.schemas.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn fidx_len(&self) -> usize {
+        self.fidx_maps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn clear(&self) {
+        self.ssts.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.superblocks
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.schemas
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.fidx_maps
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }

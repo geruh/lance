@@ -449,6 +449,7 @@ async fn test_take_shares_scheduler_across_fragments_without_deadlock() {
             8,
             false,
             None,
+            None,
         )
         .await
         .unwrap();

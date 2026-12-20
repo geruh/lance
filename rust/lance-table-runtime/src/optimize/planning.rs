@@ -1264,7 +1264,8 @@ impl DefaultCompactionPlanner {
         // The manifest's own copy of each fragment is what gets planned, so a
         // caller's stale listing cannot carry outdated files or counts.
         let present: HashMap<u64, FileFragment> = dataset
-            .get_fragments()
+            .resolve_file_fragments()
+            .await?
             .into_iter()
             .map(|fragment| (fragment.id() as u64, fragment))
             .collect();
@@ -1790,7 +1791,7 @@ impl DefaultCompactionPlanner {
     ) -> Result<Vec<(TaskData, usize)>> {
         // get_fragments should be returning fragments in sorted order (by id)
         // and fragment ids should be unique
-        let fragments = dataset.get_fragments();
+        let fragments = dataset.resolve_file_fragments().await?;
 
         debug_assert!(
             fragments.windows(2).all(|w| w[0].id() < w[1].id()),

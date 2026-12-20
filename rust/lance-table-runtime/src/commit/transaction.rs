@@ -1315,80 +1315,99 @@ async fn commit_transaction_inner(
             attempt_build_config = attempt_build_config
                 .with_verified_clustering_schema(read_version, dataset.manifest.version);
         }
-        let (mut manifest, mut indices) = match attempt_transaction.operation {
-            Operation::Restore { version } => {
-                // A restore reinstates its snapshot's index list and entry
-                // whole; nothing is prepared or withdrawn a second time.
-                Transaction::restore_old_manifest(
-                    object_store,
-                    commit_handler,
-                    &dataset.state.base,
-                    version,
-                    &attempt_build_config,
-                    transaction_file,
-                    &dataset.manifest,
-                )
-                .await?
-            }
-            _ => {
-                let frag_reuse = match tagged_rewrite.take() {
-                    Some(assembly) => FragReuseUpdate::Rewrite(assembly),
-                    None if tagged_frag_reuse_trim => FragReuseUpdate::Trim,
-                    None => FragReuseUpdate::None,
-                };
-                let prepared = prepare_attempt(
-                    &dataset,
-                    &attempt_transaction,
-                    &attempt_build_config,
-                    frag_reuse,
-                    hooks.index,
-                )
-                .await?;
-                let built = attempt_transaction.build_manifest_prepared_or_apply_error(
-                    Some(dataset.manifest.as_ref()),
-                    prepared,
-                    transaction_file,
-                    &attempt_build_config,
-                    read_version_state,
-                )?;
-                // Only a rejection can come from a concurrent commit; Unsupported
-                // and Internal would recur on retry. At the read version the
-                // replay would repeat this apply.
-                //
-                // Boxed with the failed build's error so neither is held in the
-                // commit future across the await.
-                let built = match built {
-                    Err(ApplyError::Rejected { error, step })
-                        if dataset.manifest.version != read_version_dataset.manifest.version =>
-                    {
-                        Err(Box::pin(async {
-                            let replay = replay_at_read_version(
-                                &read_version_dataset,
-                                // Judge the set as written, not as rebased
-                                // for this attempt.
-                                submitted_transaction,
-                                build_config,
-                                transaction_file,
-                                read_version_state,
-                                hooks,
-                            )
-                            .await;
-                            classify_failed_apply(
-                                error,
-                                step,
-                                replay,
-                                submitted_transaction,
-                                &committed_since_read,
-                                dataset.manifest.version,
-                            )
-                        })
-                        .await)
-                    }
-                    built => built.map_err(Error::from),
-                };
-                let (manifest, mut indices) = built?;
-                finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
-                (manifest, indices)
+        let is_lsm_commit = dataset.manifest.is_lsm();
+        let (mut manifest, mut indices) = if is_lsm_commit {
+            let timestamp_nanos = attempt_build_config
+                .timestamp_nanos()
+                .unwrap_or_else(|| hooks.timestamp_nanos());
+            crate::commit::lsm::build_lsm_transaction_manifest(
+                &dataset,
+                object_store,
+                commit_handler,
+                &attempt_transaction,
+                target_version,
+                transaction_file,
+                &attempt_build_config,
+                timestamp_nanos,
+            )
+            .await?
+        } else {
+            match attempt_transaction.operation {
+                Operation::Restore { version } => {
+                    // A restore reinstates its snapshot's index list and entry
+                    // whole; nothing is prepared or withdrawn a second time.
+                    Transaction::restore_old_manifest(
+                        object_store,
+                        commit_handler,
+                        &dataset.state.base,
+                        version,
+                        &attempt_build_config,
+                        transaction_file,
+                        &dataset.manifest,
+                    )
+                    .await?
+                }
+                _ => {
+                    let frag_reuse = match tagged_rewrite.take() {
+                        Some(assembly) => FragReuseUpdate::Rewrite(assembly),
+                        None if tagged_frag_reuse_trim => FragReuseUpdate::Trim,
+                        None => FragReuseUpdate::None,
+                    };
+                    let prepared = prepare_attempt(
+                        &dataset,
+                        &attempt_transaction,
+                        &attempt_build_config,
+                        frag_reuse,
+                        hooks.index,
+                    )
+                    .await?;
+                    let built = attempt_transaction.build_manifest_prepared_or_apply_error(
+                        Some(dataset.manifest.as_ref()),
+                        prepared,
+                        transaction_file,
+                        &attempt_build_config,
+                        read_version_state,
+                    )?;
+                    // Only a rejection can come from a concurrent commit; Unsupported
+                    // and Internal would recur on retry. At the read version the
+                    // replay would repeat this apply.
+                    //
+                    // Boxed with the failed build's error so neither is held in the
+                    // commit future across the await.
+                    let built = match built {
+                        Err(ApplyError::Rejected { error, step })
+                            if dataset.manifest.version
+                                != read_version_dataset.manifest.version =>
+                        {
+                            Err(Box::pin(async {
+                                let replay = replay_at_read_version(
+                                    &read_version_dataset,
+                                    // Judge the set as written, not as rebased
+                                    // for this attempt.
+                                    submitted_transaction,
+                                    build_config,
+                                    transaction_file,
+                                    read_version_state,
+                                    hooks,
+                                )
+                                .await;
+                                classify_failed_apply(
+                                    error,
+                                    step,
+                                    replay,
+                                    submitted_transaction,
+                                    &committed_since_read,
+                                    dataset.manifest.version,
+                                )
+                            })
+                            .await)
+                        }
+                        built => built.map_err(Error::from),
+                    };
+                    let (manifest, mut indices) = built?;
+                    finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
+                    (manifest, indices)
+                }
             }
         };
 
@@ -1483,7 +1502,7 @@ async fn commit_transaction_inner(
             &dataset.state.base,
             &mut manifest,
             Some(&dataset.manifest),
-            if indices.is_empty() {
+            if is_lsm_commit || indices.is_empty() {
                 None
             } else {
                 Some(indices.clone())

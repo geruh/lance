@@ -1113,18 +1113,33 @@ impl Dataset {
         self.table_state.commit_handler.clone()
     }
 
-    /// Returns true if this dataset snapshot uses the Disaggregated Metadata LSM format.
+    /// Returns true if this dataset snapshot uses the Manifest LSM format.
     pub fn is_manifest_lsm(&self) -> bool {
         self.manifest.is_lsm()
     }
 
     /// Create an [`LsmManifestReader`](lance_table::io::manifest_lsm::LsmManifestReader)
-    /// bound to this dataset's object store and base path.
+    /// bound to this dataset's object store, base path, and session-level bounded [`SstCache`].
     pub fn lsm_reader(&self) -> lance_table::io::manifest_lsm::LsmManifestReader {
-        lance_table::io::manifest_lsm::LsmManifestReader::new(
-            Arc::clone(&self.table_state.object_store),
-            self.table_state.base.clone(),
-        )
+        self.table_view().lsm_reader()
+    }
+
+    /// Resolve all live fragments in scan order (zero I/O for Flat, lazy on-demand for LSM).
+    pub async fn resolve_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        self.table_view().resolve_fragments().await
+    }
+
+    /// Resolve readable [`FileFragment`] handles in scan order, supporting both Flat and LSM tables.
+    pub async fn resolve_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        let fragments = self.resolve_fragments().await?;
+        let dataset = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        Ok(fragments
+            .iter()
+            .map(|fragment| {
+                FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone())
+            })
+            .collect())
     }
 
     /// Upgrade this dataset in place from Flat manifest to Disaggregated Metadata LSM

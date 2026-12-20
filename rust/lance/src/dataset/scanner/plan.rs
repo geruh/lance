@@ -1267,6 +1267,80 @@ impl Scanner {
         session: Option<&dyn Session>,
         target: PlanTarget,
     ) -> Result<PlanWithDecline> {
+        if self.fragments.is_none() && self.dataset.is_manifest_lsm() {
+            let mut hydrated = self.clone();
+            // O(log N) range fast path for un-filtered, un-ordered scans with an explicit limit
+            // (e.g., `scan().limit(100)` or `scan().offset(K).limit(100)`): resolve only the
+            // fragments intersecting `[offset, offset + limit)` via LSM prefix-sum routing.
+            let can_use_lsm_range_fast_path = self.filter.expr_filter.is_none()
+                && self.filter.query_filter.is_none()
+                && self.nearest.is_none()
+                && self.full_text_query.is_none()
+                && self.ordering.is_none()
+                && !self.include_deleted_rows
+                && self.limit.is_some()
+                && self.physical_row_addr_prefilter.is_none();
+            if can_use_lsm_range_fast_path
+                && let Some(total_rows) = self
+                    .dataset
+                    .manifest
+                    .manifest_lsm
+                    .as_ref()
+                    .and_then(|l| l.visible_rows)
+                && let Some(req_limit) = self.limit.and_then(|l| u64::try_from(l).ok())
+                && let Some(req_offset) = u64::try_from(self.offset.unwrap_or(0)).ok()
+            {
+                let start = req_offset.min(total_rows);
+                let end = start.saturating_add(req_limit).min(total_rows);
+                if start >= end {
+                    hydrated.fragments = Some(Vec::new());
+                    hydrated.offset = None;
+                    return Box::pin(hydrated.create_plan_impl(session, target)).await;
+                }
+                const MAX_RANGE_FAST_PATH_FRAGMENTS: usize = 64;
+                let reader = self.dataset.lsm_reader();
+                let mut selected = Vec::new();
+                let mut cursor = start;
+                let mut first_local_offset: Option<i64> = None;
+                let mut overflowed_budget = false;
+                while cursor < end {
+                    if selected.len() >= MAX_RANGE_FAST_PATH_FRAGMENTS {
+                        overflowed_budget = true;
+                        break;
+                    }
+                    let Some((frag, local_vis)) = reader
+                        .lookup_fragment_by_row_offset(&self.dataset.manifest, cursor)
+                        .await?
+                    else {
+                        break;
+                    };
+                    if first_local_offset.is_none() {
+                        first_local_offset = i64::try_from(local_vis).ok();
+                    }
+                    let Some(frag_vis) =
+                        lance_table::io::manifest_lsm::fragment_visible_rows(&frag)?
+                    else {
+                        overflowed_budget = true;
+                        break;
+                    };
+                    let remaining_in_frag = frag_vis.saturating_sub(local_vis);
+                    if remaining_in_frag == 0 {
+                        overflowed_budget = true;
+                        break;
+                    }
+                    selected.push(frag);
+                    cursor = cursor.saturating_add(remaining_in_frag);
+                }
+                if !overflowed_budget {
+                    hydrated.fragments = Some(selected);
+                    hydrated.offset = first_local_offset.filter(|&o| o > 0);
+                    return Box::pin(hydrated.create_plan_impl(session, target)).await;
+                }
+            }
+            let resolved = self.dataset.resolve_fragments().await?;
+            hydrated.fragments = Some(resolved.as_ref().clone());
+            return Box::pin(hydrated.create_plan_impl(session, target)).await;
+        }
         let native_execution = !matches!(target, PlanTarget::External);
         if self.pagination.is_some() {
             return Err(Error::invalid_input(

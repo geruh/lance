@@ -22,6 +22,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture};
 use lance_arrow::RecordBatchExt;
 use lance_core::datatypes::{Projection, Schema};
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::deletion::OffsetMapper;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
 use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
@@ -294,11 +295,35 @@ impl<'a> TableView<'a> {
             .map_or(store_io_parallelism, |limit| {
                 store_io_parallelism.min(limit.get() as usize)
             });
+        let mut lsm_resolved_fragments: Option<HashMap<u32, Fragment>> = None;
         let row_addrs = match selection {
             TakeSelection::Indices(indices) => {
-                let row_addrs = self
-                    .row_offsets_to_row_addresses(indices, fragment_concurrency)
-                    .await?;
+                let (row_addrs, resolved) = if self.manifest.is_lsm()
+                    && self
+                        .manifest
+                        .manifest_lsm
+                        .as_ref()
+                        .is_some_and(|l| l.visible_rows.is_some())
+                {
+                    let (addrs, frags) = self
+                        .lsm_row_offsets_to_row_addresses(indices, fragment_concurrency)
+                        .await?;
+                    (addrs, Some(frags))
+                } else if self.manifest.is_lsm() {
+                    let all_frags = self.resolve_fragments().await?;
+                    let addrs = self
+                        .row_offsets_to_row_addresses(indices, fragment_concurrency)
+                        .await?;
+                    let map = all_frags.iter().map(|f| (f.id as u32, f.clone())).collect();
+                    (addrs, Some(map))
+                } else {
+                    (
+                        self.row_offsets_to_row_addresses(indices, fragment_concurrency)
+                            .await?,
+                        None,
+                    )
+                };
+                lsm_resolved_fragments = resolved;
                 if let Some(position) = row_addrs
                     .iter()
                     .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
@@ -316,6 +341,29 @@ impl<'a> TableView<'a> {
         };
         if row_addrs.is_empty() {
             return Ok(None);
+        }
+        if self.manifest.is_lsm() && lsm_resolved_fragments.is_none() {
+            let distinct_ids: Vec<u32> = row_addrs
+                .iter()
+                .map(|&addr| RowAddress::from(addr).fragment_id())
+                .collect::<RoaringBitmap>()
+                .into_iter()
+                .collect();
+            let resolved: Vec<(u32, Option<Fragment>)> = futures::stream::iter(distinct_ids)
+                .map(|fid| async move {
+                    let frag = self.resolve_fragment(u64::from(fid)).await?;
+                    Ok::<_, Error>((fid, frag))
+                })
+                .buffer_unordered(fragment_concurrency)
+                .try_collect()
+                .await?;
+            let mut map = HashMap::with_capacity(resolved.len());
+            for (fid, frag) in resolved {
+                if let Some(f) = frag {
+                    map.insert(fid, f);
+                }
+            }
+            lsm_resolved_fragments = Some(map);
         }
 
         // Keep an internal address so empty and constant projections retain row counts.
@@ -386,6 +434,7 @@ impl<'a> TableView<'a> {
                 read_config,
                 fragment_concurrency,
                 io_stats,
+                lsm_resolved_fragments.as_ref(),
             )
             .await?;
 
@@ -454,6 +503,93 @@ impl<'a> TableView<'a> {
         ))
     }
 
+    /// Resolve logical row offsets directly through Manifest LSM's `O(log N)` prefix-sum
+    /// router without materializing the full table fragment list.
+    async fn lsm_row_offsets_to_row_addresses(
+        &self,
+        indices: &[u64],
+        concurrency: usize,
+    ) -> Result<(Vec<u64>, HashMap<u32, Fragment>)> {
+        if indices.is_empty() {
+            return Ok((Vec::new(), HashMap::new()));
+        }
+        let reader = self.lsm_reader();
+        let manifest = self.manifest;
+        // 1. Resolve each requested logical row offset via O(log N) leaf lookup concurrently.
+        let lookups: Vec<(usize, Option<(Fragment, u64)>)> =
+            futures::stream::iter(indices.iter().copied().enumerate())
+                .map(|(pos, row_offset)| {
+                    let reader = &reader;
+                    async move {
+                        let found = reader
+                            .lookup_fragment_by_row_offset(manifest, row_offset)
+                            .await?;
+                        Ok::<_, Error>((pos, found))
+                    }
+                })
+                .buffer_unordered(concurrency.max(1))
+                .try_collect()
+                .await?;
+
+        let mut fragments_by_id: HashMap<u32, Fragment> = HashMap::new();
+        let mut by_fragment: HashMap<u32, Vec<(usize, u64)>> = HashMap::new();
+        let mut addresses = vec![RowAddress::TOMBSTONE_ROW; indices.len()];
+
+        for (pos, found) in lookups {
+            let Some((frag, local_visible_offset)) = found else {
+                continue;
+            };
+            let fid = frag.id as u32;
+            fragments_by_id.entry(fid).or_insert(frag);
+            by_fragment
+                .entry(fid)
+                .or_default()
+                .push((pos, local_visible_offset));
+        }
+
+        // 2. Load deletion vectors ONLY for fragments that actually have a deletion file.
+        let read_ctx = self.read_context();
+        let dv_futs: Vec<_> = by_fragment
+            .keys()
+            .filter_map(|&fid| {
+                let frag = fragments_by_id.get(&fid)?;
+                frag.deletion_file.as_ref()?;
+                let frag_cloned = frag.clone();
+                let ctx = read_ctx.clone();
+                Some(async move {
+                    let dv = ctx.get_deletion_vector(&frag_cloned).await?;
+                    Ok::<_, Error>((fid, dv))
+                })
+            })
+            .collect();
+        let loaded_dvs: Vec<(
+            u32,
+            Option<Arc<lance_core::utils::deletion::DeletionVector>>,
+        )> = futures::stream::iter(dv_futs)
+            .buffer_unordered(concurrency.max(1))
+            .try_collect()
+            .await?;
+        let dv_map: HashMap<u32, Arc<lance_core::utils::deletion::DeletionVector>> = loaded_dvs
+            .into_iter()
+            .filter_map(|(fid, dv)| dv.map(|d| (fid, d)))
+            .collect();
+
+        // 3. Map each local visible offset through the fragment's deletion vector (if any).
+        for (fid, mut items) in by_fragment {
+            items.sort_unstable_by_key(|&(_, local_off)| local_off);
+            let mut mapper = dv_map.get(&fid).cloned().map(OffsetMapper::new);
+            for (pos, local_off) in items {
+                let mut phys = local_off as u32;
+                if let Some(m) = &mut mapper {
+                    phys = m.map_offset(phys);
+                }
+                addresses[pos] = RowAddress::new_from_parts(fid, phys).into();
+            }
+        }
+
+        Ok((addresses, fragments_by_id))
+    }
+
     async fn take_addresses(
         &self,
         row_addrs: &[u64],
@@ -461,6 +597,7 @@ impl<'a> TableView<'a> {
         config: FragReadConfig,
         concurrency: usize,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        resolved_fragments: Option<&HashMap<u32, Fragment>>,
     ) -> Result<RecordBatch> {
         let first = RowAddress::from(row_addrs[0]);
         let last = RowAddress::from(row_addrs[row_addrs.len() - 1]);
@@ -472,12 +609,15 @@ impl<'a> TableView<'a> {
         }
         if contiguous {
             let fragment_id = first.fragment_id();
-            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
-                    row_addrs[0]
-                ))
-            })?;
+            let metadata = resolved_fragments
+                .and_then(|map| map.get(&fragment_id))
+                .or_else(|| self.find_fragment(u64::from(fragment_id)))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
+                        row_addrs[0]
+                    ))
+                })?;
             if let Some(io_stats) = io_stats.as_ref() {
                 io_stats.record_fragments_selected(1);
             }
@@ -497,7 +637,15 @@ impl<'a> TableView<'a> {
 
         if sorted {
             return self
-                .take_fragment_groups(row_addrs, schema, config, concurrency, false, io_stats)
+                .take_fragment_groups(
+                    row_addrs,
+                    schema,
+                    config,
+                    concurrency,
+                    false,
+                    io_stats,
+                    resolved_fragments,
+                )
                 .await;
         }
 
@@ -512,6 +660,7 @@ impl<'a> TableView<'a> {
                 concurrency,
                 true,
                 io_stats,
+                resolved_fragments,
             )
             .await?;
 
@@ -538,6 +687,7 @@ impl<'a> TableView<'a> {
         Ok(reordered.into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn take_fragment_groups(
         &self,
         sorted_addrs: &[u64],
@@ -546,6 +696,7 @@ impl<'a> TableView<'a> {
         concurrency: usize,
         reorder: bool,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        resolved_fragments: Option<&HashMap<u32, Fragment>>,
     ) -> Result<RecordBatch> {
         // Share a single commit-free read context across every fragment read.
         let read_ctx = Arc::new(self.read_context());
@@ -554,17 +705,20 @@ impl<'a> TableView<'a> {
             RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
         }) {
             let fragment_id = RowAddress::from(addresses[0]).fragment_id();
-            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
-                if reorder {
-                    Error::invalid_input(format!(
-                        "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"
-                    ))
-                } else {
-                    Error::invalid_input(format!(
-                        "rowaddr {} belongs to non-existent fragment: {fragment_id}", addresses[0]
-                    ))
-                }
-            })?;
+            let metadata = resolved_fragments
+                .and_then(|map| map.get(&fragment_id))
+                .or_else(|| self.find_fragment(u64::from(fragment_id)))
+                .ok_or_else(|| {
+                    if reorder {
+                        Error::invalid_input(format!(
+                            "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"
+                        ))
+                    } else {
+                        Error::invalid_input(format!(
+                            "rowaddr {} belongs to non-existent fragment: {fragment_id}", addresses[0]
+                        ))
+                    }
+                })?;
             let offsets = addresses
                 .iter()
                 .map(|&address| RowAddress::from(address).row_offset())

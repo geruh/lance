@@ -937,9 +937,10 @@ impl Table {
             } else {
                 object_store::path::Path::default()
             };
-            let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+            let reader = lance_table::io::manifest_lsm::LsmManifestReader::with_cache(
                 Arc::new(object_store.clone()),
                 base,
+                Arc::clone(session.lsm_sst_cache()),
             );
             manifest.schema = reader.load_schema(&manifest).await?;
         }

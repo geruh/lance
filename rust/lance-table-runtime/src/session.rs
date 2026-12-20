@@ -9,6 +9,7 @@ use lance_io::object_store::ObjectStoreRegistry;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::{LocalSpillStore, SpillStore};
 use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::io::manifest_lsm::SstCache;
 
 use crate::caches::GlobalMetadataCache;
 use crate::manifest::loads::ManifestLoads;
@@ -48,6 +49,7 @@ pub struct TableSession {
     metadata_cache_is_shared: bool,
     recent_manifest_versions: Arc<Mutex<RecentManifestVersions>>,
     index_cache: LanceCache,
+    lsm_sst_cache: Arc<SstCache>,
     store_registry: Arc<ObjectStoreRegistry>,
     spill_store: Arc<dyn SpillStore>,
     pub(crate) require_manifest_etag: bool,
@@ -78,6 +80,7 @@ impl TableSession {
                 ..Default::default()
             })),
             index_cache,
+            lsm_sst_cache: Arc::new(SstCache::default()),
             store_registry,
             spill_store: Arc::new(LocalSpillStore::default()),
             require_manifest_etag: false,
@@ -249,6 +252,11 @@ impl TableSession {
     /// The cache for opaque index metadata and row-id lookups.
     pub fn index_cache(&self) -> &LanceCache {
         &self.index_cache
+    }
+
+    /// The shared bounded cache for Manifest LSM SST directories, Superblocks, Schemas, and `fidx` tables.
+    pub fn lsm_sst_cache(&self) -> &Arc<SstCache> {
+        &self.lsm_sst_cache
     }
 
     /// The registry used to resolve primary and additional object stores.

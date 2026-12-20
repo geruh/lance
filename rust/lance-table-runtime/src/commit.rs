@@ -10,6 +10,7 @@ mod detached;
 mod hooks;
 pub(crate) mod index;
 mod lineage;
+mod lsm;
 mod migration;
 mod publish;
 mod transaction;

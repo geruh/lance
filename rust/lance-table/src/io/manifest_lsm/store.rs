@@ -641,6 +641,66 @@ impl LsmManifestReader {
             .collect())
     }
 
+    /// Load the full materialized `fidx` redirect map (`frag_id -> Option<order_key>`) from
+    /// both `frag_root.inline_fidx` and all external `frag_root.fidx_ssts`.
+    pub async fn load_fidx_map(
+        &self,
+        manifest: &Manifest,
+        loaded_sb: &LoadedSuperblock,
+    ) -> Result<BTreeMap<u64, Option<Vec<u8>>>> {
+        let mut fidx_map = BTreeMap::new();
+        let Some(frag_root) = &loaded_sb.superblock.frag_root else {
+            return Ok(fidx_map);
+        };
+        for entry in &frag_root.inline_fidx {
+            fidx_map.insert(entry.frag_id, entry.order_key.clone());
+        }
+        for sst_ref in &frag_root.fidx_ssts {
+            let obj = sst_ref.object.as_ref().ok_or_else(|| {
+                Error::corrupt_file_named("manifest_lsm", "fidx SstRef missing object")
+            })?;
+            let resolved =
+                resolve_nested_ref(loaded_sb.effective_base_id, obj, &manifest.base_paths)?;
+            let (store, full_path) = resolve_object_store_and_path(
+                &self.primary_store,
+                &self.primary_base,
+                &manifest.base_paths,
+                &self.base_stores,
+                &resolved,
+            )?;
+            if let Some(cached_map) = self
+                .sst_cache
+                .get_fidx_map(full_path.as_ref(), resolved.content_hash)
+            {
+                for (&fid, ok) in cached_map.iter() {
+                    fidx_map.insert(fid, ok.clone());
+                }
+                continue;
+            }
+            let (reader, _meta) = open_sst_reader(
+                store,
+                &full_path,
+                resolved.file_size_bytes,
+                false,
+                Some(&self.sst_cache),
+            )
+            .await?;
+            let mut decoded = HashMap::new();
+            for page in read_all_sst_leaf_bytes(&reader).await? {
+                for fe in decode_fidx_leaf(&page)? {
+                    fidx_map.insert(fe.frag_id, fe.order_key.clone());
+                    decoded.insert(fe.frag_id, fe.order_key);
+                }
+            }
+            self.sst_cache.insert_fidx_map(
+                full_path.as_ref().to_string(),
+                resolved.content_hash,
+                Arc::new(decoded),
+            );
+        }
+        Ok(fidx_map)
+    }
+
     /// Resolve the current `order_key` for `frag_id` using `fidx` redirects (inline + external SSTs + L0).
     async fn resolve_frag_order_key(
         &self,
@@ -736,8 +796,25 @@ impl LsmManifestReader {
         manifest: &Manifest,
         frag_id: u64,
     ) -> Result<Option<Fragment>> {
+        Ok(self
+            .lookup_fragment_with_order_key(manifest, frag_id)
+            .await?
+            .map(|(_, f)| f))
+    }
+
+    /// Point lookup for one fragment by `frag_id`, returning both its active `order_key`
+    /// and resolved [`Fragment`].
+    pub async fn lookup_fragment_with_order_key(
+        &self,
+        manifest: &Manifest,
+        frag_id: u64,
+    ) -> Result<Option<(Vec<u8>, Fragment)>> {
         let Some(lsm) = &manifest.manifest_lsm else {
-            return Ok(manifest.fragments.iter().find(|f| f.id == frag_id).cloned());
+            return Ok(manifest
+                .fragments
+                .iter()
+                .find(|f| f.id == frag_id)
+                .map(|f| (default_order_key(f.id).unwrap_or_default(), f.clone())));
         };
         let loaded_sb = self.load_superblock(manifest).await?;
         let frag_root = loaded_sb
@@ -882,7 +959,7 @@ impl LsmManifestReader {
             && !act.prev_had_unknown_rows
             && act.prev_deletion_digest.is_none()
         {
-            return Ok(apply_frag_action_to_state(None, act.clone())?.map(|(_, f)| f));
+            return apply_frag_action_to_state(None, act.clone());
         }
 
         // 2. Locate base record in inline_fragments or L2 base SST using resolved order_key.
@@ -947,8 +1024,8 @@ impl LsmManifestReader {
         }
 
         match coalesced {
-            Some(act) => Ok(apply_frag_action_to_state(base_record, act)?.map(|(_, f)| f)),
-            None => Ok(base_record.map(|(_, f)| f)),
+            Some(act) => apply_frag_action_to_state(base_record, act),
+            None => Ok(base_record),
         }
     }
 
@@ -1866,6 +1943,39 @@ impl LsmManifestReader {
         }
 
         Ok(by_key.into_values().collect())
+    }
+
+    /// Read all index delta actions from an immutable index delta SSTable.
+    pub async fn read_all_idx_delta_sst(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        sst_ref: &pb::SstRef,
+    ) -> Result<Vec<pb::LsmIdxDeltaAction>> {
+        let obj = sst_ref.object.as_ref().ok_or_else(|| {
+            Error::corrupt_file_named("manifest_lsm", "Index delta SstRef missing object")
+        })?;
+        let resolved = resolve_nested_ref(parent_base_id, obj, &manifest.base_paths)?;
+        let (store, full_path) = resolve_object_store_and_path(
+            &self.primary_store,
+            &self.primary_base,
+            &manifest.base_paths,
+            &self.base_stores,
+            &resolved,
+        )?;
+        let (reader, _meta) = open_sst_reader(
+            store,
+            &full_path,
+            resolved.file_size_bytes,
+            false,
+            Some(&self.sst_cache),
+        )
+        .await?;
+        let mut actions = Vec::new();
+        for page in read_all_sst_leaf_bytes(&reader).await? {
+            actions.extend(decode_idx_delta_leaf(&page)?);
+        }
+        Ok(actions)
     }
 
     async fn apply_idx_delta_sst_into(
