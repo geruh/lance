@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use arrow_array::builder::BinaryBuilder;
@@ -64,6 +64,8 @@ pub const DEFAULT_SUPERBLOCK_CACHE_ENTRIES: usize = 1_024;
 pub const DEFAULT_SCHEMA_CACHE_ENTRIES: usize = 1_024;
 /// Default maximum cached decoded `fidx` table entries.
 pub const DEFAULT_FIDX_CACHE_ENTRIES: usize = 1_024;
+/// Default maximum cached raw immutable SST leaf pages (each leaf ~16–64 KiB compressed).
+pub const DEFAULT_LEAF_PAGE_CACHE_ENTRIES: usize = 4_096;
 
 /// Bounded LRU map with deterministic entry-count eviction and zero external dependencies.
 struct BoundedLru<K, V> {
@@ -129,9 +131,31 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
     }
 }
 
+/// Lightweight singleflight lock table backed by weak references so idle keys reclaim automatically.
+#[derive(Default)]
+struct InflightLocks<K> {
+    locks: Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl<K: Eq + Hash> InflightLocks<K> {
+    fn lock_for(&self, key: K) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() > 256 {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+}
+
 /// Cached metadata for one immutable SSTable.
 #[derive(Clone)]
 pub struct CachedSstMeta {
+    pub cache_key: String,
     pub file_meta: Arc<CachedFileMetadata>,
     pub layout_dict: Arc<LayoutDictResolver>,
     pub leaf_dir: Arc<Vec<pb::LsmLeafDirEntry>>,
@@ -145,13 +169,18 @@ pub type CachedFidxMap = HashMap<u64, Option<Vec<u8>>>;
 type MetaCacheKey = (String, [u8; 32]);
 
 /// Shared bounded cache for immutable SST metadata, Lance File `fullzip` `rep_index` buffers,
-/// verified Superblocks, external Schemas, and decoded `fidx` tables.
+/// verified Superblocks, external Schemas, decoded `fidx` tables, and immutable SST leaf pages,
+/// with weak-referenced singleflight deduplication for concurrent cold loads.
 pub struct SstCache {
     pub lance_cache: Arc<LanceCache>,
     ssts: Mutex<BoundedLru<String, CachedSstMeta>>,
     superblocks: Mutex<BoundedLru<MetaCacheKey, Arc<pb::LsmSuperblock>>>,
     schemas: Mutex<BoundedLru<MetaCacheKey, Arc<LanceSchema>>>,
     fidx_maps: Mutex<BoundedLru<MetaCacheKey, Arc<CachedFidxMap>>>,
+    leaf_pages: Mutex<BoundedLru<(String, u32), Bytes>>,
+    sst_open_locks: InflightLocks<String>,
+    sb_load_locks: InflightLocks<MetaCacheKey>,
+    leaf_load_locks: InflightLocks<(String, u32)>,
 }
 
 impl Default for SstCache {
@@ -162,7 +191,8 @@ impl Default for SstCache {
 
 impl SstCache {
     /// Create a cache with the given byte capacity for Lance File page/rep_index metadata
-    /// and default bounded entry limits for SST metadata, Superblocks, Schemas, and `fidx` maps.
+    /// and default bounded entry limits for SST metadata, Superblocks, Schemas, `fidx` maps,
+    /// and immutable SST leaf pages.
     pub fn with_capacity(capacity_bytes: usize) -> Self {
         Self::with_limits(
             capacity_bytes,
@@ -187,6 +217,10 @@ impl SstCache {
             superblocks: Mutex::new(BoundedLru::new(max_superblocks)),
             schemas: Mutex::new(BoundedLru::new(max_schemas)),
             fidx_maps: Mutex::new(BoundedLru::new(max_fidx_maps)),
+            leaf_pages: Mutex::new(BoundedLru::new(DEFAULT_LEAF_PAGE_CACHE_ENTRIES)),
+            sst_open_locks: InflightLocks::default(),
+            sb_load_locks: InflightLocks::default(),
+            leaf_load_locks: InflightLocks::default(),
         }
     }
 
@@ -246,6 +280,37 @@ impl SstCache {
             .insert((path, hash), map);
     }
 
+    pub fn get_leaf_page(&self, sst_key: &str, row_idx: u32) -> Option<Bytes> {
+        self.leaf_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(sst_key.to_string(), row_idx))
+    }
+
+    pub fn insert_leaf_page(&self, sst_key: String, row_idx: u32, page: Bytes) {
+        self.leaf_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((sst_key, row_idx), page);
+    }
+
+    pub(crate) fn sst_open_lock(&self, sst_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.sst_open_locks.lock_for(sst_key.to_string())
+    }
+
+    pub(crate) fn sb_load_lock(&self, path: &str, hash: [u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
+        self.sb_load_locks.lock_for((path.to_string(), hash))
+    }
+
+    pub(crate) fn leaf_load_lock(
+        &self,
+        sst_key: &str,
+        row_idx: u32,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.leaf_load_locks
+            .lock_for((sst_key.to_string(), row_idx))
+    }
+
     pub fn sst_len(&self) -> usize {
         self.ssts.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -268,6 +333,13 @@ impl SstCache {
             .len()
     }
 
+    pub fn leaf_page_len(&self) -> usize {
+        self.leaf_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     pub fn clear(&self) {
         self.ssts.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.superblocks
@@ -279,6 +351,10 @@ impl SstCache {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.fidx_maps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.leaf_pages
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -994,6 +1070,30 @@ pub async fn open_sst_reader(
         return Ok((reader, cached));
     }
 
+    // Coalesce concurrent cold opens of the same immutable SSTable so parallel point lookups
+    // share 1 footer/global-buffer S3 fetch instead of issuing duplicate requests.
+    let inflight_lock = cache.map(|sc| sc.sst_open_lock(&cache_key));
+    let _inflight_guard = match inflight_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    if let Some(sc) = cache
+        && let Some(cached) = sc.get(&cache_key)
+    {
+        let io = Arc::new(LanceEncodingsIo::new(file_scheduler));
+        let reader = FileReader::try_open_with_file_metadata(
+            io,
+            full_path.clone(),
+            None,
+            Arc::default(),
+            cached.file_meta.clone(),
+            sc.lance_cache.as_ref(),
+            FileReaderOptions::default(),
+        )
+        .await?;
+        return Ok((reader, cached));
+    }
+
     let no_cache = LanceCache::no_cache();
     let active_cache = cache.map_or(&no_cache, |c| c.lance_cache.as_ref());
     let reader = FileReader::try_open(
@@ -1033,6 +1133,7 @@ pub async fn open_sst_reader(
     };
 
     let meta = CachedSstMeta {
+        cache_key: cache_key.clone(),
         file_meta: reader.metadata().clone(),
         layout_dict: Arc::new(LayoutDictResolver::from_proto(layout_dict_pb)),
         leaf_dir: Arc::new(leaf_dir_pb.entries),
@@ -1073,6 +1174,36 @@ pub async fn read_sst_leaf_bytes(reader: &FileReader, row_idx: u32) -> Result<By
         "manifest_lsm",
         format!("SST leaf row_idx {row_idx} returned empty batch"),
     ))
+}
+
+/// Read one logical leaf row using [`SstCache`]'s bounded LRU leaf-page cache and singleflight
+/// deduplication (0 S3 GETs on warm hit; 1 Range GET per unique cold leaf).
+pub async fn read_sst_leaf_bytes_cached(
+    reader: &FileReader,
+    meta: &CachedSstMeta,
+    row_idx: u32,
+    cache: Option<&SstCache>,
+) -> Result<Bytes> {
+    if let Some(sc) = cache
+        && let Some(page) = sc.get_leaf_page(&meta.cache_key, row_idx)
+    {
+        return Ok(page);
+    }
+    let inflight_lock = cache.map(|sc| sc.leaf_load_lock(&meta.cache_key, row_idx));
+    let _inflight_guard = match inflight_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    if let Some(sc) = cache
+        && let Some(page) = sc.get_leaf_page(&meta.cache_key, row_idx)
+    {
+        return Ok(page);
+    }
+    let page = read_sst_leaf_bytes(reader, row_idx).await?;
+    if let Some(sc) = cache {
+        sc.insert_leaf_page(meta.cache_key.clone(), row_idx, page.clone());
+    }
+    Ok(page)
 }
 
 /// Read all logical leaf rows from an open SST [`FileReader`].

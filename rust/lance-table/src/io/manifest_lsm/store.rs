@@ -30,7 +30,7 @@ use super::order_key::default_order_key;
 use super::sst::{
     SstCache, decode_fidx_leaf, decode_frag_base_leaf, decode_frag_delta_leaf,
     decode_idx_base_leaf, decode_idx_delta_leaf, open_sst_reader, read_all_sst_leaf_bytes,
-    read_sst_leaf_bytes, verify_content_hash,
+    read_sst_leaf_bytes_cached, verify_content_hash,
 };
 
 /// Top-level directory under a dataset root holding all Metadata LSM objects.
@@ -383,6 +383,21 @@ impl LsmManifestReader {
                     &self.base_stores,
                     &resolved,
                 )?;
+                if let Some(cached) = self
+                    .sst_cache
+                    .get_superblock(full_path.as_ref(), resolved.content_hash)
+                {
+                    return Ok(LoadedSuperblock {
+                        superblock: (*cached).clone(),
+                        effective_base_id: resolved.effective_base_id,
+                        inline_fragments: Vec::new(),
+                        inline_indices_pb: Vec::new(),
+                    });
+                }
+                let sb_lock = self
+                    .sst_cache
+                    .sb_load_lock(full_path.as_ref(), resolved.content_hash);
+                let _sb_guard = sb_lock.lock().await;
                 if let Some(cached) = self
                     .sst_cache
                     .get_superblock(full_path.as_ref(), resolved.content_hash)
@@ -910,7 +925,14 @@ impl LsmManifestReader {
                             .leaf_dir
                             .iter()
                             .filter(|d| frag_id >= d.min_frag_id && frag_id <= d.max_frag_id)
-                            .map(|d| read_sst_leaf_bytes(&reader, d.row_idx))
+                            .map(|d| {
+                                read_sst_leaf_bytes_cached(
+                                    &reader,
+                                    &meta,
+                                    d.row_idx,
+                                    Some(&self.sst_cache),
+                                )
+                            })
                             .collect();
                         let pages: Vec<bytes::Bytes> = stream::iter(leaf_futs)
                             .buffered(LSM_READ_CONCURRENCY)
@@ -1011,7 +1033,13 @@ impl LsmManifestReader {
                     && order_key.as_slice() >= leaf_entry.min_order_key.as_slice()
                     && order_key.as_slice() <= leaf_entry.max_order_key.as_slice()
                 {
-                    let page = read_sst_leaf_bytes(&reader, leaf_entry.row_idx).await?;
+                    let page = read_sst_leaf_bytes_cached(
+                        &reader,
+                        &meta,
+                        leaf_entry.row_idx,
+                        Some(&self.sst_cache),
+                    )
+                    .await?;
                     for (ok, mut frag) in decode_frag_base_leaf(&page, &meta.layout_dict)? {
                         if frag.id == frag_id {
                             inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
@@ -1292,7 +1320,13 @@ impl LsmManifestReader {
                 .map(|(sst_i, row_idx)| {
                     let opened = &opened_spilled_l0[sst_i];
                     async move {
-                        let page = read_sst_leaf_bytes(&opened.reader, row_idx).await?;
+                        let page = read_sst_leaf_bytes_cached(
+                            &opened.reader,
+                            &opened.meta,
+                            row_idx,
+                            Some(&self.sst_cache),
+                        )
+                        .await?;
                         let mut acts = decode_frag_delta_leaf(&page, &opened.meta.layout_dict)?;
                         for act in &mut acts {
                             stamp_action_base_id(act, opened.effective_base_id);
@@ -1394,7 +1428,13 @@ impl LsmManifestReader {
                         .map(|&(sst_i, row_idx)| {
                             let opened = &opened_spilled_l0[sst_i];
                             async move {
-                                let page = read_sst_leaf_bytes(&opened.reader, row_idx).await?;
+                                let page = read_sst_leaf_bytes_cached(
+                                    &opened.reader,
+                                    &opened.meta,
+                                    row_idx,
+                                    Some(&self.sst_cache),
+                                )
+                                .await?;
                                 let mut acts =
                                     decode_frag_delta_leaf(&page, &opened.meta.layout_dict)?;
                                 for act in &mut acts {
@@ -1478,7 +1518,13 @@ impl LsmManifestReader {
                                 "L2 SST LeafDirectory offset out of bounds",
                             )
                         })?;
-                        let page = read_sst_leaf_bytes(&reader, leaf_entry.row_idx).await?;
+                        let page = read_sst_leaf_bytes_cached(
+                            &reader,
+                            &meta,
+                            leaf_entry.row_idx,
+                            Some(&self.sst_cache),
+                        )
+                        .await?;
                         let mut c = leaf_entry.visible_rows_prefix_sum;
                         for (_, mut frag) in decode_frag_base_leaf(&page, &meta.layout_dict)? {
                             let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
@@ -1617,7 +1663,13 @@ impl LsmManifestReader {
                                     &opened_spilled_l0[idx]
                                 };
                                 async move {
-                                    let page = read_sst_leaf_bytes(&opened.reader, row_idx).await?;
+                                    let page = read_sst_leaf_bytes_cached(
+                                        &opened.reader,
+                                        &opened.meta,
+                                        row_idx,
+                                        Some(&self.sst_cache),
+                                    )
+                                    .await?;
                                     let mut acts =
                                         decode_frag_delta_leaf(&page, &opened.meta.layout_dict)?;
                                     for act in &mut acts {
@@ -1675,7 +1727,13 @@ impl LsmManifestReader {
                                     &opened_spilled_l0[idx]
                                 };
                                 async move {
-                                    let page = read_sst_leaf_bytes(&opened.reader, row_idx).await?;
+                                    let page = read_sst_leaf_bytes_cached(
+                                        &opened.reader,
+                                        &opened.meta,
+                                        row_idx,
+                                        Some(&self.sst_cache),
+                                    )
+                                    .await?;
                                     let mut acts =
                                         decode_frag_delta_leaf(&page, &opened.meta.layout_dict)?;
                                     for act in &mut acts {
@@ -1696,7 +1754,12 @@ impl LsmManifestReader {
                         let delta_batches = if sid % 2 == 1 {
                             let leaf_row = meta.leaf_dir[sid / 2].row_idx;
                             let (page, batches) = tokio::try_join!(
-                                read_sst_leaf_bytes(&reader, leaf_row),
+                                read_sst_leaf_bytes_cached(
+                                    &reader,
+                                    &meta,
+                                    leaf_row,
+                                    Some(&self.sst_cache)
+                                ),
                                 delta_fetch_fut
                             )?;
                             for (ok, mut frag) in decode_frag_base_leaf(&page, &meta.layout_dict)? {
@@ -1882,7 +1945,9 @@ impl LsmManifestReader {
                 if !key_range_overlaps_prefix(&leaf.min_order_key, &leaf.max_order_key, &prefix) {
                     continue;
                 }
-                let page = read_sst_leaf_bytes(&reader, leaf.row_idx).await?;
+                let page =
+                    read_sst_leaf_bytes_cached(&reader, &meta, leaf.row_idx, Some(&self.sst_cache))
+                        .await?;
                 for (key, pb_bytes) in decode_idx_base_leaf(&page)? {
                     if key.starts_with(&prefix) {
                         let mut idx = decode_index_metadata_bytes(&pb_bytes, contract)?;
@@ -2012,7 +2077,9 @@ impl LsmManifestReader {
             {
                 continue;
             }
-            let page = read_sst_leaf_bytes(&reader, leaf.row_idx).await?;
+            let page =
+                read_sst_leaf_bytes_cached(&reader, &meta, leaf.row_idx, Some(&self.sst_cache))
+                    .await?;
             let actions = decode_idx_delta_leaf(&page)?;
             apply_idx_actions_into(
                 &actions,
