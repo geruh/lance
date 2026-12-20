@@ -20,9 +20,8 @@ use lance_table::format::{Fragment, IndexMetadata, Manifest, ManifestBuildConfig
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::io::manifest_lsm::{
-    LsmCommitDelta, LsmConfig, RewriteKeyGroup, assign_append_order_key, assign_rewrite_order_keys,
-    build_lsm_commit_manifest, build_lsm_overwrite_manifest, build_lsm_restore_manifest,
-    encode_index_metadata, index_sort_key, is_default_order_key, make_remove_frag_action,
+    LsmCommitDelta, LsmConfig, build_lsm_commit_manifest, build_lsm_overwrite_manifest,
+    build_lsm_restore_manifest, encode_index_metadata, index_sort_key, make_remove_frag_action,
     make_replace_deletion_action, make_upsert_frag_action,
 };
 use lance_table::rowids::version::build_version_meta;
@@ -47,15 +46,14 @@ pub(super) async fn build_lsm_transaction_manifest(
     timestamp_nanos: u128,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
     let prev = dataset.manifest.as_ref();
-    let Some(prev_lsm) = prev.manifest_lsm.as_ref() else {
+    if prev.manifest_lsm.is_none() {
         return Err(Error::internal(
             "build_lsm_transaction_manifest called on non-LSM manifest",
         ));
-    };
+    }
     let reader = dataset.lsm_reader();
     let config = LsmConfig::default();
     let tx_file_opt = (!transaction_file.is_empty()).then(|| transaction_file.to_string());
-    let mut tail_order_key = prev_lsm.tail_order_key.clone();
     let mut next_frag_id = prev.max_fragment_id.map_or(0u64, |m| u64::from(m) + 1);
     let mut next_row_id = prev.next_row_id;
     let uses_stable_row_ids = prev.uses_stable_row_ids();
@@ -68,17 +66,8 @@ pub(super) async fn build_lsm_transaction_manifest(
             }
             let (extra_reader_flags, extra_writer_flags) = fragment_feature_flags(&new_frags);
             let mut frag_actions = Vec::with_capacity(new_frags.len());
-            let mut fidx_updates = Vec::new();
             for frag in &new_frags {
-                let (order_key, needs_fidx) =
-                    assign_append_order_key(frag.id, &mut tail_order_key)?;
-                if needs_fidx {
-                    fidx_updates.push(pb::FidxEntry {
-                        frag_id: frag.id,
-                        order_key: Some(order_key.clone()),
-                    });
-                }
-                frag_actions.push(make_upsert_frag_action(order_key, None, frag)?);
+                frag_actions.push(make_upsert_frag_action(None, frag)?);
             }
             let max_fid = new_frags
                 .iter()
@@ -95,9 +84,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions,
-                    fidx_updates,
                     idx_actions: vec![],
-                    new_tail_order_key: tail_order_key,
                     updated_schema: None,
                     next_max_fragment_id: max_fid,
                     next_row_id,
@@ -126,12 +113,10 @@ pub(super) async fn build_lsm_transaction_manifest(
             lookup_ids.sort_unstable();
             lookup_ids.dedup();
 
-            let resolved =
-                lookup_fragments_with_keys(&reader, prev, &lookup_ids, object_store).await?;
+            let resolved = lookup_fragments(&reader, prev, &lookup_ids, object_store).await?;
             let deleted_set: HashSet<u64> = deleted_fragment_ids.iter().copied().collect();
 
             let mut frag_actions = Vec::with_capacity(lookup_ids.len());
-            let mut fidx_updates = Vec::new();
             let mut extra_reader_flags = 0u64;
             let mut extra_writer_flags = 0u64;
 
@@ -139,29 +124,22 @@ pub(super) async fn build_lsm_transaction_manifest(
                 if deleted_set.contains(&updated.id) {
                     continue;
                 }
-                let Some((order_key, old_frag)) = resolved.get(&updated.id) else {
+                let Some(old_frag) = resolved.get(&updated.id) else {
                     continue;
                 };
                 let (rf, wf) = fragment_feature_flags(std::slice::from_ref(updated));
                 extra_reader_flags |= rf;
                 extra_writer_flags |= wf;
                 frag_actions.push(make_replace_deletion_action(
-                    order_key.clone(),
                     old_frag,
                     updated.deletion_file.as_ref(),
                 )?);
             }
             for &fid in deleted_fragment_ids {
-                let Some((order_key, old_frag)) = resolved.get(&fid) else {
+                let Some(old_frag) = resolved.get(&fid) else {
                     continue;
                 };
-                if !is_default_order_key(fid, order_key) {
-                    fidx_updates.push(pb::FidxEntry {
-                        frag_id: fid,
-                        order_key: None,
-                    });
-                }
-                frag_actions.push(make_remove_frag_action(order_key.clone(), old_frag)?);
+                frag_actions.push(make_remove_frag_action(old_frag)?);
             }
 
             let manifest = build_lsm_commit_manifest(
@@ -174,9 +152,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions,
-                    fidx_updates,
                     idx_actions: vec![],
-                    new_tail_order_key: tail_order_key,
                     updated_schema: None,
                     next_max_fragment_id: prev.max_fragment_id,
                     next_row_id,
@@ -211,8 +187,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                 .collect();
             lookup_ids.sort_unstable();
             lookup_ids.dedup();
-            let resolved =
-                lookup_fragments_with_keys(&reader, prev, &lookup_ids, object_store).await?;
+            let resolved = lookup_fragments(&reader, prev, &lookup_ids, object_store).await?;
 
             let mut assigned_new = assign_new_fragment_ids(new_fragments, &mut next_frag_id)?;
             if uses_stable_row_ids {
@@ -228,42 +203,23 @@ pub(super) async fn build_lsm_transaction_manifest(
             let mut frag_actions = Vec::with_capacity(
                 removed_fragment_ids.len() + updated_fragments.len() + assigned_new.len(),
             );
-            let mut fidx_updates = Vec::new();
             let removed_set: HashSet<u64> = removed_fragment_ids.iter().copied().collect();
 
             for &fid in removed_fragment_ids {
-                if let Some((order_key, old_frag)) = resolved.get(&fid) {
-                    if !is_default_order_key(fid, order_key) {
-                        fidx_updates.push(pb::FidxEntry {
-                            frag_id: fid,
-                            order_key: None,
-                        });
-                    }
-                    frag_actions.push(make_remove_frag_action(order_key.clone(), old_frag)?);
+                if let Some(old_frag) = resolved.get(&fid) {
+                    frag_actions.push(make_remove_frag_action(old_frag)?);
                 }
             }
             for updated in updated_fragments {
                 if removed_set.contains(&updated.id) {
                     continue;
                 }
-                if let Some((order_key, old_frag)) = resolved.get(&updated.id) {
-                    frag_actions.push(make_upsert_frag_action(
-                        order_key.clone(),
-                        Some(old_frag),
-                        updated,
-                    )?);
+                if let Some(old_frag) = resolved.get(&updated.id) {
+                    frag_actions.push(make_upsert_frag_action(Some(old_frag), updated)?);
                 }
             }
             for frag in &assigned_new {
-                let (order_key, needs_fidx) =
-                    assign_append_order_key(frag.id, &mut tail_order_key)?;
-                if needs_fidx {
-                    fidx_updates.push(pb::FidxEntry {
-                        frag_id: frag.id,
-                        order_key: Some(order_key.clone()),
-                    });
-                }
-                frag_actions.push(make_upsert_frag_action(order_key, None, frag)?);
+                frag_actions.push(make_upsert_frag_action(None, frag)?);
             }
 
             let max_fid = assigned_new
@@ -282,9 +238,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions,
-                    fidx_updates,
                     idx_actions: vec![],
-                    new_tail_order_key: tail_order_key,
                     updated_schema: None,
                     next_max_fragment_id: max_fid,
                     next_row_id,
@@ -305,71 +259,36 @@ pub(super) async fn build_lsm_transaction_manifest(
             rewritten_indices,
             frag_reuse_index,
         } => {
-            let parent_ordered_full = reader.resolve_all_ordered_fragments(prev).await?;
-            let parent_by_id: HashMap<u64, (Vec<u8>, Fragment)> = parent_ordered_full
-                .iter()
-                .map(|(k, f)| (f.id, (k.clone(), f.clone())))
-                .collect();
-            let parent_ordered_keys: Vec<(Vec<u8>, u64)> = parent_ordered_full
-                .iter()
-                .map(|(k, f)| (k.clone(), f.id))
-                .collect();
-
-            let mut key_groups = Vec::with_capacity(groups.len());
-            let mut new_frags_by_id: HashMap<u64, Fragment> = HashMap::new();
-            let mut all_new_frags = Vec::new();
+            // Pure O(touched) rewrite: look up only old fragment IDs, remove them, and upsert new ones.
             let mut all_old_ids = Vec::new();
-
+            let mut all_new_frags = Vec::new();
             for group in groups {
-                let old_ids: Vec<u64> = group.old_fragments.iter().map(|f| f.id).collect();
-                all_old_ids.extend_from_slice(&old_ids);
+                for f in &group.old_fragments {
+                    all_old_ids.push(f.id);
+                }
                 let mut group_new =
                     assign_new_fragment_ids(&group.new_fragments, &mut next_frag_id)?;
                 if uses_stable_row_ids {
                     assign_stable_row_ids(&mut next_row_id, target_version, &mut group_new)?;
                 }
-                let new_ids: Vec<u64> = group_new.iter().map(|f| f.id).collect();
-                for f in group_new {
-                    all_new_frags.push(f.clone());
-                    new_frags_by_id.insert(f.id, f);
-                }
-                key_groups.push(RewriteKeyGroup {
-                    old_fragment_ids: old_ids,
-                    new_fragment_ids: new_ids,
-                });
+                all_new_frags.extend(group_new);
             }
+            let mut unique_old_ids = all_old_ids.clone();
+            unique_old_ids.sort_unstable();
+            unique_old_ids.dedup();
+            let resolved_old =
+                lookup_fragments(&reader, prev, &unique_old_ids, object_store).await?;
 
-            let assignment =
-                assign_rewrite_order_keys(&parent_ordered_keys, &key_groups, &tail_order_key)?;
-            let mut frag_actions =
-                Vec::with_capacity(all_old_ids.len() + assignment.assigned.len());
-            let mut fidx_updates = Vec::new();
-
-            for old_id in &all_old_ids {
-                if let Some((old_key, old_frag)) = parent_by_id.get(old_id) {
-                    if !is_default_order_key(*old_id, old_key) {
-                        fidx_updates.push(pb::FidxEntry {
-                            frag_id: *old_id,
-                            order_key: None,
-                        });
-                    }
-                    frag_actions.push(make_remove_frag_action(old_key.clone(), old_frag)?);
+            let mut frag_actions = Vec::with_capacity(unique_old_ids.len() + all_new_frags.len());
+            for old_id in &unique_old_ids {
+                if let Some(old_frag) = resolved_old.get(old_id) {
+                    frag_actions.push(make_remove_frag_action(old_frag)?);
                 }
             }
-            for (new_id, order_key, needs_fidx) in assignment.assigned {
-                let frag = new_frags_by_id.get(&new_id).ok_or_else(|| {
-                    Error::internal(format!("Missing rewritten fragment id={new_id}"))
-                })?;
-                if needs_fidx {
-                    fidx_updates.push(pb::FidxEntry {
-                        frag_id: new_id,
-                        order_key: Some(order_key.clone()),
-                    });
-                }
-                frag_actions.push(make_upsert_frag_action(order_key, None, frag)?);
+            for frag in &all_new_frags {
+                frag_actions.push(make_upsert_frag_action(None, frag)?);
             }
 
-            // Remap rewritten_indices + frag_reuse_index into LSM `idx` domain actions.
             let mut idx_actions = Vec::new();
             if !rewritten_indices.is_empty() || frag_reuse_index.is_some() {
                 let contract = CoveringContract::of(prev);
@@ -448,9 +367,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions,
-                    fidx_updates,
                     idx_actions,
-                    new_tail_order_key: assignment.new_tail_order_key,
                     updated_schema: None,
                     next_max_fragment_id: max_fid,
                     next_row_id,
@@ -501,9 +418,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions: vec![],
-                    fidx_updates: vec![],
                     idx_actions,
-                    new_tail_order_key: tail_order_key,
                     updated_schema: None,
                     next_max_fragment_id: prev.max_fragment_id,
                     next_row_id,
@@ -523,12 +438,11 @@ pub(super) async fn build_lsm_transaction_manifest(
             let mut lookup_ids: Vec<u64> = replacements.iter().map(|r| r.0).collect();
             lookup_ids.sort_unstable();
             lookup_ids.dedup();
-            let resolved =
-                lookup_fragments_with_keys(&reader, prev, &lookup_ids, object_store).await?;
+            let resolved = lookup_fragments(&reader, prev, &lookup_ids, object_store).await?;
 
-            let mut updated_map: HashMap<u64, (Vec<u8>, Fragment, Fragment)> = HashMap::new();
+            let mut updated_map: HashMap<u64, (Fragment, Fragment)> = HashMap::new();
             for group in replacements {
-                let Some((order_key, old_frag)) = resolved.get(&group.0) else {
+                let Some(old_frag) = resolved.get(&group.0) else {
                     return Err(Error::invalid_input(format!(
                         "DataReplacement references missing fragment {}",
                         group.0
@@ -536,16 +450,12 @@ pub(super) async fn build_lsm_transaction_manifest(
                 };
                 let entry = updated_map
                     .entry(group.0)
-                    .or_insert_with(|| (order_key.clone(), old_frag.clone(), old_frag.clone()));
-                entry.2.files.push(group.1.clone());
+                    .or_insert_with(|| (old_frag.clone(), old_frag.clone()));
+                entry.1.files.push(group.1.clone());
             }
             let mut frag_actions = Vec::with_capacity(updated_map.len());
-            for (_, (order_key, old_frag, new_frag)) in updated_map {
-                frag_actions.push(make_upsert_frag_action(
-                    order_key,
-                    Some(&old_frag),
-                    &new_frag,
-                )?);
+            for (_, (old_frag, new_frag)) in updated_map {
+                frag_actions.push(make_upsert_frag_action(Some(&old_frag), &new_frag)?);
             }
             let manifest = build_lsm_commit_manifest(
                 object_store,
@@ -557,9 +467,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions,
-                    fidx_updates: vec![],
                     idx_actions: vec![],
-                    new_tail_order_key: tail_order_key,
                     updated_schema: None,
                     next_max_fragment_id: prev.max_fragment_id,
                     next_row_id,
@@ -578,28 +486,21 @@ pub(super) async fn build_lsm_transaction_manifest(
         Operation::Merge {
             fragments, schema, ..
         } => {
-            let existing_ordered = reader.resolve_all_ordered_fragments(prev).await?;
-            let existing_by_id: HashMap<u64, (Vec<u8>, Fragment)> = existing_ordered
-                .into_iter()
-                .map(|(k, f)| (f.id, (k, f)))
-                .collect();
+            let existing = reader.resolve_all_fragments(prev).await?;
+            let existing_by_id: HashMap<u64, Fragment> =
+                existing.into_iter().map(|f| (f.id, f)).collect();
 
             let mut frag_actions = Vec::with_capacity(fragments.len());
-            let mut fidx_updates = Vec::new();
             let mut max_fid = prev.max_fragment_id;
             let mut extra_reader_flags = 0u64;
             let mut extra_writer_flags = 0u64;
 
             for frag in fragments {
-                if let Some((order_key, old_frag)) = existing_by_id.get(&frag.id) {
+                if let Some(old_frag) = existing_by_id.get(&frag.id) {
                     let (rf, wf) = fragment_feature_flags(std::slice::from_ref(frag));
                     extra_reader_flags |= rf;
                     extra_writer_flags |= wf;
-                    frag_actions.push(make_upsert_frag_action(
-                        order_key.clone(),
-                        Some(old_frag),
-                        frag,
-                    )?);
+                    frag_actions.push(make_upsert_frag_action(Some(old_frag), frag)?);
                 } else {
                     let mut new_frag = frag.clone();
                     if new_frag.id == 0 {
@@ -617,15 +518,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     let (rf, wf) = fragment_feature_flags(std::slice::from_ref(&new_frag));
                     extra_reader_flags |= rf;
                     extra_writer_flags |= wf;
-                    let (order_key, needs_fidx) =
-                        assign_append_order_key(new_frag.id, &mut tail_order_key)?;
-                    if needs_fidx {
-                        fidx_updates.push(pb::FidxEntry {
-                            frag_id: new_frag.id,
-                            order_key: Some(order_key.clone()),
-                        });
-                    }
-                    frag_actions.push(make_upsert_frag_action(order_key, None, &new_frag)?);
+                    frag_actions.push(make_upsert_frag_action(None, &new_frag)?);
                 }
             }
 
@@ -639,9 +532,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions,
-                    fidx_updates,
                     idx_actions: vec![],
-                    new_tail_order_key: tail_order_key,
                     updated_schema: Some(schema.clone()),
                     next_max_fragment_id: max_fid,
                     next_row_id,
@@ -668,9 +559,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions: vec![],
-                    fidx_updates: vec![],
                     idx_actions: vec![],
-                    new_tail_order_key: tail_order_key,
                     updated_schema: Some(schema.clone()),
                     next_max_fragment_id: prev.max_fragment_id,
                     next_row_id,
@@ -715,9 +604,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions: vec![],
-                    fidx_updates: vec![],
                     idx_actions: vec![],
-                    new_tail_order_key: tail_order_key,
                     updated_schema,
                     next_max_fragment_id: prev.max_fragment_id,
                     next_row_id,
@@ -756,9 +643,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     version: target_version,
                     timestamp_nanos,
                     frag_actions: vec![],
-                    fidx_updates: vec![],
                     idx_actions: vec![],
-                    new_tail_order_key: tail_order_key,
                     updated_schema: None,
                     next_max_fragment_id: prev.max_fragment_id.max(max_fid),
                     next_row_id,
@@ -868,17 +753,15 @@ pub(super) async fn build_lsm_transaction_manifest(
     }
 }
 
-type OrderedFragment = (Vec<u8>, Fragment);
-
-async fn lookup_fragments_with_keys(
+async fn lookup_fragments(
     reader: &lance_table::io::manifest_lsm::LsmManifestReader,
     manifest: &Manifest,
     frag_ids: &[u64],
     object_store: &ObjectStore,
-) -> Result<HashMap<u64, OrderedFragment>> {
-    let entries: Vec<(u64, Option<OrderedFragment>)> = stream::iter(frag_ids.iter().copied())
+) -> Result<HashMap<u64, Fragment>> {
+    let entries: Vec<(u64, Option<Fragment>)> = stream::iter(frag_ids.iter().copied())
         .map(|fid| async move {
-            let found = reader.lookup_fragment_with_order_key(manifest, fid).await?;
+            let found = reader.lookup_fragment(manifest, fid).await?;
             Ok::<_, Error>((fid, found))
         })
         .buffer_unordered(object_store.io_parallelism().max(1))
@@ -886,8 +769,8 @@ async fn lookup_fragments_with_keys(
         .await?;
     let mut map = HashMap::with_capacity(entries.len());
     for (fid, found) in entries {
-        if let Some(pair) = found {
-            map.insert(fid, pair);
+        if let Some(frag) = found {
+            map.insert(fid, frag);
         }
     }
     Ok(map)

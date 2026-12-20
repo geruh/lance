@@ -94,7 +94,6 @@ fn external_lsm_config() -> LsmConfig {
         max_l0_entries: 16,
         max_l1_runs: 2,
         l2_rewrite_ratio: 0.25,
-        inline_fidx_limit: 8,
         leaf_entries: 8,
         sst_leaves: 2, // 16 fragments per SST -> multiple SSTs on small fast tests!
         recent_tx_window: 100,
@@ -141,10 +140,7 @@ async fn test_scatter_delete_append_and_take_equivalence() {
             path: None,
             inline: None,
         };
-        actions1.push(
-            make_replace_deletion_action(default_order_key(fid).unwrap(), &prev, Some(&del))
-                .unwrap(),
-        );
+        actions1.push(make_replace_deletion_action(&prev, Some(&del)).unwrap());
         flat_frags[fid as usize].deletion_file = Some(del);
     }
     curr = build_lsm_commit_manifest(
@@ -157,9 +153,7 @@ async fn test_scatter_delete_append_and_take_equivalence() {
             version: 3,
             timestamp_nanos: 3_000_000_000,
             frag_actions: actions1,
-            fidx_updates: vec![],
             idx_actions: vec![],
-            new_tail_order_key: curr.manifest_lsm.as_ref().unwrap().tail_order_key.clone(),
             updated_schema: None,
             next_max_fragment_id: Some(39),
             next_row_id: 0,
@@ -194,7 +188,6 @@ async fn test_scatter_delete_append_and_take_equivalence() {
     .unwrap();
 
     // Second update on frag 15 (10 -> 35 deleted) + append frag 40 (50 rows) & 41 (75 rows) in L0!
-    let mut tail = curr.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
     let del15_v2 = DeletionFile {
         read_version: 4,
         id: 999,
@@ -204,22 +197,15 @@ async fn test_scatter_delete_append_and_take_equivalence() {
         path: None,
         inline: None,
     };
-    let a15 = make_replace_deletion_action(
-        default_order_key(15).unwrap(),
-        &flat_frags[15],
-        Some(&del15_v2),
-    )
-    .unwrap();
+    let a15 = make_replace_deletion_action(&flat_frags[15], Some(&del15_v2)).unwrap();
     flat_frags[15].deletion_file = Some(del15_v2);
 
     let f40 = make_frag(40, 50, None);
-    let (k40, _) = assign_append_order_key(40, &mut tail).unwrap();
-    let a40 = make_upsert_frag_action(k40, None, &f40).unwrap();
+    let a40 = make_upsert_frag_action(None, &f40).unwrap();
     flat_frags.push(f40);
 
     let f41 = make_frag(41, 75, None);
-    let (k41, _) = assign_append_order_key(41, &mut tail).unwrap();
-    let a41 = make_upsert_frag_action(k41, None, &f41).unwrap();
+    let a41 = make_upsert_frag_action(None, &f41).unwrap();
     flat_frags.push(f41);
 
     curr = build_lsm_commit_manifest(
@@ -232,9 +218,7 @@ async fn test_scatter_delete_append_and_take_equivalence() {
             version: 5,
             timestamp_nanos: 5_000_000_000,
             frag_actions: vec![a15, a40, a41],
-            fidx_updates: vec![],
             idx_actions: vec![],
-            new_tail_order_key: tail,
             updated_schema: None,
             next_max_fragment_id: Some(41),
             next_row_id: 0,
@@ -344,9 +328,7 @@ async fn test_independent_domain_compaction_and_three_way_preconditions() {
     .unwrap();
 
     // Commit v3 adding a fragment (frag L0) AND an index (idx L0).
-    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
     let f20 = make_frag(20, 50, None);
-    let (k20, _) = assign_append_order_key(20, &mut tail).unwrap();
     let idx_uuid = Uuid::new_v4();
     let idx = IndexMetadata {
         uuid: idx_uuid,
@@ -382,10 +364,8 @@ async fn test_independent_domain_compaction_and_three_way_preconditions() {
             tx_uuid: "tx-v3".into(),
             version: 3,
             timestamp_nanos: 3_000_000_000,
-            frag_actions: vec![make_upsert_frag_action(k20, None, &f20).unwrap()],
-            fidx_updates: vec![],
+            frag_actions: vec![make_upsert_frag_action(None, &f20).unwrap()],
             idx_actions: vec![idx_act],
-            new_tail_order_key: tail.clone(),
             updated_schema: None,
             next_max_fragment_id: Some(20),
             next_row_id: 0,
@@ -417,7 +397,6 @@ async fn test_independent_domain_compaction_and_three_way_preconditions() {
 
     // Meanwhile, a foreground writer commits v4 appending frag 21!
     let f21 = make_frag(21, 50, None);
-    let (k21, _) = assign_append_order_key(21, &mut tail).unwrap();
     let v4 = build_lsm_commit_manifest(
         &store,
         &base,
@@ -427,10 +406,8 @@ async fn test_independent_domain_compaction_and_three_way_preconditions() {
             tx_uuid: "tx-v4".into(),
             version: 4,
             timestamp_nanos: 4_000_000_000,
-            frag_actions: vec![make_upsert_frag_action(k21, None, &f21).unwrap()],
-            fidx_updates: vec![],
+            frag_actions: vec![make_upsert_frag_action(None, &f21).unwrap()],
             idx_actions: vec![],
-            new_tail_order_key: tail,
             updated_schema: None,
             next_max_fragment_id: Some(21),
             next_row_id: 0,
@@ -585,9 +562,7 @@ async fn test_lost_ack_idempotency_across_compaction_and_gc_gap() {
     .unwrap();
     commit_manifest(&handler, &store, &base, &mut v2).await;
 
-    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
     let f1 = make_frag(1, 10, None);
-    let (k1, _) = assign_append_order_key(1, &mut tail).unwrap();
     let mut v3 = build_lsm_commit_manifest(
         &store,
         &base,
@@ -597,10 +572,8 @@ async fn test_lost_ack_idempotency_across_compaction_and_gc_gap() {
             tx_uuid: "uuid-lost-ack-v3".into(),
             version: 3,
             timestamp_nanos: 3_000_000_000,
-            frag_actions: vec![make_upsert_frag_action(k1, None, &f1).unwrap()],
-            fidx_updates: vec![],
+            frag_actions: vec![make_upsert_frag_action(None, &f1).unwrap()],
             idx_actions: vec![],
-            new_tail_order_key: tail,
             updated_schema: None,
             next_max_fragment_id: Some(1),
             next_row_id: 0,
@@ -1011,7 +984,6 @@ async fn test_symmetric_long_window_cdc_and_data_unchanged() {
     .unwrap();
 
     // Mutate only 1 fragment in SST #2 (frag 40) + append frag 48 (tail), leaving SST #0 and SST #1 untouched!
-    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
     let del40 = DeletionFile {
         read_version: 2,
         id: 777,
@@ -1021,12 +993,9 @@ async fn test_symmetric_long_window_cdc_and_data_unchanged() {
         path: None,
         inline: None,
     };
-    let a40 =
-        make_replace_deletion_action(default_order_key(40).unwrap(), &frags[40], Some(&del40))
-            .unwrap();
+    let a40 = make_replace_deletion_action(&frags[40], Some(&del40)).unwrap();
     let f48 = make_frag(48, 25, None);
-    let (k48, _) = assign_append_order_key(48, &mut tail).unwrap();
-    let a48 = make_upsert_frag_action(k48, None, &f48).unwrap();
+    let a48 = make_upsert_frag_action(None, &f48).unwrap();
 
     let v3 = build_lsm_commit_manifest(
         &store,
@@ -1038,9 +1007,7 @@ async fn test_symmetric_long_window_cdc_and_data_unchanged() {
             version: 3,
             timestamp_nanos: 3_000_000_000,
             frag_actions: vec![a40, a48],
-            fidx_updates: vec![],
             idx_actions: vec![],
-            new_tail_order_key: tail,
             updated_schema: None,
             next_max_fragment_id: Some(48),
             next_row_id: 0,
@@ -1116,7 +1083,6 @@ async fn test_cached_superblock_and_gb1_pruned_take() {
     .unwrap();
 
     // Commit a single delta touching non-adjacent fragments (5, 20) plus an appended fragment (32).
-    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
     let mk_del = |id: u64, num_deleted: usize| DeletionFile {
         read_version: 3,
         id,
@@ -1129,22 +1095,17 @@ async fn test_cached_superblock_and_gb1_pruned_take() {
     let del5 = mk_del(1, 10);
     let del20 = mk_del(3, 15);
     let f32 = make_frag(32, 50, None);
-    let (k32, _) = assign_append_order_key(32, &mut tail).unwrap();
 
     let delta = LsmCommitDelta {
         tx_uuid: "tx-v3".into(),
         version: 3,
         timestamp_nanos: 3_000_000_000,
         frag_actions: vec![
-            make_replace_deletion_action(default_order_key(5).unwrap(), &frags[5], Some(&del5))
-                .unwrap(),
-            make_replace_deletion_action(default_order_key(20).unwrap(), &frags[20], Some(&del20))
-                .unwrap(),
-            make_upsert_frag_action(k32, None, &f32).unwrap(),
+            make_replace_deletion_action(&frags[5], Some(&del5)).unwrap(),
+            make_replace_deletion_action(&frags[20], Some(&del20)).unwrap(),
+            make_upsert_frag_action(None, &f32).unwrap(),
         ],
-        fidx_updates: vec![],
         idx_actions: vec![],
-        new_tail_order_key: tail,
         updated_schema: None,
         next_max_fragment_id: Some(32),
         next_row_id: 0,
@@ -1185,21 +1146,19 @@ async fn test_cached_superblock_and_gb1_pruned_take() {
     }
 }
 
-/// Regression: spilled `fidx_ssts` (> `inline_fidx_limit`) MUST survive subsequent `Frag`
-/// compactions without dropping redirects, and lookups MUST keep resolving redirected IDs.
+/// Verify Superblock flat `l2_leaves` directory routes clean lookups & `take(offset)` directly
+/// across multiple packs and enforces canonical `frag.id` ascending order on cutover & compaction.
 #[tokio::test]
-async fn test_spilled_fidx_ssts_preserved_across_compaction() {
-    let (store, base) = ObjectStore::from_uri("memory://lsm-fidx-preserve")
+async fn test_superblock_flat_leaf_directory_and_canonical_frag_id_order() {
+    let (store, base) = ObjectStore::from_uri("memory://lsm-flat-leaf-dir")
         .await
         .unwrap();
     let store = Arc::new(store);
     let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
-    let mut cfg = external_lsm_config();
-    cfg.inline_fidx_limit = 4; // Force spill to `fidx_ssts` with > 4 out-of-order redirects.
+    let cfg = external_lsm_config();
 
-    // Reverse fragment order (10..0) forces every fragment after the first to have a non-default
-    // `order_key`, immediately spilling `fidx` to `fidx_ssts` on cutover!
-    let frags: Vec<Fragment> = (0..12u64).rev().map(|id| make_frag(id, 10, None)).collect();
+    // Unordered input fragments must normalize to canonical `frag.id` ascending on cutover.
+    let frags: Vec<Fragment> = (0..24u64).rev().map(|id| make_frag(id, 10, None)).collect();
     let flat = make_flat_manifest(1, frags);
     let v2 = cutover_flat_to_lsm(
         &store,
@@ -1215,89 +1174,36 @@ async fn test_spilled_fidx_ssts_preserved_across_compaction() {
     .unwrap();
     let sb2 = reader.load_superblock(&v2).await.unwrap();
     let frag_root2 = sb2.superblock.frag_root.as_ref().unwrap();
-    assert!(
-        !frag_root2.fidx_ssts.is_empty(),
-        "expected spilled fidx_ssts on cutover"
-    );
-    assert!(frag_root2.inline_fidx.is_empty());
+    assert_eq!(frag_root2.l2_packs.len(), 2);
+    assert_eq!(frag_root2.l2_leaves.len(), 3);
+    assert_eq!(frag_root2.l2_leaves[0].visible_rows_prefix_sum, 0);
+    assert_eq!(frag_root2.l2_leaves[1].visible_rows_prefix_sum, 80);
+    assert_eq!(frag_root2.l2_leaves[2].visible_rows_prefix_sum, 160);
 
-    // Commit a new out-of-order fragment + a normal append, then compact Frag.
-    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
-    let f12 = make_frag(12, 10, None);
-    let (k12, needs_fidx) = assign_append_order_key(12, &mut tail).unwrap();
-    let mut fidx_updates = Vec::new();
-    if needs_fidx {
-        fidx_updates.push(pb::FidxEntry {
-            frag_id: 12,
-            order_key: Some(k12.clone()),
-        });
+    // Every fragment resolves via Superblock flat leaf directory + 1 parallel RTT.
+    for id in 0..24u64 {
+        let found = reader.lookup_fragment(&v2, id).await.unwrap();
+        assert_eq!(found.as_ref().map(|f| f.id), Some(id));
+        let (by_off, local) = reader
+            .lookup_fragment_by_row_offset(&v2, id * 10 + 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_off.id, id);
+        assert_eq!(local, 3);
     }
-    let v3 = build_lsm_commit_manifest(
-        &store,
-        &base,
-        &reader,
-        &v2,
-        LsmCommitDelta {
-            tx_uuid: "tx-v3".into(),
-            version: 3,
-            timestamp_nanos: 3_000_000_000,
-            frag_actions: vec![make_upsert_frag_action(k12, None, &f12).unwrap()],
-            fidx_updates,
-            idx_actions: vec![],
-            new_tail_order_key: tail,
-            updated_schema: None,
-            next_max_fragment_id: Some(12),
-            next_row_id: 0,
-            next_max_allocated_field_id: None,
-            next_max_clustering_id: 0,
-            transaction_file: None,
-            extra_reader_flags: 0,
-            extra_writer_flags: 0,
-        },
-        &cfg,
-    )
-    .await
-    .unwrap();
-
-    // Compact Frag: MUST retain all original spilled fidx_ssts entries!
-    let plan = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Frag, &cfg)
+    let all_ids: Vec<u64> = reader
+        .resolve_all_fragments(&v2)
         .await
         .unwrap()
-        .expect("compaction plan");
-    let sb3 = reader.load_superblock(&v3).await.unwrap();
-    let v4 = build_compacted_manifest(
-        &store,
-        &base,
-        &v3,
-        &sb3,
-        &plan,
-        "tx-compact".into(),
-        4_000_000_000,
-    )
-    .await
-    .unwrap()
-    .expect("compacted manifest");
-
-    let sb4 = reader.load_superblock(&v4).await.unwrap();
-    let frag_root4 = sb4.superblock.frag_root.as_ref().unwrap();
-    assert!(
-        !frag_root4.fidx_ssts.is_empty(),
-        "fidx_ssts must survive Frag compaction"
-    );
-
-    // Every single fragment (0..=12) MUST resolve via O(log N) point lookup!
-    for id in 0..=12u64 {
-        let found = reader.lookup_fragment(&v4, id).await.unwrap();
-        assert_eq!(
-            found.as_ref().map(|f| f.id),
-            Some(id),
-            "fragment {id} lost after fidx_sst compaction"
-        );
-    }
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(all_ids, (0..24u64).collect::<Vec<_>>());
 }
 
 /// Regression: foreground L0 cap flush in `build_lsm_commit_manifest` MUST be pure O(L0)
-/// `L0 -> L1` and MUST NOT trigger L1 merge or L2 base SST rewrites synchronously.
+/// `L0 -> L1` and MUST NOT trigger L1 merge or L2 base pack rewrites synchronously.
 #[tokio::test]
 async fn test_foreground_l0_flush_does_not_rewrite_l2() {
     let (store, base) = ObjectStore::from_uri("memory://lsm-fg-l0-only")
@@ -1332,18 +1238,16 @@ async fn test_foreground_l0_flush_does_not_rewrite_l2() {
         .frag_root
         .as_ref()
         .unwrap()
-        .l2_base
+        .l2_packs
         .iter()
-        .map(|s| s.object.as_ref().unwrap().relative_path.clone())
+        .map(|p| p.object.as_ref().unwrap().relative_path.clone())
         .collect();
     assert!(!initial_l2_paths.is_empty());
 
     // Push 6 sequential appends (3 foreground L0->L1 flushes -> 3 L1 runs > max_l1_runs=2).
     for i in 0..6u64 {
         let fid = 16 + i;
-        let mut tail = cur.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
         let f = make_frag(fid, 10, None);
-        let (k, _) = assign_append_order_key(fid, &mut tail).unwrap();
         cur = build_lsm_commit_manifest(
             &store,
             &base,
@@ -1353,10 +1257,8 @@ async fn test_foreground_l0_flush_does_not_rewrite_l2() {
                 tx_uuid: format!("tx-append-{i}"),
                 version: cur.version + 1,
                 timestamp_nanos: 3_000_000_000 + i as u128 * 1_000_000,
-                frag_actions: vec![make_upsert_frag_action(k, None, &f).unwrap()],
-                fidx_updates: vec![],
+                frag_actions: vec![make_upsert_frag_action(None, &f).unwrap()],
                 idx_actions: vec![],
-                new_tail_order_key: tail,
                 updated_schema: None,
                 next_max_fragment_id: Some(fid as u32),
                 next_row_id: 0,
@@ -1375,13 +1277,13 @@ async fn test_foreground_l0_flush_does_not_rewrite_l2() {
     let sb_after = reader.load_superblock(&cur).await.unwrap();
     let frag_root = sb_after.superblock.frag_root.as_ref().unwrap();
     let after_l2_paths: Vec<String> = frag_root
-        .l2_base
+        .l2_packs
         .iter()
-        .map(|s| s.object.as_ref().unwrap().relative_path.clone())
+        .map(|p| p.object.as_ref().unwrap().relative_path.clone())
         .collect();
     assert_eq!(
         after_l2_paths, initial_l2_paths,
-        "foreground L0 flush must never rewrite L2 base SSTs"
+        "foreground L0 flush must never rewrite L2 base packs"
     );
     assert_eq!(
         frag_root.l1_runs.len(),
@@ -1451,7 +1353,6 @@ async fn test_idx_domain_incremental_l1_runs() {
             .unwrap(),
         )),
     };
-    let tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
     let v3 = build_lsm_commit_manifest(
         &store,
         &base,
@@ -1462,9 +1363,7 @@ async fn test_idx_domain_incremental_l1_runs() {
             version: 3,
             timestamp_nanos: 3_000_000_000,
             frag_actions: vec![],
-            fidx_updates: vec![],
             idx_actions: vec![act1],
-            new_tail_order_key: tail,
             updated_schema: None,
             next_max_fragment_id: None,
             next_row_id: 0,
@@ -1552,9 +1451,7 @@ async fn test_tx_idempotency_checks_no_l0_intervening_commit() {
         .unwrap();
 
     // v3: frag append ("tx-v3")
-    let mut tail = v2.manifest_lsm.as_ref().unwrap().tail_order_key.clone();
     let f1 = make_frag(1, 10, None);
-    let (k1, _) = assign_append_order_key(1, &mut tail).unwrap();
     let mut v3 = build_lsm_commit_manifest(
         &store,
         &base,
@@ -1564,10 +1461,8 @@ async fn test_tx_idempotency_checks_no_l0_intervening_commit() {
             tx_uuid: "tx-v3".into(),
             version: 3,
             timestamp_nanos: 3_000_000_000,
-            frag_actions: vec![make_upsert_frag_action(k1, None, &f1).unwrap()],
-            fidx_updates: vec![],
+            frag_actions: vec![make_upsert_frag_action(None, &f1).unwrap()],
             idx_actions: vec![],
-            new_tail_order_key: tail.clone(),
             updated_schema: None,
             next_max_fragment_id: Some(1),
             next_row_id: 0,
@@ -1605,9 +1500,7 @@ async fn test_tx_idempotency_checks_no_l0_intervening_commit() {
             version: 4,
             timestamp_nanos: 4_000_000_000,
             frag_actions: vec![],
-            fidx_updates: vec![],
             idx_actions: vec![],
-            new_tail_order_key: tail.clone(),
             updated_schema: None,
             next_max_fragment_id: None,
             next_row_id: 0,
@@ -1636,7 +1529,6 @@ async fn test_tx_idempotency_checks_no_l0_intervening_commit() {
 
     // v5: frag append ("tx-v5")
     let f2 = make_frag(2, 10, None);
-    let (k2, _) = assign_append_order_key(2, &mut tail).unwrap();
     let mut v5 = build_lsm_commit_manifest(
         &store,
         &base,
@@ -1646,10 +1538,8 @@ async fn test_tx_idempotency_checks_no_l0_intervening_commit() {
             tx_uuid: "tx-v5".into(),
             version: 5,
             timestamp_nanos: 5_000_000_000,
-            frag_actions: vec![make_upsert_frag_action(k2, None, &f2).unwrap()],
-            fidx_updates: vec![],
+            frag_actions: vec![make_upsert_frag_action(None, &f2).unwrap()],
             idx_actions: vec![],
-            new_tail_order_key: tail,
             updated_schema: None,
             next_max_fragment_id: Some(2),
             next_row_id: 0,
@@ -1725,7 +1615,7 @@ async fn test_tx_idempotency_checks_no_l0_intervening_commit() {
 /// Regression: `SstCache` MUST enforce bounded LRU eviction across its metadata caches.
 #[test]
 fn test_sst_cache_bounded_lru_eviction() {
-    let cache = SstCache::with_limits(1024 * 1024, 2, 2, 2, 2);
+    let cache = SstCache::with_limits(2, 2, 2, 2);
     let sb_a = Arc::new(pb::LsmSuperblock::default());
     cache.insert_superblock("sb1".into(), [1u8; 32], Arc::clone(&sb_a));
     cache.insert_superblock("sb2".into(), [2u8; 32], Arc::clone(&sb_a));

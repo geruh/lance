@@ -365,8 +365,8 @@ impl Manifest {
                     }
                     if let Some(sb) = &mut inline.superblock {
                         if let Some(frag_root) = &mut sb.frag_root {
-                            for sst in &mut frag_root.l2_base {
-                                if let Some(obj) = &mut sst.object {
+                            for pack in &mut frag_root.l2_packs {
+                                if let Some(obj) = &mut pack.object {
                                     stamp_obj(obj);
                                 }
                             }
@@ -375,11 +375,6 @@ impl Manifest {
                                     if let Some(obj) = &mut sst.object {
                                         stamp_obj(obj);
                                     }
-                                }
-                            }
-                            for sst in &mut frag_root.fidx_ssts {
-                                if let Some(obj) = &mut sst.object {
-                                    stamp_obj(obj);
                                 }
                             }
                         }

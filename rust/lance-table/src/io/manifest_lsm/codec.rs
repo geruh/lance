@@ -45,7 +45,7 @@ pub fn index_sort_key(name: &str, uuid: &Uuid) -> Vec<u8> {
     key
 }
 
-/// Exact prefix range `(start_inclusive, end_exclusive)` for all segments of `index_name`.
+/// Exact prefix range for all segments of `index_name`.
 pub fn index_name_key_prefix(name: &str) -> Vec<u8> {
     let mut prefix = Vec::with_capacity(name.len() + 1);
     prefix.extend_from_slice(name.as_bytes());
@@ -88,7 +88,7 @@ struct LayoutShapeKey {
     file_minor_version: u32,
 }
 
-/// Builder for an SST-local Global Buffer 1 (`LsmLayoutDict`).
+/// Builder for an SST-local `LsmLayoutDict`.
 #[derive(Debug, Default)]
 pub struct LayoutDictBuilder {
     index: HashMap<LayoutShapeKey, u32>,
@@ -121,11 +121,7 @@ impl LayoutDictBuilder {
     }
 
     /// Convert a [`Fragment`] into a lossless [`pb::LsmCompactFragment`].
-    pub fn encode_fragment(
-        &mut self,
-        order_key: &[u8],
-        fragment: &Fragment,
-    ) -> Result<pb::LsmCompactFragment> {
+    pub fn encode_fragment(&mut self, fragment: &Fragment) -> Result<pb::LsmCompactFragment> {
         let mut files = Vec::with_capacity(fragment.files.len());
         for file in &fragment.files {
             let layout_shape_id = self.intern_data_file(file)?;
@@ -178,7 +174,6 @@ impl LayoutDictBuilder {
                 }
             });
         Ok(pb::LsmCompactFragment {
-            order_key: order_key.to_vec(),
             id: fragment.id,
             files,
             overlays,
@@ -200,8 +195,8 @@ impl LayoutDictBuilder {
     }
 }
 
-/// Decoded SST-local Global Buffer 1 dictionary sharing `Arc<[i32]>` across fragments.
-#[derive(Debug, Clone)]
+/// Decoded SST-local dictionary sharing `Arc<[i32]>` across fragments.
+#[derive(Debug, Clone, Default)]
 pub struct LayoutDictResolver {
     shapes: Vec<ResolvedLayoutShape>,
 }
@@ -231,7 +226,7 @@ impl LayoutDictResolver {
     }
 
     /// Reconstruct a full [`Fragment`] from [`pb::LsmCompactFragment`], preserving all fields losslessly.
-    pub fn decode_fragment(&self, compact: pb::LsmCompactFragment) -> Result<(Vec<u8>, Fragment)> {
+    pub fn decode_fragment(&self, compact: pb::LsmCompactFragment) -> Result<Fragment> {
         let mut files = Vec::with_capacity(compact.files.len());
         for f in compact.files {
             let shape = self.shapes.get(f.layout_shape_id as usize).ok_or_else(|| {
@@ -302,7 +297,7 @@ impl LayoutDictResolver {
                 )
             })?)
         };
-        let fragment = Fragment {
+        Ok(Fragment {
             id: compact.id,
             files,
             deletion_file,
@@ -313,8 +308,7 @@ impl LayoutDictResolver {
             overlays,
             clustering_id: compact.clustering_id,
             metadata: compact.metadata,
-        };
-        Ok((compact.order_key, fragment))
+        })
     }
 }
 
@@ -347,7 +341,6 @@ pub fn fragment_visible_rows(fragment: &Fragment) -> Result<Option<u64>> {
 
 /// Build an authoritative [`pb::LsmFragDeltaAction`] for upserting a fragment.
 pub fn make_upsert_frag_action(
-    order_key: Vec<u8>,
     prev: Option<&Fragment>,
     new_frag: &Fragment,
 ) -> Result<pb::LsmFragDeltaAction> {
@@ -367,7 +360,6 @@ pub fn make_upsert_frag_action(
         deletion_file_digest(new_frag.deletion_file.as_ref()).map(|d| d.to_vec());
     Ok(pb::LsmFragDeltaAction {
         frag_id: new_frag.id,
-        order_key,
         prev_visible_rows,
         new_visible_rows,
         prev_had_unknown_rows,
@@ -382,7 +374,6 @@ pub fn make_upsert_frag_action(
 
 /// Build an authoritative [`pb::LsmFragDeltaAction`] for replacing or clearing a deletion file.
 pub fn make_replace_deletion_action(
-    order_key: Vec<u8>,
     prev: &Fragment,
     new_deletion: Option<&DeletionFile>,
 ) -> Result<pb::LsmFragDeltaAction> {
@@ -392,7 +383,6 @@ pub fn make_replace_deletion_action(
     let new_vis = fragment_visible_rows(&updated)?;
     Ok(pb::LsmFragDeltaAction {
         frag_id: prev.id,
-        order_key,
         prev_visible_rows: prev_vis,
         new_visible_rows: new_vis,
         prev_had_unknown_rows: prev_vis.is_none(),
@@ -408,14 +398,10 @@ pub fn make_replace_deletion_action(
 }
 
 /// Build an authoritative [`pb::LsmFragDeltaAction`] for removing an existing fragment.
-pub fn make_remove_frag_action(
-    order_key: Vec<u8>,
-    prev: &Fragment,
-) -> Result<pb::LsmFragDeltaAction> {
+pub fn make_remove_frag_action(prev: &Fragment) -> Result<pb::LsmFragDeltaAction> {
     let prev_vis = fragment_visible_rows(prev)?;
     Ok(pb::LsmFragDeltaAction {
         frag_id: prev.id,
-        order_key,
         prev_visible_rows: prev_vis,
         new_visible_rows: None,
         prev_had_unknown_rows: prev_vis.is_none(),
@@ -465,7 +451,7 @@ pub fn materialize_delta_action(
                 "UpsertCompactFragment encountered without an SST LayoutDict",
             )
         })?;
-        let (_, fragment) = resolver.decode_fragment(compact)?;
+        let fragment = resolver.decode_fragment(compact)?;
         action.action = Some(pb::lsm_frag_delta_action::Action::UpsertFragment(
             pb::DataFragment::from(&fragment),
         ));
@@ -554,7 +540,6 @@ pub fn coalesce_frag_actions(
 
     Ok(pb::LsmFragDeltaAction {
         frag_id: older.frag_id,
-        order_key: newer.order_key,
         prev_visible_rows: older.prev_visible_rows,
         new_visible_rows: newer.new_visible_rows,
         prev_had_unknown_rows: older.prev_had_unknown_rows,
@@ -565,15 +550,15 @@ pub fn coalesce_frag_actions(
     })
 }
 
-/// Apply a materialized [`pb::LsmFragDeltaAction`] onto an optional existing `(order_key, Fragment)`,
+/// Apply a materialized [`pb::LsmFragDeltaAction`] onto an optional existing [`Fragment`],
 /// verifying the previous-state chain and failing closed on corruption.
 pub fn apply_frag_action_to_state(
-    existing: Option<(Vec<u8>, Fragment)>,
+    existing: Option<Fragment>,
     action: pb::LsmFragDeltaAction,
-) -> Result<Option<(Vec<u8>, Fragment)>> {
+) -> Result<Option<Fragment>> {
     let (actual_vis, actual_unk, actual_del) = match &existing {
         None => (None, false, None),
-        Some((_, frag)) => {
+        Some(frag) => {
             let vis = fragment_visible_rows(frag)?;
             (
                 vis,
@@ -617,10 +602,10 @@ pub fn apply_frag_action_to_state(
                     ),
                 ));
             }
-            Ok(Some((action.order_key, frag)))
+            Ok(Some(frag))
         }
         Some(pb::lsm_frag_delta_action::Action::ReplaceDeletionFile(rep)) => {
-            let (_, mut frag) = existing.ok_or_else(|| {
+            let mut frag = existing.ok_or_else(|| {
                 Error::corrupt_file_named(
                     "manifest_lsm",
                     format!(
@@ -645,7 +630,7 @@ pub fn apply_frag_action_to_state(
                     ),
                 ));
             }
-            Ok(Some((action.order_key, frag)))
+            Ok(Some(frag))
         }
         Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_)) => Ok(None),
         Some(pb::lsm_frag_delta_action::Action::UpsertCompactFragment(_)) | None => {
@@ -767,8 +752,8 @@ mod tests {
         let f0 = rich_fragment(0);
         let f1 = rich_fragment(1);
         let mut builder = LayoutDictBuilder::default();
-        let c0 = builder.encode_fragment(&0u32.to_be_bytes(), &f0).unwrap();
-        let c1 = builder.encode_fragment(&1u32.to_be_bytes(), &f1).unwrap();
+        let c0 = builder.encode_fragment(&f0).unwrap();
+        let c1 = builder.encode_fragment(&f1).unwrap();
         let dict = builder.finish();
         assert_eq!(
             dict.shapes.len(),
@@ -777,10 +762,8 @@ mod tests {
         );
 
         let resolver = LayoutDictResolver::from_proto(dict);
-        let (k0, d0) = resolver.decode_fragment(c0).unwrap();
-        let (k1, d1) = resolver.decode_fragment(c1).unwrap();
-        assert_eq!(k0, 0u32.to_be_bytes());
-        assert_eq!(k1, 1u32.to_be_bytes());
+        let d0 = resolver.decode_fragment(c0).unwrap();
+        let d1 = resolver.decode_fragment(c1).unwrap();
         assert_eq!(d0, f0);
         assert_eq!(d1, f1);
     }
@@ -789,10 +772,9 @@ mod tests {
     fn test_action_coalescing_and_broken_chain_rejection() {
         let mut f = rich_fragment(10);
         f.deletion_file = None;
-        let ok = 10u32.to_be_bytes().to_vec();
 
         // Upsert (vis 100) + ReplaceDeletion (vis 95) -> single Upsert (vis 95, prev None)
-        let a1 = make_upsert_frag_action(ok.clone(), None, &f).unwrap();
+        let a1 = make_upsert_frag_action(None, &f).unwrap();
         let del1 = DeletionFile {
             read_version: 2,
             id: 1,
@@ -802,22 +784,16 @@ mod tests {
             path: None,
             inline: None,
         };
-        let a2 = make_replace_deletion_action(ok.clone(), &f, Some(&del1)).unwrap();
-        let coalesced = coalesce_frag_actions(a1, a2).unwrap();
-        assert_eq!(coalesced.prev_visible_rows, None);
-        assert_eq!(coalesced.new_visible_rows, Some(95));
+        let a2 = make_replace_deletion_action(&f, Some(&del1)).unwrap();
+        let combined = coalesce_frag_actions(a1, a2).unwrap();
+        assert_eq!(combined.prev_visible_rows, None);
+        assert_eq!(combined.new_visible_rows, Some(95));
 
-        let applied = apply_frag_action_to_state(None, coalesced.clone())
-            .unwrap()
-            .unwrap();
-        assert_eq!(applied.1.deletion_file, Some(del1.clone()));
-        assert_eq!(fragment_visible_rows(&applied.1).unwrap(), Some(95));
+        let applied = apply_frag_action_to_state(None, combined).unwrap().unwrap();
+        assert_eq!(applied.deletion_file.as_ref().unwrap().id, 1);
 
-        // Corrupt chain: trying to apply a2 again when prev already has del1 must fail closed!
-        let mut f_with_del = f.clone();
-        f_with_del.deletion_file = Some(del1);
-        let a3_stale = make_replace_deletion_action(ok, &f, None).unwrap();
-        let err = coalesce_frag_actions(coalesced, a3_stale).unwrap_err();
-        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        // Broken chain: applying a second ReplaceDeletion expecting no deletion file must fail.
+        let bad = make_replace_deletion_action(&f, Some(&del1)).unwrap();
+        assert!(apply_frag_action_to_state(Some(applied), bad).is_err());
     }
 }

@@ -26,11 +26,10 @@ use super::codec::{
     apply_frag_action_to_state, coalesce_frag_actions, decode_index_metadata_bytes,
     fragment_visible_rows, index_name_key_prefix,
 };
-use super::order_key::default_order_key;
 use super::sst::{
-    SstCache, decode_fidx_leaf, decode_frag_base_leaf, decode_frag_delta_leaf,
-    decode_idx_base_leaf, decode_idx_delta_leaf, open_sst_reader, read_all_sst_leaf_bytes,
-    read_sst_leaf_bytes_cached, verify_content_hash,
+    CachedSstMeta, SstCache, decode_frag_base_leaf, decode_frag_delta_leaf, decode_idx_base_leaf,
+    decode_idx_delta_leaf, fetch_leaf_bytes_cached, fetch_pack_dict_cached, open_sst_meta,
+    read_whole_frag_base_pack, read_whole_sst_leaves, verify_content_hash,
 };
 
 /// Top-level directory under a dataset root holding all Metadata LSM objects.
@@ -48,7 +47,7 @@ pub(crate) const LSM_READ_CONCURRENCY: usize = 32;
 pub struct ResolvedMetaObject {
     /// Effective `base_id` in the outer `Manifest.base_paths` (`None` = current dataset root).
     pub effective_base_id: Option<u32>,
-    /// Normalized relative path under that base root (e.g. `_meta/sst/fb-...lance`).
+    /// Normalized relative path under that base root (e.g. `_meta/sst/fb-...sst`).
     pub relative_path: String,
     /// 32-byte BLAKE3 content hash.
     pub content_hash: [u8; 32],
@@ -91,12 +90,7 @@ pub fn resolve_nested_ref(
     })
 }
 
-/// Resolve the full object-store [`Path`] for a [`ResolvedMetaObject`].
-///
-/// For local or same-store bases (`effective_base_id == None` or a base path parseable on
-/// `object_store`), returns `(store, full_path)`. External-store bases can be supplied via
-/// `base_stores`.
-/// Join a slash-delimited relative path (such as `_meta/sst/foo.lance`) onto `base`
+/// Join a slash-delimited relative path (such as `_meta/sst/foo.sst`) onto `base`
 /// without percent-encoding `/` separators into a single path segment.
 pub fn join_relative_path(base: &Path, relative_path: &str) -> Result<Path> {
     let parsed = Path::parse(relative_path).map_err(|e| {
@@ -109,6 +103,7 @@ pub fn join_relative_path(base: &Path, relative_path: &str) -> Result<Path> {
     Ok(out)
 }
 
+/// Resolve the full object-store [`Path`] for a [`ResolvedMetaObject`].
 pub fn resolve_object_store_and_path(
     primary_store: &Arc<ObjectStore>,
     primary_base: &Path,
@@ -256,7 +251,7 @@ pub async fn write_recent_tx_index(
 pub struct LoadedSuperblock {
     pub superblock: pb::LsmSuperblock,
     pub effective_base_id: Option<u32>,
-    pub inline_fragments: Vec<(Vec<u8>, Fragment)>,
+    pub inline_fragments: Vec<Fragment>,
     pub inline_indices_pb: Vec<Vec<u8>>,
 }
 
@@ -271,7 +266,7 @@ pub struct LsmReachableFiles {
     pub indices: Vec<IndexMetadata>,
 }
 
-/// Reader for Disaggregated Metadata LSM manifests with `SstCache` + `LanceCache`.
+/// Reader for Disaggregated Metadata LSM manifests with bounded [`SstCache`].
 pub struct LsmManifestReader {
     primary_store: Arc<ObjectStore>,
     primary_base: Path,
@@ -280,7 +275,7 @@ pub struct LsmManifestReader {
 }
 
 impl LsmManifestReader {
-    /// Create a reader with a fresh 64 MiB [`SstCache`].
+    /// Create a reader with a fresh bounded [`SstCache`].
     pub fn new(primary_store: Arc<ObjectStore>, primary_base: Path) -> Self {
         Self {
             primary_store,
@@ -360,12 +355,8 @@ impl LsmManifestReader {
                 let sb = inline.superblock.clone().unwrap_or_default();
                 validate_superblock(&sb)?;
                 let mut frags = Vec::with_capacity(inline.inline_fragments.len());
-                for (pb_frag, key) in inline
-                    .inline_fragments
-                    .iter()
-                    .zip(inline.inline_order_keys.iter())
-                {
-                    frags.push((key.clone(), Fragment::try_from(pb_frag.clone())?));
+                for pb_frag in &inline.inline_fragments {
+                    frags.push(Fragment::try_from(pb_frag.clone())?);
                 }
                 Ok(LoadedSuperblock {
                     superblock: sb,
@@ -450,7 +441,7 @@ impl LsmManifestReader {
         Ok(Some(idx))
     }
 
-    /// Read all actions from a single fragment delta SST, resolving nested `base_id` inheritance.
+    /// Read all actions from a single fragment delta SST in 1 whole-object GET, resolving nested `base_id`.
     pub async fn read_all_frag_delta_sst(
         &self,
         manifest: &Manifest,
@@ -468,15 +459,14 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        let (reader, meta) = open_sst_reader(
-            store,
+        let (meta, pages) = read_whole_sst_leaves(
+            &store,
             &full_path,
-            resolved.file_size_bytes,
-            true,
+            sst_ref,
+            &resolved.content_hash,
             Some(&self.sst_cache),
         )
         .await?;
-        let pages = read_all_sst_leaf_bytes(&reader).await?;
         let mut actions = Vec::new();
         for page in pages {
             for mut act in decode_frag_delta_leaf(&page, &meta.layout_dict)? {
@@ -487,16 +477,18 @@ impl LsmManifestReader {
         Ok(actions)
     }
 
-    /// Read all fragments from a single L2 fragment base SST with nested `base_id` inheritance.
-    pub async fn read_all_frag_base_sst(
+    /// Read all fragments from a single L2 fragment base pack in 1 whole-object GET with nested `base_id`.
+    pub async fn read_all_frag_base_pack(
         &self,
         manifest: &Manifest,
         parent_base_id: Option<u32>,
-        sst_ref: &pb::SstRef,
-    ) -> Result<Vec<(Vec<u8>, Fragment)>> {
-        let obj = sst_ref.object.as_ref().ok_or_else(|| {
-            Error::corrupt_file_named("manifest_lsm", "Base SstRef missing object")
-        })?;
+        pack: &pb::LsmSstPackRef,
+        pack_leaves: &[&pb::LsmFlatLeafPtr],
+    ) -> Result<Vec<Fragment>> {
+        let obj = pack
+            .object
+            .as_ref()
+            .ok_or_else(|| Error::corrupt_file_named("manifest_lsm", "L2 pack missing object"))?;
         let resolved = resolve_nested_ref(parent_base_id, obj, &manifest.base_paths)?;
         let (store, full_path) = resolve_object_store_and_path(
             &self.primary_store,
@@ -505,36 +497,27 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        let (reader, meta) = open_sst_reader(
-            store,
+        let mut frags = read_whole_frag_base_pack(
+            &store,
             &full_path,
-            resolved.file_size_bytes,
-            false,
+            &resolved.content_hash,
+            pack,
+            pack_leaves,
             Some(&self.sst_cache),
         )
         .await?;
-        let pages = read_all_sst_leaf_bytes(&reader).await?;
-        let mut out = Vec::new();
-        for page in pages {
-            for (ok, mut frag) in decode_frag_base_leaf(&page, &meta.layout_dict)? {
-                inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
-                out.push((ok, frag));
-            }
+        for frag in &mut frags {
+            inherit_fragment_base_id(frag, resolved.effective_base_id);
         }
-        Ok(out)
+        Ok(frags)
     }
 
-    /// Read all ordered `(order_key, Fragment)` records for a snapshot by merging L2 + L1 + L0.
-    pub async fn resolve_all_ordered_fragments(
-        &self,
-        manifest: &Manifest,
-    ) -> Result<Vec<(Vec<u8>, Fragment)>> {
+    /// Read all live [`Fragment`]s in exact `frag.id` ascending order by merging L2 + L1 + L0.
+    ///
+    /// Issues 1 parallel whole-object GET per L2 pack and per delta SST (zero footer round-trips).
+    pub async fn resolve_all_fragments(&self, manifest: &Manifest) -> Result<Vec<Fragment>> {
         let Some(lsm) = &manifest.manifest_lsm else {
-            return manifest
-                .fragments
-                .iter()
-                .map(|f| Ok((default_order_key(f.id)?, f.clone())))
-                .collect();
+            return Ok(manifest.fragments.as_ref().clone());
         };
         let loaded_sb = self.load_superblock(manifest).await?;
         let frag_root = loaded_sb
@@ -544,35 +527,47 @@ impl LsmManifestReader {
             .cloned()
             .unwrap_or_default();
 
-        // 1. Load base state keyed by frag_id (preserving order_key) concurrently across L2 SSTs.
-        let mut by_id: HashMap<u64, (Vec<u8>, Fragment)> = HashMap::new();
+        // 1. Load L2 base packs concurrently (1 whole GET per pack) and L1/L0 deltas concurrently.
+        let mut by_id: HashMap<u64, Fragment> = HashMap::new();
         if !loaded_sb.inline_fragments.is_empty() {
-            for (ok, frag) in loaded_sb.inline_fragments {
-                if by_id.insert(frag.id, (ok, frag)).is_some() {
+            for frag in loaded_sb.inline_fragments {
+                if by_id.insert(frag.id, frag).is_some() {
                     return Err(Error::corrupt_file_named(
                         "manifest_lsm",
                         "Duplicate frag_id in inline_fragments",
                     ));
                 }
             }
-        } else if !frag_root.l2_base.is_empty() {
+        } else if !frag_root.l2_packs.is_empty() {
+            let mut leaves_by_pack: Vec<Vec<&pb::LsmFlatLeafPtr>> =
+                vec![Vec::new(); frag_root.l2_packs.len()];
+            for leaf in &frag_root.l2_leaves {
+                leaves_by_pack[leaf.pack_idx as usize].push(leaf);
+            }
             let base_futs: Vec<_> = frag_root
-                .l2_base
+                .l2_packs
                 .iter()
-                .map(|sst_ref| {
-                    self.read_all_frag_base_sst(manifest, loaded_sb.effective_base_id, sst_ref)
+                .zip(leaves_by_pack)
+                .map(|(pack, pack_leaves)| async move {
+                    self.read_all_frag_base_pack(
+                        manifest,
+                        loaded_sb.effective_base_id,
+                        pack,
+                        &pack_leaves,
+                    )
+                    .await
                 })
                 .collect();
-            let base_batches: Vec<Vec<(Vec<u8>, Fragment)>> = stream::iter(base_futs)
+            let base_batches: Vec<Vec<Fragment>> = stream::iter(base_futs)
                 .buffered(LSM_READ_CONCURRENCY)
                 .try_collect()
                 .await?;
             for batch in base_batches {
-                for (ok, frag) in batch {
-                    if by_id.insert(frag.id, (ok, frag)).is_some() {
+                for frag in batch {
+                    if by_id.insert(frag.id, frag).is_some() {
                         return Err(Error::corrupt_file_named(
                             "manifest_lsm",
-                            "Duplicate frag_id in L2 base SSTs",
+                            "Duplicate frag_id in L2 base packs",
                         ));
                     }
                 }
@@ -629,207 +624,24 @@ impl LsmManifestReader {
             }
         }
 
-        // 3. Sort live fragments strictly by unsigned lexicographic order_key and reject duplicates.
-        let mut ordered: Vec<(Vec<u8>, Fragment)> = by_id.into_values().collect();
-        ordered.sort_by(|a, b| a.0.cmp(&b.0));
-        for w in ordered.windows(2) {
-            if w[0].0 == w[1].0 {
-                return Err(Error::corrupt_file_named(
-                    "manifest_lsm",
-                    format!(
-                        "Duplicate order_key between fragments {} and {}",
-                        w[0].1.id, w[1].1.id
-                    ),
-                ));
-            }
-        }
+        // 3. Return fragments in canonical `frag.id` ascending order.
+        let mut ordered: Vec<Fragment> = by_id.into_values().collect();
+        ordered.sort_by_key(|f| f.id);
         Ok(ordered)
     }
 
-    /// Resolve all live [`Fragment`]s in exact scan order.
-    pub async fn resolve_all_fragments(&self, manifest: &Manifest) -> Result<Vec<Fragment>> {
-        Ok(self
-            .resolve_all_ordered_fragments(manifest)
-            .await?
-            .into_iter()
-            .map(|(_, f)| f)
-            .collect())
-    }
-
-    /// Load the full materialized `fidx` redirect map (`frag_id -> Option<order_key>`) from
-    /// both `frag_root.inline_fidx` and all external `frag_root.fidx_ssts`.
-    pub async fn load_fidx_map(
-        &self,
-        manifest: &Manifest,
-        loaded_sb: &LoadedSuperblock,
-    ) -> Result<BTreeMap<u64, Option<Vec<u8>>>> {
-        let mut fidx_map = BTreeMap::new();
-        let Some(frag_root) = &loaded_sb.superblock.frag_root else {
-            return Ok(fidx_map);
-        };
-        for entry in &frag_root.inline_fidx {
-            fidx_map.insert(entry.frag_id, entry.order_key.clone());
-        }
-        for sst_ref in &frag_root.fidx_ssts {
-            let obj = sst_ref.object.as_ref().ok_or_else(|| {
-                Error::corrupt_file_named("manifest_lsm", "fidx SstRef missing object")
-            })?;
-            let resolved =
-                resolve_nested_ref(loaded_sb.effective_base_id, obj, &manifest.base_paths)?;
-            let (store, full_path) = resolve_object_store_and_path(
-                &self.primary_store,
-                &self.primary_base,
-                &manifest.base_paths,
-                &self.base_stores,
-                &resolved,
-            )?;
-            if let Some(cached_map) = self
-                .sst_cache
-                .get_fidx_map(full_path.as_ref(), resolved.content_hash)
-            {
-                for (&fid, ok) in cached_map.iter() {
-                    fidx_map.insert(fid, ok.clone());
-                }
-                continue;
-            }
-            let (reader, _meta) = open_sst_reader(
-                store,
-                &full_path,
-                resolved.file_size_bytes,
-                false,
-                Some(&self.sst_cache),
-            )
-            .await?;
-            let mut decoded = HashMap::new();
-            for page in read_all_sst_leaf_bytes(&reader).await? {
-                for fe in decode_fidx_leaf(&page)? {
-                    fidx_map.insert(fe.frag_id, fe.order_key.clone());
-                    decoded.insert(fe.frag_id, fe.order_key);
-                }
-            }
-            self.sst_cache.insert_fidx_map(
-                full_path.as_ref().to_string(),
-                resolved.content_hash,
-                Arc::new(decoded),
-            );
-        }
-        Ok(fidx_map)
-    }
-
-    /// Resolve the current `order_key` for `frag_id` using `fidx` redirects (inline + external SSTs + L0).
-    async fn resolve_frag_order_key(
-        &self,
-        manifest: &Manifest,
-        loaded_sb: &LoadedSuperblock,
-        frag_id: u64,
-    ) -> Result<Vec<u8>> {
-        let mut resolved_key: Option<Vec<u8>> = None;
-        if let Some(frag_root) = &loaded_sb.superblock.frag_root {
-            for entry in &frag_root.inline_fidx {
-                if entry.frag_id == frag_id {
-                    resolved_key = entry.order_key.clone();
-                }
-            }
-            let fid_key = frag_id.to_be_bytes();
-            for sst_ref in &frag_root.fidx_ssts {
-                if fid_key.as_slice() < sst_ref.min_order_key.as_slice()
-                    || fid_key.as_slice() > sst_ref.max_order_key.as_slice()
-                {
-                    continue;
-                }
-                let obj = sst_ref.object.as_ref().ok_or_else(|| {
-                    Error::corrupt_file_named("manifest_lsm", "fidx SstRef missing object")
-                })?;
-                let resolved =
-                    resolve_nested_ref(loaded_sb.effective_base_id, obj, &manifest.base_paths)?;
-                let (store, full_path) = resolve_object_store_and_path(
-                    &self.primary_store,
-                    &self.primary_base,
-                    &manifest.base_paths,
-                    &self.base_stores,
-                    &resolved,
-                )?;
-                if let Some(cached_map) = self
-                    .sst_cache
-                    .get_fidx_map(full_path.as_ref(), resolved.content_hash)
-                {
-                    if let Some(found) = cached_map.get(&frag_id) {
-                        resolved_key = found.clone();
-                    }
-                    continue;
-                }
-                let (reader, _meta) = open_sst_reader(
-                    store,
-                    &full_path,
-                    resolved.file_size_bytes,
-                    false,
-                    Some(&self.sst_cache),
-                )
-                .await?;
-                let mut fidx_map = HashMap::new();
-                for page in read_all_sst_leaf_bytes(&reader).await? {
-                    for fe in decode_fidx_leaf(&page)? {
-                        fidx_map.insert(fe.frag_id, fe.order_key);
-                    }
-                }
-                if let Some(found) = fidx_map.get(&frag_id) {
-                    resolved_key = found.clone();
-                }
-                self.sst_cache.insert_fidx_map(
-                    full_path.as_ref().to_string(),
-                    resolved.content_hash,
-                    Arc::new(fidx_map),
-                );
-            }
-        }
-        if let Some(lsm) = &manifest.manifest_lsm {
-            for entry in &lsm.frag_l0_tail {
-                if let Some(pb::l0_entry::Payload::InlineDelta(delta)) = &entry.payload {
-                    for fe in &delta.fidx_updates {
-                        if fe.frag_id == frag_id {
-                            resolved_key = fe.order_key.clone();
-                        }
-                    }
-                    for act in &delta.frag_actions {
-                        if act.frag_id == frag_id {
-                            resolved_key = Some(act.order_key.clone());
-                        }
-                    }
-                }
-            }
-        }
-        match resolved_key {
-            Some(k) => Ok(k),
-            None => default_order_key(frag_id),
-        }
-    }
-
-    /// Point lookup for one fragment by `frag_id` using `fidx` + GB3 RoaringBitmap filter +
-    /// 1-Range-GET cached leaf read.
+    /// Point lookup for one fragment by `frag_id`:
+    /// - Skips non-overlapping L1/L0 delta SSTs by `[min_frag_id, max_frag_id]` in 0 GETs;
+    /// - Skips overlapping delta SSTs whose `RoaringBitmap` filter excludes `frag_id`;
+    /// - Routes directly through Superblock `l2_leaves` with 1 parallel RTT (`dict + leaf`) on cold miss
+    ///   and 0–1 Range GET on warm cache.
     pub async fn lookup_fragment(
         &self,
         manifest: &Manifest,
         frag_id: u64,
     ) -> Result<Option<Fragment>> {
-        Ok(self
-            .lookup_fragment_with_order_key(manifest, frag_id)
-            .await?
-            .map(|(_, f)| f))
-    }
-
-    /// Point lookup for one fragment by `frag_id`, returning both its active `order_key`
-    /// and resolved [`Fragment`].
-    pub async fn lookup_fragment_with_order_key(
-        &self,
-        manifest: &Manifest,
-        frag_id: u64,
-    ) -> Result<Option<(Vec<u8>, Fragment)>> {
         let Some(lsm) = &manifest.manifest_lsm else {
-            return Ok(manifest
-                .fragments
-                .iter()
-                .find(|f| f.id == frag_id)
-                .map(|f| (default_order_key(f.id).unwrap_or_default(), f.clone())));
+            return Ok(manifest.fragments.iter().find(|f| f.id == frag_id).cloned());
         };
         let loaded_sb = self.load_superblock(manifest).await?;
         let frag_root = loaded_sb
@@ -840,7 +652,7 @@ impl LsmManifestReader {
             .unwrap_or_default();
 
         // 1. Collect chronological delta actions matching `frag_id` from L1 and L0 concurrently,
-        //    skipping delta SSTs whose GB3 RoaringBitmap does not contain `frag_id`.
+        //    pruning by `[min_frag_id, max_frag_id]` first and RoaringBitmap filter second.
         let fid32 = u32::try_from(frag_id).ok();
 
         enum LookupDeltaSource<'a> {
@@ -855,6 +667,11 @@ impl LsmManifestReader {
         let mut sources = Vec::new();
         for run in &frag_root.l1_runs {
             for part in &run.partitions {
+                if part.num_entries > 0
+                    && (frag_id < part.min_frag_id || frag_id > part.max_frag_id)
+                {
+                    continue;
+                }
                 sources.push(LookupDeltaSource::Sst {
                     parent_base_id: loaded_sb.effective_base_id,
                     sst_ref: part,
@@ -868,6 +685,11 @@ impl LsmManifestReader {
                     sources.push(LookupDeltaSource::Inline(&delta.frag_actions));
                 }
                 Some(pb::l0_entry::Payload::SpilledSst(sst)) => {
+                    if sst.num_entries > 0
+                        && (frag_id < sst.min_frag_id || frag_id > sst.max_frag_id)
+                    {
+                        continue;
+                    }
                     sources.push(LookupDeltaSource::Sst {
                         parent_base_id: None,
                         sst_ref: sst,
@@ -908,11 +730,12 @@ impl LsmManifestReader {
                             &self.base_stores,
                             &resolved,
                         )?;
-                        let (reader, meta) = open_sst_reader(
-                            store,
+                        let meta = open_sst_meta(
+                            &store,
                             &full_path,
+                            sst_ref,
+                            &resolved.content_hash,
                             resolved.file_size_bytes,
-                            true,
                             Some(&self.sst_cache),
                         )
                         .await?;
@@ -926,10 +749,12 @@ impl LsmManifestReader {
                             .iter()
                             .filter(|d| frag_id >= d.min_frag_id && frag_id <= d.max_frag_id)
                             .map(|d| {
-                                read_sst_leaf_bytes_cached(
-                                    &reader,
-                                    &meta,
-                                    d.row_idx,
+                                fetch_leaf_bytes_cached(
+                                    &store,
+                                    &full_path,
+                                    d.offset,
+                                    d.length,
+                                    &d.content_hash,
                                     Some(&self.sst_cache),
                                 )
                             })
@@ -961,9 +786,6 @@ impl LsmManifestReader {
             actions_for_id.extend(batch);
         }
 
-        // Coalesce deltas chronologically first; if the coalesced action is a fresh Upsert
-        // with `prev_visible_rows == None && !prev_had_unknown_rows` or a Remove, we still
-        // check base if needed to verify chains on ReplaceDeletion/Remove.
         let coalesced = if actions_for_id.is_empty() {
             None
         } else {
@@ -984,30 +806,32 @@ impl LsmManifestReader {
             return apply_frag_action_to_state(None, act.clone());
         }
 
-        // 2. Locate base record in inline_fragments or L2 base SST using resolved order_key.
-        let mut base_record: Option<(Vec<u8>, Fragment)> = None;
+        // 2. Locate base record directly in inline_fragments or Superblock flat `l2_leaves`.
+        let mut base_record: Option<Fragment> = None;
         if !loaded_sb.inline_fragments.is_empty() {
             base_record = loaded_sb
                 .inline_fragments
                 .into_iter()
-                .find(|(_, f)| f.id == frag_id);
-        } else if !frag_root.l2_base.is_empty() {
-            let order_key = match &coalesced {
-                Some(act) => act.order_key.clone(),
-                None => {
-                    self.resolve_frag_order_key(manifest, &loaded_sb, frag_id)
-                        .await?
-                }
-            };
-            let idx = frag_root
-                .l2_base
-                .partition_point(|s| s.max_order_key.as_slice() < order_key.as_slice());
-            if let Some(sst_ref) = frag_root.l2_base.get(idx)
-                && order_key.as_slice() >= sst_ref.min_order_key.as_slice()
-                && order_key.as_slice() <= sst_ref.max_order_key.as_slice()
+                .find(|f| f.id == frag_id);
+        } else if !frag_root.l2_leaves.is_empty() {
+            let leaf_idx = frag_root
+                .l2_leaves
+                .partition_point(|l| l.max_frag_id < frag_id);
+            if let Some(leaf) = frag_root.l2_leaves.get(leaf_idx)
+                && frag_id >= leaf.min_frag_id
+                && frag_id <= leaf.max_frag_id
             {
-                let obj = sst_ref.object.as_ref().ok_or_else(|| {
-                    Error::corrupt_file_named("manifest_lsm", "L2 SstRef missing object")
+                let pack = frag_root
+                    .l2_packs
+                    .get(leaf.pack_idx as usize)
+                    .ok_or_else(|| {
+                        Error::corrupt_file_named(
+                            "manifest_lsm",
+                            format!("L2 leaf references invalid pack_idx {}", leaf.pack_idx),
+                        )
+                    })?;
+                let obj = pack.object.as_ref().ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", "L2 pack missing object")
                 })?;
                 let resolved =
                     resolve_nested_ref(loaded_sb.effective_base_id, obj, &manifest.base_paths)?;
@@ -1018,34 +842,29 @@ impl LsmManifestReader {
                     &self.base_stores,
                     &resolved,
                 )?;
-                let (reader, meta) = open_sst_reader(
-                    store,
-                    &full_path,
-                    resolved.file_size_bytes,
-                    false,
-                    Some(&self.sst_cache),
-                )
-                .await?;
-                let leaf_idx = meta
-                    .leaf_dir
-                    .partition_point(|e| e.max_order_key.as_slice() < order_key.as_slice());
-                if let Some(leaf_entry) = meta.leaf_dir.get(leaf_idx)
-                    && order_key.as_slice() >= leaf_entry.min_order_key.as_slice()
-                    && order_key.as_slice() <= leaf_entry.max_order_key.as_slice()
-                {
-                    let page = read_sst_leaf_bytes_cached(
-                        &reader,
-                        &meta,
-                        leaf_entry.row_idx,
+                // 1 parallel RTT on cold pack: fetch pack LayoutDict and compressed leaf concurrently!
+                let (dict, page) = tokio::try_join!(
+                    fetch_pack_dict_cached(
+                        &store,
+                        &full_path,
+                        pack.dict_offset,
+                        pack.dict_len,
                         Some(&self.sst_cache),
-                    )
-                    .await?;
-                    for (ok, mut frag) in decode_frag_base_leaf(&page, &meta.layout_dict)? {
-                        if frag.id == frag_id {
-                            inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
-                            base_record = Some((ok, frag));
-                            break;
-                        }
+                    ),
+                    fetch_leaf_bytes_cached(
+                        &store,
+                        &full_path,
+                        leaf.offset,
+                        leaf.length,
+                        &leaf.content_hash,
+                        Some(&self.sst_cache),
+                    ),
+                )?;
+                for mut frag in decode_frag_base_leaf(&page, &dict)? {
+                    if frag.id == frag_id {
+                        inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                        base_record = Some(frag);
+                        break;
                     }
                 }
             }
@@ -1065,9 +884,9 @@ impl LsmManifestReader {
     /// - If `manifest_lsm.visible_rows` is `None` (any fragment has unknown visible-row count),
     ///   returns an `InvalidInput` error signaling callers to use Lance's exact fallback row-count
     ///   resolution (never returns an approximate offset).
-    /// - L1 runs are partitioned along active L2 boundaries so no L1 partition straddles two L2
-    ///   SSTs. Any L0 delta (inline or spilled) is routed strictly by exact `order_key` containment
-    ///   into its owning partition/leaf, never double-counted across regions.
+    /// - Clean L2 path binary-searches Superblock `l2_leaves` directly (1 parallel RTT cold, 1 rGET warm).
+    /// - Delta-overlaid path partitions along `l2_packs` and `l2_leaves` directly from the Superblock
+    ///   (zero extra L2 footer reads).
     pub async fn lookup_fragment_by_row_offset(
         &self,
         manifest: &Manifest,
@@ -1106,10 +925,10 @@ impl LsmManifestReader {
             .unwrap_or_default();
 
         // Micro-table inline fast path (0 SST GETs).
-        if !loaded_sb.inline_fragments.is_empty() && frag_root.l2_base.is_empty() {
-            let all = self.resolve_all_ordered_fragments(manifest).await?;
+        if !loaded_sb.inline_fragments.is_empty() && frag_root.l2_packs.is_empty() {
+            let all = self.resolve_all_fragments(manifest).await?;
             let mut cursor = 0u64;
-            for (_, frag) in all {
+            for frag in all {
                 let vis = fragment_visible_rows(&frag)?.ok_or_else(|| {
                     Error::corrupt_file_named("manifest_lsm", "Unexpected unknown visible_rows")
                 })?;
@@ -1121,88 +940,157 @@ impl LsmManifestReader {
             return Ok(None);
         }
 
-        // Partition space into disjoint key intervals defined by L2 base SSTs plus any
-        // strictly-between/after gaps where brand-new L1/L0 fragments may live:
-        //   Region 2*i     : keys strictly before L2[i].min_order_key (and > L2[i-1].max_order_key)
-        //   Region 2*i + 1 : L2[i] interval [L2[i].min_order_key, L2[i].max_order_key]
-        //   Region 2*M     : keys strictly after L2[M-1].max_order_key
-        #[derive(Clone)]
-        enum RegionKind {
-            Gap {
-                lower_excl: Option<Vec<u8>>,
-                upper_excl: Option<Vec<u8>>,
-            },
-            L2Sst(usize),
+        // Clean L2 super-fast path: 0 L1/L0 deltas -> binary-search Superblock `l2_leaves` directly!
+        if frag_root.l1_runs.is_empty()
+            && lsm.frag_l0_tail.is_empty()
+            && !frag_root.l2_leaves.is_empty()
+        {
+            if frag_root
+                .l2_leaves
+                .iter()
+                .any(|l| l.has_unknown_visible_rows)
+            {
+                return Err(Error::invalid_input(
+                    "L2 leaf has unknown visible_rows; fallback required",
+                ));
+            }
+            let leaf_pos = frag_root.l2_leaves.partition_point(|l| {
+                l.visible_rows_prefix_sum + l.leaf_visible_rows <= target_offset
+            });
+            let leaf = frag_root.l2_leaves.get(leaf_pos).ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    "Superblock l2_leaves offset out of bounds",
+                )
+            })?;
+            let pack = frag_root
+                .l2_packs
+                .get(leaf.pack_idx as usize)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!("L2 leaf references invalid pack_idx {}", leaf.pack_idx),
+                    )
+                })?;
+            let obj = pack.object.as_ref().ok_or_else(|| {
+                Error::corrupt_file_named("manifest_lsm", "L2 pack missing object")
+            })?;
+            let resolved =
+                resolve_nested_ref(loaded_sb.effective_base_id, obj, &manifest.base_paths)?;
+            let (store, full_path) = resolve_object_store_and_path(
+                &self.primary_store,
+                &self.primary_base,
+                &manifest.base_paths,
+                &self.base_stores,
+                &resolved,
+            )?;
+            let (dict, page) = tokio::try_join!(
+                fetch_pack_dict_cached(
+                    &store,
+                    &full_path,
+                    pack.dict_offset,
+                    pack.dict_len,
+                    Some(&self.sst_cache),
+                ),
+                fetch_leaf_bytes_cached(
+                    &store,
+                    &full_path,
+                    leaf.offset,
+                    leaf.length,
+                    &leaf.content_hash,
+                    Some(&self.sst_cache),
+                ),
+            )?;
+            let mut c = leaf.visible_rows_prefix_sum;
+            for mut frag in decode_frag_base_leaf(&page, &dict)? {
+                let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
+                if target_offset < c + vis {
+                    inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                    return Ok(Some((frag, target_offset - c)));
+                }
+                c += vis;
+            }
+            return Ok(None);
         }
 
-        let mut regions = Vec::with_capacity(frag_root.l2_base.len() * 2 + 1);
-        for i in 0..frag_root.l2_base.len() {
+        // Partition frag_id space into disjoint intervals defined by `l2_packs` plus gaps:
+        //   Region 2*i     : frag_ids strictly before pack[i].min_frag_id (and > pack[i-1].max_frag_id)
+        //   Region 2*i + 1 : pack[i] interval [pack[i].min_frag_id, pack[i].max_frag_id]
+        //   Region 2*M     : frag_ids strictly after pack[M-1].max_frag_id
+        #[derive(Clone, Copy)]
+        enum RegionKind {
+            Gap {
+                lower_excl: Option<u64>,
+                upper_excl: Option<u64>,
+            },
+            L2Pack(usize),
+        }
+
+        let mut regions = Vec::with_capacity(frag_root.l2_packs.len() * 2 + 1);
+        for i in 0..frag_root.l2_packs.len() {
             let lower_excl = if i == 0 {
                 None
             } else {
-                Some(frag_root.l2_base[i - 1].max_order_key.clone())
+                Some(frag_root.l2_packs[i - 1].max_frag_id)
             };
-            let upper_excl = Some(frag_root.l2_base[i].min_order_key.clone());
+            let upper_excl = Some(frag_root.l2_packs[i].min_frag_id);
             regions.push(RegionKind::Gap {
                 lower_excl,
                 upper_excl,
             });
-            regions.push(RegionKind::L2Sst(i));
+            regions.push(RegionKind::L2Pack(i));
         }
-        let tail_lower = frag_root.l2_base.last().map(|s| s.max_order_key.clone());
+        let tail_lower = frag_root.l2_packs.last().map(|p| p.max_frag_id);
         regions.push(RegionKind::Gap {
             lower_excl: tail_lower,
             upper_excl: None,
         });
 
-        let key_in_region = |key: &[u8], region: &RegionKind| -> bool {
+        let id_in_region = |fid: u64, region: RegionKind| -> bool {
+            match region {
+                RegionKind::Gap {
+                    lower_excl,
+                    upper_excl,
+                } => lower_excl.is_none_or(|lo| fid > lo) && upper_excl.is_none_or(|hi| fid < hi),
+                RegionKind::L2Pack(i) => {
+                    let p = &frag_root.l2_packs[i];
+                    fid >= p.min_frag_id && fid <= p.max_frag_id
+                }
+            }
+        };
+
+        let range_overlaps_region = |min_id: u64, max_id: u64, region: RegionKind| -> bool {
             match region {
                 RegionKind::Gap {
                     lower_excl,
                     upper_excl,
                 } => {
-                    lower_excl.as_ref().is_none_or(|lo| key > lo.as_slice())
-                        && upper_excl.as_ref().is_none_or(|hi| key < hi.as_slice())
+                    lower_excl.is_none_or(|lo| max_id > lo)
+                        && upper_excl.is_none_or(|hi| min_id < hi)
                 }
-                RegionKind::L2Sst(i) => {
-                    let s = &frag_root.l2_base[*i];
-                    key >= s.min_order_key.as_slice() && key <= s.max_order_key.as_slice()
-                }
-            }
-        };
-
-        let range_overlaps_region = |min_k: &[u8], max_k: &[u8], region: &RegionKind| -> bool {
-            match region {
-                RegionKind::Gap {
-                    lower_excl,
-                    upper_excl,
-                } => {
-                    lower_excl.as_ref().is_none_or(|lo| max_k > lo.as_slice())
-                        && upper_excl.as_ref().is_none_or(|hi| min_k < hi.as_slice())
-                }
-                RegionKind::L2Sst(i) => {
-                    let s = &frag_root.l2_base[*i];
-                    min_k <= s.max_order_key.as_slice() && max_k >= s.min_order_key.as_slice()
+                RegionKind::L2Pack(i) => {
+                    let p = &frag_root.l2_packs[i];
+                    min_id <= p.max_frag_id && max_id >= p.min_frag_id
                 }
             }
         };
 
-        // Route L1 partitions to their unique owning region (defensive guard against straddling).
+        // Route L1 partitions to their unique owning region.
         let mut l1_parts_by_region: Vec<Vec<(usize, &pb::SstRef)>> =
             vec![Vec::new(); regions.len()];
         let mut chrono_seq = 0usize;
         for run in &frag_root.l1_runs {
             for part in &run.partitions {
                 let mut matched = Vec::new();
-                for (r_idx, region) in regions.iter().enumerate() {
-                    if range_overlaps_region(&part.min_order_key, &part.max_order_key, region) {
+                for (r_idx, &region) in regions.iter().enumerate() {
+                    if range_overlaps_region(part.min_frag_id, part.max_frag_id, region) {
                         matched.push(r_idx);
                     }
                 }
                 if matched.len() != 1 {
-                    let all = self.resolve_all_ordered_fragments(manifest).await?;
+                    let all = self.resolve_all_fragments(manifest).await?;
                     let mut cursor = 0u64;
-                    for (_, frag) in all {
+                    for frag in all {
                         let vis = fragment_visible_rows(&frag)?.ok_or_else(|| {
                             Error::invalid_input("Unknown visible_rows during fallback take")
                         })?;
@@ -1218,13 +1106,13 @@ impl LsmManifestReader {
             }
         }
 
-        // Open spilled L0 delta SST headers concurrently (0 GETs when SstCache is warm) and route
-        // non-straddling delta leaves using their GB1 `visible_rows_delta` without fetching leaves.
+        // Open spilled L0 delta SST metadata concurrently (0 GETs when SstCache is warm).
         struct OpenedDeltaSst {
             chrono_seq: usize,
             effective_base_id: Option<u32>,
-            reader: lance_file::reader::FileReader,
-            meta: super::sst::CachedSstMeta,
+            store: Arc<ObjectStore>,
+            full_path: Path,
+            meta: CachedSstMeta,
         }
 
         let mut l0_inline_by_region: Vec<Vec<(usize, pb::LsmFragDeltaAction)>> =
@@ -1234,8 +1122,8 @@ impl LsmManifestReader {
             match &entry.payload {
                 Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
                     for act in &delta.frag_actions {
-                        for (r_idx, region) in regions.iter().enumerate() {
-                            if key_in_region(&act.order_key, region) {
+                        for (r_idx, &region) in regions.iter().enumerate() {
+                            if id_in_region(act.frag_id, region) {
                                 l0_inline_by_region[r_idx].push((chrono_seq, act.clone()));
                                 break;
                             }
@@ -1265,18 +1153,20 @@ impl LsmManifestReader {
                     &self.base_stores,
                     &resolved,
                 )?;
-                let (reader, meta) = open_sst_reader(
-                    store,
+                let meta = open_sst_meta(
+                    &store,
                     &full_path,
+                    sst,
+                    &resolved.content_hash,
                     resolved.file_size_bytes,
-                    true,
                     Some(&self.sst_cache),
                 )
                 .await?;
                 Ok::<OpenedDeltaSst, Error>(OpenedDeltaSst {
                     chrono_seq: cseq,
                     effective_base_id: resolved.effective_base_id,
-                    reader,
+                    store,
+                    full_path,
                     meta,
                 })
             })
@@ -1286,30 +1176,30 @@ impl LsmManifestReader {
             .try_collect()
             .await?;
 
-        // Partition each spilled L0 delta leaf: non-straddling leaves contribute `visible_rows_delta`
-        // directly from GB1 (0 leaf GETs); only boundary-straddling leaves are read concurrently.
-        let mut region_l0_spilled_leaves: Vec<Vec<(usize, u32)>> = vec![Vec::new(); regions.len()];
+        // Partition each spilled L0 delta leaf across regions without fetching non-straddling leaves.
+        let mut region_l0_spilled_leaves: Vec<Vec<(usize, usize)>> =
+            vec![Vec::new(); regions.len()];
         let mut region_l0_delta_vis = vec![0i128; regions.len()];
-        let mut region_boundary_reads: Vec<(usize, u32)> = Vec::new();
+        let mut region_boundary_reads: Vec<(usize, usize)> = Vec::new();
 
         for (sst_i, opened) in opened_spilled_l0.iter().enumerate() {
-            for dl in opened.meta.leaf_dir.iter() {
+            for (leaf_i, dl) in opened.meta.leaf_dir.iter().enumerate() {
                 if dl.has_unknown_visible_rows {
                     return Err(Error::invalid_input(
                         "Spilled L0 delta leaf has unknown visible_rows; fallback required",
                     ));
                 }
                 let mut matched = Vec::new();
-                for (r_idx, region) in regions.iter().enumerate() {
-                    if range_overlaps_region(&dl.min_order_key, &dl.max_order_key, region) {
+                for (r_idx, &region) in regions.iter().enumerate() {
+                    if range_overlaps_region(dl.min_frag_id, dl.max_frag_id, region) {
                         matched.push(r_idx);
                     }
                 }
                 if matched.len() == 1 {
                     region_l0_delta_vis[matched[0]] += i128::from(dl.visible_rows_delta);
-                    region_l0_spilled_leaves[matched[0]].push((sst_i, dl.row_idx));
+                    region_l0_spilled_leaves[matched[0]].push((sst_i, leaf_i));
                 } else if !matched.is_empty() {
-                    region_boundary_reads.push((sst_i, dl.row_idx));
+                    region_boundary_reads.push((sst_i, leaf_i));
                 }
             }
         }
@@ -1317,13 +1207,16 @@ impl LsmManifestReader {
         if !region_boundary_reads.is_empty() {
             let boundary_futs: Vec<_> = region_boundary_reads
                 .into_iter()
-                .map(|(sst_i, row_idx)| {
+                .map(|(sst_i, leaf_i)| {
                     let opened = &opened_spilled_l0[sst_i];
+                    let dl = &opened.meta.leaf_dir[leaf_i];
                     async move {
-                        let page = read_sst_leaf_bytes_cached(
-                            &opened.reader,
-                            &opened.meta,
-                            row_idx,
+                        let page = fetch_leaf_bytes_cached(
+                            &opened.store,
+                            &opened.full_path,
+                            dl.offset,
+                            dl.length,
+                            &dl.content_hash,
                             Some(&self.sst_cache),
                         )
                         .await?;
@@ -1342,8 +1235,8 @@ impl LsmManifestReader {
                     .await?;
             for (cseq, acts) in boundary_batches {
                 for act in acts {
-                    for (r_idx, region) in regions.iter().enumerate() {
-                        if key_in_region(&act.order_key, region) {
+                    for (r_idx, &region) in regions.iter().enumerate() {
+                        if id_in_region(act.frag_id, region) {
                             l0_inline_by_region[r_idx].push((cseq, act));
                             break;
                         }
@@ -1352,7 +1245,6 @@ impl LsmManifestReader {
             }
         }
 
-        // Add inline/boundary L0 action deltas to their exact owning region.
         for (r_idx, acts) in l0_inline_by_region.iter().enumerate() {
             for (_, act) in acts {
                 let (d, unk) = super::codec::action_visible_rows_delta(act)?;
@@ -1365,19 +1257,19 @@ impl LsmManifestReader {
             }
         }
 
-        // Find the unique region containing `target_offset` in O(num_SSTs) CPU!
+        // Find the unique region containing `target_offset` in O(num_packs) CPU!
         let mut cursor = 0u64;
-        for (r_idx, region) in regions.iter().enumerate() {
+        for (r_idx, &region) in regions.iter().enumerate() {
             let base_vis: i128 = match region {
                 RegionKind::Gap { .. } => 0,
-                RegionKind::L2Sst(i) => {
-                    let sst = &frag_root.l2_base[*i];
-                    if sst.has_unknown_visible_rows {
+                RegionKind::L2Pack(i) => {
+                    let pack = &frag_root.l2_packs[i];
+                    if pack.has_unknown_visible_rows {
                         return Err(Error::invalid_input(
-                            "L2 SST has unknown visible_rows; fallback required",
+                            "L2 pack has unknown visible_rows; fallback required",
                         ));
                     }
-                    i128::from(sst.visible_rows.unwrap_or(0))
+                    i128::from(pack.visible_rows.unwrap_or(0))
                 }
             };
             let mut region_vis = base_vis + region_l0_delta_vis[r_idx];
@@ -1404,7 +1296,6 @@ impl LsmManifestReader {
             let local_in_region = target_offset - cursor;
             match region {
                 RegionKind::Gap { .. } => {
-                    // Fetch all L1 partitions + spilled L0 leaves in this gap concurrently.
                     let l1_futs: Vec<_> = l1_parts_by_region[r_idx]
                         .iter()
                         .map(|&(cseq, part)| async move {
@@ -1425,13 +1316,16 @@ impl LsmManifestReader {
                             .await?;
                     let l0_futs: Vec<_> = region_l0_spilled_leaves[r_idx]
                         .iter()
-                        .map(|&(sst_i, row_idx)| {
+                        .map(|&(sst_i, leaf_i)| {
                             let opened = &opened_spilled_l0[sst_i];
+                            let dl = &opened.meta.leaf_dir[leaf_i];
                             async move {
-                                let page = read_sst_leaf_bytes_cached(
-                                    &opened.reader,
-                                    &opened.meta,
-                                    row_idx,
+                                let page = fetch_leaf_bytes_cached(
+                                    &opened.store,
+                                    &opened.full_path,
+                                    dl.offset,
+                                    dl.length,
+                                    &dl.content_hash,
                                     Some(&self.sst_cache),
                                 )
                                 .await?;
@@ -1461,7 +1355,7 @@ impl LsmManifestReader {
                     tagged.extend(l0_inline_by_region[r_idx].iter().cloned());
                     tagged.sort_by_key(|(cseq, _)| *cseq);
 
-                    let mut by_id: HashMap<u64, (Vec<u8>, Fragment)> = HashMap::new();
+                    let mut by_id: HashMap<u64, Fragment> = HashMap::new();
                     for (_, act) in tagged {
                         let fid = act.frag_id;
                         let prev = by_id.remove(&fid);
@@ -1469,10 +1363,10 @@ impl LsmManifestReader {
                             by_id.insert(fid, next);
                         }
                     }
-                    let mut ordered: Vec<(Vec<u8>, Fragment)> = by_id.into_values().collect();
-                    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut ordered: Vec<Fragment> = by_id.into_values().collect();
+                    ordered.sort_by_key(|f| f.id);
                     let mut c = 0u64;
-                    for (_, frag) in ordered {
+                    for frag in ordered {
                         let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
                         if local_in_region < c + vis {
                             return Ok(Some((frag, local_in_region - c)));
@@ -1481,10 +1375,15 @@ impl LsmManifestReader {
                     }
                     return Ok(None);
                 }
-                RegionKind::L2Sst(sst_idx) => {
-                    let sst_ref = &frag_root.l2_base[*sst_idx];
-                    let obj = sst_ref.object.as_ref().ok_or_else(|| {
-                        Error::corrupt_file_named("manifest_lsm", "L2 SstRef missing object")
+                RegionKind::L2Pack(pack_idx) => {
+                    let pack = &frag_root.l2_packs[pack_idx];
+                    let pack_leaves: Vec<&pb::LsmFlatLeafPtr> = frag_root
+                        .l2_leaves
+                        .iter()
+                        .filter(|l| l.pack_idx as usize == pack_idx)
+                        .collect();
+                    let obj = pack.object.as_ref().ok_or_else(|| {
+                        Error::corrupt_file_named("manifest_lsm", "L2 pack missing object")
                     })?;
                     let resolved =
                         resolve_nested_ref(loaded_sb.effective_base_id, obj, &manifest.base_paths)?;
@@ -1495,51 +1394,56 @@ impl LsmManifestReader {
                         &self.base_stores,
                         &resolved,
                     )?;
-                    let (reader, meta) = open_sst_reader(
-                        store,
-                        &full_path,
-                        resolved.file_size_bytes,
-                        false,
-                        Some(&self.sst_cache),
-                    )
-                    .await?;
 
-                    // Fast path: 0 overlapping L1/L0 deltas -> binary search GB2 directly (1.00 rGET)!
+                    // Fast path: 0 overlapping L1/L0 deltas in this pack -> binary search Superblock
+                    // `pack_leaves` directly with 1 parallel RTT (`dict + leaf`)!
                     if l1_parts_by_region[r_idx].is_empty()
                         && l0_inline_by_region[r_idx].is_empty()
                         && region_l0_spilled_leaves[r_idx].is_empty()
                     {
-                        let leaf_pos = meta.leaf_dir.partition_point(|e| {
-                            e.visible_rows_prefix_sum + e.leaf_visible_rows <= local_in_region
-                        });
-                        let leaf_entry = meta.leaf_dir.get(leaf_pos).ok_or_else(|| {
-                            Error::corrupt_file_named(
-                                "manifest_lsm",
-                                "L2 SST LeafDirectory offset out of bounds",
-                            )
-                        })?;
-                        let page = read_sst_leaf_bytes_cached(
-                            &reader,
-                            &meta,
-                            leaf_entry.row_idx,
-                            Some(&self.sst_cache),
-                        )
-                        .await?;
-                        let mut c = leaf_entry.visible_rows_prefix_sum;
-                        for (_, mut frag) in decode_frag_base_leaf(&page, &meta.layout_dict)? {
-                            let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
-                            if local_in_region < c + vis {
-                                inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
-                                return Ok(Some((frag, local_in_region - c)));
+                        let mut c = 0u64;
+                        let mut target_leaf = None;
+                        for leaf in &pack_leaves {
+                            if local_in_region < c + leaf.leaf_visible_rows {
+                                target_leaf = Some((*leaf, c));
+                                break;
                             }
-                            c += vis;
+                            c += leaf.leaf_visible_rows;
+                        }
+                        let Some((leaf, leaf_start_vis)) = target_leaf else {
+                            return Ok(None);
+                        };
+                        let (dict, page) = tokio::try_join!(
+                            fetch_pack_dict_cached(
+                                &store,
+                                &full_path,
+                                pack.dict_offset,
+                                pack.dict_len,
+                                Some(&self.sst_cache),
+                            ),
+                            fetch_leaf_bytes_cached(
+                                &store,
+                                &full_path,
+                                leaf.offset,
+                                leaf.length,
+                                &leaf.content_hash,
+                                Some(&self.sst_cache),
+                            ),
+                        )?;
+                        let mut cur = leaf_start_vis;
+                        for mut frag in decode_frag_base_leaf(&page, &dict)? {
+                            let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
+                            if local_in_region < cur + vis {
+                                inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                                return Ok(Some((frag, local_in_region - cur)));
+                            }
+                            cur += vis;
                         }
                         return Ok(None);
                     }
 
-                    // Delta-overlaid L2 SST: open overlapping L1 delta SST headers concurrently,
-                    // then prune delta leaves against L2 leaf boundaries using GB1 `visible_rows_delta`
-                    // so aligned delta leaves (e.g. giant 100K scatter delete) need 0 non-target GETs!
+                    // Delta-overlaid L2 pack: open overlapping L1 delta SST headers concurrently,
+                    // then prune delta leaves against Superblock `pack_leaves` boundaries!
                     let open_l1_futs: Vec<_> = l1_parts_by_region[r_idx]
                         .iter()
                         .map(|&(cseq, part)| async move {
@@ -1561,18 +1465,20 @@ impl LsmManifestReader {
                                 &self.base_stores,
                                 &pres,
                             )?;
-                            let (preader, pmeta) = open_sst_reader(
-                                pstore,
+                            let pmeta = open_sst_meta(
+                                &pstore,
                                 &ppath,
+                                part,
+                                &pres.content_hash,
                                 pres.file_size_bytes,
-                                true,
                                 Some(&self.sst_cache),
                             )
                             .await?;
                             Ok::<OpenedDeltaSst, Error>(OpenedDeltaSst {
                                 chrono_seq: cseq,
                                 effective_base_id: pres.effective_base_id,
-                                reader: preader,
+                                store: pstore,
+                                full_path: ppath,
                                 meta: pmeta,
                             })
                         })
@@ -1582,34 +1488,30 @@ impl LsmManifestReader {
                         .try_collect()
                         .await?;
 
-                    // Sub-intervals of this L2 SST:
-                    //   sub 2*i     = gap strictly before L2 leaf i
-                    //   sub 2*i + 1 = L2 leaf i [leaf[i].min_order_key, leaf[i].max_order_key]
-                    //   sub 2*N     = gap strictly after last L2 leaf
-                    let num_leaves = meta.leaf_dir.len();
+                    // Sub-intervals of this L2 pack:
+                    //   sub 2*i     = gap strictly before pack_leaves[i]
+                    //   sub 2*i + 1 = pack_leaves[i] [min_frag_id, max_frag_id]
+                    //   sub 2*N     = gap strictly after last leaf
+                    let num_leaves = pack_leaves.len();
                     let num_subs = num_leaves * 2 + 1;
-                    let sub_for_key = |k: &[u8]| -> usize {
-                        let pos = meta
-                            .leaf_dir
-                            .partition_point(|e| e.max_order_key.as_slice() < k);
-                        if pos < num_leaves && k >= meta.leaf_dir[pos].min_order_key.as_slice() {
+                    let sub_for_id = |fid: u64| -> usize {
+                        let pos = pack_leaves.partition_point(|l| l.max_frag_id < fid);
+                        if pos < num_leaves && fid >= pack_leaves[pos].min_frag_id {
                             pos * 2 + 1
                         } else {
                             pos * 2
                         }
                     };
 
-                    // Identify source delta leaves: `(is_l1, sst_vec_idx, row_idx)`.
                     let mut sub_delta_vis = vec![0i128; num_subs];
-                    let mut sub_unfetched_leaves: Vec<Vec<(bool, usize, u32)>> =
+                    let mut sub_unfetched_leaves: Vec<Vec<(bool, usize, usize)>> =
                         vec![Vec::new(); num_subs];
                     let mut sub_fetched_actions: Vec<Vec<(usize, pb::LsmFragDeltaAction)>> =
                         vec![Vec::new(); num_subs];
-                    let mut straddling_reads: Vec<(bool, usize, u32)> = Vec::new();
+                    let mut straddling_reads: Vec<(bool, usize, usize)> = Vec::new();
 
-                    // Route inline/boundary L0 actions directly to their sub-interval.
                     for (cseq, act) in &l0_inline_by_region[r_idx] {
-                        let sid = sub_for_key(&act.order_key);
+                        let sid = sub_for_id(act.frag_id);
                         let (d, unk) = super::codec::action_visible_rows_delta(act)?;
                         if unk {
                             return Err(Error::invalid_input(
@@ -1620,53 +1522,53 @@ impl LsmManifestReader {
                         sub_fetched_actions[sid].push((*cseq, act.clone()));
                     }
 
-                    // Route L1 delta leaves via GB1 boundaries.
                     for (l1_i, opened) in opened_l1.iter().enumerate() {
-                        for dl in opened.meta.leaf_dir.iter() {
+                        for (leaf_i, dl) in opened.meta.leaf_dir.iter().enumerate() {
                             if dl.has_unknown_visible_rows {
                                 return Err(Error::invalid_input(
                                     "L1 delta leaf has unknown visible_rows; fallback required",
                                 ));
                             }
-                            let s_lo = sub_for_key(&dl.min_order_key);
-                            let s_hi = sub_for_key(&dl.max_order_key);
+                            let s_lo = sub_for_id(dl.min_frag_id);
+                            let s_hi = sub_for_id(dl.max_frag_id);
                             if s_lo == s_hi {
                                 sub_delta_vis[s_lo] += i128::from(dl.visible_rows_delta);
-                                sub_unfetched_leaves[s_lo].push((true, l1_i, dl.row_idx));
+                                sub_unfetched_leaves[s_lo].push((true, l1_i, leaf_i));
                             } else {
-                                straddling_reads.push((true, l1_i, dl.row_idx));
+                                straddling_reads.push((true, l1_i, leaf_i));
                             }
                         }
                     }
 
-                    // Route non-region-straddling spilled L0 leaves via GB1 boundaries.
-                    for &(l0_i, row_idx) in &region_l0_spilled_leaves[r_idx] {
-                        let dl = &opened_spilled_l0[l0_i].meta.leaf_dir[row_idx as usize];
-                        let s_lo = sub_for_key(&dl.min_order_key);
-                        let s_hi = sub_for_key(&dl.max_order_key);
+                    for &(l0_i, leaf_i) in &region_l0_spilled_leaves[r_idx] {
+                        let dl = &opened_spilled_l0[l0_i].meta.leaf_dir[leaf_i];
+                        let s_lo = sub_for_id(dl.min_frag_id);
+                        let s_hi = sub_for_id(dl.max_frag_id);
                         if s_lo == s_hi {
                             sub_delta_vis[s_lo] += i128::from(dl.visible_rows_delta);
-                            sub_unfetched_leaves[s_lo].push((false, l0_i, row_idx));
+                            sub_unfetched_leaves[s_lo].push((false, l0_i, leaf_i));
                         } else {
-                            straddling_reads.push((false, l0_i, row_idx));
+                            straddling_reads.push((false, l0_i, leaf_i));
                         }
                     }
 
-                    // Fetch any leaf-boundary-straddling delta leaves concurrently in 1 parallel RTT.
                     if !straddling_reads.is_empty() {
                         let straddle_futs: Vec<_> = straddling_reads
                             .into_iter()
-                            .map(|(is_l1, idx, row_idx)| {
+                            .map(|(is_l1, idx, leaf_i)| {
                                 let opened = if is_l1 {
                                     &opened_l1[idx]
                                 } else {
                                     &opened_spilled_l0[idx]
                                 };
+                                let dl = &opened.meta.leaf_dir[leaf_i];
                                 async move {
-                                    let page = read_sst_leaf_bytes_cached(
-                                        &opened.reader,
-                                        &opened.meta,
-                                        row_idx,
+                                    let page = fetch_leaf_bytes_cached(
+                                        &opened.store,
+                                        &opened.full_path,
+                                        dl.offset,
+                                        dl.length,
+                                        &dl.content_hash,
                                         Some(&self.sst_cache),
                                     )
                                     .await?;
@@ -1689,7 +1591,7 @@ impl LsmManifestReader {
                                 .await?;
                         for (cseq, acts) in straddle_batches {
                             for act in acts {
-                                let sid = sub_for_key(&act.order_key);
+                                let sid = sub_for_id(act.frag_id);
                                 let (d, unk) = super::codec::action_visible_rows_delta(&act)?;
                                 if unk {
                                     return Err(Error::invalid_input(
@@ -1702,11 +1604,10 @@ impl LsmManifestReader {
                         }
                     }
 
-                    // Locate the unique sub-interval containing `local_in_region`!
                     let mut c = 0u64;
                     for sid in 0..num_subs {
                         let base_sub_vis = if sid % 2 == 1 {
-                            i128::from(meta.leaf_dir[sid / 2].leaf_visible_rows)
+                            i128::from(pack_leaves[sid / 2].leaf_visible_rows)
                         } else {
                             0
                         };
@@ -1716,21 +1617,23 @@ impl LsmManifestReader {
                             continue;
                         }
 
-                        // Fetch ONLY this single target L2 leaf (if odd sid) + its unfetched delta
-                        // leaves concurrently in 1 parallel RTT!
+                        // Fetch ONLY this single target L2 leaf + pack dict + unfetched delta leaves concurrently!
                         let target_delta_futs: Vec<_> = sub_unfetched_leaves[sid]
                             .iter()
-                            .map(|&(is_l1, idx, row_idx)| {
+                            .map(|&(is_l1, idx, leaf_i)| {
                                 let opened = if is_l1 {
                                     &opened_l1[idx]
                                 } else {
                                     &opened_spilled_l0[idx]
                                 };
+                                let dl = &opened.meta.leaf_dir[leaf_i];
                                 async move {
-                                    let page = read_sst_leaf_bytes_cached(
-                                        &opened.reader,
-                                        &opened.meta,
-                                        row_idx,
+                                    let page = fetch_leaf_bytes_cached(
+                                        &opened.store,
+                                        &opened.full_path,
+                                        dl.offset,
+                                        dl.length,
+                                        &dl.content_hash,
                                         Some(&self.sst_cache),
                                     )
                                     .await?;
@@ -1750,21 +1653,30 @@ impl LsmManifestReader {
                             .buffered(LSM_READ_CONCURRENCY)
                             .try_collect::<Vec<_>>();
 
-                        let mut by_id: HashMap<u64, (Vec<u8>, Fragment)> = HashMap::new();
+                        let mut by_id: HashMap<u64, Fragment> = HashMap::new();
                         let delta_batches = if sid % 2 == 1 {
-                            let leaf_row = meta.leaf_dir[sid / 2].row_idx;
-                            let (page, batches) = tokio::try_join!(
-                                read_sst_leaf_bytes_cached(
-                                    &reader,
-                                    &meta,
-                                    leaf_row,
-                                    Some(&self.sst_cache)
+                            let target_leaf = pack_leaves[sid / 2];
+                            let (dict, page, batches) = tokio::try_join!(
+                                fetch_pack_dict_cached(
+                                    &store,
+                                    &full_path,
+                                    pack.dict_offset,
+                                    pack.dict_len,
+                                    Some(&self.sst_cache),
+                                ),
+                                fetch_leaf_bytes_cached(
+                                    &store,
+                                    &full_path,
+                                    target_leaf.offset,
+                                    target_leaf.length,
+                                    &target_leaf.content_hash,
+                                    Some(&self.sst_cache),
                                 ),
                                 delta_fetch_fut
                             )?;
-                            for (ok, mut frag) in decode_frag_base_leaf(&page, &meta.layout_dict)? {
+                            for mut frag in decode_frag_base_leaf(&page, &dict)? {
                                 inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
-                                by_id.insert(frag.id, (ok, frag));
+                                by_id.insert(frag.id, frag);
                             }
                             batches
                         } else {
@@ -1788,9 +1700,9 @@ impl LsmManifestReader {
                             }
                         }
 
-                        let mut ordered: Vec<(Vec<u8>, Fragment)> = by_id.into_values().collect();
-                        ordered.sort_by(|a, b| a.0.cmp(&b.0));
-                        for (_, frag) in ordered {
+                        let mut ordered: Vec<Fragment> = by_id.into_values().collect();
+                        ordered.sort_by_key(|f| f.id);
+                        for frag in ordered {
                             let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
                             if local_in_region < c + vis {
                                 return Ok(Some((frag, local_in_region - c)));
@@ -1841,15 +1753,15 @@ impl LsmManifestReader {
                 &self.base_stores,
                 &resolved,
             )?;
-            let (reader, _) = open_sst_reader(
-                store,
+            let (_meta, pages) = read_whole_sst_leaves(
+                &store,
                 &full_path,
-                resolved.file_size_bytes,
-                false,
+                sst_ref,
+                &resolved.content_hash,
                 Some(&self.sst_cache),
             )
             .await?;
-            for page in read_all_sst_leaf_bytes(&reader).await? {
+            for page in pages {
                 for (key, pb_bytes) in decode_idx_base_leaf(&page)? {
                     let mut idx = decode_index_metadata_bytes(&pb_bytes, contract)?;
                     inherit_index_base_id(&mut idx, resolved.effective_base_id);
@@ -1918,7 +1830,7 @@ impl LsmManifestReader {
         }
 
         for sst_ref in &idx_root.l2_base {
-            if !key_range_overlaps_prefix(&sst_ref.min_order_key, &sst_ref.max_order_key, &prefix) {
+            if !key_range_overlaps_prefix(&sst_ref.min_key, &sst_ref.max_key, &prefix) {
                 continue;
             }
             let obj = sst_ref.object.as_ref().ok_or_else(|| {
@@ -1933,21 +1845,28 @@ impl LsmManifestReader {
                 &self.base_stores,
                 &resolved,
             )?;
-            let (reader, meta) = open_sst_reader(
-                store,
+            let meta = open_sst_meta(
+                &store,
                 &full_path,
+                sst_ref,
+                &resolved.content_hash,
                 resolved.file_size_bytes,
-                false,
                 Some(&self.sst_cache),
             )
             .await?;
             for leaf in meta.leaf_dir.iter() {
-                if !key_range_overlaps_prefix(&leaf.min_order_key, &leaf.max_order_key, &prefix) {
+                if !key_range_overlaps_prefix(&leaf.min_key, &leaf.max_key, &prefix) {
                     continue;
                 }
-                let page =
-                    read_sst_leaf_bytes_cached(&reader, &meta, leaf.row_idx, Some(&self.sst_cache))
-                        .await?;
+                let page = fetch_leaf_bytes_cached(
+                    &store,
+                    &full_path,
+                    leaf.offset,
+                    leaf.length,
+                    &leaf.content_hash,
+                    Some(&self.sst_cache),
+                )
+                .await?;
                 for (key, pb_bytes) in decode_idx_base_leaf(&page)? {
                     if key.starts_with(&prefix) {
                         let mut idx = decode_index_metadata_bytes(&pb_bytes, contract)?;
@@ -1960,7 +1879,7 @@ impl LsmManifestReader {
 
         for run in &idx_root.l1_runs {
             for part in &run.partitions {
-                if !key_range_overlaps_prefix(&part.min_order_key, &part.max_order_key, &prefix) {
+                if !key_range_overlaps_prefix(&part.min_key, &part.max_key, &prefix) {
                     continue;
                 }
                 self.apply_idx_delta_sst_into(
@@ -1987,11 +1906,7 @@ impl LsmManifestReader {
                     )?;
                 }
                 Some(pb::l0_entry::Payload::SpilledSst(sst))
-                    if key_range_overlaps_prefix(
-                        &sst.min_order_key,
-                        &sst.max_order_key,
-                        &prefix,
-                    ) =>
+                    if key_range_overlaps_prefix(&sst.min_key, &sst.max_key, &prefix) =>
                 {
                     self.apply_idx_delta_sst_into(
                         manifest,
@@ -2028,16 +1943,16 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        let (reader, _meta) = open_sst_reader(
-            store,
+        let (_meta, pages) = read_whole_sst_leaves(
+            &store,
             &full_path,
-            resolved.file_size_bytes,
-            false,
+            sst_ref,
+            &resolved.content_hash,
             Some(&self.sst_cache),
         )
         .await?;
         let mut actions = Vec::new();
-        for page in read_all_sst_leaf_bytes(&reader).await? {
+        for page in pages {
             actions.extend(decode_idx_delta_leaf(&page)?);
         }
         Ok(actions)
@@ -2063,23 +1978,30 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        let (reader, meta) = open_sst_reader(
-            store,
+        let meta = open_sst_meta(
+            &store,
             &full_path,
+            sst_ref,
+            &resolved.content_hash,
             resolved.file_size_bytes,
-            false,
             Some(&self.sst_cache),
         )
         .await?;
         for leaf in meta.leaf_dir.iter() {
             if let Some(prefix) = prefix_filter
-                && !key_range_overlaps_prefix(&leaf.min_order_key, &leaf.max_order_key, prefix)
+                && !key_range_overlaps_prefix(&leaf.min_key, &leaf.max_key, prefix)
             {
                 continue;
             }
-            let page =
-                read_sst_leaf_bytes_cached(&reader, &meta, leaf.row_idx, Some(&self.sst_cache))
-                    .await?;
+            let page = fetch_leaf_bytes_cached(
+                &store,
+                &full_path,
+                leaf.offset,
+                leaf.length,
+                &leaf.content_hash,
+                Some(&self.sst_cache),
+            )
+            .await?;
             let actions = decode_idx_delta_leaf(&page)?;
             apply_idx_actions_into(
                 &actions,
@@ -2120,11 +2042,11 @@ impl LsmManifestReader {
                 .insert((r.effective_base_id, r.relative_path));
         }
 
-        let record_sst = |meta_objects: &mut HashSet<(Option<u32>, String)>,
+        let record_obj = |meta_objects: &mut HashSet<(Option<u32>, String)>,
                           parent_base: Option<u32>,
-                          sst: &pb::SstRef|
+                          obj: Option<&pb::RelativeObjectRef>|
          -> Result<()> {
-            if let Some(obj) = &sst.object {
+            if let Some(obj) = obj {
                 let r = resolve_nested_ref(parent_base, obj, &manifest.base_paths)?;
                 meta_objects.insert((r.effective_base_id, r.relative_path));
             }
@@ -2132,36 +2054,31 @@ impl LsmManifestReader {
         };
 
         if let Some(frag_root) = &loaded_sb.superblock.frag_root {
-            for sst in &frag_root.l2_base {
-                record_sst(&mut out.meta_objects, sb_base, sst)?;
+            for pack in &frag_root.l2_packs {
+                record_obj(&mut out.meta_objects, sb_base, pack.object.as_ref())?;
             }
             for run in &frag_root.l1_runs {
                 for sst in &run.partitions {
-                    record_sst(&mut out.meta_objects, sb_base, sst)?;
+                    record_obj(&mut out.meta_objects, sb_base, sst.object.as_ref())?;
                 }
-            }
-            for sst in &frag_root.fidx_ssts {
-                record_sst(&mut out.meta_objects, sb_base, sst)?;
             }
         }
         if let Some(idx_root) = &loaded_sb.superblock.idx_root {
             for sst in &idx_root.l2_base {
-                record_sst(&mut out.meta_objects, sb_base, sst)?;
+                record_obj(&mut out.meta_objects, sb_base, sst.object.as_ref())?;
             }
             for run in &idx_root.l1_runs {
                 for sst in &run.partitions {
-                    record_sst(&mut out.meta_objects, sb_base, sst)?;
+                    record_obj(&mut out.meta_objects, sb_base, sst.object.as_ref())?;
                 }
             }
         }
         for entry in lsm.frag_l0_tail.iter().chain(lsm.idx_l0_tail.iter()) {
             if let Some(pb::l0_entry::Payload::SpilledSst(sst)) = &entry.payload {
-                record_sst(&mut out.meta_objects, None, sst)?;
+                record_obj(&mut out.meta_objects, None, sst.object.as_ref())?;
             }
         }
 
-        // Also parse retained SSTs to return all live fragments and indices so GC protects
-        // `data/`, `_deletions/`, `_indices/`, overlays, FRI row maps, and managed blobs.
         out.fragments = self.resolve_all_fragments(manifest).await?;
         out.indices = self.resolve_all_indices(manifest).await?;
         Ok(out)
@@ -2232,7 +2149,7 @@ fn apply_idx_actions_into(
 }
 
 /// Coalesce a chronological list of fragment delta actions into at most one action per `frag_id`,
-/// sorted ascending by `order_key`.
+/// sorted ascending by `frag_id`.
 pub fn coalesce_action_list(
     actions: Vec<pb::LsmFragDeltaAction>,
 ) -> Result<Vec<pb::LsmFragDeltaAction>> {
@@ -2246,7 +2163,7 @@ pub fn coalesce_action_list(
         }
     }
     let mut out: Vec<pb::LsmFragDeltaAction> = by_id.into_values().collect();
-    out.sort_by(|a, b| a.order_key.cmp(&b.order_key));
+    out.sort_by_key(|a| a.frag_id);
     Ok(out)
 }
 
@@ -2254,7 +2171,6 @@ fn key_range_overlaps_prefix(min_key: &[u8], max_key: &[u8], prefix: &[u8]) -> b
     if max_key < prefix {
         return false;
     }
-    // Check if min_key is strictly past all keys starting with `prefix`.
     if min_key.len() >= prefix.len() && &min_key[..prefix.len()] > prefix {
         return false;
     }

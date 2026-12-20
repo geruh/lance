@@ -48,7 +48,6 @@ fn external_lsm_config() -> LsmConfig {
         inline_micro_table_bytes: 0,
         leaf_entries: 4,
         sst_leaves: 2,
-        inline_fidx_limit: 4,
         ..LsmConfig::default()
     }
 }

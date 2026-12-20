@@ -23,9 +23,9 @@ pub struct LsmCdcDiff {
     pub removed_fragment_ids: Vec<u64>,
     /// Fragments present in both `v1` and `v2` whose metadata changed (`(before, after)`).
     pub modified_fragments: Vec<(Fragment, Fragment)>,
-    /// Number of unchanged L2 base SSTs skipped in 0 GETs by the symmetric physical skip filter.
+    /// Number of unchanged L2 base packs skipped in 0 GETs by the symmetric physical skip filter.
     pub skipped_unchanged_ssts: usize,
-    /// Number of L2 base SSTs read during the diff.
+    /// Number of L2 base packs read during the diff.
     pub inspected_ssts: usize,
 }
 
@@ -45,16 +45,16 @@ pub fn is_data_unchanged_operation(operation: &Operation) -> bool {
     }
 }
 
-fn sst_has_overlapping_delta(
-    sst: &pb::SstRef,
+fn pack_has_overlapping_delta(
+    pack: &pb::LsmSstPackRef,
     l1_runs: &[pb::L1Run],
     l0_tail: &[pb::L0Entry],
 ) -> bool {
-    let min_k = sst.min_order_key.as_slice();
-    let max_k = sst.max_order_key.as_slice();
+    let min_id = pack.min_frag_id;
+    let max_id = pack.max_frag_id;
     for run in l1_runs {
         for part in &run.partitions {
-            if part.min_order_key.as_slice() <= max_k && part.max_order_key.as_slice() >= min_k {
+            if part.min_frag_id <= max_id && part.max_frag_id >= min_id {
                 return true;
             }
         }
@@ -62,16 +62,13 @@ fn sst_has_overlapping_delta(
     for entry in l0_tail {
         match &entry.payload {
             Some(pb::l0_entry::Payload::SpilledSst(delta_sst)) => {
-                if delta_sst.min_order_key.as_slice() <= max_k
-                    && delta_sst.max_order_key.as_slice() >= min_k
-                {
+                if delta_sst.min_frag_id <= max_id && delta_sst.max_frag_id >= min_id {
                     return true;
                 }
             }
             Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
                 for act in &delta.frag_actions {
-                    let k = act.order_key.as_slice();
-                    if k >= min_k && k <= max_k {
+                    if act.frag_id >= min_id && act.frag_id <= max_id {
                         return true;
                     }
                 }
@@ -84,17 +81,16 @@ fn sst_has_overlapping_delta(
 
 /// Compute a symmetric long-window CDC diff between two snapshots (`v1` -> `v2`).
 ///
-/// Physical skip invariant: an L2 base SST is skipped in **0 GETs** ONLY when:
-/// 1. It appears in BOTH `v1` and `v2` with identical `(content_hash, resolved_base_root, min_order_key, max_order_key)`;
-/// 2. Neither `v1` nor `v2` has any overlapping L1 or L0 delta covering `[min_order_key, max_order_key]`.
+/// Physical skip invariant: an L2 base pack is skipped in **0 GETs** ONLY when:
+/// 1. It appears in BOTH `v1` and `v2` with identical `(content_hash, resolved_base_root, min_frag_id, max_frag_id)`;
+/// 2. Neither `v1` nor `v2` has any overlapping L1 or L0 delta covering `[min_frag_id, max_frag_id]`.
 ///
-/// Any SST present on only one side (added or removed) is always diffed symmetrically.
+/// Any pack present on only one side (added or removed) is always diffed symmetrically.
 pub async fn diff_lsm_snapshots(
     reader: &LsmManifestReader,
     v1: &Manifest,
     v2: &Manifest,
 ) -> Result<LsmCdcDiff> {
-    // If either side is Flat or inline micro-table, perform exact logical diff directly.
     let (Some(lsm1), Some(lsm2)) = (&v1.manifest_lsm, &v2.manifest_lsm) else {
         let f1 = reader.resolve_all_fragments(v1).await?;
         let f2 = reader.resolve_all_fragments(v2).await?;
@@ -132,16 +128,14 @@ pub async fn diff_lsm_snapshots(
         .cloned()
         .unwrap_or_default();
 
-    // Build identity map of clean (delta-free) L2 SSTs on v1:
-    // key = (content_hash, resolved_base_path_string, min_order_key, max_order_key)
-    type SstIdentity = ([u8; 32], Option<String>, Vec<u8>, Vec<u8>);
+    type PackIdentity = ([u8; 32], Option<String>, u64, u64);
 
-    let sst_identity = |manifest: &Manifest,
-                        parent_base_id: Option<u32>,
-                        sst: &pb::SstRef|
-     -> Result<SstIdentity> {
-        let obj = sst.object.as_ref().ok_or_else(|| {
-            lance_core::Error::corrupt_file_named("manifest_lsm", "L2 SstRef missing object")
+    let pack_identity = |manifest: &Manifest,
+                         parent_base_id: Option<u32>,
+                         pack: &pb::LsmSstPackRef|
+     -> Result<PackIdentity> {
+        let obj = pack.object.as_ref().ok_or_else(|| {
+            lance_core::Error::corrupt_file_named("manifest_lsm", "L2 pack missing object")
         })?;
         let resolved = resolve_nested_ref(parent_base_id, obj, &manifest.base_paths)?;
         let base_root_str = resolved
@@ -151,22 +145,22 @@ pub async fn diff_lsm_snapshots(
         Ok((
             resolved.content_hash,
             base_root_str,
-            sst.min_order_key.clone(),
-            sst.max_order_key.clone(),
+            pack.min_frag_id,
+            pack.max_frag_id,
         ))
     };
 
-    let mut clean_v1_ids: HashSet<SstIdentity> = HashSet::new();
-    for sst in &root1.l2_base {
-        if !sst_has_overlapping_delta(sst, &root1.l1_runs, &lsm1.frag_l0_tail) {
-            clean_v1_ids.insert(sst_identity(v1, sb1.effective_base_id, sst)?);
+    let mut clean_v1_ids: HashSet<PackIdentity> = HashSet::new();
+    for pack in &root1.l2_packs {
+        if !pack_has_overlapping_delta(pack, &root1.l1_runs, &lsm1.frag_l0_tail) {
+            clean_v1_ids.insert(pack_identity(v1, sb1.effective_base_id, pack)?);
         }
     }
 
-    let mut skippable: HashSet<SstIdentity> = HashSet::new();
-    for sst in &root2.l2_base {
-        if !sst_has_overlapping_delta(sst, &root2.l1_runs, &lsm2.frag_l0_tail) {
-            let id = sst_identity(v2, sb2.effective_base_id, sst)?;
+    let mut skippable: HashSet<PackIdentity> = HashSet::new();
+    for pack in &root2.l2_packs {
+        if !pack_has_overlapping_delta(pack, &root2.l1_runs, &lsm2.frag_l0_tail) {
+            let id = pack_identity(v2, sb2.effective_base_id, pack)?;
             if clean_v1_ids.contains(&id) {
                 skippable.insert(id);
             }
@@ -175,26 +169,39 @@ pub async fn diff_lsm_snapshots(
 
     let skipped = skippable.len();
 
-    let mut v1_ssts = Vec::new();
-    for sst in &root1.l2_base {
-        let id = sst_identity(v1, sb1.effective_base_id, sst)?;
+    let mut v1_pack_indices = Vec::new();
+    for (idx, pack) in root1.l2_packs.iter().enumerate() {
+        let id = pack_identity(v1, sb1.effective_base_id, pack)?;
         if !skippable.contains(&id) {
-            v1_ssts.push(sst);
+            v1_pack_indices.push(idx);
         }
     }
-    let mut v2_ssts = Vec::new();
-    for sst in &root2.l2_base {
-        let id = sst_identity(v2, sb2.effective_base_id, sst)?;
+    let mut v2_pack_indices = Vec::new();
+    for (idx, pack) in root2.l2_packs.iter().enumerate() {
+        let id = pack_identity(v2, sb2.effective_base_id, pack)?;
         if !skippable.contains(&id) {
-            v2_ssts.push(sst);
+            v2_pack_indices.push(idx);
         }
     }
-    let inspected = v1_ssts.len() + v2_ssts.len();
+    let inspected = v1_pack_indices.len() + v2_pack_indices.len();
 
-    // Load non-skippable L2 SSTs + deltas on v1 and v2 concurrently.
     let (map1, map2) = tokio::try_join!(
-        load_cdc_side(reader, v1, sb1.effective_base_id, &v1_ssts, &root1, lsm1),
-        load_cdc_side(reader, v2, sb2.effective_base_id, &v2_ssts, &root2, lsm2),
+        load_cdc_side(
+            reader,
+            v1,
+            sb1.effective_base_id,
+            &v1_pack_indices,
+            &root1,
+            lsm1
+        ),
+        load_cdc_side(
+            reader,
+            v2,
+            sb2.effective_base_id,
+            &v2_pack_indices,
+            &root2,
+            lsm2
+        ),
     )?;
 
     Ok(logical_diff_maps(map1, map2, skipped, inspected))
@@ -204,14 +211,26 @@ async fn load_cdc_side(
     reader: &LsmManifestReader,
     manifest: &Manifest,
     sb_base_id: Option<u32>,
-    ssts: &[&pb::SstRef],
+    pack_indices: &[usize],
     root: &pb::FragDomainRoot,
     lsm: &crate::format::ManifestLsmMetadata,
 ) -> Result<HashMap<u64, Fragment>> {
-    let base_futs: Vec<_> = ssts
+    let base_futs: Vec<_> = pack_indices
         .iter()
         .copied()
-        .map(|sst| reader.read_all_frag_base_sst(manifest, sb_base_id, sst))
+        .map(|pack_idx| {
+            let pack = &root.l2_packs[pack_idx];
+            let pack_leaves: Vec<&pb::LsmFlatLeafPtr> = root
+                .l2_leaves
+                .iter()
+                .filter(|l| l.pack_idx as usize == pack_idx)
+                .collect();
+            async move {
+                reader
+                    .read_all_frag_base_pack(manifest, sb_base_id, pack, &pack_leaves)
+                    .await
+            }
+        })
         .collect();
     let base_fut = stream::iter(base_futs)
         .buffered(LSM_READ_CONCURRENCY)
@@ -221,14 +240,14 @@ async fn load_cdc_side(
 
     let mut map = HashMap::new();
     for batch in base_batches {
-        for (_, frag) in batch {
+        for frag in batch {
             map.insert(frag.id, frag);
         }
     }
     for act in all_actions {
         let fid = act.frag_id;
-        let prev = map.remove(&fid).map(|f| (act.order_key.clone(), f));
-        if let Some((_, next)) = super::codec::apply_frag_action_to_state(prev, act)? {
+        let prev = map.remove(&fid);
+        if let Some(next) = super::codec::apply_frag_action_to_state(prev, act)? {
             map.insert(fid, next);
         }
     }

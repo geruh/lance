@@ -254,7 +254,7 @@ impl TableSession {
         &self.index_cache
     }
 
-    /// The shared bounded cache for Manifest LSM SST directories, Superblocks, Schemas, and `fidx` tables.
+    /// The shared bounded cache for Manifest LSM SST dictionaries, directories, Superblocks, Schemas, and leaf pages.
     pub fn lsm_sst_cache(&self) -> &Arc<SstCache> {
         &self.lsm_sst_cache
     }

@@ -30,7 +30,7 @@ import "fragment_metadata.proto";
  * `base_paths[base_id]`.
  */
 message RelativeObjectRef {
-  // Normalized relative path under the resolved dataset root (e.g. `_meta/sst/{uuid}.lance`).
+  // Normalized relative path under the resolved dataset root (e.g. `_meta/sst/{uuid}.sst`).
   string relative_path = 1;
 
   /* Absent inherits the containing object's resolved dataset root.
@@ -48,13 +48,19 @@ message RelativeObjectRef {
 // Logical metadata domain compacted independently under the same atomic Commit Pointer CAS.
 enum LsmDomain {
   LSM_DOMAIN_UNSPECIFIED = 0;
-  // Fragment metadata domain (fragments, data files, overlays, deletions, row lineage, fidx).
+  // Fragment metadata domain (fragments, data files, overlays, deletions, row lineage).
   LSM_DOMAIN_FRAG = 1;
   // Index metadata domain (secondary indices, FRI, and MemWAL system index entries).
   LSM_DOMAIN_IDX = 2;
 }
 
-// Reference to an immutable native Lance File v2.2 Metadata LSM SSTable (`_meta/sst/{uuid}.lance`).
+/* Reference to an immutable packed Protobuf+Zstd Metadata LSM SSTable (`_meta/sst/{uuid}.sst`).
+ *
+ * Used for fragment L0/L1 delta SSTs (keyed by `min_frag_id..=max_frag_id`) and index
+ * L0/L1/L2 SSTs (keyed by unsigned lexicographic `min_key..=max_key`).
+ * Exact byte ranges for the SST's contiguous `[dict][dir][filter]` suffix are carried here so
+ * cold opens read metadata in 1 Range GET with zero footer probe round-trips.
+ */
 message SstRef {
   // Relative object location, content hash, and exact size.
   RelativeObjectRef object = 1;
@@ -65,49 +71,128 @@ message SstRef {
   // Maximum commit sequence number represented in this SST.
   uint64 max_seq = 3;
 
-  /* Inclusive minimum unsigned lexicographic sort key in this SST.
-   * For `LSM_DOMAIN_FRAG` this is the variable-length byte `order_key` (len >= 4).
-   * For `LSM_DOMAIN_IDX` this is the index key (`name\0` + 16-byte UUID).
-   */
-  bytes min_order_key = 4;
+  // Inclusive minimum fragment ID in this SST (`LSM_DOMAIN_FRAG`).
+  uint64 min_frag_id = 4;
 
-  // Inclusive maximum unsigned lexicographic sort key in this SST.
-  bytes max_order_key = 5;
+  // Inclusive maximum fragment ID in this SST (`LSM_DOMAIN_FRAG`).
+  uint64 max_frag_id = 5;
+
+  // Inclusive minimum unsigned lexicographic index key (`name\0` + 16-byte UUID, `LSM_DOMAIN_IDX`).
+  bytes min_key = 6;
+
+  // Inclusive maximum unsigned lexicographic index key (`LSM_DOMAIN_IDX`).
+  bytes max_key = 7;
 
   // Number of live entries (L2 base) or delta action entries (L0/L1 delta) in this SST.
-  uint64 num_entries = 6;
+  uint64 num_entries = 8;
 
-  /* Exact sum of visible rows across all live fragments in an L2 base SST.
+  /* Exact sum of visible rows across all live fragments in a base SST.
    * Absent for delta SSTs or whenever any fragment in the SST has an unknown row count.
    */
-  optional uint64 visible_rows = 7;
+  optional uint64 visible_rows = 9;
 
   // Signed net visible-row delta across entries in an L0/L1 delta SST.
-  sint64 visible_rows_delta = 8;
+  sint64 visible_rows_delta = 10;
 
   /* True when any fragment entry in this SST has an unknown visible-row count
    * (e.g. legacy fragments without physical_rows). Forces exact fallback during `take(offset)`.
    */
-  bool has_unknown_visible_rows = 9;
+  bool has_unknown_visible_rows = 11;
 
-  /* Advisory size in bytes of the Lance v2.2 metadata suffix (from global buffer 0 to EOF).
-   * Absent if unknown; when present, enables single-tail-read cold SST open.
-   */
-  optional uint64 file_metadata_size_bytes = 10;
+  // Byte offset and length of the Zstd-compressed `LsmLayoutDict` block (0 len if empty).
+  uint64 dict_offset = 12;
+  uint32 dict_len = 13;
+
+  // Byte offset and length of the Zstd-compressed `LsmLeafDirectory` block.
+  uint64 dir_offset = 14;
+  uint32 dir_len = 15;
+
+  // Byte offset and length of the optional `RoaringBitmap` touched-frag_id filter (0 len if none).
+  uint64 filter_offset = 16;
+  uint32 filter_len = 17;
 
   /* Commit-time starting row ID when resolving commit-position-independent spilled L0 SSTs.
    * Absent for materialized L1/L2 SSTs or when not applicable.
    */
-  optional uint64 row_id_base = 11;
-
-  /* Commit-time base order key when resolving commit-position-independent spilled append SSTs.
-   * Absent for materialized L1/L2 SSTs or when explicit order keys are stored per entry.
-   */
-  optional bytes order_key_base = 12;
+  optional uint64 row_id_base = 18;
 }
 
-/* One L1 delta run, partitioned along active L2 SST boundaries so no delta partition
- * straddles two L2 base SSTs.
+/* One immutable L2 fragment SST pack file (`_meta/sst/fb-{uuid}.sst`) referenced from
+ * `FragDomainRoot.l2_packs`. Up to `sst_leaves` compressed leaf pages share one pack object
+ * and one per-pack `LsmLayoutDict`.
+ */
+message LsmSstPackRef {
+  // Relative object location, content hash, and exact size.
+  RelativeObjectRef object = 1;
+
+  // Materialization commit sequence of this L2 pack.
+  uint64 seq = 2;
+
+  // Inclusive minimum fragment ID across all leaves in this pack.
+  uint64 min_frag_id = 3;
+
+  // Inclusive maximum fragment ID across all leaves in this pack.
+  uint64 max_frag_id = 4;
+
+  // Total live fragments across all leaves in this pack.
+  uint64 num_entries = 5;
+
+  /* Exact sum of visible rows across all leaves in this pack.
+   * Absent whenever any fragment in the pack has an unknown row count.
+   */
+  optional uint64 visible_rows = 6;
+
+  // True if any fragment in this pack has an unknown visible-row count.
+  bool has_unknown_visible_rows = 7;
+
+  // Exact byte range of the Zstd-compressed `LsmLayoutDict` block inside this pack.
+  uint64 dict_offset = 8;
+  uint32 dict_len = 9;
+
+  // Exact byte range of the self-describing `LsmLeafDirectory` block inside this pack.
+  uint64 dir_offset = 10;
+  uint32 dir_len = 11;
+}
+
+/* Flat leaf byte-range pointer promoted directly into `FragDomainRoot.l2_leaves`.
+ *
+ * Enables 1-RTT cold point lookups (`parallel(dict rGET, leaf rGET)`) directly from the
+ * Superblock with zero SST footer round-trips.
+ */
+message LsmFlatLeafPtr {
+  // Index into `FragDomainRoot.l2_packs`.
+  uint32 pack_idx = 1;
+
+  // Exact byte offset of the Zstd-compressed `LsmFragLeafPage` inside the pack.
+  uint64 offset = 2;
+
+  // Exact compressed byte length of the leaf payload.
+  uint32 length = 3;
+
+  // Inclusive minimum fragment ID in this leaf.
+  uint64 min_frag_id = 4;
+
+  // Inclusive maximum fragment ID in this leaf.
+  uint64 max_frag_id = 5;
+
+  // Number of live fragments in this leaf.
+  uint32 num_entries = 6;
+
+  // Global prefix sum of visible rows strictly before this leaf across `l2_leaves` (0 if unknown).
+  uint64 visible_rows_prefix_sum = 7;
+
+  // Exact visible rows inside this leaf (0 if `has_unknown_visible_rows` is true).
+  uint64 leaf_visible_rows = 8;
+
+  // True if any fragment in this leaf has an unknown visible-row count.
+  bool has_unknown_visible_rows = 9;
+
+  // 32-byte BLAKE3 digest of the compressed leaf bytes for per-Range-GET integrity verification.
+  bytes content_hash = 10;
+}
+
+/* One L1 delta run, partitioned along active L2 pack boundaries so no delta partition
+ * straddles two L2 base packs.
  */
 message L1Run {
   // Minimum commit sequence included in this run.
@@ -116,38 +201,23 @@ message L1Run {
   // Maximum commit sequence included in this run.
   uint64 max_seq = 2;
 
-  // Non-overlapping delta SSTs sorted by `min_order_key`.
+  // Non-overlapping delta SSTs sorted ascending by `min_frag_id` (frag) or `min_key` (idx).
   repeated SstRef partitions = 3;
-}
-
-/* Sparse secondary index entry mapping a fragment ID to its non-default `order_key`.
- * Only fragments whose `order_key` differs from `u32::to_be_bytes(frag_id)` need an entry.
- */
-message FidxEntry {
-  uint64 frag_id = 1;
-
-  /* Present gives the live fragment's `order_key` (len >= 4).
-   * Absent is a tombstone indicating the fragment was removed or reverted to default key.
-   */
-  optional bytes order_key = 2;
 }
 
 // Independent compaction root for the fragment metadata domain (`LSM_DOMAIN_FRAG`).
 message FragDomainRoot {
-  // Highest commit sequence materialized into `l1_runs` / `l2_base`.
+  // Highest commit sequence materialized into `l1_runs` / `l2_packs`.
   uint64 materialized_seq = 1;
 
-  // Bounded L1 delta runs (newest last), each partitioned along L2 boundaries.
+  // Bounded L1 delta runs (newest last), each partitioned along `l2_packs` boundaries.
   repeated L1Run l1_runs = 2;
 
-  // Non-overlapping L2 base SSTs sorted by `min_order_key`.
-  repeated SstRef l2_base = 3;
+  // Interned non-overlapping L2 base SST packs sorted ascending by `min_frag_id`.
+  repeated LsmSstPackRef l2_packs = 3;
 
-  // Inline sparse `frag_id -> order_key` redirects when count is small (<= 256).
-  repeated FidxEntry inline_fidx = 4;
-
-  // External sorted `fidx` SSTs when redirect count exceeds the inline threshold.
-  repeated SstRef fidx_ssts = 5;
+  // Flat sorted L2 leaf directory referencing `l2_packs[pack_idx]`, sorted ascending by `min_frag_id`.
+  repeated LsmFlatLeafPtr l2_leaves = 4;
 }
 
 // Independent compaction root for the index metadata domain (`LSM_DOMAIN_IDX`).
@@ -158,12 +228,12 @@ message IdxDomainRoot {
   // Bounded L1 index delta runs (newest last).
   repeated L1Run l1_runs = 2;
 
-  // Non-overlapping L2 index base SSTs sorted by `min_order_key`.
+  // Non-overlapping L2 index base SSTs sorted ascending by `min_key`.
   repeated SstRef l2_base = 3;
 }
 
 /* Immutable Superblock persisted at `_meta/sb/{uuid}.sb` (or embedded in InlineLsmSuperblock
- * for micro-tables <= 4 KiB).
+ * for micro-tables <= 32 KiB).
  */
 message LsmSuperblock {
   FragDomainRoot frag_root = 1;
@@ -175,19 +245,18 @@ message LsmSuperblock {
   optional RelativeObjectRef recent_tx_index_ref = 3;
 }
 
-/* Micro-table inline representation (`<= 4 KiB`, zero `_meta/` SST objects).
- * When `inline_fragments` is non-empty, `superblock.frag_root.l2_base` MUST be empty.
+/* Micro-table inline representation (`<= 32 KiB`, zero `_meta/` SST objects).
+ * When `inline_fragments` is non-empty, `superblock.frag_root.l2_packs` and `l2_leaves` MUST be empty.
+ * `inline_fragments` are stored in ascending `fragment.id` order.
  */
 message InlineLsmSuperblock {
   LsmSuperblock superblock = 1;
   repeated DataFragment inline_fragments = 2;
-  // Parallel to `inline_fragments`: exact `order_key` of each inline fragment.
-  repeated bytes inline_order_keys = 3;
   // Serialized `pb::IndexMetadata` bytes for inline indices (avoids circular import with table.proto).
-  repeated bytes inline_indices_pb = 4;
+  repeated bytes inline_indices_pb = 3;
 }
 
-// SST-local column layout shape stored in Global Buffer 1 (`LsmLayoutDict`).
+// SST-local column layout shape stored in the SST's `LsmLayoutDict` block.
 message LsmLayoutShape {
   repeated int32 fields = 1;
   repeated int32 column_indices = 2;
@@ -195,13 +264,13 @@ message LsmLayoutShape {
   uint32 file_minor_version = 4;
 }
 
-// SST-local Global Buffer 1 dictionary mapping `layout_shape_id` (0-based index) to column shape.
+// SST-local dictionary mapping `layout_shape_id` (0-based index) to column shape.
 message LsmLayoutDict {
   repeated LsmLayoutShape shapes = 1;
 }
 
 /* Lossless compact representation of `DataFile` inside an SST leaf page.
- * References `layout_shape_id` in the enclosing SST's Global Buffer 1 (`LsmLayoutDict`).
+ * References `layout_shape_id` in the enclosing SST's `LsmLayoutDict`.
  */
 message LsmCompactDataFile {
   string path = 1;
@@ -213,39 +282,38 @@ message LsmCompactDataFile {
 
 // Lossless compact representation of `DataFragment` inside an SST leaf page.
 message LsmCompactFragment {
-  bytes order_key = 1;
-  uint64 id = 2;
-  repeated LsmCompactDataFile files = 3;
-  repeated DataOverlayFile overlays = 4;
-  DeletionFile deletion_file = 5;
+  uint64 id = 1;
+  repeated LsmCompactDataFile files = 2;
+  repeated DataOverlayFile overlays = 3;
+  DeletionFile deletion_file = 4;
   oneof row_id_sequence {
-    bytes inline_row_ids = 6;
-    RowLineageColumn column_row_ids = 7;
+    bytes inline_row_ids = 5;
+    RowLineageColumn column_row_ids = 6;
   }
   oneof last_updated_at_version_sequence {
-    bytes inline_last_updated_at_versions = 8;
-    RowLineageColumn column_last_updated_at_versions = 9;
+    bytes inline_last_updated_at_versions = 7;
+    RowLineageColumn column_last_updated_at_versions = 8;
   }
   oneof created_at_version_sequence {
-    bytes inline_created_at_versions = 10;
-    RowLineageColumn column_created_at_versions = 11;
+    bytes inline_created_at_versions = 9;
+    RowLineageColumn column_created_at_versions = 10;
   }
-  uint64 physical_rows = 12;
-  optional uint32 clustering_id = 13;
-  map<string, string> metadata = 14;
+  uint64 physical_rows = 11;
+  optional uint32 clustering_id = 12;
+  map<string, string> metadata = 13;
 }
 
-// One logical leaf row stored in the `leaf_page: Binary` column of a fragment L2 base SST.
+// One logical leaf page inside a fragment L2 base SST (Zstd-compressed on disk).
 message LsmFragLeafPage {
   repeated LsmCompactFragment fragments = 1;
 }
 
-// One logical leaf row stored in the `leaf_page: Binary` column of a fragment L0/L1 delta SST.
+// One logical leaf page inside a fragment L0/L1 delta SST (Zstd-compressed on disk).
 message LsmFragDeltaLeafPage {
   repeated LsmFragDeltaAction actions = 1;
 }
 
-// One logical leaf row stored in the `leaf_page: Binary` column of an index L2 base SST.
+// One logical leaf page inside an index L2 base SST (Zstd-compressed on disk).
 message LsmIdxLeafPage {
   // Index sort keys (`name\0` + 16-byte UUID), parallel to `indices_pb`.
   repeated bytes keys = 1;
@@ -253,30 +321,33 @@ message LsmIdxLeafPage {
   repeated bytes indices_pb = 2;
 }
 
-// One logical leaf row stored in the `leaf_page: Binary` column of an index L0/L1 delta SST.
+// One logical leaf page inside an index L0/L1 delta SST (Zstd-compressed on disk).
 message LsmIdxDeltaLeafPage {
   repeated LsmIdxDeltaAction actions = 1;
 }
 
-// One entry in Global Buffer 2 (`LsmLeafDirectory`) of a Metadata LSM SST.
+// One entry in the `LsmLeafDirectory` block of a packed Metadata LSM SST.
 message LsmLeafDirEntry {
-  uint32 row_idx = 1;
-  bytes min_order_key = 2;
-  bytes max_order_key = 3;
-  uint64 min_frag_id = 4;
-  uint64 max_frag_id = 5;
-  uint32 num_entries = 6;
-  // Prefix sum of visible rows strictly before this leaf (L2 base SSTs; 0 if unknown).
-  uint64 visible_rows_prefix_sum = 7;
-  // Visible rows inside this leaf (L2 base SSTs).
-  uint64 leaf_visible_rows = 8;
+  uint32 leaf_idx = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+  bytes content_hash = 4;
+  uint64 min_frag_id = 5;
+  uint64 max_frag_id = 6;
+  bytes min_key = 7;
+  bytes max_key = 8;
+  uint32 num_entries = 9;
+  // Prefix sum of visible rows strictly before this leaf (base SSTs; 0 if unknown).
+  uint64 visible_rows_prefix_sum = 10;
+  // Visible rows inside this leaf (base SSTs).
+  uint64 leaf_visible_rows = 11;
   // Signed net visible-row delta across actions in this leaf (L0/L1 delta SSTs).
-  sint64 visible_rows_delta = 9;
+  sint64 visible_rows_delta = 12;
   // True if any entry in this leaf has an unknown visible-row count.
-  bool has_unknown_visible_rows = 10;
+  bool has_unknown_visible_rows = 13;
 }
 
-// Global Buffer 2 of a Metadata LSM SST: directory routing each row in `leaf_page`.
+// Self-describing leaf directory embedded inside every packed Metadata LSM SST.
 message LsmLeafDirectory {
   repeated LsmLeafDirEntry entries = 1;
 }
@@ -284,31 +355,30 @@ message LsmLeafDirectory {
 // Authoritative post-image fragment delta action with strict previous-state chain verification.
 message LsmFragDeltaAction {
   uint64 frag_id = 1;
-  bytes order_key = 2;
 
   /* Exact visible-row count before this action (`None` for brand-new fragment or legacy unknown).
    * Compaction verifies this matches the prior state and rejects mismatches as corruption.
    */
-  optional uint64 prev_visible_rows = 3;
+  optional uint64 prev_visible_rows = 2;
 
   // Exact visible-row count after this action (`None` for removal or legacy unknown).
-  optional uint64 new_visible_rows = 4;
+  optional uint64 new_visible_rows = 3;
 
   // True if the prior fragment existed with an unknown visible-row count.
-  bool prev_had_unknown_rows = 5;
+  bool prev_had_unknown_rows = 4;
 
   // True if the resulting fragment has an unknown visible-row count.
-  bool new_has_unknown_rows = 6;
+  bool new_has_unknown_rows = 5;
 
   /* 32-byte BLAKE3 digest of canonical serialized prior `DeletionFile`.
    * Absent when the fragment did not exist or had no deletion file prior to this action.
    */
-  optional bytes prev_deletion_digest = 7;
+  optional bytes prev_deletion_digest = 6;
 
   /* 32-byte BLAKE3 digest of canonical serialized resulting `DeletionFile`.
    * Absent when the fragment is removed or has no deletion file after this action.
    */
-  optional bytes new_deletion_digest = 8;
+  optional bytes new_deletion_digest = 7;
 
   // Replace or clear only the fragment's deletion file.
   message ReplaceDeletionFile {
@@ -321,13 +391,13 @@ message LsmFragDeltaAction {
 
   oneof action {
     // Complete post-image fragment record (self-contained; uses `DataFragment`).
-    DataFragment upsert_fragment = 9;
+    DataFragment upsert_fragment = 8;
     // Update or clear the deletion file on an existing fragment.
-    ReplaceDeletionFile replace_deletion_file = 10;
+    ReplaceDeletionFile replace_deletion_file = 9;
     // Remove an existing fragment.
-    RemoveFragment remove_fragment = 11;
-    // Compact fragment record (used inside delta SSTs referencing the SST's GB1 `LsmLayoutDict`).
-    LsmCompactFragment upsert_compact_fragment = 12;
+    RemoveFragment remove_fragment = 10;
+    // Compact fragment record (used inside delta SSTs referencing the SST's `LsmLayoutDict`).
+    LsmCompactFragment upsert_compact_fragment = 11;
   }
 }
 
@@ -352,7 +422,6 @@ message LsmIdxDeltaAction {
 message L0InlineDelta {
   repeated LsmFragDeltaAction frag_actions = 1;
   repeated LsmIdxDeltaAction idx_actions = 2;
-  repeated FidxEntry fidx_updates = 3;
 }
 
 // One commit's L0 entry carried in `ManifestLsmMetadata`.
@@ -407,35 +476,30 @@ message ManifestLsmMetadata {
    */
   string tx_uuid = 3;
 
-  /* Monotonic highest `order_key` ever assigned in this lineage.
-   * Empty only before the first fragment is committed; Restore takes `max(current, target)`.
-   */
-  bytes tail_order_key = 4;
-
   // Exact count of live fragments in this snapshot.
-  uint64 total_fragments = 5;
+  uint64 total_fragments = 4;
 
   // Exact sum of physical rows across all live fragments (`None` if any fragment has unknown count).
-  optional uint64 total_rows = 6;
+  optional uint64 total_rows = 5;
 
   // Exact sum of visible rows across all live fragments (`None` if any fragment has unknown count).
-  optional uint64 visible_rows = 7;
+  optional uint64 visible_rows = 6;
 
   /* Optional external schema snapshot (`_meta/schema/{uuid}.pb`).
    * Absent means schema lives inline in outer `Manifest.fields` / `Manifest.schema_metadata`.
    * Present means outer `Manifest.fields` MUST be empty.
    */
-  optional RelativeObjectRef schema_ref = 8;
+  optional RelativeObjectRef schema_ref = 7;
 
-  // Unified Superblock: inline for micro-tables (`<= 4 KiB`), external ref otherwise.
+  // Unified Superblock: inline for micro-tables (`<= 32 KiB`), external ref otherwise.
   oneof superblock {
-    InlineLsmSuperblock inline_superblock = 9;
-    RelativeObjectRef external_superblock = 10;
+    InlineLsmSuperblock inline_superblock = 8;
+    RelativeObjectRef external_superblock = 9;
   }
 
   // Pending fragment L0 entries with `seq` strictly increasing in `(frag_root.materialized_seq, version]`.
-  repeated L0Entry frag_l0_tail = 11;
+  repeated L0Entry frag_l0_tail = 10;
 
   // Pending index L0 entries with `seq` strictly increasing in `(idx_root.materialized_seq, version]`.
-  repeated L0Entry idx_l0_tail = 12;
+  repeated L0Entry idx_l0_tail = 11;
 }

@@ -4,14 +4,15 @@
 //! Disaggregated Metadata LSM engine for Lance table manifests (`FLAG_MANIFEST_LSM`).
 //!
 //! Replaces monolithic flat Protobuf manifests with three orthogonal primitives over
-//! native Lance File v2.2 SSTables:
+//! minimal packed Protobuf+Zstd SSTables:
 //! 1. Commit Pointer (`Manifest.manifest_lsm`, field 22, outer `Manifest` remains sole authority);
-//! 2. Native Lance File v2.2 SSTables (`_meta/sst/*.lance`, `1-row-per-leaf Binary fullzip+zstd`);
-//! 3. Immutable Superblock (`_meta/sb/*.sb`) with independent `frag` and `idx` compaction roots.
+//! 2. Packed Protobuf+Zstd SSTables (`_meta/sst/*.sst`, Zstd-compressed leaf pages + per-pack
+//!    `LsmLayoutDict` + self-describing directory + optional `RoaringBitmap` filter);
+//! 3. Immutable Superblock (`_meta/sb/*.sb`) carrying a flat L2 leaf byte-range directory
+//!    (`l2_packs` + `l2_leaves`) and independent `frag` / `idx` compaction roots.
 
 pub mod cdc;
 pub mod codec;
-pub mod order_key;
 pub mod sst;
 pub mod store;
 pub mod writer;
@@ -26,11 +27,6 @@ pub use codec::{
     decode_index_metadata_bytes, deletion_file_digest, encode_index_metadata,
     fragment_visible_rows, index_sort_key, make_remove_frag_action, make_replace_deletion_action,
     make_upsert_frag_action,
-};
-pub use order_key::{
-    RewriteKeyAssignment, RewriteKeyGroup, allocate_half_open_keys, assign_append_order_key,
-    assign_cutover_order_keys, assign_rewrite_order_keys, default_order_key, is_default_order_key,
-    midpoint_between, next_tail_order_key,
 };
 pub use sst::{
     CachedSstMeta, DEFAULT_LEAF_ENTRIES, DEFAULT_SST_CACHE_BYTES, DEFAULT_SST_LEAVES, SstCache,

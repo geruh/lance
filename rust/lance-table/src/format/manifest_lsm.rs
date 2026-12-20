@@ -65,7 +65,7 @@ impl TryFrom<i32> for LsmDomain {
 /// Unified Superblock storage mode on a Commit Pointer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LsmSuperblockLocation {
-    /// Micro-table fast path (`<= 4 KiB`, zero external `_meta/` SST objects).
+    /// Micro-table fast path (`<= 32 KiB`, zero external `_meta/` SST objects).
     Inline(Box<pb::InlineLsmSuperblock>),
     /// External immutable Superblock at `_meta/sb/{uuid}.sb`.
     External(pb::RelativeObjectRef),
@@ -89,8 +89,6 @@ pub struct ManifestLsmMetadata {
     pub parent_version: Option<u64>,
     /// Branch-scoped transaction UUID (`Transaction.uuid`).
     pub tx_uuid: String,
-    /// Monotonic highest `order_key` ever assigned in this lineage.
-    pub tail_order_key: Vec<u8>,
     /// Exact count of live fragments in this snapshot.
     pub total_fragments: u64,
     /// Exact sum of physical rows across all live fragments, if known for all fragments.
@@ -110,7 +108,6 @@ pub struct ManifestLsmMetadata {
 impl DeepSizeOf for ManifestLsmMetadata {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         self.tx_uuid.deep_size_of_children(context)
-            + self.tail_order_key.deep_size_of_children(context)
             + self.schema_ref.as_ref().map_or(0, Message::encoded_len)
             + self.superblock.deep_size_of_children(context)
             + self
@@ -162,8 +159,8 @@ pub fn validate_relative_object_ref(obj: &pb::RelativeObjectRef, label: &str) ->
     Ok(())
 }
 
-/// Validate an [`pb::SstRef`] wire entry.
-pub fn validate_sst_ref(sst: &pb::SstRef, label: &str) -> Result<()> {
+/// Validate an [`pb::SstRef`] wire entry for `domain`.
+pub fn validate_sst_ref(sst: &pb::SstRef, domain: LsmDomain, label: &str) -> Result<()> {
     let obj = sst.object.as_ref().ok_or_else(|| {
         Error::corrupt_file_named(
             "manifest_lsm",
@@ -181,24 +178,106 @@ pub fn validate_sst_ref(sst: &pb::SstRef, label: &str) -> Result<()> {
         ));
     }
     if sst.num_entries > 0 {
-        if sst.min_order_key.is_empty() || sst.max_order_key.is_empty() {
-            return Err(Error::corrupt_file_named(
-                "manifest_lsm",
-                format!(
-                    "{label} ('{}') has {} entries but empty key bounds",
-                    obj.relative_path, sst.num_entries
-                ),
-            ));
+        match domain {
+            LsmDomain::Frag => {
+                if sst.min_frag_id > sst.max_frag_id {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!(
+                            "{label} ('{}') has inverted frag_id range [{}, {}]",
+                            obj.relative_path, sst.min_frag_id, sst.max_frag_id
+                        ),
+                    ));
+                }
+            }
+            LsmDomain::Idx => {
+                if sst.min_key.is_empty() || sst.max_key.is_empty() {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!(
+                            "{label} ('{}') has {} entries but empty index key bounds",
+                            obj.relative_path, sst.num_entries
+                        ),
+                    ));
+                }
+                if sst.min_key > sst.max_key {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!(
+                            "{label} ('{}') has inverted index key range",
+                            obj.relative_path
+                        ),
+                    ));
+                }
+            }
         }
-        if sst.min_order_key > sst.max_order_key {
-            return Err(Error::corrupt_file_named(
-                "manifest_lsm",
-                format!(
-                    "{label} ('{}') has inverted order_key range",
-                    obj.relative_path
-                ),
-            ));
+    }
+    let size = obj.file_size_bytes;
+    let check_range = |off: u64, len: u32, name: &str| -> Result<()> {
+        if len > 0 {
+            let end = off.checked_add(u64::from(len)).ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "{label} ('{}') {name} range overflows u64",
+                        obj.relative_path
+                    ),
+                )
+            })?;
+            if end > size {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "{label} ('{}') {name} range [{off}..{end}] exceeds file_size_bytes {size}",
+                        obj.relative_path
+                    ),
+                ));
+            }
         }
+        Ok(())
+    };
+    check_range(sst.dict_offset, sst.dict_len, "dict")?;
+    check_range(sst.dir_offset, sst.dir_len, "dir")?;
+    check_range(sst.filter_offset, sst.filter_len, "filter")?;
+    Ok(())
+}
+
+/// Validate an [`pb::LsmSstPackRef`] wire entry.
+pub fn validate_pack_ref(pack: &pb::LsmSstPackRef, label: &str) -> Result<()> {
+    let obj = pack.object.as_ref().ok_or_else(|| {
+        Error::corrupt_file_named(
+            "manifest_lsm",
+            format!("{label} is missing object reference"),
+        )
+    })?;
+    validate_relative_object_ref(obj, label)?;
+    if pack.num_entries > 0 && pack.min_frag_id > pack.max_frag_id {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!(
+                "{label} ('{}') has inverted frag_id range [{}, {}]",
+                obj.relative_path, pack.min_frag_id, pack.max_frag_id
+            ),
+        ));
+    }
+    let size = obj.file_size_bytes;
+    if pack.dict_len > 0 && pack.dict_offset.saturating_add(u64::from(pack.dict_len)) > size {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!(
+                "{label} ('{}') dict range exceeds file size",
+                obj.relative_path
+            ),
+        ));
+    }
+    if pack.dir_len > 0 && pack.dir_offset.saturating_add(u64::from(pack.dir_len)) > size {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!(
+                "{label} ('{}') dir range exceeds file size",
+                obj.relative_path
+            ),
+        ));
     }
     Ok(())
 }
@@ -206,21 +285,69 @@ pub fn validate_sst_ref(sst: &pb::SstRef, label: &str) -> Result<()> {
 /// Validate a [`pb::LsmSuperblock`] decoded from inline or external storage.
 pub fn validate_superblock(sb: &pb::LsmSuperblock) -> Result<()> {
     if let Some(frag_root) = &sb.frag_root {
-        let mut prev_max: Option<&[u8]> = None;
-        for (idx, sst) in frag_root.l2_base.iter().enumerate() {
-            validate_sst_ref(sst, &format!("frag_root.l2_base[{idx}]"))?;
-            if let Some(prev) = prev_max
-                && prev >= sst.min_order_key.as_slice()
+        let mut prev_pack_max: Option<u64> = None;
+        for (idx, pack) in frag_root.l2_packs.iter().enumerate() {
+            validate_pack_ref(pack, &format!("frag_root.l2_packs[{idx}]"))?;
+            if let Some(prev) = prev_pack_max
+                && prev >= pack.min_frag_id
             {
                 return Err(Error::corrupt_file_named(
                     "manifest_lsm",
                     format!(
-                        "frag_root.l2_base[{idx}] overlaps or is out of order with previous SST"
+                        "frag_root.l2_packs[{idx}] overlaps or is out of order with previous pack"
                     ),
                 ));
             }
-            if sst.num_entries > 0 {
-                prev_max = Some(sst.max_order_key.as_slice());
+            if pack.num_entries > 0 {
+                prev_pack_max = Some(pack.max_frag_id);
+            }
+        }
+        let mut prev_leaf_max: Option<u64> = None;
+        for (idx, leaf) in frag_root.l2_leaves.iter().enumerate() {
+            let pack = frag_root.l2_packs.get(leaf.pack_idx as usize).ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "frag_root.l2_leaves[{idx}] references invalid pack_idx {} (packs len {})",
+                        leaf.pack_idx,
+                        frag_root.l2_packs.len()
+                    ),
+                )
+            })?;
+            let pack_size = pack.object.as_ref().map_or(0, |o| o.file_size_bytes);
+            if leaf.offset.saturating_add(u64::from(leaf.length)) > pack_size {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("frag_root.l2_leaves[{idx}] byte range exceeds pack file size"),
+                ));
+            }
+            if leaf.content_hash.len() != 32 {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "frag_root.l2_leaves[{idx}] has invalid content_hash length {}, expected 32",
+                        leaf.content_hash.len()
+                    ),
+                ));
+            }
+            if leaf.num_entries > 0 && leaf.min_frag_id > leaf.max_frag_id {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("frag_root.l2_leaves[{idx}] has inverted frag_id range"),
+                ));
+            }
+            if let Some(prev) = prev_leaf_max
+                && prev >= leaf.min_frag_id
+            {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "frag_root.l2_leaves[{idx}] overlaps or is out of order with previous leaf"
+                    ),
+                ));
+            }
+            if leaf.num_entries > 0 {
+                prev_leaf_max = Some(leaf.max_frag_id);
             }
         }
         for (run_idx, run) in frag_root.l1_runs.iter().enumerate() {
@@ -233,14 +360,15 @@ pub fn validate_superblock(sb: &pb::LsmSuperblock) -> Result<()> {
                     ),
                 ));
             }
-            let mut prev_part_max: Option<&[u8]> = None;
+            let mut prev_part_max: Option<u64> = None;
             for (part_idx, part) in run.partitions.iter().enumerate() {
                 validate_sst_ref(
                     part,
+                    LsmDomain::Frag,
                     &format!("frag_root.l1_runs[{run_idx}].partitions[{part_idx}]"),
                 )?;
                 if let Some(prev) = prev_part_max
-                    && prev >= part.min_order_key.as_slice()
+                    && prev >= part.min_frag_id
                 {
                     return Err(Error::corrupt_file_named(
                         "manifest_lsm",
@@ -250,20 +378,17 @@ pub fn validate_superblock(sb: &pb::LsmSuperblock) -> Result<()> {
                     ));
                 }
                 if part.num_entries > 0 {
-                    prev_part_max = Some(part.max_order_key.as_slice());
+                    prev_part_max = Some(part.max_frag_id);
                 }
             }
-        }
-        for (idx, sst) in frag_root.fidx_ssts.iter().enumerate() {
-            validate_sst_ref(sst, &format!("frag_root.fidx_ssts[{idx}]"))?;
         }
     }
     if let Some(idx_root) = &sb.idx_root {
         let mut prev_max: Option<&[u8]> = None;
         for (idx, sst) in idx_root.l2_base.iter().enumerate() {
-            validate_sst_ref(sst, &format!("idx_root.l2_base[{idx}]"))?;
+            validate_sst_ref(sst, LsmDomain::Idx, &format!("idx_root.l2_base[{idx}]"))?;
             if let Some(prev) = prev_max
-                && prev >= sst.min_order_key.as_slice()
+                && prev >= sst.min_key.as_slice()
             {
                 return Err(Error::corrupt_file_named(
                     "manifest_lsm",
@@ -273,7 +398,7 @@ pub fn validate_superblock(sb: &pb::LsmSuperblock) -> Result<()> {
                 ));
             }
             if sst.num_entries > 0 {
-                prev_max = Some(sst.max_order_key.as_slice());
+                prev_max = Some(sst.max_key.as_slice());
             }
         }
         for (run_idx, run) in idx_root.l1_runs.iter().enumerate() {
@@ -289,6 +414,7 @@ pub fn validate_superblock(sb: &pb::LsmSuperblock) -> Result<()> {
             for (part_idx, part) in run.partitions.iter().enumerate() {
                 validate_sst_ref(
                     part,
+                    LsmDomain::Idx,
                     &format!("idx_root.l1_runs[{run_idx}].partitions[{part_idx}]"),
                 )?;
             }
@@ -351,6 +477,7 @@ fn validate_l0_tail(
             Some(pb::l0_entry::Payload::SpilledSst(sst)) => {
                 validate_sst_ref(
                     sst,
+                    expected_domain,
                     &format!("{expected_domain}_l0_tail[{idx}].spilled_sst"),
                 )?;
             }
@@ -394,24 +521,17 @@ impl ManifestLsmMetadata {
         }
         let (frag_mat_seq, idx_mat_seq) = match &self.superblock {
             LsmSuperblockLocation::Inline(inline) => {
-                if inline.inline_fragments.len() != inline.inline_order_keys.len() {
-                    return Err(Error::corrupt_file_named(
-                        "manifest_lsm",
-                        format!(
-                            "inline_fragments len ({}) does not match inline_order_keys len ({})",
-                            inline.inline_fragments.len(),
-                            inline.inline_order_keys.len()
-                        ),
-                    ));
-                }
                 if let Some(sb) = &inline.superblock {
                     validate_superblock(sb)?;
                     if !inline.inline_fragments.is_empty()
-                        && sb.frag_root.as_ref().is_some_and(|r| !r.l2_base.is_empty())
+                        && sb
+                            .frag_root
+                            .as_ref()
+                            .is_some_and(|r| !r.l2_packs.is_empty() || !r.l2_leaves.is_empty())
                     {
                         return Err(Error::corrupt_file_named(
                             "manifest_lsm",
-                            "InlineLsmSuperblock cannot carry both inline_fragments and l2_base SSTs",
+                            "InlineLsmSuperblock cannot carry both inline_fragments and l2_packs/l2_leaves",
                         ));
                     }
                     (
@@ -465,7 +585,6 @@ impl TryFrom<pb::ManifestLsmMetadata> for ManifestLsmMetadata {
             format_version: p.format_version,
             parent_version: p.parent_version,
             tx_uuid: p.tx_uuid,
-            tail_order_key: p.tail_order_key,
             total_fragments: p.total_fragments,
             total_rows: p.total_rows,
             visible_rows: p.visible_rows,
@@ -491,7 +610,6 @@ impl From<&ManifestLsmMetadata> for pb::ManifestLsmMetadata {
             format_version: m.format_version,
             parent_version: m.parent_version,
             tx_uuid: m.tx_uuid.clone(),
-            tail_order_key: m.tail_order_key.clone(),
             total_fragments: m.total_fragments,
             total_rows: m.total_rows,
             visible_rows: m.visible_rows,

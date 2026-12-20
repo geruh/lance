@@ -501,7 +501,7 @@ impl ::prost::Name for ExternalFile {
 /// `base_paths\[base_id\]`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RelativeObjectRef {
-    /// Normalized relative path under the resolved dataset root (e.g. `_meta/sst/{uuid}.lance`).
+    /// Normalized relative path under the resolved dataset root (e.g. `_meta/sst/{uuid}.sst`).
     #[prost(string, tag = "1")]
     pub relative_path: ::prost::alloc::string::String,
     /// Absent inherits the containing object's resolved dataset root.
@@ -525,7 +525,12 @@ impl ::prost::Name for RelativeObjectRef {
         "/lance.table.RelativeObjectRef".into()
     }
 }
-/// Reference to an immutable native Lance File v2.2 Metadata LSM SSTable (`_meta/sst/{uuid}.lance`).
+/// Reference to an immutable packed Protobuf+Zstd Metadata LSM SSTable (`_meta/sst/{uuid}.sst`).
+///
+/// Used for fragment L0/L1 delta SSTs (keyed by `min_frag_id..=max_frag_id`) and index
+/// L0/L1/L2 SSTs (keyed by unsigned lexicographic `min_key..=max_key`).
+/// Exact byte ranges for the SST's contiguous `[dict][dir][filter]` suffix are carried here so
+/// cold opens read metadata in 1 Range GET with zero footer probe round-trips.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SstRef {
     /// Relative object location, content hash, and exact size.
@@ -537,40 +542,51 @@ pub struct SstRef {
     /// Maximum commit sequence number represented in this SST.
     #[prost(uint64, tag = "3")]
     pub max_seq: u64,
-    /// Inclusive minimum unsigned lexicographic sort key in this SST.
-    /// For `LSM_DOMAIN_FRAG` this is the variable-length byte `order_key` (len >= 4).
-    /// For `LSM_DOMAIN_IDX` this is the index key (`name\0` + 16-byte UUID).
-    #[prost(bytes = "vec", tag = "4")]
-    pub min_order_key: ::prost::alloc::vec::Vec<u8>,
-    /// Inclusive maximum unsigned lexicographic sort key in this SST.
-    #[prost(bytes = "vec", tag = "5")]
-    pub max_order_key: ::prost::alloc::vec::Vec<u8>,
+    /// Inclusive minimum fragment ID in this SST (`LSM_DOMAIN_FRAG`).
+    #[prost(uint64, tag = "4")]
+    pub min_frag_id: u64,
+    /// Inclusive maximum fragment ID in this SST (`LSM_DOMAIN_FRAG`).
+    #[prost(uint64, tag = "5")]
+    pub max_frag_id: u64,
+    /// Inclusive minimum unsigned lexicographic index key (`name\0` + 16-byte UUID, `LSM_DOMAIN_IDX`).
+    #[prost(bytes = "vec", tag = "6")]
+    pub min_key: ::prost::alloc::vec::Vec<u8>,
+    /// Inclusive maximum unsigned lexicographic index key (`LSM_DOMAIN_IDX`).
+    #[prost(bytes = "vec", tag = "7")]
+    pub max_key: ::prost::alloc::vec::Vec<u8>,
     /// Number of live entries (L2 base) or delta action entries (L0/L1 delta) in this SST.
-    #[prost(uint64, tag = "6")]
+    #[prost(uint64, tag = "8")]
     pub num_entries: u64,
-    /// Exact sum of visible rows across all live fragments in an L2 base SST.
+    /// Exact sum of visible rows across all live fragments in a base SST.
     /// Absent for delta SSTs or whenever any fragment in the SST has an unknown row count.
-    #[prost(uint64, optional, tag = "7")]
+    #[prost(uint64, optional, tag = "9")]
     pub visible_rows: ::core::option::Option<u64>,
     /// Signed net visible-row delta across entries in an L0/L1 delta SST.
-    #[prost(sint64, tag = "8")]
+    #[prost(sint64, tag = "10")]
     pub visible_rows_delta: i64,
     /// True when any fragment entry in this SST has an unknown visible-row count
     /// (e.g. legacy fragments without physical_rows). Forces exact fallback during `take(offset)`.
-    #[prost(bool, tag = "9")]
+    #[prost(bool, tag = "11")]
     pub has_unknown_visible_rows: bool,
-    /// Advisory size in bytes of the Lance v2.2 metadata suffix (from global buffer 0 to EOF).
-    /// Absent if unknown; when present, enables single-tail-read cold SST open.
-    #[prost(uint64, optional, tag = "10")]
-    pub file_metadata_size_bytes: ::core::option::Option<u64>,
+    /// Byte offset and length of the Zstd-compressed `LsmLayoutDict` block (0 len if empty).
+    #[prost(uint64, tag = "12")]
+    pub dict_offset: u64,
+    #[prost(uint32, tag = "13")]
+    pub dict_len: u32,
+    /// Byte offset and length of the Zstd-compressed `LsmLeafDirectory` block.
+    #[prost(uint64, tag = "14")]
+    pub dir_offset: u64,
+    #[prost(uint32, tag = "15")]
+    pub dir_len: u32,
+    /// Byte offset and length of the optional `RoaringBitmap` touched-frag_id filter (0 len if none).
+    #[prost(uint64, tag = "16")]
+    pub filter_offset: u64,
+    #[prost(uint32, tag = "17")]
+    pub filter_len: u32,
     /// Commit-time starting row ID when resolving commit-position-independent spilled L0 SSTs.
     /// Absent for materialized L1/L2 SSTs or when not applicable.
-    #[prost(uint64, optional, tag = "11")]
+    #[prost(uint64, optional, tag = "18")]
     pub row_id_base: ::core::option::Option<u64>,
-    /// Commit-time base order key when resolving commit-position-independent spilled append SSTs.
-    /// Absent for materialized L1/L2 SSTs or when explicit order keys are stored per entry.
-    #[prost(bytes = "vec", optional, tag = "12")]
-    pub order_key_base: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 impl ::prost::Name for SstRef {
     const NAME: &'static str = "SstRef";
@@ -582,8 +598,103 @@ impl ::prost::Name for SstRef {
         "/lance.table.SstRef".into()
     }
 }
-/// One L1 delta run, partitioned along active L2 SST boundaries so no delta partition
-/// straddles two L2 base SSTs.
+/// One immutable L2 fragment SST pack file (`_meta/sst/fb-{uuid}.sst`) referenced from
+/// `FragDomainRoot.l2_packs`. Up to `sst_leaves` compressed leaf pages share one pack object
+/// and one per-pack `LsmLayoutDict`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmSstPackRef {
+    /// Relative object location, content hash, and exact size.
+    #[prost(message, optional, tag = "1")]
+    pub object: ::core::option::Option<RelativeObjectRef>,
+    /// Materialization commit sequence of this L2 pack.
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+    /// Inclusive minimum fragment ID across all leaves in this pack.
+    #[prost(uint64, tag = "3")]
+    pub min_frag_id: u64,
+    /// Inclusive maximum fragment ID across all leaves in this pack.
+    #[prost(uint64, tag = "4")]
+    pub max_frag_id: u64,
+    /// Total live fragments across all leaves in this pack.
+    #[prost(uint64, tag = "5")]
+    pub num_entries: u64,
+    /// Exact sum of visible rows across all leaves in this pack.
+    /// Absent whenever any fragment in the pack has an unknown row count.
+    #[prost(uint64, optional, tag = "6")]
+    pub visible_rows: ::core::option::Option<u64>,
+    /// True if any fragment in this pack has an unknown visible-row count.
+    #[prost(bool, tag = "7")]
+    pub has_unknown_visible_rows: bool,
+    /// Exact byte range of the Zstd-compressed `LsmLayoutDict` block inside this pack.
+    #[prost(uint64, tag = "8")]
+    pub dict_offset: u64,
+    #[prost(uint32, tag = "9")]
+    pub dict_len: u32,
+    /// Exact byte range of the self-describing `LsmLeafDirectory` block inside this pack.
+    #[prost(uint64, tag = "10")]
+    pub dir_offset: u64,
+    #[prost(uint32, tag = "11")]
+    pub dir_len: u32,
+}
+impl ::prost::Name for LsmSstPackRef {
+    const NAME: &'static str = "LsmSstPackRef";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmSstPackRef".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmSstPackRef".into()
+    }
+}
+/// Flat leaf byte-range pointer promoted directly into `FragDomainRoot.l2_leaves`.
+///
+/// Enables 1-RTT cold point lookups (`parallel(dict rGET, leaf rGET)`) directly from the
+/// Superblock with zero SST footer round-trips.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmFlatLeafPtr {
+    /// Index into `FragDomainRoot.l2_packs`.
+    #[prost(uint32, tag = "1")]
+    pub pack_idx: u32,
+    /// Exact byte offset of the Zstd-compressed `LsmFragLeafPage` inside the pack.
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    /// Exact compressed byte length of the leaf payload.
+    #[prost(uint32, tag = "3")]
+    pub length: u32,
+    /// Inclusive minimum fragment ID in this leaf.
+    #[prost(uint64, tag = "4")]
+    pub min_frag_id: u64,
+    /// Inclusive maximum fragment ID in this leaf.
+    #[prost(uint64, tag = "5")]
+    pub max_frag_id: u64,
+    /// Number of live fragments in this leaf.
+    #[prost(uint32, tag = "6")]
+    pub num_entries: u32,
+    /// Global prefix sum of visible rows strictly before this leaf across `l2_leaves` (0 if unknown).
+    #[prost(uint64, tag = "7")]
+    pub visible_rows_prefix_sum: u64,
+    /// Exact visible rows inside this leaf (0 if `has_unknown_visible_rows` is true).
+    #[prost(uint64, tag = "8")]
+    pub leaf_visible_rows: u64,
+    /// True if any fragment in this leaf has an unknown visible-row count.
+    #[prost(bool, tag = "9")]
+    pub has_unknown_visible_rows: bool,
+    /// 32-byte BLAKE3 digest of the compressed leaf bytes for per-Range-GET integrity verification.
+    #[prost(bytes = "vec", tag = "10")]
+    pub content_hash: ::prost::alloc::vec::Vec<u8>,
+}
+impl ::prost::Name for LsmFlatLeafPtr {
+    const NAME: &'static str = "LsmFlatLeafPtr";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.LsmFlatLeafPtr".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.LsmFlatLeafPtr".into()
+    }
+}
+/// One L1 delta run, partitioned along active L2 pack boundaries so no delta partition
+/// straddles two L2 base packs.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct L1Run {
     /// Minimum commit sequence included in this run.
@@ -592,7 +703,7 @@ pub struct L1Run {
     /// Maximum commit sequence included in this run.
     #[prost(uint64, tag = "2")]
     pub max_seq: u64,
-    /// Non-overlapping delta SSTs sorted by `min_order_key`.
+    /// Non-overlapping delta SSTs sorted ascending by `min_frag_id` (frag) or `min_key` (idx).
     #[prost(message, repeated, tag = "3")]
     pub partitions: ::prost::alloc::vec::Vec<SstRef>,
 }
@@ -606,45 +717,21 @@ impl ::prost::Name for L1Run {
         "/lance.table.L1Run".into()
     }
 }
-/// Sparse secondary index entry mapping a fragment ID to its non-default `order_key`.
-/// Only fragments whose `order_key` differs from `u32::to_be_bytes(frag_id)` need an entry.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct FidxEntry {
-    #[prost(uint64, tag = "1")]
-    pub frag_id: u64,
-    /// Present gives the live fragment's `order_key` (len >= 4).
-    /// Absent is a tombstone indicating the fragment was removed or reverted to default key.
-    #[prost(bytes = "vec", optional, tag = "2")]
-    pub order_key: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-}
-impl ::prost::Name for FidxEntry {
-    const NAME: &'static str = "FidxEntry";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.FidxEntry".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.FidxEntry".into()
-    }
-}
 /// Independent compaction root for the fragment metadata domain (`LSM_DOMAIN_FRAG`).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FragDomainRoot {
-    /// Highest commit sequence materialized into `l1_runs` / `l2_base`.
+    /// Highest commit sequence materialized into `l1_runs` / `l2_packs`.
     #[prost(uint64, tag = "1")]
     pub materialized_seq: u64,
-    /// Bounded L1 delta runs (newest last), each partitioned along L2 boundaries.
+    /// Bounded L1 delta runs (newest last), each partitioned along `l2_packs` boundaries.
     #[prost(message, repeated, tag = "2")]
     pub l1_runs: ::prost::alloc::vec::Vec<L1Run>,
-    /// Non-overlapping L2 base SSTs sorted by `min_order_key`.
+    /// Interned non-overlapping L2 base SST packs sorted ascending by `min_frag_id`.
     #[prost(message, repeated, tag = "3")]
-    pub l2_base: ::prost::alloc::vec::Vec<SstRef>,
-    /// Inline sparse `frag_id -> order_key` redirects when count is small (<= 256).
+    pub l2_packs: ::prost::alloc::vec::Vec<LsmSstPackRef>,
+    /// Flat sorted L2 leaf directory referencing `l2_packs\[pack_idx\]`, sorted ascending by `min_frag_id`.
     #[prost(message, repeated, tag = "4")]
-    pub inline_fidx: ::prost::alloc::vec::Vec<FidxEntry>,
-    /// External sorted `fidx` SSTs when redirect count exceeds the inline threshold.
-    #[prost(message, repeated, tag = "5")]
-    pub fidx_ssts: ::prost::alloc::vec::Vec<SstRef>,
+    pub l2_leaves: ::prost::alloc::vec::Vec<LsmFlatLeafPtr>,
 }
 impl ::prost::Name for FragDomainRoot {
     const NAME: &'static str = "FragDomainRoot";
@@ -665,7 +752,7 @@ pub struct IdxDomainRoot {
     /// Bounded L1 index delta runs (newest last).
     #[prost(message, repeated, tag = "2")]
     pub l1_runs: ::prost::alloc::vec::Vec<L1Run>,
-    /// Non-overlapping L2 index base SSTs sorted by `min_order_key`.
+    /// Non-overlapping L2 index base SSTs sorted ascending by `min_key`.
     #[prost(message, repeated, tag = "3")]
     pub l2_base: ::prost::alloc::vec::Vec<SstRef>,
 }
@@ -680,7 +767,7 @@ impl ::prost::Name for IdxDomainRoot {
     }
 }
 /// Immutable Superblock persisted at `_meta/sb/{uuid}.sb` (or embedded in InlineLsmSuperblock
-/// for micro-tables <= 4 KiB).
+/// for micro-tables <= 32 KiB).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LsmSuperblock {
     #[prost(message, optional, tag = "1")]
@@ -702,19 +789,17 @@ impl ::prost::Name for LsmSuperblock {
         "/lance.table.LsmSuperblock".into()
     }
 }
-/// Micro-table inline representation (`<= 4 KiB`, zero `_meta/` SST objects).
-/// When `inline_fragments` is non-empty, `superblock.frag_root.l2_base` MUST be empty.
+/// Micro-table inline representation (`<= 32 KiB`, zero `_meta/` SST objects).
+/// When `inline_fragments` is non-empty, `superblock.frag_root.l2_packs` and `l2_leaves` MUST be empty.
+/// `inline_fragments` are stored in ascending `fragment.id` order.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InlineLsmSuperblock {
     #[prost(message, optional, tag = "1")]
     pub superblock: ::core::option::Option<LsmSuperblock>,
     #[prost(message, repeated, tag = "2")]
     pub inline_fragments: ::prost::alloc::vec::Vec<DataFragment>,
-    /// Parallel to `inline_fragments`: exact `order_key` of each inline fragment.
-    #[prost(bytes = "vec", repeated, tag = "3")]
-    pub inline_order_keys: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
     /// Serialized `pb::IndexMetadata` bytes for inline indices (avoids circular import with table.proto).
-    #[prost(bytes = "vec", repeated, tag = "4")]
+    #[prost(bytes = "vec", repeated, tag = "3")]
     pub inline_indices_pb: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 impl ::prost::Name for InlineLsmSuperblock {
@@ -727,7 +812,7 @@ impl ::prost::Name for InlineLsmSuperblock {
         "/lance.table.InlineLsmSuperblock".into()
     }
 }
-/// SST-local column layout shape stored in Global Buffer 1 (`LsmLayoutDict`).
+/// SST-local column layout shape stored in the SST's `LsmLayoutDict` block.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LsmLayoutShape {
     #[prost(int32, repeated, tag = "1")]
@@ -749,7 +834,7 @@ impl ::prost::Name for LsmLayoutShape {
         "/lance.table.LsmLayoutShape".into()
     }
 }
-/// SST-local Global Buffer 1 dictionary mapping `layout_shape_id` (0-based index) to column shape.
+/// SST-local dictionary mapping `layout_shape_id` (0-based index) to column shape.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LsmLayoutDict {
     #[prost(message, repeated, tag = "1")]
@@ -766,7 +851,7 @@ impl ::prost::Name for LsmLayoutDict {
     }
 }
 /// Lossless compact representation of `DataFile` inside an SST leaf page.
-/// References `layout_shape_id` in the enclosing SST's Global Buffer 1 (`LsmLayoutDict`).
+/// References `layout_shape_id` in the enclosing SST's `LsmLayoutDict`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LsmCompactDataFile {
     #[prost(string, tag = "1")]
@@ -793,34 +878,32 @@ impl ::prost::Name for LsmCompactDataFile {
 /// Lossless compact representation of `DataFragment` inside an SST leaf page.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LsmCompactFragment {
-    #[prost(bytes = "vec", tag = "1")]
-    pub order_key: ::prost::alloc::vec::Vec<u8>,
-    #[prost(uint64, tag = "2")]
+    #[prost(uint64, tag = "1")]
     pub id: u64,
-    #[prost(message, repeated, tag = "3")]
+    #[prost(message, repeated, tag = "2")]
     pub files: ::prost::alloc::vec::Vec<LsmCompactDataFile>,
-    #[prost(message, repeated, tag = "4")]
+    #[prost(message, repeated, tag = "3")]
     pub overlays: ::prost::alloc::vec::Vec<DataOverlayFile>,
-    #[prost(message, optional, tag = "5")]
+    #[prost(message, optional, tag = "4")]
     pub deletion_file: ::core::option::Option<DeletionFile>,
-    #[prost(uint64, tag = "12")]
+    #[prost(uint64, tag = "11")]
     pub physical_rows: u64,
-    #[prost(uint32, optional, tag = "13")]
+    #[prost(uint32, optional, tag = "12")]
     pub clustering_id: ::core::option::Option<u32>,
-    #[prost(map = "string, string", tag = "14")]
+    #[prost(map = "string, string", tag = "13")]
     pub metadata:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    #[prost(oneof = "lsm_compact_fragment::RowIdSequence", tags = "6, 7")]
+    #[prost(oneof = "lsm_compact_fragment::RowIdSequence", tags = "5, 6")]
     pub row_id_sequence: ::core::option::Option<lsm_compact_fragment::RowIdSequence>,
     #[prost(
         oneof = "lsm_compact_fragment::LastUpdatedAtVersionSequence",
-        tags = "8, 9"
+        tags = "7, 8"
     )]
     pub last_updated_at_version_sequence:
         ::core::option::Option<lsm_compact_fragment::LastUpdatedAtVersionSequence>,
     #[prost(
         oneof = "lsm_compact_fragment::CreatedAtVersionSequence",
-        tags = "10, 11"
+        tags = "9, 10"
     )]
     pub created_at_version_sequence:
         ::core::option::Option<lsm_compact_fragment::CreatedAtVersionSequence>,
@@ -829,23 +912,23 @@ pub struct LsmCompactFragment {
 pub mod lsm_compact_fragment {
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum RowIdSequence {
-        #[prost(bytes, tag = "6")]
+        #[prost(bytes, tag = "5")]
         InlineRowIds(::prost::alloc::vec::Vec<u8>),
-        #[prost(message, tag = "7")]
+        #[prost(message, tag = "6")]
         ColumnRowIds(super::RowLineageColumn),
     }
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum LastUpdatedAtVersionSequence {
-        #[prost(bytes, tag = "8")]
+        #[prost(bytes, tag = "7")]
         InlineLastUpdatedAtVersions(::prost::alloc::vec::Vec<u8>),
-        #[prost(message, tag = "9")]
+        #[prost(message, tag = "8")]
         ColumnLastUpdatedAtVersions(super::RowLineageColumn),
     }
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum CreatedAtVersionSequence {
-        #[prost(bytes, tag = "10")]
+        #[prost(bytes, tag = "9")]
         InlineCreatedAtVersions(::prost::alloc::vec::Vec<u8>),
-        #[prost(message, tag = "11")]
+        #[prost(message, tag = "10")]
         ColumnCreatedAtVersions(super::RowLineageColumn),
     }
 }
@@ -859,7 +942,7 @@ impl ::prost::Name for LsmCompactFragment {
         "/lance.table.LsmCompactFragment".into()
     }
 }
-/// One logical leaf row stored in the `leaf_page: Binary` column of a fragment L2 base SST.
+/// One logical leaf page inside a fragment L2 base SST (Zstd-compressed on disk).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LsmFragLeafPage {
     #[prost(message, repeated, tag = "1")]
@@ -875,7 +958,7 @@ impl ::prost::Name for LsmFragLeafPage {
         "/lance.table.LsmFragLeafPage".into()
     }
 }
-/// One logical leaf row stored in the `leaf_page: Binary` column of a fragment L0/L1 delta SST.
+/// One logical leaf page inside a fragment L0/L1 delta SST (Zstd-compressed on disk).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LsmFragDeltaLeafPage {
     #[prost(message, repeated, tag = "1")]
@@ -891,7 +974,7 @@ impl ::prost::Name for LsmFragDeltaLeafPage {
         "/lance.table.LsmFragDeltaLeafPage".into()
     }
 }
-/// One logical leaf row stored in the `leaf_page: Binary` column of an index L2 base SST.
+/// One logical leaf page inside an index L2 base SST (Zstd-compressed on disk).
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LsmIdxLeafPage {
     /// Index sort keys (`name\0` + 16-byte UUID), parallel to `indices_pb`.
@@ -911,7 +994,7 @@ impl ::prost::Name for LsmIdxLeafPage {
         "/lance.table.LsmIdxLeafPage".into()
     }
 }
-/// One logical leaf row stored in the `leaf_page: Binary` column of an index L0/L1 delta SST.
+/// One logical leaf page inside an index L0/L1 delta SST (Zstd-compressed on disk).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LsmIdxDeltaLeafPage {
     #[prost(message, repeated, tag = "1")]
@@ -927,32 +1010,38 @@ impl ::prost::Name for LsmIdxDeltaLeafPage {
         "/lance.table.LsmIdxDeltaLeafPage".into()
     }
 }
-/// One entry in Global Buffer 2 (`LsmLeafDirectory`) of a Metadata LSM SST.
+/// One entry in the `LsmLeafDirectory` block of a packed Metadata LSM SST.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LsmLeafDirEntry {
     #[prost(uint32, tag = "1")]
-    pub row_idx: u32,
-    #[prost(bytes = "vec", tag = "2")]
-    pub min_order_key: ::prost::alloc::vec::Vec<u8>,
-    #[prost(bytes = "vec", tag = "3")]
-    pub max_order_key: ::prost::alloc::vec::Vec<u8>,
-    #[prost(uint64, tag = "4")]
-    pub min_frag_id: u64,
+    pub leaf_idx: u32,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(uint32, tag = "3")]
+    pub length: u32,
+    #[prost(bytes = "vec", tag = "4")]
+    pub content_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(uint64, tag = "5")]
+    pub min_frag_id: u64,
+    #[prost(uint64, tag = "6")]
     pub max_frag_id: u64,
-    #[prost(uint32, tag = "6")]
+    #[prost(bytes = "vec", tag = "7")]
+    pub min_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "8")]
+    pub max_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "9")]
     pub num_entries: u32,
-    /// Prefix sum of visible rows strictly before this leaf (L2 base SSTs; 0 if unknown).
-    #[prost(uint64, tag = "7")]
+    /// Prefix sum of visible rows strictly before this leaf (base SSTs; 0 if unknown).
+    #[prost(uint64, tag = "10")]
     pub visible_rows_prefix_sum: u64,
-    /// Visible rows inside this leaf (L2 base SSTs).
-    #[prost(uint64, tag = "8")]
+    /// Visible rows inside this leaf (base SSTs).
+    #[prost(uint64, tag = "11")]
     pub leaf_visible_rows: u64,
     /// Signed net visible-row delta across actions in this leaf (L0/L1 delta SSTs).
-    #[prost(sint64, tag = "9")]
+    #[prost(sint64, tag = "12")]
     pub visible_rows_delta: i64,
     /// True if any entry in this leaf has an unknown visible-row count.
-    #[prost(bool, tag = "10")]
+    #[prost(bool, tag = "13")]
     pub has_unknown_visible_rows: bool,
 }
 impl ::prost::Name for LsmLeafDirEntry {
@@ -965,7 +1054,7 @@ impl ::prost::Name for LsmLeafDirEntry {
         "/lance.table.LsmLeafDirEntry".into()
     }
 }
-/// Global Buffer 2 of a Metadata LSM SST: directory routing each row in `leaf_page`.
+/// Self-describing leaf directory embedded inside every packed Metadata LSM SST.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LsmLeafDirectory {
     #[prost(message, repeated, tag = "1")]
@@ -986,30 +1075,28 @@ impl ::prost::Name for LsmLeafDirectory {
 pub struct LsmFragDeltaAction {
     #[prost(uint64, tag = "1")]
     pub frag_id: u64,
-    #[prost(bytes = "vec", tag = "2")]
-    pub order_key: ::prost::alloc::vec::Vec<u8>,
     /// Exact visible-row count before this action (`None` for brand-new fragment or legacy unknown).
     /// Compaction verifies this matches the prior state and rejects mismatches as corruption.
-    #[prost(uint64, optional, tag = "3")]
+    #[prost(uint64, optional, tag = "2")]
     pub prev_visible_rows: ::core::option::Option<u64>,
     /// Exact visible-row count after this action (`None` for removal or legacy unknown).
-    #[prost(uint64, optional, tag = "4")]
+    #[prost(uint64, optional, tag = "3")]
     pub new_visible_rows: ::core::option::Option<u64>,
     /// True if the prior fragment existed with an unknown visible-row count.
-    #[prost(bool, tag = "5")]
+    #[prost(bool, tag = "4")]
     pub prev_had_unknown_rows: bool,
     /// True if the resulting fragment has an unknown visible-row count.
-    #[prost(bool, tag = "6")]
+    #[prost(bool, tag = "5")]
     pub new_has_unknown_rows: bool,
     /// 32-byte BLAKE3 digest of canonical serialized prior `DeletionFile`.
     /// Absent when the fragment did not exist or had no deletion file prior to this action.
-    #[prost(bytes = "vec", optional, tag = "7")]
+    #[prost(bytes = "vec", optional, tag = "6")]
     pub prev_deletion_digest: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     /// 32-byte BLAKE3 digest of canonical serialized resulting `DeletionFile`.
     /// Absent when the fragment is removed or has no deletion file after this action.
-    #[prost(bytes = "vec", optional, tag = "8")]
+    #[prost(bytes = "vec", optional, tag = "7")]
     pub new_deletion_digest: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof = "lsm_frag_delta_action::Action", tags = "9, 10, 11, 12")]
+    #[prost(oneof = "lsm_frag_delta_action::Action", tags = "8, 9, 10, 11")]
     pub action: ::core::option::Option<lsm_frag_delta_action::Action>,
 }
 /// Nested message and enum types in `LsmFragDeltaAction`.
@@ -1047,16 +1134,16 @@ pub mod lsm_frag_delta_action {
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Action {
         /// Complete post-image fragment record (self-contained; uses `DataFragment`).
-        #[prost(message, tag = "9")]
+        #[prost(message, tag = "8")]
         UpsertFragment(super::DataFragment),
         /// Update or clear the deletion file on an existing fragment.
-        #[prost(message, tag = "10")]
+        #[prost(message, tag = "9")]
         ReplaceDeletionFile(ReplaceDeletionFile),
         /// Remove an existing fragment.
-        #[prost(message, tag = "11")]
+        #[prost(message, tag = "10")]
         RemoveFragment(RemoveFragment),
-        /// Compact fragment record (used inside delta SSTs referencing the SST's GB1 `LsmLayoutDict`).
-        #[prost(message, tag = "12")]
+        /// Compact fragment record (used inside delta SSTs referencing the SST's `LsmLayoutDict`).
+        #[prost(message, tag = "11")]
         UpsertCompactFragment(super::LsmCompactFragment),
     }
 }
@@ -1114,8 +1201,6 @@ pub struct L0InlineDelta {
     pub frag_actions: ::prost::alloc::vec::Vec<LsmFragDeltaAction>,
     #[prost(message, repeated, tag = "2")]
     pub idx_actions: ::prost::alloc::vec::Vec<LsmIdxDeltaAction>,
-    #[prost(message, repeated, tag = "3")]
-    pub fidx_updates: ::prost::alloc::vec::Vec<FidxEntry>,
 }
 impl ::prost::Name for L0InlineDelta {
     const NAME: &'static str = "L0InlineDelta";
@@ -1235,42 +1320,38 @@ pub struct ManifestLsmMetadata {
     /// `FLAG_DISABLE_TRANSACTION_FILE` is set so lost-ACK recovery stays exact.
     #[prost(string, tag = "3")]
     pub tx_uuid: ::prost::alloc::string::String,
-    /// Monotonic highest `order_key` ever assigned in this lineage.
-    /// Empty only before the first fragment is committed; Restore takes `max(current, target)`.
-    #[prost(bytes = "vec", tag = "4")]
-    pub tail_order_key: ::prost::alloc::vec::Vec<u8>,
     /// Exact count of live fragments in this snapshot.
-    #[prost(uint64, tag = "5")]
+    #[prost(uint64, tag = "4")]
     pub total_fragments: u64,
     /// Exact sum of physical rows across all live fragments (`None` if any fragment has unknown count).
-    #[prost(uint64, optional, tag = "6")]
+    #[prost(uint64, optional, tag = "5")]
     pub total_rows: ::core::option::Option<u64>,
     /// Exact sum of visible rows across all live fragments (`None` if any fragment has unknown count).
-    #[prost(uint64, optional, tag = "7")]
+    #[prost(uint64, optional, tag = "6")]
     pub visible_rows: ::core::option::Option<u64>,
     /// Optional external schema snapshot (`_meta/schema/{uuid}.pb`).
     /// Absent means schema lives inline in outer `Manifest.fields` / `Manifest.schema_metadata`.
     /// Present means outer `Manifest.fields` MUST be empty.
-    #[prost(message, optional, tag = "8")]
+    #[prost(message, optional, tag = "7")]
     pub schema_ref: ::core::option::Option<RelativeObjectRef>,
     /// Pending fragment L0 entries with `seq` strictly increasing in `(frag_root.materialized_seq, version]`.
-    #[prost(message, repeated, tag = "11")]
+    #[prost(message, repeated, tag = "10")]
     pub frag_l0_tail: ::prost::alloc::vec::Vec<L0Entry>,
     /// Pending index L0 entries with `seq` strictly increasing in `(idx_root.materialized_seq, version]`.
-    #[prost(message, repeated, tag = "12")]
+    #[prost(message, repeated, tag = "11")]
     pub idx_l0_tail: ::prost::alloc::vec::Vec<L0Entry>,
-    /// Unified Superblock: inline for micro-tables (`<= 4 KiB`), external ref otherwise.
-    #[prost(oneof = "manifest_lsm_metadata::Superblock", tags = "9, 10")]
+    /// Unified Superblock: inline for micro-tables (`<= 32 KiB`), external ref otherwise.
+    #[prost(oneof = "manifest_lsm_metadata::Superblock", tags = "8, 9")]
     pub superblock: ::core::option::Option<manifest_lsm_metadata::Superblock>,
 }
 /// Nested message and enum types in `ManifestLsmMetadata`.
 pub mod manifest_lsm_metadata {
-    /// Unified Superblock: inline for micro-tables (`<= 4 KiB`), external ref otherwise.
+    /// Unified Superblock: inline for micro-tables (`<= 32 KiB`), external ref otherwise.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Superblock {
-        #[prost(message, tag = "9")]
+        #[prost(message, tag = "8")]
         InlineSuperblock(super::InlineLsmSuperblock),
-        #[prost(message, tag = "10")]
+        #[prost(message, tag = "9")]
         ExternalSuperblock(super::RelativeObjectRef),
     }
 }
@@ -1289,7 +1370,7 @@ impl ::prost::Name for ManifestLsmMetadata {
 #[repr(i32)]
 pub enum LsmDomain {
     Unspecified = 0,
-    /// Fragment metadata domain (fragments, data files, overlays, deletions, row lineage, fidx).
+    /// Fragment metadata domain (fragments, data files, overlays, deletions, row lineage).
     Frag = 1,
     /// Index metadata domain (secondary indices, FRI, and MemWAL system index entries).
     Idx = 2,

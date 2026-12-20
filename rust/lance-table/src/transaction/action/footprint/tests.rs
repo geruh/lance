@@ -2655,7 +2655,6 @@ fn test_window_manifest_lsm_external_fragments_conflict_detection() {
             format_version: 1,
             parent_version: Some(version.saturating_sub(1)),
             tx_uuid: format!("tx-{version}"),
-            tail_order_key: vec![0, 0, 0, 0, 0, 0, 0, 1],
             total_fragments: 2,
             total_rows: Some(20),
             visible_rows: Some(20),

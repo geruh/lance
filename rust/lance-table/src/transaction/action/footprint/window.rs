@@ -248,7 +248,6 @@ impl<'a> Window<'a> {
                         (Some(s), Some(l)) => {
                             s.superblock != l.superblock
                                 || s.frag_l0_tail != l.frag_l0_tail
-                                || s.tail_order_key != l.tail_order_key
                                 || s.total_fragments != l.total_fragments
                                 || s.total_rows != l.total_rows
                                 || s.visible_rows != l.visible_rows
