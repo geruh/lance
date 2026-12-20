@@ -164,10 +164,32 @@ impl FlatFragments {
 #[derive(Clone)]
 pub struct FragmentSource(FragmentSourceInner);
 
+/// Read backend contract for alternative fragment metadata layouts (used in
+/// tests and layout-independence checks).
+#[cfg(any(test, feature = "test-util"))]
+#[async_trait::async_trait]
+pub trait ExternalFragmentSource: Send + Sync {
+    /// Root- or header-known counts requiring no object-store IO.
+    fn summary(&self) -> FragmentSummary;
+
+    /// Resolve the requested fragment IDs in strictly ascending ID order.
+    async fn get_many(&self, ids: &RoaringBitmap) -> Result<Vec<Fragment>>;
+
+    /// Stream fragments in strictly ascending ID order starting at `start_id`
+    /// (inclusive, or 0 when `None`), grouped into batches of up to `batch_size`.
+    fn scan_batches(
+        &self,
+        start_id: Option<u32>,
+        batch_size: usize,
+    ) -> BoxStream<'_, Result<Vec<Fragment>>>;
+}
+
 #[derive(Clone)]
 pub(crate) enum FragmentSourceInner {
     Flat(FlatFragments),
     Tree(Arc<FragmentTree>),
+    #[cfg(any(test, feature = "test-util"))]
+    External(Arc<dyn ExternalFragmentSource>),
     Staged {
         base: Arc<FragmentSource>,
         overlay: FragmentOverlay,
@@ -205,6 +227,12 @@ impl FragmentSource {
         Self(FragmentSourceInner::Tree(tree))
     }
 
+    /// Wrap an alternative backend implementing [`ExternalFragmentSource`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_external(backend: Arc<dyn ExternalFragmentSource>) -> Self {
+        Self(FragmentSourceInner::External(backend))
+    }
+
     pub(crate) fn staged(
         base: Arc<Self>,
         overlay: FragmentOverlay,
@@ -225,6 +253,8 @@ impl FragmentSource {
         match &self.0 {
             FragmentSourceInner::Flat(flat) => Some(flat.fragments.as_slice()),
             FragmentSourceInner::Tree(_) | FragmentSourceInner::Staged { .. } => None,
+            #[cfg(any(test, feature = "test-util"))]
+            FragmentSourceInner::External(_) => None,
         }
     }
 
@@ -236,6 +266,8 @@ impl FragmentSource {
         match &self.0 {
             FragmentSourceInner::Flat(flat) => flat.find(id),
             FragmentSourceInner::Tree(_) | FragmentSourceInner::Staged { .. } => None,
+            #[cfg(any(test, feature = "test-util"))]
+            FragmentSourceInner::External(_) => None,
         }
     }
 
@@ -249,6 +281,8 @@ impl FragmentSource {
                 total_visible_rows: Some(tree.count_visible_rows()),
                 next_fragment_id: u32::try_from(tree.next_fragment_id()).ok(),
             },
+            #[cfg(any(test, feature = "test-util"))]
+            FragmentSourceInner::External(ext) => ext.summary(),
             FragmentSourceInner::Staged { base, overlay, .. } => {
                 if !overlay.has_patches() {
                     return base.summary();
@@ -298,6 +332,8 @@ impl FragmentSource {
         match &self.0 {
             FragmentSourceInner::Flat(flat) => Ok(flat.get_many(ids)),
             FragmentSourceInner::Tree(tree) => tree.resolve_fragments(ids).await,
+            #[cfg(any(test, feature = "test-util"))]
+            FragmentSourceInner::External(ext) => ext.get_many(ids).await,
             FragmentSourceInner::Staged {
                 base,
                 overlay,
@@ -397,6 +433,8 @@ impl FragmentSource {
                 .try_chunks(batch_size)
                 .map(|result| result.map_err(|err| err.1))
                 .boxed(),
+            #[cfg(any(test, feature = "test-util"))]
+            FragmentSourceInner::External(ext) => ext.scan_batches(start_id, batch_size),
             FragmentSourceInner::Staged {
                 base,
                 overlay,

@@ -57,17 +57,23 @@ lance-testing.workspace = true
 lance-io = { workspace = true, features = ["test-util"] }
 arrow-schema.workspace = true
 criterion.workspace = true
+libc.workspace = true
 pretty_assertions.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-mock.workspace = true
+zstd = "0.14"
 
 [features]
 test-util = []
 dynamodb = ["dep:aws-sdk-dynamodb", "dep:aws-credential-types", "lance-io/aws"]
 # Retained for compatibility; protobuf sources are now checked in.
 protoc = []
+
+[[test]]
+name = "fragment_metadata_eval"
+required-features = ["test-util"]
 
 [[bench]]
 name = "row_id_index"

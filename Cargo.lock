@@ -5500,6 +5500,7 @@ dependencies = [
  "lance-io",
  "lance-select",
  "lance-testing",
+ "libc",
  "log",
  "num-traits",
  "object_store 0.14.3",
@@ -5521,6 +5522,7 @@ dependencies = [
  "tracing-mock",
  "url",
  "uuid",
+ "zstd 0.14.5",
 ]
 
 [[package]]
