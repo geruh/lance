@@ -82,80 +82,55 @@ pub fn decode_index_metadata_bytes(
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LayoutShapeKey {
-    fields: Vec<i32>,
-    column_indices: Vec<i32>,
+    fields: Arc<[i32]>,
+    column_indices: Arc<[i32]>,
     file_major_version: u32,
     file_minor_version: u32,
 }
 
-/// Builder for an SST-local `LsmLayoutDict`.
-///
-/// Uses an `Arc` pointer fast-path (`ptr_cache`) so homogeneous tables with wide schemas
-/// (e.g., 1,000+ columns sharing the same `Arc<[i32]>`) intern in `O(1)` without cloning
-/// or hashing `fields`/`column_indices` on every fragment.
+impl From<&DataFile> for LayoutShapeKey {
+    fn from(file: &DataFile) -> Self {
+        Self {
+            fields: Arc::clone(&file.fields),
+            column_indices: Arc::clone(&file.column_indices),
+            file_major_version: file.file_major_version,
+            file_minor_version: file.file_minor_version,
+        }
+    }
+}
+
+/// Builder for an SST-local `LsmLayoutDict`. Temporary fragments can be dropped
+/// between calls, so allocation addresses cannot identify a layout.
 #[derive(Debug, Default)]
 pub struct LayoutDictBuilder {
     index: HashMap<LayoutShapeKey, u32>,
-    ptr_cache: HashMap<(usize, usize, usize, usize, u32, u32), u32>,
     shapes: Vec<pb::LsmLayoutShape>,
 }
 
 impl LayoutDictBuilder {
-    #[inline]
-    fn ptr_key(file: &DataFile) -> (usize, usize, usize, usize, u32, u32) {
-        (
-            file.fields.as_ptr() as usize,
-            file.fields.len(),
-            file.column_indices.as_ptr() as usize,
-            file.column_indices.len(),
-            file.file_major_version,
-            file.file_minor_version,
-        )
-    }
-
     /// Intern a `DataFile`'s reusable column-layout shape and return its `layout_shape_id`.
     pub fn intern_data_file(&mut self, file: &DataFile) -> Result<u32> {
-        let pkey = Self::ptr_key(file);
-        if let Some(&id) = self.ptr_cache.get(&pkey) {
-            return Ok(id);
-        }
-        let key = LayoutShapeKey {
-            fields: file.fields.to_vec(),
-            column_indices: file.column_indices.to_vec(),
-            file_major_version: file.file_major_version,
-            file_minor_version: file.file_minor_version,
-        };
+        let key = LayoutShapeKey::from(file);
         if let Some(&id) = self.index.get(&key) {
-            self.ptr_cache.insert(pkey, id);
             return Ok(id);
         }
         let id = u32::try_from(self.shapes.len()).map_err(|_| {
             Error::internal("LsmLayoutDict shape count exceeded u32::MAX".to_string())
         })?;
         self.shapes.push(pb::LsmLayoutShape {
-            fields: key.fields.clone(),
-            column_indices: key.column_indices.clone(),
+            fields: key.fields.to_vec(),
+            column_indices: key.column_indices.to_vec(),
             file_major_version: key.file_major_version,
             file_minor_version: key.file_minor_version,
         });
         self.index.insert(key, id);
-        self.ptr_cache.insert(pkey, id);
         Ok(id)
     }
 
     /// Read-only lookup of a previously interned `DataFile`'s `layout_shape_id`
     /// (safe for concurrent parallel leaf encoding after a pre-intern pass).
     pub fn lookup_data_file(&self, file: &DataFile) -> Result<u32> {
-        let pkey = Self::ptr_key(file);
-        if let Some(&id) = self.ptr_cache.get(&pkey) {
-            return Ok(id);
-        }
-        let key = LayoutShapeKey {
-            fields: file.fields.to_vec(),
-            column_indices: file.column_indices.to_vec(),
-            file_major_version: file.file_major_version,
-            file_minor_version: file.file_minor_version,
-        };
+        let key = LayoutShapeKey::from(file);
         self.index.get(&key).copied().ok_or_else(|| {
             Error::internal(format!(
                 "DataFile '{}' layout shape was not pre-interned in LayoutDictBuilder",
@@ -765,6 +740,28 @@ mod tests {
     use bytes::Bytes;
     use lance_file::version::ConcreteFileVersion;
     use roaring::RoaringBitmap;
+
+    #[rstest::rstest]
+    #[case::field_ids(true)]
+    #[case::physical_positions(false)]
+    fn layout_ids_follow_contents_across_reused_allocations(#[case] change_fields: bool) {
+        let mut file = rich_fragment(1).files.remove(0);
+        let mut dict = LayoutDictBuilder::default();
+        let original = dict.intern_data_file(&file).unwrap();
+
+        // A uniquely owned slice can change in place. Temporary fragments in
+        // delta encoding can also release both slices between calls.
+        if change_fields {
+            Arc::make_mut(&mut file.fields)[0] = 12;
+        } else {
+            Arc::make_mut(&mut file.column_indices).swap(0, 2);
+        }
+        let lookup = dict.lookup_data_file(&file);
+        let replacement = dict.intern_data_file(&file).unwrap();
+        assert_ne!(original, replacement);
+        assert!(lookup.is_err());
+        assert_eq!(dict.lookup_data_file(&file).unwrap(), replacement);
+    }
 
     fn rich_fragment(id: u64) -> Fragment {
         let mut df1 = DataFile::new(
