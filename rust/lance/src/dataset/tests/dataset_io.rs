@@ -657,11 +657,12 @@ async fn lsm_range_lookup_must_not_return_a_partial_result() -> Result<()> {
     .await?;
     ds.upgrade_manifest_to_lsm(None).await?;
     // The first lookup succeeds, but the advertised last offset has no owner.
-    Arc::make_mut(&mut ds.manifest)
+    let lsm = Arc::make_mut(&mut ds.manifest)
         .manifest_lsm
         .as_mut()
-        .unwrap()
-        .visible_rows = Some(3);
+        .unwrap();
+    lsm.total_rows = Some(3);
+    lsm.visible_rows = Some(3);
     let err = ds
         .scan()
         .limit(Some(3), None)?

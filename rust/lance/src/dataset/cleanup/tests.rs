@@ -1261,7 +1261,7 @@ async fn test_cleanup_protects_lsm_meta_and_data_files() {
         .clone()
         .join("_meta")
         .join("sst")
-        .join("orphan-dead.lance");
+        .join("orphan-dead.sst");
     reopened
         .table_state
         .object_store
