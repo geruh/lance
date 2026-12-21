@@ -2429,3 +2429,190 @@ async fn test_delta_sst_write_through_and_large_open_sst_prewarm() -> lance_core
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_grouped_dirty_lookup_fragments_parity_and_single_sst_open() -> lance_core::Result<()>
+{
+    let (store, base) = ObjectStore::from_uri("memory://grouped-dirty-lookup").await?;
+    let cfg = LsmConfig {
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        max_l0_entries: 16,
+        max_l1_runs: 16,
+        leaf_entries: 8,
+        sst_leaves: 2,
+        ..LsmConfig::default()
+    };
+
+    let frags: Vec<Fragment> = (0..32u64).map(|id| make_frag(id, 100, None)).collect();
+    let flat = make_flat_manifest(1, frags.clone());
+    let v2 = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat,
+        &[],
+        "tx-cutover".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await?;
+
+    let mk_del = |id: u64, num_deleted: usize| DeletionFile {
+        read_version: 3,
+        id,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(num_deleted),
+        base_id: None,
+        path: None,
+        inline: None,
+    };
+
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    // Spilled L0 #1: delete on frag 5, remove frag 12, upsert new frag 32.
+    let v3 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v2,
+        LsmCommitDelta {
+            tx_uuid: "tx-v3".into(),
+            version: 3,
+            timestamp_nanos: 3_000_000_000,
+            frag_actions: vec![
+                make_replace_deletion_action(&frags[5], Some(&mk_del(1, 10)))?,
+                make_remove_frag_action(&frags[12])?,
+                make_upsert_frag_action(None, &make_frag(32, 50, None))?,
+            ],
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(32),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await?;
+
+    // Flush v3 into L1 so we exercise L1 + spilled L0 + inline L0 + L2 simultaneously.
+    let flush_cfg = LsmConfig {
+        max_l0_entries: 1,
+        max_l1_runs: 16,
+        ..cfg.clone()
+    };
+    let l1_plan = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Frag, &flush_cfg)
+        .await?
+        .expect("L0 flush plan");
+    let sb3 = reader.load_superblock(&v3).await?;
+    let v4 = build_compacted_manifest(
+        &store,
+        &base,
+        &v3,
+        &sb3,
+        &l1_plan,
+        "tx-v4-flush".into(),
+        4_000_000_000,
+    )
+    .await?
+    .expect("v4 compacted manifest");
+
+    // Spilled L0 #2 touching multiple fragments across packs.
+    let v5 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v4,
+        LsmCommitDelta {
+            tx_uuid: "tx-v5".into(),
+            version: 5,
+            timestamp_nanos: 5_000_000_000,
+            frag_actions: vec![
+                make_replace_deletion_action(&frags[2], Some(&mk_del(2, 5)))?,
+                make_replace_deletion_action(&frags[19], Some(&mk_del(3, 12)))?,
+                make_replace_deletion_action(&frags[29], Some(&mk_del(4, 20)))?,
+            ],
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(32),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await?;
+
+    // Inline L0 #3 on top of spilled L0 #2 and L1.
+    let inline_cfg = LsmConfig {
+        inline_l0_bytes: 64 * 1024,
+        ..cfg.clone()
+    };
+    let mut frags5_updated = frags[5].clone();
+    frags5_updated.deletion_file = Some(mk_del(1, 10));
+    let v6 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v5,
+        LsmCommitDelta {
+            tx_uuid: "tx-v6".into(),
+            version: 6,
+            timestamp_nanos: 6_000_000_000,
+            frag_actions: vec![make_replace_deletion_action(
+                &frags5_updated,
+                Some(&mk_del(5, 25)),
+            )?],
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(32),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &inline_cfg,
+    )
+    .await?;
+
+    // Cold reader: unsorted query containing duplicates, absent IDs, L1, spilled L0, inline L0, L2.
+    let cold_reader = LsmManifestReader::new(store.clone(), base.clone());
+    let query = [32u64, 5, 999, 12, 2, 19, 29, 0, 5, 31, 12, 10];
+    let _ = store.io_stats_incremental();
+    let got = cold_reader.lookup_fragments(&v6, &query).await?;
+    let io = store.io_stats_incremental();
+    assert_eq!(got.len(), query.len());
+    // Spilled L0 #2 + L1 partition + L2 packs must each be opened at most once.
+    // A per-ID fallback would open spilled L0 #2 and L1 many times (>> 8 GETs).
+    assert!(
+        io.read_iops > 0 && io.read_iops <= 12,
+        "expected grouped cold dirty lookup, got {} GETs",
+        io.read_iops
+    );
+
+    let all_expected: HashMap<u64, Fragment> = cold_reader
+        .resolve_all_fragments(&v6)
+        .await?
+        .into_iter()
+        .map(|f| (f.id, f))
+        .collect();
+    for (&qid, &(rid, ref found)) in query.iter().zip(got.iter()) {
+        assert_eq!(qid, rid, "lookup_fragments must preserve input order");
+        assert_eq!(
+            found.as_ref(),
+            all_expected.get(&qid),
+            "mismatch for fragment {qid} in grouped dirty lookup"
+        );
+        let point = cold_reader.lookup_fragment(&v6, qid).await?;
+        assert_eq!(found, &point, "point vs grouped mismatch for {qid}");
+    }
+    Ok(())
+}

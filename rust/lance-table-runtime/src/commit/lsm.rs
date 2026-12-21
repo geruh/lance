@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{
@@ -541,16 +540,9 @@ pub(super) async fn lookup_fragments(
     reader: &lance_table::io::manifest_lsm::LsmManifestReader,
     manifest: &Manifest,
     frag_ids: &[u64],
-    object_store: &ObjectStore,
+    _object_store: &ObjectStore,
 ) -> Result<HashMap<u64, Fragment>> {
-    let entries: Vec<(u64, Option<Fragment>)> = stream::iter(frag_ids.iter().copied())
-        .map(|fid| async move {
-            let found = reader.lookup_fragment(manifest, fid).await?;
-            Ok::<_, Error>((fid, found))
-        })
-        .buffer_unordered(object_store.io_parallelism().max(1))
-        .try_collect()
-        .await?;
+    let entries = reader.lookup_fragments(manifest, frag_ids).await?;
     let mut map = HashMap::with_capacity(entries.len());
     for (fid, found) in entries {
         if let Some(frag) = found {

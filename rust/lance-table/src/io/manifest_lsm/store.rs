@@ -719,29 +719,280 @@ impl LsmManifestReader {
         Ok(ordered)
     }
 
-    // Footprint and reserved-ID checks return sorted, unique IDs. Group
-    // clean L2 lookups while preserving an explicit entry for each absence.
-    pub(crate) async fn lookup_fragments(
+    /// Batch lookup for an arbitrary slice of fragment IDs across both clean and dirty snapshots
+    /// (`L0` + `L1` + `L2` + inline).
+    ///
+    /// Loads the Superblock once, opens each overlapping delta SST at most once, applies the
+    /// `RoaringBitmap` filter against the whole batch, fetches each overlapping delta leaf at most
+    /// once, and groups remaining base lookups by immutable L2 pack. Preserves the caller's input
+    /// order with an explicit `None` for each absent fragment ID.
+    pub async fn lookup_fragments(
         &self,
         manifest: &Manifest,
         ids: &[u64],
     ) -> Result<Vec<(u64, Option<Fragment>)>> {
-        if ids.len() > 1
-            && manifest
-                .manifest_lsm
-                .as_ref()
-                .is_some_and(|lsm| lsm.frag_l0_tail.is_empty())
-        {
-            let loaded = self.load_superblock(manifest).await?;
-            if let Some(root) = loaded.superblock.frag_root
-                && root.l1_runs.is_empty()
-                && !root.l2_packs.is_empty()
-            {
-                let mut out = Vec::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.len() == 1 {
+            let id = ids[0];
+            return Ok(vec![(id, self.lookup_fragment(manifest, id).await?)]);
+        }
+        let Some(lsm) = &manifest.manifest_lsm else {
+            return Ok(ids
+                .iter()
+                .copied()
+                .map(|id| (id, manifest.fragments.iter().find(|f| f.id == id).cloned()))
+                .collect());
+        };
+
+        let mut unique_ids = ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+
+        let loaded_sb = self.load_superblock(manifest).await?;
+        let frag_root = loaded_sb
+            .superblock
+            .frag_root
+            .as_ref()
+            .cloned()
+            .unwrap_or_default();
+
+        // 1. Collect chronological delta actions matching any requested ID across L1 and L0,
+        //    opening each overlapping SST at most once. Pre-filter inline actions synchronously
+        //    so async tasks never borrow local slices across `buffered`.
+        enum BatchDeltaSource<'a> {
+            PreFiltered(Vec<pb::LsmFragDeltaAction>),
+            Sst {
+                parent_base_id: Option<u32>,
+                sst_ref: &'a pb::SstRef,
+                label: &'static str,
+                matched_ids: Vec<u64>,
+            },
+        }
+
+        let ids_in_range = |min_id: u64, max_id: u64| -> Vec<u64> {
+            let start = unique_ids.partition_point(|&id| id < min_id);
+            let end = unique_ids.partition_point(|&id| id <= max_id);
+            unique_ids[start..end].to_vec()
+        };
+
+        let mut sources = Vec::new();
+        for run in &frag_root.l1_runs {
+            for part in &run.partitions {
+                let matched_ids = if part.num_entries > 0 {
+                    let slice = ids_in_range(part.min_frag_id, part.max_frag_id);
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    slice
+                } else {
+                    unique_ids.clone()
+                };
+                sources.push(BatchDeltaSource::Sst {
+                    parent_base_id: loaded_sb.effective_base_id,
+                    sst_ref: part,
+                    label: "L1 SstRef missing object",
+                    matched_ids,
+                });
+            }
+        }
+        for entry in &lsm.frag_l0_tail {
+            match &entry.payload {
+                Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
+                    let matched = delta
+                        .frag_actions
+                        .iter()
+                        .filter(|act| unique_ids.binary_search(&act.frag_id).is_ok())
+                        .cloned()
+                        .collect();
+                    sources.push(BatchDeltaSource::PreFiltered(matched));
+                }
+                Some(pb::l0_entry::Payload::SpilledSst(sst)) => {
+                    let matched_ids = if sst.num_entries > 0 {
+                        let slice = ids_in_range(sst.min_frag_id, sst.max_frag_id);
+                        if slice.is_empty() {
+                            continue;
+                        }
+                        slice
+                    } else {
+                        unique_ids.clone()
+                    };
+                    sources.push(BatchDeltaSource::Sst {
+                        parent_base_id: None,
+                        sst_ref: sst,
+                        label: "Spilled L0 SstRef missing object",
+                        matched_ids,
+                    });
+                }
+                None => {}
+            }
+        }
+
+        let source_futs: Vec<_> = sources
+            .into_iter()
+            .map(|src| async move {
+                let mut matched = Vec::new();
+                match src {
+                    BatchDeltaSource::PreFiltered(acts) => {
+                        matched = acts;
+                    }
+                    BatchDeltaSource::Sst {
+                        parent_base_id,
+                        sst_ref,
+                        label,
+                        matched_ids,
+                    } => {
+                        let obj = sst_ref
+                            .object
+                            .as_ref()
+                            .ok_or_else(|| Error::corrupt_file_named("manifest_lsm", label))?;
+                        let resolved =
+                            resolve_nested_ref(parent_base_id, obj, &manifest.base_paths)?;
+                        let (store, full_path) = resolve_object_store_and_path(
+                            &self.primary_store,
+                            &self.primary_base,
+                            &manifest.base_paths,
+                            &self.base_stores,
+                            &resolved,
+                        )?;
+                        let meta = open_sst_meta(
+                            &store,
+                            &full_path,
+                            sst_ref,
+                            &resolved.content_hash,
+                            resolved.file_size_bytes,
+                            Some(&self.sst_cache),
+                        )
+                        .await?;
+                        let candidate_ids: Vec<u64> = if let Some(bm) = &meta.frag_filter {
+                            matched_ids
+                                .into_iter()
+                                .filter(|&id| u32::try_from(id).map_or(true, |id32| bm.contains(id32)))
+                                .collect()
+                        } else {
+                            matched_ids
+                        };
+                        if candidate_ids.is_empty() {
+                            return Ok(matched);
+                        }
+                        let mut leaf_ids_per_leaf = Vec::new();
+                        let mut leaf_futs = Vec::new();
+                        for d in meta.leaf_dir.iter() {
+                            let start = candidate_ids.partition_point(|&id| id < d.min_frag_id);
+                            let end = candidate_ids.partition_point(|&id| id <= d.max_frag_id);
+                            if start < end {
+                                leaf_ids_per_leaf.push(candidate_ids[start..end].to_vec());
+                                leaf_futs.push(fetch_leaf_batch_cached(
+                                    &store,
+                                    &full_path,
+                                    d.offset,
+                                    d.length,
+                                    &d.content_hash,
+                                    Some(&self.sst_cache),
+                                ));
+                            }
+                        }
+                        let batches = stream::iter(leaf_futs)
+                            .buffered(LSM_READ_CONCURRENCY)
+                            .try_collect::<Vec<_>>()
+                            .await?;
+                        for (batch, leaf_ids) in batches.into_iter().zip(leaf_ids_per_leaf) {
+                            for fid in leaf_ids {
+                                for mut act in
+                                    lookup_frag_delta_batch_by_id(&batch, fid, &meta.layout_dict)?
+                                {
+                                    stamp_action_base_id(&mut act, resolved.effective_base_id);
+                                    matched.push(act);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok::<Vec<pb::LsmFragDeltaAction>, Error>(matched)
+            })
+            .collect();
+        let per_source_actions: Vec<Vec<pb::LsmFragDeltaAction>> = stream::iter(source_futs)
+            .buffered(LSM_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        let mut actions_by_id: BTreeMap<u64, Vec<pb::LsmFragDeltaAction>> = BTreeMap::new();
+        for actions in per_source_actions {
+            for act in actions {
+                actions_by_id.entry(act.frag_id).or_default().push(act);
+            }
+        }
+
+        // 2. Coalesce per-ID chains and satisfy complete post-images without L2 reads.
+        let mut resolved_map: HashMap<u64, Option<Fragment>> =
+            HashMap::with_capacity(unique_ids.len());
+        let mut pending_deltas: HashMap<u64, pb::LsmFragDeltaAction> = HashMap::new();
+        let mut need_base: Vec<u64> = Vec::new();
+        for &id in &unique_ids {
+            let coalesced = match actions_by_id.remove(&id) {
+                Some(list) => {
+                    let mut iter = list.into_iter();
+                    let mut acc = iter.next().expect("non-empty per-ID actions");
+                    for next in iter {
+                        acc = coalesce_frag_actions(acc, next)?;
+                    }
+                    Some(acc)
+                }
+                None => None,
+            };
+            if let Some(ref act) = coalesced {
+                match &act.action {
+                    Some(pb::lsm_frag_delta_action::Action::UpsertFragment(pb_frag)) => {
+                        let frag = Fragment::try_from(pb_frag.clone())?;
+                        let actual_new_vis = fragment_visible_rows(&frag)?;
+                        let actual_new_del =
+                            super::codec::deletion_file_digest(frag.deletion_file.as_ref())
+                                .map(|d| d.to_vec());
+                        if actual_new_vis != act.new_visible_rows
+                            || actual_new_vis.is_none() != act.new_has_unknown_rows
+                            || actual_new_del != act.new_deletion_digest
+                        {
+                            return Err(Error::corrupt_file_named(
+                                "manifest_lsm",
+                                format!(
+                                    "UpsertFragment post-image mismatch for fragment {}",
+                                    act.frag_id
+                                ),
+                            ));
+                        }
+                        resolved_map.insert(id, Some(frag));
+                        continue;
+                    }
+                    Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_)) => {
+                        resolved_map.insert(id, None);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(act) = coalesced {
+                pending_deltas.insert(id, act);
+            }
+            need_base.push(id);
+        }
+
+        // 3. Resolve remaining base records in one grouped pass over inline_fragments or L2 packs.
+        if !need_base.is_empty() {
+            let mut base_by_id: HashMap<u64, Fragment> = HashMap::new();
+            if !loaded_sb.inline_fragments.is_empty() {
+                for frag in loaded_sb.inline_fragments {
+                    if need_base.binary_search(&frag.id).is_ok() {
+                        base_by_id.insert(frag.id, frag);
+                    }
+                }
+            } else if !frag_root.l2_leaves.is_empty() {
                 let mut packs = BTreeMap::<u32, BTreeMap<usize, Vec<u64>>>::new();
-                for &id in ids {
-                    let idx = root.l2_leaves.partition_point(|leaf| leaf.max_frag_id < id);
-                    if let Some(leaf) = root
+                for &id in &need_base {
+                    let idx = frag_root
+                        .l2_leaves
+                        .partition_point(|leaf| leaf.max_frag_id < id);
+                    if let Some(leaf) = frag_root
                         .l2_leaves
                         .get(idx)
                         .filter(|leaf| leaf.min_frag_id <= id)
@@ -752,20 +1003,18 @@ impl LsmManifestReader {
                             .entry(idx)
                             .or_default()
                             .push(id);
-                    } else {
-                        out.push((id, None));
                     }
                 }
                 let mut requests = Vec::with_capacity(packs.len());
                 for (idx, group) in packs {
-                    let pack = root.l2_packs.get(idx as usize).ok_or_else(|| {
+                    let pack = frag_root.l2_packs.get(idx as usize).ok_or_else(|| {
                         Error::corrupt_file_named("manifest_lsm", "Invalid pack index")
                     })?;
                     let obj = pack.object.as_ref().ok_or_else(|| {
                         Error::corrupt_file_named("manifest_lsm", "Missing L2 pack")
                     })?;
                     let resolved =
-                        resolve_nested_ref(loaded.effective_base_id, obj, &manifest.base_paths)?;
+                        resolve_nested_ref(loaded_sb.effective_base_id, obj, &manifest.base_paths)?;
                     let (store, path) = resolve_object_store_and_path(
                         &self.primary_store,
                         &self.primary_base,
@@ -775,7 +1024,7 @@ impl LsmManifestReader {
                     )?;
                     let groups = group
                         .into_iter()
-                        .map(|(index, ids)| (&root.l2_leaves[index], ids))
+                        .map(|(index, ids)| (&frag_root.l2_leaves[index], ids))
                         .collect::<Vec<_>>();
                     requests.push(async move {
                         let mut rows =
@@ -790,17 +1039,29 @@ impl LsmManifestReader {
                 }
                 let mut batches = stream::iter(requests).buffered(LSM_READ_CONCURRENCY);
                 while let Some(rows) = batches.try_next().await? {
-                    out.extend(rows);
+                    for (id, frag) in rows {
+                        if let Some(frag) = frag {
+                            base_by_id.insert(id, frag);
+                        }
+                    }
                 }
-                out.sort_unstable_by_key(|(id, _)| *id);
-                return Ok(out);
+            }
+
+            for id in need_base {
+                let base_record = base_by_id.remove(&id);
+                let final_record = match pending_deltas.remove(&id) {
+                    Some(act) => apply_frag_action_to_state(base_record, act)?,
+                    None => base_record,
+                };
+                resolved_map.insert(id, final_record);
             }
         }
-        stream::iter(ids.iter().copied())
-            .map(|id| async move { Ok((id, self.lookup_fragment(manifest, id).await?)) })
-            .buffered(LSM_READ_CONCURRENCY)
-            .try_collect()
-            .await
+
+        Ok(ids
+            .iter()
+            .copied()
+            .map(|id| (id, resolved_map.get(&id).cloned().flatten()))
+            .collect())
     }
 
     /// Point lookup for one fragment by `frag_id`:

@@ -187,21 +187,30 @@ async fn stage(
     let projected = ds
         .schema()
         .project(&cols.clone().map(field_name).collect::<Vec<_>>())?;
+    let fragments = if ds.is_manifest_lsm() {
+        let u64_ids: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
+        ds.lsm_reader()
+            .lookup_fragments(ds.manifest(), &u64_ids)
+            .await?
+            .into_iter()
+            .map(|(fid, found)| {
+                let frag = found.expect("staged fragment must exist");
+                assert_eq!(frag.id, fid);
+                frag
+            })
+            .collect::<Vec<_>>()
+    } else {
+        ids.iter()
+            .map(|&id| ds.manifest().fragment_by_id(id as u64).unwrap().clone())
+            .collect::<Vec<_>>()
+    };
     let ds = Arc::new(ds.clone());
-    stream::iter(ids.iter().copied())
-        .map(|id| {
+    stream::iter(ids.iter().copied().zip(fragments))
+        .map(|(id, fragment)| {
             let ds = ds.clone();
             let projected = &projected;
             let cols = cols.clone();
             async move {
-                let fragment = if ds.is_manifest_lsm() {
-                    ds.lsm_reader()
-                        .lookup_fragment(ds.manifest(), id as u64)
-                        .await?
-                        .unwrap()
-                } else {
-                    ds.manifest().fragment_by_id(id as u64).unwrap().clone()
-                };
                 let file = FileFragment::new(ds, fragment);
                 let values = batch(id * rows..(id + 1) * rows, cols, edit)?;
                 file.write_columns(stream::iter([Ok(values)]), projected)
