@@ -429,8 +429,27 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
+        let key = self.sst_cache.object_key(&store, &full_path);
+        if let Some(cached) = self
+            .sst_cache
+            .get_recent_tx_index(&key, resolved.content_hash)
+        {
+            return Ok(Some((*cached).clone()));
+        }
+        let tx_lock = self
+            .sst_cache
+            .txidx_load_lock(&key, resolved.content_hash);
+        let _tx_guard = tx_lock.lock().await;
+        if let Some(cached) = self
+            .sst_cache
+            .get_recent_tx_index(&key, resolved.content_hash)
+        {
+            return Ok(Some((*cached).clone()));
+        }
         let idx: pb::LsmRecentTxIndex =
             read_meta_proto(&store, &full_path, &resolved.content_hash).await?;
+        self.sst_cache
+            .insert_recent_tx_index(key, resolved.content_hash, Arc::new(idx.clone()));
         Ok(Some(idx))
     }
 

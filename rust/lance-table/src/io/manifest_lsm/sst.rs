@@ -196,10 +196,13 @@ pub struct SstCache {
     ssts: Mutex<BoundedLru<String, CachedSstMeta>>,
     superblocks: Mutex<BoundedLru<MetaCacheKey, Arc<pb::LsmSuperblock>>>,
     schemas: Mutex<BoundedLru<MetaCacheKey, Arc<LanceSchema>>>,
+    recent_tx_indices: Mutex<BoundedLru<MetaCacheKey, Arc<pb::LsmRecentTxIndex>>>,
     leaf_pages: Mutex<BoundedLru<(String, u64), Arc<RecordBatch>>>,
+    leaf_budget_bytes: usize,
     dict_load_locks: InflightLocks<String>,
     sst_open_locks: InflightLocks<String>,
     sb_load_locks: InflightLocks<MetaCacheKey>,
+    txidx_load_locks: InflightLocks<MetaCacheKey>,
     leaf_load_locks: InflightLocks<(String, u64)>,
 }
 
@@ -244,18 +247,26 @@ impl SstCache {
         max_schemas: usize,
         max_leaf_pages: usize,
     ) -> Self {
+        let leaf_budget_bytes = bytes / 2;
         Self {
             namespaces: Mutex::default(),
             pack_dicts: Mutex::new(BoundedLru::new(max_ssts, bytes / 8)),
             ssts: Mutex::new(BoundedLru::new(max_ssts, bytes / 8)),
-            superblocks: Mutex::new(BoundedLru::new(max_superblocks, bytes / 8)),
-            schemas: Mutex::new(BoundedLru::new(max_schemas, bytes / 8)),
-            leaf_pages: Mutex::new(BoundedLru::new(max_leaf_pages, bytes / 2)),
+            superblocks: Mutex::new(BoundedLru::new(max_superblocks, bytes / 12)),
+            schemas: Mutex::new(BoundedLru::new(max_schemas, bytes / 12)),
+            recent_tx_indices: Mutex::new(BoundedLru::new(max_superblocks, bytes / 12)),
+            leaf_pages: Mutex::new(BoundedLru::new(max_leaf_pages, leaf_budget_bytes)),
+            leaf_budget_bytes,
             dict_load_locks: InflightLocks::default(),
             sst_open_locks: InflightLocks::default(),
             sb_load_locks: InflightLocks::default(),
+            txidx_load_locks: InflightLocks::default(),
             leaf_load_locks: InflightLocks::default(),
         }
+    }
+
+    pub(crate) fn leaf_budget_bytes(&self) -> usize {
+        self.leaf_budget_bytes
     }
 
     // Backend identity is independent of the path, even for two memory stores
@@ -370,6 +381,37 @@ impl SstCache {
             .insert((path, hash), schema, bytes);
     }
 
+    pub fn get_recent_tx_index(
+        &self,
+        path: &str,
+        hash: [u8; 32],
+    ) -> Option<Arc<pb::LsmRecentTxIndex>> {
+        self.recent_tx_indices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(path.to_string(), hash))
+    }
+
+    pub fn insert_recent_tx_index(
+        &self,
+        path: String,
+        hash: [u8; 32],
+        index: Arc<pb::LsmRecentTxIndex>,
+    ) {
+        let bytes = 2 * path.capacity()
+            + size_of::<pb::LsmRecentTxIndex>()
+            + index.entries.capacity() * size_of::<pb::LsmRecentTxEntry>()
+            + index
+                .entries
+                .iter()
+                .map(|e| e.tx_uuid.capacity())
+                .sum::<usize>();
+        self.recent_tx_indices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((path, hash), index, bytes);
+    }
+
     pub fn get_leaf_batch(&self, sst_key: &str, leaf_offset: u64) -> Option<Arc<RecordBatch>> {
         self.leaf_pages
             .lock()
@@ -396,6 +438,14 @@ impl SstCache {
 
     pub(crate) fn sb_load_lock(&self, path: &str, hash: [u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
         self.sb_load_locks.lock_for((path.to_string(), hash))
+    }
+
+    pub(crate) fn txidx_load_lock(
+        &self,
+        path: &str,
+        hash: [u8; 32],
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.txidx_load_locks.lock_for((path.to_string(), hash))
     }
 
     pub(crate) fn leaf_load_lock(
@@ -512,6 +562,7 @@ fn zstd_decompress(compressed: &[u8], path: &Path, label: &str) -> Result<Vec<u8
 }
 
 /// Section offsets returned by [`write_packed_sst`].
+#[allow(clippy::type_complexity)]
 struct WrittenSstLayout {
     object: pb::RelativeObjectRef,
     leaf_spans: Vec<(u64, u32, Vec<u8>)>, // (offset, length, blake3_hash)
@@ -521,6 +572,12 @@ struct WrittenSstLayout {
     dir_len: u32,
     filter_offset: u64,
     filter_len: u32,
+    cached_meta: Option<(
+        String,
+        pb::LsmLayoutDict,
+        Vec<pb::LsmLeafDirEntry>,
+        Option<RoaringBitmap>,
+    )>,
 }
 
 /// Assemble and atomically PUT one packed Arrow IPC SST file at `rel_path`.
@@ -532,8 +589,32 @@ async fn write_packed_sst(
     rel_path: &str,
     ipc_leaf_pages: Vec<Vec<u8>>,
     layout_dict: pb::LsmLayoutDict,
+    dir_entries: Vec<pb::LsmLeafDirEntry>,
+    frag_filter: Option<&RoaringBitmap>,
+) -> Result<WrittenSstLayout> {
+    write_packed_sst_cached(
+        object_store,
+        base_path,
+        rel_path,
+        ipc_leaf_pages,
+        layout_dict,
+        dir_entries,
+        frag_filter,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_packed_sst_cached(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    rel_path: &str,
+    ipc_leaf_pages: Vec<Vec<u8>>,
+    layout_dict: pb::LsmLayoutDict,
     mut dir_entries: Vec<pb::LsmLeafDirEntry>,
     frag_filter: Option<&RoaringBitmap>,
+    cache: Option<&SstCache>,
 ) -> Result<WrittenSstLayout> {
     if ipc_leaf_pages.len() != dir_entries.len() {
         return Err(Error::internal(format!(
@@ -579,6 +660,9 @@ async fn write_packed_sst(
     let dir_pb = pb::LsmLeafDirectory {
         entries: dir_entries,
     };
+    let layout_dict_clone = cache.is_some().then(|| layout_dict.clone());
+    let dir_entries_clone = cache.is_some().then(|| dir_pb.entries.clone());
+    let frag_filter_clone = cache.and_then(|_| frag_filter.cloned());
     let compressed_dir = zstd_compress(&dir_pb.encode_to_vec())?;
     let dir_len = u32::try_from(compressed_dir.len()).map_err(|_| {
         Error::internal("Compressed LsmLeafDirectory exceeded u32::MAX bytes".to_string())
@@ -618,6 +702,31 @@ async fn write_packed_sst(
     let obj_path = super::store::join_relative_path(base_path, rel_path)?;
     object_store.put(&obj_path, &buf).await?;
 
+    let cached_meta = if let Some(sc) = cache
+        && let (Some(dict), Some(entries)) = (layout_dict_clone, dir_entries_clone)
+        && entries.len() <= 8
+        && buf.len() <= sc.leaf_budget_bytes() / 4
+    {
+        let key = sc.object_key(object_store, &obj_path);
+        for entry in &entries {
+            if let Ok(span) = checked_span(entry.offset, entry.length, buf.len(), &obj_path)
+                && let Ok(batch) = decode_ipc_leaf_stream(
+                    bytes::Bytes::copy_from_slice(&buf[span]),
+                    "written_sst_leaf",
+                )
+            {
+                sc.insert_leaf_batch(
+                    leaf_key(&key, entry.length, &entry.content_hash),
+                    entry.offset,
+                    batch,
+                );
+            }
+        }
+        Some((key, dict, entries, frag_filter_clone))
+    } else {
+        None
+    };
+
     Ok(WrittenSstLayout {
         object: pb::RelativeObjectRef {
             relative_path: rel_path.to_string(),
@@ -632,6 +741,7 @@ async fn write_packed_sst(
         dir_len,
         filter_offset,
         filter_len,
+        cached_meta,
     })
 }
 
@@ -824,6 +934,28 @@ pub async fn write_frag_delta_sst(
     actions: &[pb::LsmFragDeltaAction],
     leaf_entries: usize,
 ) -> Result<pb::SstRef> {
+    write_frag_delta_sst_cached(
+        object_store,
+        base_path,
+        min_seq,
+        max_seq,
+        actions,
+        leaf_entries,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_frag_delta_sst_cached(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    min_seq: u64,
+    max_seq: u64,
+    actions: &[pb::LsmFragDeltaAction],
+    leaf_entries: usize,
+    cache: Option<&SstCache>,
+) -> Result<pb::SstRef> {
     if actions.is_empty() {
         return Err(Error::invalid_input(
             "Cannot write empty fragment delta SST".to_string(),
@@ -907,7 +1039,7 @@ pub async fn write_frag_delta_sst(
     }
 
     let rel_path = format!("_meta/sst/fd-{}.sst", Uuid::new_v4());
-    let layout = write_packed_sst(
+    let mut layout = write_packed_sst_cached(
         object_store,
         base_path,
         &rel_path,
@@ -915,12 +1047,14 @@ pub async fn write_frag_delta_sst(
         dict_builder.finish(),
         dir_entries,
         Some(&filter),
+        cache,
     )
     .await?;
+    let cached_meta = layout.cached_meta.take();
 
     let min_frag_id = actions.first().map_or(0, |a| a.frag_id);
     let max_frag_id = actions.last().map_or(0, |a| a.frag_id);
-    Ok(pb::SstRef {
+    let sst_ref = pb::SstRef {
         object: Some(layout.object),
         min_seq,
         max_seq,
@@ -939,7 +1073,22 @@ pub async fn write_frag_delta_sst(
         filter_offset: layout.filter_offset,
         filter_len: layout.filter_len,
         row_id_base: None,
-    })
+    };
+    if let (Some(sc), Some((obj_key, dict_pb, entries, filter_opt))) = (cache, cached_meta)
+        && let Some(obj) = &sst_ref.object
+    {
+        let meta_key = sst_key(&obj_key, &sst_ref, &obj.content_hash);
+        sc.insert(
+            meta_key.clone(),
+            CachedSstMeta {
+                cache_key: meta_key,
+                layout_dict: Arc::new(LayoutDictResolver::from_proto(dict_pb)),
+                leaf_dir: Arc::new(entries),
+                frag_filter: filter_opt.map(Arc::new),
+            },
+        );
+    }
+    Ok(sst_ref)
 }
 
 /// Write sorted `(index_key, pb_index_bytes)` entries into 1+ immutable index L2 base SSTables.
@@ -1596,8 +1745,9 @@ pub async fn open_sst_meta(
     let raw = object_store.read_object(full_path).await?.bytes().await?;
     verify_content_hash(&raw, expected_hash, full_path)?;
     let (dict, dir, filter) = parse_sst_metadata(&raw, sst_ref, full_path)?;
-    if file_size_bytes <= SMALL_SST_WHOLE_FETCH_BYTES
-        && let Some(sc) = cache
+    if let Some(sc) = cache
+        && (file_size_bytes <= SMALL_SST_WHOLE_FETCH_BYTES
+            || (dir.len() <= 8 && raw.len() <= sc.leaf_budget_bytes() / 4))
     {
         let key = sc.object_key(object_store, full_path);
         for entry in &dir {

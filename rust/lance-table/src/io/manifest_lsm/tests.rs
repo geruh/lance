@@ -2226,3 +2226,206 @@ async fn prefix_decode_budget_spans_parallel_leaves_and_successive_ssts() -> lan
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_recent_tx_index_cache_hit_and_store_isolation() -> lance_core::Result<()> {
+    use prost::Message;
+
+    let (store_a, base) = ObjectStore::from_uri("memory://txidx-store-a").await?;
+    let (store_b, _) = ObjectStore::from_uri("memory://txidx-store-b").await?;
+    let shared_cache = Arc::new(SstCache::default());
+
+    let idx_a = pb::LsmRecentTxIndex {
+        min_covered_version: 1,
+        max_covered_version: 2,
+        entries: vec![pb::LsmRecentTxEntry {
+            tx_uuid: "tx-store-a".to_string(),
+            version: 2,
+        }],
+    };
+    let ref_a = super::store::write_recent_tx_index(&store_a, &base, &idx_a).await?;
+    let mut ref_b = ref_a.clone();
+    let idx_b = pb::LsmRecentTxIndex {
+        min_covered_version: 1,
+        max_covered_version: 2,
+        entries: vec![pb::LsmRecentTxEntry {
+            tx_uuid: "tx-store-b".to_string(),
+            version: 2,
+        }],
+    };
+    let raw_b = idx_b.encode_to_vec();
+    ref_b.content_hash = blake3::hash(&raw_b).as_bytes().to_vec();
+    ref_b.file_size_bytes = raw_b.len() as u64;
+    let path_b = super::store::join_relative_path(&base, &ref_b.relative_path)?;
+    store_b.put(&path_b, &raw_b).await?;
+
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let base_lsm =
+        cutover_flat_to_lsm(&store_a, &base, &flat, &[], "u1".into(), 2, 0, &LsmConfig::default())
+            .await?;
+    let mk_manifest = |tx_ref: pb::RelativeObjectRef| -> Manifest {
+        let mut m = base_lsm.clone();
+        if let Some(lsm) = m.manifest_lsm.as_mut() {
+            lsm.superblock = LsmSuperblockLocation::Inline(Box::new(pb::InlineLsmSuperblock {
+                superblock: Some(pb::LsmSuperblock {
+                    frag_root: None,
+                    idx_root: None,
+                    recent_tx_index_ref: Some(tx_ref),
+                }),
+                inline_fragments: vec![],
+                inline_indices_pb: vec![],
+            }));
+        }
+        m
+    };
+
+    let reader_a =
+        LsmManifestReader::with_cache(store_a.clone(), base.clone(), shared_cache.clone());
+    let reader_b =
+        LsmManifestReader::with_cache(store_b.clone(), base.clone(), shared_cache.clone());
+    let expected_a_bytes = ref_a.file_size_bytes;
+    let expected_b_bytes = ref_b.file_size_bytes;
+    assert!(expected_a_bytes > 0 && expected_b_bytes > 0);
+    let manifest_a = mk_manifest(ref_a);
+    let manifest_b = mk_manifest(ref_b);
+
+    let sb_a = reader_a.load_superblock(&manifest_a).await?;
+    let _ = store_a.io_stats_incremental();
+    let first_a = reader_a
+        .load_recent_tx_index(&manifest_a, &sb_a)
+        .await?
+        .unwrap();
+    let cold_a = store_a.io_stats_incremental();
+    assert_eq!(first_a.entries[0].tx_uuid, "tx-store-a");
+    assert_eq!(cold_a.read_iops, 1, "cold txidx load must issue 1 GET");
+    assert_eq!(
+        cold_a.read_bytes, expected_a_bytes,
+        "cold txidx load must read exact object bytes"
+    );
+    let second_a = reader_a
+        .load_recent_tx_index(&manifest_a, &sb_a)
+        .await?
+        .unwrap();
+    let warm_a = store_a.io_stats_incremental();
+    assert_eq!(second_a.entries[0].tx_uuid, "tx-store-a");
+    assert_eq!(warm_a.read_iops, 0, "cached txidx must issue 0 GETs");
+    assert_eq!(warm_a.read_bytes, 0, "cached txidx must transfer 0 bytes");
+
+    let sb_b = reader_b.load_superblock(&manifest_b).await?;
+    let _ = store_b.io_stats_incremental();
+    let got_b = reader_b
+        .load_recent_tx_index(&manifest_b, &sb_b)
+        .await?
+        .unwrap();
+    let cold_b = store_b.io_stats_incremental();
+    assert_eq!(got_b.entries[0].tx_uuid, "tx-store-b");
+    assert_eq!(
+        cold_b.read_iops, 1,
+        "store_b cold txidx load must miss store_a cache and issue 1 GET"
+    );
+    assert_eq!(
+        cold_b.read_bytes, expected_b_bytes,
+        "store_b cold txidx load must miss store_a cache and read exact bytes"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delta_sst_write_through_and_large_open_sst_prewarm() -> lance_core::Result<()> {
+    let (store, base) = ObjectStore::from_uri("memory://delta-sst-prewarm").await?;
+    let cache = Arc::new(SstCache::default());
+
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut actions = Vec::new();
+    for id in 0u64..16 {
+        let mut frag = make_frag(id, 100, None);
+        // Use incompressible metadata so the Zstd delta SST exceeds SMALL_SST_WHOLE_FETCH_BYTES (64 KiB).
+        for k in 0..80 {
+            let mut s = String::with_capacity(140);
+            for _ in 0..10 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                s.push_str(&format!("{state:016x}"));
+            }
+            frag.metadata.insert(format!("k{k:03}_{id}"), s);
+        }
+        actions.push(make_upsert_frag_action(None, &frag)?);
+    }
+    let sst_ref = super::sst::write_frag_delta_sst_cached(
+        &store,
+        &base,
+        2,
+        2,
+        &actions,
+        16,
+        Some(&cache),
+    )
+    .await?;
+    let obj = sst_ref.object.as_ref().unwrap();
+    assert!(
+        obj.file_size_bytes > 64 * 1024,
+        "fixture must exceed 64 KiB, got {} bytes",
+        obj.file_size_bytes
+    );
+    let full_path = super::store::join_relative_path(&base, &obj.relative_path)?;
+
+    // Write-through: warm open + leaf fetch must take 0 GETs and 0 bytes.
+    let _ = store.io_stats_incremental();
+    let meta = super::sst::open_sst_meta(
+        &store,
+        &full_path,
+        &sst_ref,
+        &obj.content_hash,
+        obj.file_size_bytes,
+        Some(&cache),
+    )
+    .await?;
+    let _batch = super::sst::fetch_leaf_batch_cached(
+        &store,
+        &full_path,
+        meta.leaf_dir[0].offset,
+        meta.leaf_dir[0].length,
+        &meta.leaf_dir[0].content_hash,
+        Some(&cache),
+    )
+    .await?;
+    let warm = store.io_stats_incremental();
+    assert_eq!(warm.read_iops, 0, "write-through delta SST must issue 0 GETs");
+    assert_eq!(
+        warm.read_bytes, 0,
+        "write-through delta SST must transfer 0 bytes"
+    );
+
+    // Cold cache open_sst_meta on > 64 KiB single-leaf SST must pre-warm the leaf (1× bytes, not 2×).
+    let cold_cache = Arc::new(SstCache::default());
+    let _ = store.io_stats_incremental();
+    let cold_meta = super::sst::open_sst_meta(
+        &store,
+        &full_path,
+        &sst_ref,
+        &obj.content_hash,
+        obj.file_size_bytes,
+        Some(&cold_cache),
+    )
+    .await?;
+    let _cold_batch = super::sst::fetch_leaf_batch_cached(
+        &store,
+        &full_path,
+        cold_meta.leaf_dir[0].offset,
+        cold_meta.leaf_dir[0].length,
+        &cold_meta.leaf_dir[0].content_hash,
+        Some(&cold_cache),
+    )
+    .await?;
+    let cold = store.io_stats_incremental();
+    assert_eq!(
+        cold.read_iops, 1,
+        "cold open_sst_meta must pre-warm decoded leaf in 1 GET"
+    );
+    assert_eq!(
+        cold.read_bytes, obj.file_size_bytes,
+        "cold open_sst_meta must pre-warm decoded leaf within budget (1× bytes, not 2×)"
+    );
+    Ok(())
+}

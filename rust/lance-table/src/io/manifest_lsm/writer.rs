@@ -5,6 +5,7 @@
 //! Per-Domain Watermark Compaction for Disaggregated Metadata LSM manifests.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -37,7 +38,7 @@ use super::codec::{
 };
 use super::sst::{
     DEFAULT_LEAF_ENTRIES, DEFAULT_SST_LEAVES, recompute_global_leaf_prefix_sums,
-    write_frag_base_packs, write_frag_delta_sst, write_idx_base_ssts, write_idx_delta_sst,
+    write_frag_base_packs, write_frag_delta_sst_cached, write_idx_base_ssts, write_idx_delta_sst,
 };
 use super::store::{
     LSM_READ_CONCURRENCY, LoadedSuperblock, LsmManifestReader, coalesce_action_list,
@@ -78,7 +79,7 @@ impl Default for LsmConfig {
             l2_rewrite_ratio: 0.25,
             leaf_entries: DEFAULT_LEAF_ENTRIES,
             sst_leaves: DEFAULT_SST_LEAVES,
-            recent_tx_window: 10_000,
+            recent_tx_window: 512,
         }
     }
 }
@@ -499,13 +500,14 @@ pub async fn build_lsm_commit_manifest(
         } else {
             let mut sorted_actions = delta.frag_actions.clone();
             sorted_actions.sort_by_key(|a| a.frag_id);
-            let sst = write_frag_delta_sst(
+            let sst = write_frag_delta_sst_cached(
                 object_store,
                 base_path,
                 delta.version,
                 delta.version,
                 &sorted_actions,
                 config.leaf_entries,
+                Some(reader.cache()),
             )
             .await?;
             pb::l0_entry::Payload::SpilledSst(sst)
@@ -550,7 +552,17 @@ pub async fn build_lsm_commit_manifest(
     let (schema, schema_ref) = match delta.updated_schema {
         Some(new_schema) => {
             let sref = if schema_encoded_size(&new_schema) > config.inline_schema_bytes {
-                Some(write_schema_snapshot(object_store, base_path, &new_schema).await?)
+                let sref = write_schema_snapshot(object_store, base_path, &new_schema).await?;
+                if let Ok(full_path) =
+                    super::store::join_relative_path(base_path, &sref.relative_path)
+                    && let Ok(hash) = <[u8; 32]>::try_from(sref.content_hash.as_slice())
+                {
+                    let key = reader.cache().object_key(object_store, &full_path);
+                    reader
+                        .cache()
+                        .insert_schema(key, hash, Arc::new(new_schema.clone()));
+                }
+                Some(sref)
             } else {
                 None
             };
@@ -614,9 +626,15 @@ pub async fn build_lsm_commit_manifest(
         .await?
     {
         let loaded_sb = reader.load_superblock(&next_manifest).await?;
-        if let Some(flushed) =
-            apply_compaction_in_place(object_store, base_path, &next_manifest, &loaded_sb, &plan)
-                .await?
+        if let Some(flushed) = apply_compaction_in_place(
+            object_store,
+            base_path,
+            &next_manifest,
+            &loaded_sb,
+            &plan,
+            Some(reader.cache()),
+        )
+        .await?
         {
             next_manifest = flushed;
         }
@@ -638,9 +656,15 @@ pub async fn build_lsm_commit_manifest(
         .await?
     {
         let loaded_sb = reader.load_superblock(&next_manifest).await?;
-        if let Some(flushed) =
-            apply_compaction_in_place(object_store, base_path, &next_manifest, &loaded_sb, &plan)
-                .await?
+        if let Some(flushed) = apply_compaction_in_place(
+            object_store,
+            base_path,
+            &next_manifest,
+            &loaded_sb,
+            &plan,
+            Some(reader.cache()),
+        )
+        .await?
         {
             next_manifest = flushed;
         }
@@ -1175,6 +1199,7 @@ async fn plan_domain_compaction_impl(
                     &l2_packs,
                     config.leaf_entries,
                     &mut staged_paths,
+                    Some(reader.cache()),
                 )
                 .await?;
                 if !partitions.is_empty() {
@@ -1243,6 +1268,7 @@ async fn plan_domain_compaction_impl(
                         &l2_packs,
                         config.leaf_entries,
                         &mut staged_paths,
+                        Some(reader.cache()),
                     )
                     .await?;
                     l1_runs = if partitions.is_empty() {
@@ -1471,6 +1497,7 @@ async fn write_partitioned_frag_l1(
     l2_packs: &[pb::LsmSstPackRef],
     leaf_entries: usize,
     staged_paths: &mut Vec<String>,
+    cache: Option<&super::sst::SstCache>,
 ) -> Result<Vec<pb::SstRef>> {
     if coalesced.is_empty() {
         return Ok(Vec::new());
@@ -1498,13 +1525,14 @@ async fn write_partitioned_frag_l1(
     let part_futs: Vec<_> = bucket_list
         .into_iter()
         .map(|acts| async move {
-            write_frag_delta_sst(
+            write_frag_delta_sst_cached(
                 object_store,
                 base_path,
                 min_seq,
                 max_seq,
                 &acts,
                 leaf_entries,
+                cache,
             )
             .await
         })
@@ -1779,9 +1807,15 @@ pub async fn build_compacted_manifest(
     tx_uuid: String,
     timestamp_nanos: u128,
 ) -> Result<Option<Manifest>> {
-    let Some(mut updated) =
-        apply_compaction_in_place(object_store, base_path, latest_manifest, latest_sb, plan)
-            .await?
+    let Some(mut updated) = apply_compaction_in_place(
+        object_store,
+        base_path,
+        latest_manifest,
+        latest_sb,
+        plan,
+        None,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -1800,6 +1834,7 @@ async fn apply_compaction_in_place(
     latest_manifest: &Manifest,
     latest_sb: &LoadedSuperblock,
     plan: &PlannedCompaction,
+    cache: Option<&super::sst::SstCache>,
 ) -> Result<Option<Manifest>> {
     if !validate_compaction_preconditions(latest_manifest, &latest_sb.superblock, plan) {
         return Ok(None);
@@ -1844,9 +1879,18 @@ async fn apply_compaction_in_place(
             }
         }
         _ => {
-            next_lsm.superblock = LsmSuperblockLocation::External(
-                write_superblock(object_store, base_path, &new_sb).await?,
-            );
+            next_lsm.superblock = LsmSuperblockLocation::External({
+                let sb_ref = write_superblock(object_store, base_path, &new_sb).await?;
+                if let Some(cache) = cache
+                    && let Ok(full_path) =
+                        super::store::join_relative_path(base_path, &sb_ref.relative_path)
+                    && let Ok(hash) = <[u8; 32]>::try_from(sb_ref.content_hash.as_slice())
+                {
+                    let key = cache.object_key(object_store, &full_path);
+                    cache.insert_superblock(key, hash, Arc::new(new_sb));
+                }
+                sb_ref
+            });
         }
     }
     match plan.domain {
@@ -1920,6 +1964,14 @@ async fn update_recent_tx_index(
             .collect(),
     };
     let obj_ref = write_recent_tx_index(object_store, base_path, &index).await?;
+    if let Ok(full_path) = super::store::join_relative_path(base_path, &obj_ref.relative_path)
+        && let Ok(hash) = <[u8; 32]>::try_from(obj_ref.content_hash.as_slice())
+    {
+        let key = reader.cache().object_key(object_store, &full_path);
+        reader
+            .cache()
+            .insert_recent_tx_index(key, hash, Arc::new(index));
+    }
     Ok(Some(obj_ref))
 }
 
