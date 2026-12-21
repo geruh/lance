@@ -45,6 +45,18 @@ use super::store::{
     write_recent_tx_index, write_schema_snapshot, write_superblock,
 };
 
+/// Compaction strategy for L1/L2 maintenance on a Manifest LSM domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompactionPolicy {
+    /// Merge L1 runs and selectively rewrite L2 packs using `l2_rewrite_ratio`.
+    #[default]
+    Default,
+    /// Consolidate only the oldest contiguous L1 prefix when at least `max_runs` runs exist.
+    PrefixConsolidation { max_runs: usize },
+    /// Fully drain pending L1 runs and short gap inserts into clean L2 packs.
+    FullDrain,
+}
+
 /// Tuning parameters for Metadata LSM materialization, L0 spilling, and compaction.
 #[derive(Debug, Clone)]
 pub struct LsmConfig {
@@ -59,7 +71,10 @@ pub struct LsmConfig {
     /// Max L1 delta runs before merging overlapping L1 partitions.
     pub max_l1_runs: usize,
     /// Overlapping L1 delta bytes / L2 base pack bytes ratio that triggers selective L2 rewrite.
+    /// Setting this to `0.0` also triggers [`CompactionPolicy::FullDrain`] for compatibility.
     pub l2_rewrite_ratio: f64,
+    /// Explicit compaction strategy overriding the legacy `l2_rewrite_ratio` sentinel values.
+    pub compaction_policy: CompactionPolicy,
     /// Target entries per packed SST leaf page.
     pub leaf_entries: usize,
     /// Target leaves per L2 SST pack.
@@ -77,9 +92,23 @@ impl Default for LsmConfig {
             max_l0_entries: 16,
             max_l1_runs: 4,
             l2_rewrite_ratio: 0.25,
+            compaction_policy: CompactionPolicy::Default,
             leaf_entries: DEFAULT_LEAF_ENTRIES,
             sst_leaves: DEFAULT_SST_LEAVES,
             recent_tx_window: 512,
+        }
+    }
+}
+
+impl LsmConfig {
+    fn is_full_drain(&self) -> bool {
+        self.compaction_policy == CompactionPolicy::FullDrain || self.l2_rewrite_ratio == 0.0
+    }
+
+    fn prefix_consolidation_max_runs(&self) -> Option<usize> {
+        match self.compaction_policy {
+            CompactionPolicy::PrefixConsolidation { max_runs } => Some(max_runs.max(2)),
+            CompactionPolicy::Default | CompactionPolicy::FullDrain => None,
         }
     }
 }
@@ -371,19 +400,63 @@ pub async fn cutover_flat_to_lsm(
     .await
 }
 
-// A cloned external superblock can still own relative references in either
-// domain and in the shared transaction index. Rewriting it locally would
-// silently change the base of every untouched reference. Do not admit a tail
-// that cannot subsequently be flushed safely.
-fn require_local_superblock(lsm: &ManifestLsmMetadata) -> Result<()> {
-    if let LsmSuperblockLocation::External(obj) = &lsm.superblock
-        && obj.base_id.is_some()
-    {
-        return Err(Error::not_supported(
-            "Incremental writes and compaction on an inherited Manifest LSM superblock require rebasing nested object references",
+// Validate any inherited external superblock `base_id` against `Manifest.base_paths`.
+// Fail closed if the base entry is missing. When present, localization rebinds
+// untouched relative references explicitly to `Some(base_id)` while newly written
+// objects under the clone root stay `None`.
+fn validate_superblock_base_id(
+    lsm: &ManifestLsmMetadata,
+    base_paths: &HashMap<u32, crate::format::BasePath>,
+) -> Result<Option<u32>> {
+    let LsmSuperblockLocation::External(obj) = &lsm.superblock else {
+        return Ok(None);
+    };
+    let Some(base_id) = obj.base_id else {
+        return Ok(None);
+    };
+    if !base_paths.contains_key(&base_id) {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!("Inherited superblock references unknown base_id {base_id}"),
         ));
     }
-    Ok(())
+    Ok(Some(base_id))
+}
+
+fn rebind_obj_ref(obj: &mut pb::RelativeObjectRef, base_id: u32) {
+    if obj.base_id.is_none() {
+        obj.base_id = Some(base_id);
+    }
+}
+
+fn rebind_frag_root(root: &mut pb::FragDomainRoot, base_id: u32) {
+    for pack in &mut root.l2_packs {
+        if let Some(obj) = pack.object.as_mut() {
+            rebind_obj_ref(obj, base_id);
+        }
+    }
+    for run in &mut root.l1_runs {
+        for part in &mut run.partitions {
+            if let Some(obj) = part.object.as_mut() {
+                rebind_obj_ref(obj, base_id);
+            }
+        }
+    }
+}
+
+fn rebind_idx_root(root: &mut pb::IdxDomainRoot, base_id: u32) {
+    for sst in &mut root.l2_base {
+        if let Some(obj) = sst.object.as_mut() {
+            rebind_obj_ref(obj, base_id);
+        }
+    }
+    for run in &mut root.l1_runs {
+        for part in &mut run.partitions {
+            if let Some(obj) = part.object.as_mut() {
+                rebind_obj_ref(obj, base_id);
+            }
+        }
+    }
 }
 
 /// Build the next incremental LSM Commit Pointer from `parent_manifest` + [`LsmCommitDelta`].
@@ -404,7 +477,7 @@ pub async fn build_lsm_commit_manifest(
         .manifest_lsm
         .as_ref()
         .ok_or_else(|| Error::invalid_input("Parent manifest is not in LSM format"))?;
-    require_local_superblock(parent_lsm)?;
+    validate_superblock_base_id(parent_lsm, &parent_manifest.base_paths)?;
 
     let mut frag_count_delta: i128 = 0;
     let mut visible_delta: i128 = 0;
@@ -933,21 +1006,29 @@ impl PlannedCompaction {
 
 // A compactor publishing a receipt index also depends on the shared parent index.
 // If there was no index yet, another compactor may safely install identical contents.
+// Domain-separate inherited superblocks so a plan prepared on a clone source can
+// never be applied blindly against a shallow clone.
 fn compaction_root_hash(
     domain: LsmDomain,
     sb: &pb::LsmSuperblock,
+    sb_base_id: Option<u32>,
     staged: Option<&pb::RelativeObjectRef>,
 ) -> [u8; 32] {
     let root = compute_domain_root_hash(domain, sb);
-    let Some(staged) = staged else {
+    if sb_base_id.is_none() && staged.is_none() {
         return root;
-    };
-    let parent = sb.recent_tx_index_ref.as_ref().unwrap_or(staged);
-    *blake3::Hasher::new()
-        .update(&root)
-        .update(&parent.content_hash)
-        .finalize()
-        .as_bytes()
+    }
+    let mut hasher = blake3::Hasher::new();
+    if let Some(base_id) = sb_base_id {
+        hasher.update(b"inherited_base:");
+        hasher.update(&base_id.to_le_bytes());
+    }
+    hasher.update(&root);
+    if let Some(staged) = staged {
+        let parent = sb.recent_tx_index_ref.as_ref().unwrap_or(staged);
+        hasher.update(&parent.content_hash);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// Validate ALL THREE Compaction parent-state preconditions against `latest_manifest` and its
@@ -963,8 +1044,16 @@ pub fn validate_compaction_preconditions(
     let Some(lsm) = &latest_manifest.manifest_lsm else {
         return false;
     };
-    let actual_root_hash =
-        compaction_root_hash(plan.domain, latest_sb, plan.new_tx_index_ref.as_ref());
+    let sb_base_id = match &lsm.superblock {
+        LsmSuperblockLocation::External(obj) => obj.base_id,
+        LsmSuperblockLocation::Inline(_) => None,
+    };
+    let actual_root_hash = compaction_root_hash(
+        plan.domain,
+        latest_sb,
+        sb_base_id,
+        plan.new_tx_index_ref.as_ref(),
+    );
     if actual_root_hash != plan.expected_domain_root_hash {
         return false;
     }
@@ -1058,7 +1147,7 @@ const MAX_PENDING_RUNS: usize = 8;
 fn check_run_budget(runs: &[pb::L1Run], partitions_limit: usize, bytes_limit: u64) -> Result<()> {
     if runs.len() > MAX_PENDING_RUNS {
         return Err(Error::not_supported(format!(
-            "Metadata maintenance required for {} pending runs, drain with compact_metadata (max_l1_runs=1, l2_rewrite_ratio=0).",
+            "Metadata maintenance required for {} pending runs, drain with compact_metadata (CompactionPolicy::FullDrain).",
             runs.len()
         )));
     }
@@ -1071,7 +1160,7 @@ fn check_run_budget(runs: &[pb::L1Run], partitions_limit: usize, bytes_limit: u6
         bytes = bytes.saturating_add(object.file_size_bytes);
         if i >= partitions_limit || bytes > bytes_limit {
             return Err(Error::not_supported(format!(
-                "Metadata maintenance required, {} partitions or {bytes} bytes exceed budgets {partitions_limit}/{bytes_limit}. Drain with compact_metadata (max_l1_runs=1, l2_rewrite_ratio=0).",
+                "Metadata maintenance required, {} partitions or {bytes} bytes exceed budgets {partitions_limit}/{bytes_limit}. Drain with compact_metadata (CompactionPolicy::FullDrain).",
                 i + 1
             )));
         }
@@ -1091,7 +1180,7 @@ async fn plan_domain_compaction_impl(
     let Some(lsm) = &snapshot_manifest.manifest_lsm else {
         return Ok(None);
     };
-    require_local_superblock(lsm)?;
+    let inherited_base = validate_superblock_base_id(lsm, &snapshot_manifest.base_paths)?;
     let loaded_sb = reader.load_superblock(snapshot_manifest).await?;
     let sb = &loaded_sb.superblock;
 
@@ -1103,7 +1192,7 @@ async fn plan_domain_compaction_impl(
         .unwrap_or_default();
         if runs.len() >= MAX_PENDING_RUNS {
             return Err(Error::not_supported(format!(
-                "Metadata maintenance required for {domain:?} before another flush ({} pending runs). Drain with compact_metadata (max_l1_runs=1, l2_rewrite_ratio=0).",
+                "Metadata maintenance required for {domain:?} before another flush ({} pending runs). Drain with compact_metadata (CompactionPolicy::FullDrain).",
                 runs.len()
             )));
         }
@@ -1111,9 +1200,19 @@ async fn plan_domain_compaction_impl(
 
     match domain {
         LsmDomain::Frag => {
-            let root = sb.frag_root.clone().unwrap_or_default();
+            let mut root = sb.frag_root.clone().unwrap_or_default();
+            if let Some(base_id) = inherited_base {
+                rebind_frag_root(&mut root, base_id);
+            }
             let has_l0 = !lsm.frag_l0_tail.is_empty();
-            let need_l1_merge = !l0_flush_only && root.l1_runs.len() >= config.max_l1_runs;
+            let trigger_runs = if config.compaction_policy == CompactionPolicy::FullDrain {
+                1
+            } else {
+                config
+                    .prefix_consolidation_max_runs()
+                    .unwrap_or(config.max_l1_runs)
+            };
+            let need_l1_merge = !l0_flush_only && root.l1_runs.len() >= trigger_runs;
             if !has_l0 && !need_l1_merge {
                 return Ok(None);
             }
@@ -1216,8 +1315,7 @@ async fn plan_domain_compaction_impl(
             } else {
                 // Pure L1 maintenance can merge a contiguous prefix without changing
                 // precedence. A forced drain always processes the complete suffix.
-                let prefix_only =
-                    !has_l0 && config.max_l1_runs >= 2 && config.l2_rewrite_ratio == 1.0;
+                let prefix_only = !has_l0 && config.prefix_consolidation_max_runs().is_some();
                 let newer = if prefix_only {
                     let newer = l1_runs.split_off(2);
                     check_run_budget(&l1_runs, 32, 4 << 20)?;
@@ -1225,7 +1323,14 @@ async fn plan_domain_compaction_impl(
                 } else {
                     vec![]
                 };
-                if prefix_only || l1_runs.len() >= config.max_l1_runs {
+                let merge_threshold = if config.compaction_policy == CompactionPolicy::FullDrain {
+                    1
+                } else {
+                    config
+                        .prefix_consolidation_max_runs()
+                        .unwrap_or(config.max_l1_runs)
+                };
+                if prefix_only || l1_runs.len() >= merge_threshold {
                     let mut min_seq = u64::MAX;
                     let mut max_seq = 0u64;
                     let mut all_parts = Vec::new();
@@ -1332,6 +1437,7 @@ async fn plan_domain_compaction_impl(
                 expected_domain_root_hash: compaction_root_hash(
                     domain,
                     sb,
+                    inherited_base,
                     new_tx_index_ref.as_ref(),
                 ),
                 expected_materialized_seq,
@@ -1343,9 +1449,17 @@ async fn plan_domain_compaction_impl(
             }))
         }
         LsmDomain::Idx => {
-            let root = sb.idx_root.clone().unwrap_or_default();
+            let mut root = sb.idx_root.clone().unwrap_or_default();
+            if let Some(base_id) = inherited_base {
+                rebind_idx_root(&mut root, base_id);
+            }
             let has_l0 = !lsm.idx_l0_tail.is_empty();
-            let need_l1_merge = !l0_flush_only && root.l1_runs.len() >= config.max_l1_runs;
+            let idx_trigger = if config.compaction_policy == CompactionPolicy::FullDrain {
+                1
+            } else {
+                config.max_l1_runs
+            };
+            let need_l1_merge = !l0_flush_only && root.l1_runs.len() >= idx_trigger;
             if !has_l0 && !need_l1_merge {
                 return Ok(None);
             }
@@ -1369,6 +1483,7 @@ async fn plan_domain_compaction_impl(
                 !loaded_sb.inline_indices_pb.is_empty() && root.l2_base.is_empty();
             let incremental_l1_only = has_l0
                 && !need_inline_materialize
+                && config.compaction_policy != CompactionPolicy::FullDrain
                 && (l0_flush_only || root.l1_runs.len() + 1 < config.max_l1_runs);
 
             let (new_l1_runs, new_l2) = if incremental_l1_only {
@@ -1472,6 +1587,7 @@ async fn plan_domain_compaction_impl(
                 expected_domain_root_hash: compaction_root_hash(
                     domain,
                     sb,
+                    inherited_base,
                     new_tx_index_ref.as_ref(),
                 ),
                 expected_materialized_seq,
@@ -1605,12 +1721,11 @@ async fn selective_l2_frag_compaction(
     for (i, pack) in l2_packs.iter().enumerate() {
         let base_bytes = pack.object.as_ref().map_or(1, |o| o.file_size_bytes).max(1);
         rewrite_mask[i] = overlap_bytes[i] != 0
-            && (overlap_bytes[i] as f64) / (base_bytes as f64) >= config.l2_rewrite_ratio;
+            && (config.is_full_drain()
+                || (overlap_bytes[i] as f64) / (base_bytes as f64) >= config.l2_rewrite_ratio);
     }
     gaps.retain(|_, (entries, _)| {
-        l2_packs.is_empty()
-            || config.l2_rewrite_ratio == 0.0
-            || *entries >= config.leaf_entries as u64
+        l2_packs.is_empty() || config.is_full_drain() || *entries >= config.leaf_entries as u64
     });
     if gaps.is_empty() && !rewrite_mask.iter().any(|&v| v) {
         return Ok((l2_packs, l2_leaves, l1_runs));
@@ -1683,6 +1798,7 @@ async fn selective_l2_frag_compaction(
                 config.sst_leaves,
             )
             .await?;
+            drop(sorted);
             Ok::<(usize, Vec<pb::LsmSstPackRef>, Vec<pb::LsmFlatLeafPtr>), Error>((
                 i,
                 rebuilt_packs,
@@ -1691,7 +1807,7 @@ async fn selective_l2_frag_compaction(
         })
         .collect();
     let rebuilt_by_idx: Vec<(usize, Vec<pb::LsmSstPackRef>, Vec<pb::LsmFlatLeafPtr>)> =
-        stream::iter(job_futs).buffered(8).try_collect().await?;
+        stream::iter(job_futs).buffered(2).try_collect().await?;
 
     let mut rebuilt_map: HashMap<usize, (Vec<pb::LsmSstPackRef>, Vec<pb::LsmFlatLeafPtr>)> =
         rebuilt_by_idx
@@ -1843,7 +1959,7 @@ async fn apply_compaction_in_place(
         .manifest_lsm
         .as_ref()
         .ok_or_else(|| Error::invalid_input("Latest manifest is not an LSM manifest"))?;
-    require_local_superblock(latest_lsm)?;
+    let inherited_base = validate_superblock_base_id(latest_lsm, &latest_manifest.base_paths)?;
 
     let mut new_sb = latest_sb.superblock.clone();
     match plan.domain {
@@ -1851,15 +1967,25 @@ async fn apply_compaction_in_place(
             if let Some(frag_root) = &plan.new_frag_root {
                 new_sb.frag_root = Some(frag_root.clone());
             }
+            if let (Some(base_id), Some(idx_root)) = (inherited_base, new_sb.idx_root.as_mut()) {
+                rebind_idx_root(idx_root, base_id);
+            }
         }
         LsmDomain::Idx => {
             if let Some(idx_root) = &plan.new_idx_root {
                 new_sb.idx_root = Some(idx_root.clone());
             }
+            if let (Some(base_id), Some(frag_root)) = (inherited_base, new_sb.frag_root.as_mut()) {
+                rebind_frag_root(frag_root, base_id);
+            }
         }
     }
     if let Some(tx_ref) = &plan.new_tx_index_ref {
         new_sb.recent_tx_index_ref = Some(tx_ref.clone());
+    } else if let (Some(base_id), Some(tx_ref)) =
+        (inherited_base, new_sb.recent_tx_index_ref.as_mut())
+    {
+        rebind_obj_ref(tx_ref, base_id);
     }
 
     let mut next_lsm = latest_lsm.clone();

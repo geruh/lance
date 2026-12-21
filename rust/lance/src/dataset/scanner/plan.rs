@@ -364,8 +364,8 @@ impl Scanner {
     // with table-wide semantics (including row offsets and strict batch sizing) on
     // the existing single-plan path.
     async fn stream_lsm_packs(&self) -> Result<Option<DatasetRecordBatchStream>> {
-        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
         use super::source::ScanOptions;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
         if !self.dataset.is_manifest_lsm()
             || self.fragments.is_some()
@@ -400,15 +400,14 @@ impl Scanner {
         }
 
         let physical = &self.projection_plan.physical_projection;
-        let ordered = if physical.with_row_last_updated_at_version
-            || physical.with_row_created_at_version
-        {
-            // Version columns require ordered scanning because version metadata
-            // is indexed by position within each fragment.
-            true
-        } else {
-            self.ordered
-        };
+        let ordered =
+            if physical.with_row_last_updated_at_version || physical.with_row_created_at_version {
+                // Version columns require ordered scanning because version metadata
+                // is indexed by position within each fragment.
+                true
+            } else {
+                self.ordered
+            };
         let scan_options = ScanOptions {
             with_row_id: physical.with_row_id,
             with_row_address: physical.with_row_addr,
@@ -471,12 +470,7 @@ impl Scanner {
             let exec_options = exec_options.clone();
             let final_projection = final_projection.clone();
             let fragments = batch_res?;
-            let scan = scanner.scan_fragments(
-                scan_options,
-                projection,
-                Arc::new(fragments),
-                None,
-            );
+            let scan = scanner.scan_fragments(scan_options, projection, Arc::new(fragments), None);
             let plan: Arc<dyn ExecutionPlan> = match final_projection {
                 None => scan,
                 Some(fp) => Arc::new(DFProjectionExec::try_new(fp.as_ref().clone(), scan)?),

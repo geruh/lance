@@ -96,6 +96,7 @@ fn external_lsm_config() -> LsmConfig {
         max_l0_entries: 16,
         max_l1_runs: 2,
         l2_rewrite_ratio: 0.25,
+        compaction_policy: CompactionPolicy::Default,
         leaf_entries: 8,
         sst_leaves: 2, // 16 fragments per SST -> multiple SSTs on small fast tests!
         recent_tx_window: 100,
@@ -549,19 +550,20 @@ async fn test_independent_domain_compaction_and_three_way_preconditions() {
 async fn forced_drain_keeps_clean_packs_and_consumes_short_inserts() -> lance_core::Result<()> {
     let (store, base) = ObjectStore::from_uri("memory://").await?;
     let reader = LsmManifestReader::new(store.clone(), base.clone());
+    // Intentionally set a high l2_rewrite_ratio to verify CompactionPolicy::FullDrain
+    // drains small overlapping deltas and short gap inserts unconditionally.
     let cfg = LsmConfig {
-        max_l1_runs: 1,
+        max_l1_runs: 8,
         leaf_entries: 8,
         sst_leaves: 1,
-        l2_rewrite_ratio: 0.0,
+        l2_rewrite_ratio: 0.99,
+        compaction_policy: CompactionPolicy::FullDrain,
         ..external_lsm_config()
     };
-    let flat = make_flat_manifest(
-        1,
-        (0..16)
-            .map(|n| make_frag(if n < 8 { n } else { n + 1 }, 10, None))
-            .collect(),
-    );
+    let frags: Vec<Fragment> = (0..16)
+        .map(|n| make_frag(if n < 8 { n } else { n + 1 }, 10, None))
+        .collect();
+    let flat = make_flat_manifest(1, frags.clone());
     let parent =
         cutover_flat_to_lsm(&store, &base, &flat, &[], "cutover".into(), 2, 2, &cfg).await?;
     let original = reader
@@ -590,6 +592,34 @@ async fn forced_drain_keeps_clean_packs_and_consumes_short_inserts() -> lance_co
             .collect::<Vec<_>>(),
         [0, 80, 90, 170]
     );
+
+    // Also verify a small deletion inside pack 0 (< 0.99 overlap ratio) is drained to L2
+    // while untouched pack 1 is preserved verbatim.
+    let del = DeletionFile {
+        read_version: 3,
+        id: 1,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(1),
+        base_id: None,
+        path: None,
+        inline: None,
+    };
+    let mut del_delta = empty_commit_delta(3);
+    del_delta
+        .frag_actions
+        .push(make_replace_deletion_action(&frags[0], Some(&del))?);
+    let with_del =
+        build_lsm_commit_manifest(&store, &base, &reader, &parent, del_delta, &cfg).await?;
+    let del_plan = plan_domain_compaction(&store, &base, &reader, &with_del, LsmDomain::Frag, &cfg)
+        .await?
+        .unwrap();
+    let del_root = del_plan.new_frag_root.unwrap();
+    assert!(
+        del_root.l1_runs.is_empty(),
+        "FullDrain must drain overlapping delta regardless of l2_rewrite_ratio"
+    );
+    assert_ne!(original[0], del_root.l2_packs[0]);
+    assert_eq!(original[1], del_root.l2_packs[1]);
     Ok(())
 }
 
@@ -601,7 +631,7 @@ async fn bounded_prefix_preserves_newer_runs_and_hard_stop_allows_drain() -> lan
     let mut cfg = LsmConfig {
         max_l0_entries: 1,
         max_l1_runs: 4,
-        l2_rewrite_ratio: 1.0,
+        compaction_policy: CompactionPolicy::PrefixConsolidation { max_runs: 2 },
         ..external_lsm_config()
     };
     let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
@@ -636,7 +666,7 @@ async fn bounded_prefix_preserves_newer_runs_and_hard_stop_allows_drain() -> lan
         .await?
         .unwrap();
     cfg.max_l1_runs = 1;
-    cfg.l2_rewrite_ratio = 0.0;
+    cfg.compaction_policy = CompactionPolicy::FullDrain;
     let sb = reader.load_superblock(&head).await?;
     let plan = plan_domain_compaction(&store, &base, &reader, &head, LsmDomain::Frag, &cfg)
         .await?
@@ -1026,15 +1056,15 @@ async fn test_shallow_clone_nested_base_id_and_gc_reachability() {
 }
 
 #[tokio::test]
-async fn inherited_superblock_cannot_publish_a_local_prefix_merge() -> lance_core::Result<()> {
+async fn inherited_superblock_rebinds_safely_and_rejects_missing_base() -> lance_core::Result<()> {
     let (store, root) = ObjectStore::from_uri("memory://").await?;
     let source = root.clone().join("source");
     let target = root.join("target");
-    let reader = LsmManifestReader::new(store.clone(), source.clone());
+    let source_reader = LsmManifestReader::new(store.clone(), source.clone());
     let cfg = LsmConfig {
         max_l0_entries: 1,
         max_l1_runs: 2,
-        l2_rewrite_ratio: 1.0,
+        compaction_policy: CompactionPolicy::PrefixConsolidation { max_runs: 2 },
         ..external_lsm_config()
     };
     let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
@@ -1043,11 +1073,19 @@ async fn inherited_superblock_cannot_publish_a_local_prefix_merge() -> lance_cor
     for id in 1..=3 {
         let mut delta = empty_commit_delta(head.version + 1);
         append_test_fragment(&mut delta, &head, id);
-        head = build_lsm_commit_manifest(&store, &source, &reader, &head, delta, &cfg).await?;
+        head =
+            build_lsm_commit_manifest(&store, &source, &source_reader, &head, delta, &cfg).await?;
     }
-    let plan = plan_domain_compaction(&store, &source, &reader, &head, LsmDomain::Frag, &cfg)
-        .await?
-        .unwrap();
+    let source_plan = plan_domain_compaction(
+        &store,
+        &source,
+        &source_reader,
+        &head,
+        LsmDomain::Frag,
+        &cfg,
+    )
+    .await?
+    .unwrap();
     let cloned = head.shallow_clone(
         Some("main".into()),
         source.to_string(),
@@ -1055,37 +1093,140 @@ async fn inherited_superblock_cannot_publish_a_local_prefix_merge() -> lance_cor
         Some("branch".into()),
         "1-clone.txn".into(),
     );
-    let reader = LsmManifestReader::new(store.clone(), target.clone());
-    let loaded = reader.load_superblock(&cloned).await?;
+    let mut clone_reader = LsmManifestReader::new(store.clone(), target.clone());
+    clone_reader.register_base_store(0, store.clone(), source.clone());
+    let loaded = clone_reader.load_superblock(&cloned).await?;
     assert_eq!(loaded.effective_base_id, Some(0));
-    let saved = reader.resolve_all_fragments(&cloned).await?;
+    let saved = clone_reader.resolve_all_fragments(&cloned).await?;
     assert_eq!(saved.len(), 4);
-    let mut append = empty_commit_delta(cloned.version + 1);
-    append_test_fragment(&mut append, &cloned, 4);
+
+    // 1. A plan prepared against the source root must NOT apply to the shallow clone.
     let _ = store.io_stats_incremental();
-    // The source and clone have the same domain hash. Recheck the destination
-    // even when the caller supplies a plan prepared against the original.
-    for error in [
-        build_compacted_manifest(&store, &target, &cloned, &loaded, &plan, "merge".into(), 6)
-            .await
-            .unwrap_err(),
-        plan_domain_compaction(&store, &target, &reader, &cloned, LsmDomain::Frag, &cfg)
-            .await
-            .unwrap_err(),
-        build_lsm_commit_manifest(&store, &target, &reader, &cloned, append, &cfg)
+    let applied_wrong_origin = build_compacted_manifest(
+        &store,
+        &target,
+        &cloned,
+        &loaded,
+        &source_plan,
+        "merge".into(),
+        6,
+    )
+    .await?;
+    assert!(
+        applied_wrong_origin.is_none(),
+        "source-prepared plan must fail preconditions on shallow clone"
+    );
+    assert_eq!(store.io_stats_incremental().write_iops, 0);
+
+    // 2. Missing base_id in Manifest.base_paths must fail closed with 0 writes.
+    let mut broken = cloned.clone();
+    broken.base_paths.clear();
+    let mut append_broken = empty_commit_delta(broken.version + 1);
+    append_test_fragment(&mut append_broken, &broken, 4);
+    let _ = store.io_stats_incremental();
+    for err in [
+        plan_domain_compaction(
+            &store,
+            &target,
+            &clone_reader,
+            &broken,
+            LsmDomain::Frag,
+            &cfg,
+        )
+        .await
+        .unwrap_err(),
+        build_lsm_commit_manifest(&store, &target, &clone_reader, &broken, append_broken, &cfg)
             .await
             .unwrap_err(),
     ] {
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("inherited Manifest LSM superblock"),
-            "{error}"
-        );
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+        assert!(err.to_string().contains("unknown base_id 0"), "{err}");
     }
     assert_eq!(store.io_stats_incremental().write_iops, 0);
-    assert_eq!(reader.resolve_all_fragments(&cloned).await?, saved);
+
+    // 3. Valid shallow clone accepts incremental append, prefix merge, and full drain with
+    //    inherited refs explicitly rebound to Some(0) and local refs at None.
+    let mut append = empty_commit_delta(cloned.version + 1);
+    append_test_fragment(&mut append, &cloned, 4);
+    let after_append =
+        build_lsm_commit_manifest(&store, &target, &clone_reader, &cloned, append, &cfg).await?;
+    let sb_after_append = clone_reader.load_superblock(&after_append).await?;
+    let prefix_plan = plan_domain_compaction(
+        &store,
+        &target,
+        &clone_reader,
+        &after_append,
+        LsmDomain::Frag,
+        &cfg,
+    )
+    .await?
+    .expect("local prefix merge plan");
+    let after_prefix = build_compacted_manifest(
+        &store,
+        &target,
+        &after_append,
+        &sb_after_append,
+        &prefix_plan,
+        "clone-prefix".into(),
+        7,
+    )
+    .await?
+    .expect("after prefix merge");
+    let reachable = clone_reader.collect_reachable_files(&after_prefix).await?;
+    assert!(
+        reachable.meta_objects.iter().any(|(b, _)| *b == Some(0)),
+        "inherited objects must remain attributed to base_id Some(0)"
+    );
+    assert!(
+        reachable.meta_objects.iter().any(|(b, _)| b.is_none()),
+        "newly written clone objects must remain local (base_id None)"
+    );
+
+    let drain_cfg = LsmConfig {
+        max_l1_runs: 1,
+        compaction_policy: CompactionPolicy::FullDrain,
+        ..cfg.clone()
+    };
+    let sb_prefix = clone_reader.load_superblock(&after_prefix).await?;
+    let drain_plan = plan_domain_compaction(
+        &store,
+        &target,
+        &clone_reader,
+        &after_prefix,
+        LsmDomain::Frag,
+        &drain_cfg,
+    )
+    .await?
+    .expect("local full drain plan");
+    let after_drain = build_compacted_manifest(
+        &store,
+        &target,
+        &after_prefix,
+        &sb_prefix,
+        &drain_plan,
+        "clone-drain".into(),
+        8,
+    )
+    .await?
+    .expect("after full drain");
+
+    // Cold reopen of source keeps local base_id None; cold reopen of clone attributes inherited
+    // fragments 0..=3 to Some(0) and newly appended fragment 4 to None.
+    let cold_source = LsmManifestReader::new(store.clone(), source.clone());
+    assert_eq!(
+        cold_source.resolve_all_fragments(&head).await?,
+        (0..=3)
+            .map(|id| make_frag(id, 10, None))
+            .collect::<Vec<_>>()
+    );
+    let mut cold_clone = LsmManifestReader::new(store.clone(), target.clone());
+    cold_clone.register_base_store(0, store.clone(), source.clone());
+    let mut expected_clone = saved;
+    expected_clone.push(make_frag(4, 10, None));
+    assert_eq!(
+        cold_clone.resolve_all_fragments(&after_drain).await?,
+        expected_clone
+    );
     Ok(())
 }
 
@@ -2260,9 +2401,17 @@ async fn test_recent_tx_index_cache_hit_and_store_isolation() -> lance_core::Res
     store_b.put(&path_b, &raw_b).await?;
 
     let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
-    let base_lsm =
-        cutover_flat_to_lsm(&store_a, &base, &flat, &[], "u1".into(), 2, 0, &LsmConfig::default())
-            .await?;
+    let base_lsm = cutover_flat_to_lsm(
+        &store_a,
+        &base,
+        &flat,
+        &[],
+        "u1".into(),
+        2,
+        0,
+        &LsmConfig::default(),
+    )
+    .await?;
     let mk_manifest = |tx_ref: pb::RelativeObjectRef| -> Manifest {
         let mut m = base_lsm.clone();
         if let Some(lsm) = m.manifest_lsm.as_mut() {
@@ -2352,16 +2501,9 @@ async fn test_delta_sst_write_through_and_large_open_sst_prewarm() -> lance_core
         }
         actions.push(make_upsert_frag_action(None, &frag)?);
     }
-    let sst_ref = super::sst::write_frag_delta_sst_cached(
-        &store,
-        &base,
-        2,
-        2,
-        &actions,
-        16,
-        Some(&cache),
-    )
-    .await?;
+    let sst_ref =
+        super::sst::write_frag_delta_sst_cached(&store, &base, 2, 2, &actions, 16, Some(&cache))
+            .await?;
     let obj = sst_ref.object.as_ref().unwrap();
     assert!(
         obj.file_size_bytes > 64 * 1024,
@@ -2391,7 +2533,10 @@ async fn test_delta_sst_write_through_and_large_open_sst_prewarm() -> lance_core
     )
     .await?;
     let warm = store.io_stats_incremental();
-    assert_eq!(warm.read_iops, 0, "write-through delta SST must issue 0 GETs");
+    assert_eq!(
+        warm.read_iops, 0,
+        "write-through delta SST must issue 0 GETs"
+    );
     assert_eq!(
         warm.read_bytes, 0,
         "write-through delta SST must transfer 0 bytes"

@@ -487,7 +487,7 @@ async fn drain(t: &Trace, ds: &mut Dataset) -> Result<()> {
     if ds.is_manifest_lsm() {
         let cfg = LsmConfig {
             max_l1_runs: 1,
-            l2_rewrite_ratio: 0.0,
+            compaction_policy: lance_table::io::manifest_lsm::CompactionPolicy::FullDrain,
             ..config()
         };
         while ds
@@ -606,7 +606,10 @@ impl Pending {
                     LsmDomain::Frag,
                     Some(LsmConfig {
                         max_l1_runs: t.soft,
-                        l2_rewrite_ratio: 1.0,
+                        compaction_policy:
+                            lance_table::io::manifest_lsm::CompactionPolicy::PrefixConsolidation {
+                                max_runs: t.soft,
+                            },
                         ..config()
                     }),
                 )

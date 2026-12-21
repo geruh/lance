@@ -248,7 +248,10 @@ async fn stream_lsm_packs_matches_native_plan_clean_and_dirty() -> Result<()> {
         let labels: Vec<String> = ids.iter().map(|i| format!("row-{i}")).collect();
         Ok(RecordBatch::try_new(
             Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(ids)), Arc::new(StringArray::from(labels))],
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(labels)),
+            ],
         )?)
     };
 
@@ -278,8 +281,18 @@ async fn stream_lsm_packs_matches_native_plan_clean_and_dirty() -> Result<()> {
         let clean_ids = |batches: Vec<RecordBatch>| -> Vec<(i64, String)> {
             let mut rows = Vec::new();
             for b in batches {
-                let id_col = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
-                let lbl_col = b.column_by_name("label").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+                let id_col = b
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let lbl_col = b
+                    .column_by_name("label")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
                 for i in 0..b.num_rows() {
                     rows.push((id_col.value(i), lbl_col.value(i).to_string()));
                 }

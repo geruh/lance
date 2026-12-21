@@ -38,8 +38,8 @@ pub use store::{
     inherit_index_base_id, resolve_nested_ref,
 };
 pub use writer::{
-    LsmCommitDelta, LsmConfig, PlannedCompaction, TxIdempotencyCheck, build_compacted_manifest,
-    build_lsm_commit_manifest, build_lsm_overwrite_manifest, build_lsm_restore_manifest,
-    check_tx_idempotency, cutover_flat_to_lsm, plan_domain_compaction,
+    CompactionPolicy, LsmCommitDelta, LsmConfig, PlannedCompaction, TxIdempotencyCheck,
+    build_compacted_manifest, build_lsm_commit_manifest, build_lsm_overwrite_manifest,
+    build_lsm_restore_manifest, check_tx_idempotency, cutover_flat_to_lsm, plan_domain_compaction,
     validate_compaction_preconditions,
 };

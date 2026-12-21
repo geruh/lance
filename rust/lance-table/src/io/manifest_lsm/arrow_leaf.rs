@@ -176,7 +176,7 @@ fn charge_prefix_bytes(remaining: &AtomicUsize, bytes: usize) -> Result<()> {
         .is_err()
     {
         return Err(Error::not_supported(
-            "Metadata maintenance required, decoded prefix exceeds 32 MiB. Drain with compact_metadata (max_l1_runs=1, l2_rewrite_ratio=0).",
+            "Metadata maintenance required, decoded prefix exceeds 32 MiB. Drain with compact_metadata (CompactionPolicy::FullDrain).",
         ));
     }
     Ok(())

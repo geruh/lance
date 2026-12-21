@@ -437,9 +437,7 @@ impl LsmManifestReader {
         {
             return Ok(Some((*cached).clone()));
         }
-        let tx_lock = self
-            .sst_cache
-            .txidx_load_lock(&key, resolved.content_hash);
+        let tx_lock = self.sst_cache.txidx_load_lock(&key, resolved.content_hash);
         let _tx_guard = tx_lock.lock().await;
         if let Some(cached) = self
             .sst_cache
@@ -798,11 +796,7 @@ impl LsmManifestReader {
             return Ok(s);
         };
         let loaded_sb = self.load_superblock(&manifest).await?;
-        let frag_root = loaded_sb
-            .superblock
-            .frag_root
-            .clone()
-            .unwrap_or_default();
+        let frag_root = loaded_sb.superblock.frag_root.clone().unwrap_or_default();
         let expected_total = lsm.total_fragments;
         let reader = self.clone();
 
@@ -932,7 +926,7 @@ impl LsmManifestReader {
             Inline(Vec<pb::LsmFragDeltaAction>),
             Sst {
                 parent_base_id: Option<u32>,
-                sst_ref: pb::SstRef,
+                sst_ref: Box<pb::SstRef>,
             },
         }
         let mut delta_steps = Vec::new();
@@ -940,7 +934,7 @@ impl LsmManifestReader {
             for part in &run.partitions {
                 delta_steps.push(OwnedDeltaStep::Sst {
                     parent_base_id: loaded_sb.effective_base_id,
-                    sst_ref: part.clone(),
+                    sst_ref: Box::new(part.clone()),
                 });
             }
         }
@@ -952,7 +946,7 @@ impl LsmManifestReader {
                 Some(pb::l0_entry::Payload::SpilledSst(sst)) => {
                     delta_steps.push(OwnedDeltaStep::Sst {
                         parent_base_id: None,
-                        sst_ref: sst.clone(),
+                        sst_ref: Box::new(sst.clone()),
                     });
                 }
                 None => {}
@@ -1040,8 +1034,7 @@ impl LsmManifestReader {
                             sst_ref,
                         } => {
                             let overlaps = sst_ref.num_entries == 0
-                                || (sst_ref.max_frag_id >= min_id
-                                    && sst_ref.min_frag_id <= max_id);
+                                || (sst_ref.max_frag_id >= min_id && sst_ref.min_frag_id <= max_id);
                             if overlaps {
                                 step_futs.push((step_idx, *parent_base_id, sst_ref.clone()));
                             }
@@ -1059,8 +1052,7 @@ impl LsmManifestReader {
                     let pack = &st.packs[pidx];
                     let start = st.leaves.partition_point(|l| (l.pack_idx as usize) < pidx);
                     let end = st.leaves.partition_point(|l| (l.pack_idx as usize) <= pidx);
-                    let selected: Vec<&pb::LsmFlatLeafPtr> =
-                        st.leaves[start..end].iter().collect();
+                    let selected: Vec<&pb::LsmFlatLeafPtr> = st.leaves[start..end].iter().collect();
                     let base_frags = match st
                         .reader
                         .read_all_frag_base_pack(&st.manifest, st.parent, pack, &selected)
@@ -1095,7 +1087,9 @@ impl LsmManifestReader {
                         let manifest = Arc::clone(&st.manifest);
                         async move {
                             let acts = reader
-                                .read_frag_delta_sst_range(&manifest, pbase, &sst_ref, min_id, max_id)
+                                .read_frag_delta_sst_range(
+                                    &manifest, pbase, &sst_ref, min_id, max_id,
+                                )
                                 .await?;
                             Ok::<_, Error>((step_idx, acts))
                         }
@@ -1308,7 +1302,9 @@ impl LsmManifestReader {
                         let candidate_ids: Vec<u64> = if let Some(bm) = &meta.frag_filter {
                             matched_ids
                                 .into_iter()
-                                .filter(|&id| u32::try_from(id).map_or(true, |id32| bm.contains(id32)))
+                                .filter(|&id| {
+                                    u32::try_from(id).map_or(true, |id32| bm.contains(id32))
+                                })
                                 .collect()
                         } else {
                             matched_ids
