@@ -38,6 +38,7 @@ use super::index::{
     finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
 };
 use super::lineage::load_attempt_lineage;
+use super::lsm;
 use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
@@ -882,9 +883,6 @@ async fn check_commit_window<'a>(
                 .iter()
                 .any(|(_, tx)| matches!(tx.operation, Operation::CompositeOperation(_))));
     if needs_lsm_window_fragments {
-        use futures::{StreamExt, TryStreamExt};
-        use std::collections::HashMap;
-
         let mut frag_ids = Footprint::operation_fragment_ids(rebase.operation());
         for (_, tx) in &committed {
             frag_ids.extend(Footprint::operation_fragment_ids(&tx.operation));
@@ -892,34 +890,16 @@ async fn check_commit_window<'a>(
         frag_ids.sort_unstable();
         frag_ids.dedup();
         let reader = dataset.lsm_reader();
-        async fn load_lsm_window_fragments(
-            reader: &lance_table::io::manifest_lsm::LsmManifestReader,
-            manifest: &Manifest,
-            frag_ids: &[u64],
-        ) -> Result<Option<HashMap<u64, lance_table::format::Fragment>>> {
+        let load = async |manifest: &Manifest| {
             if !manifest.is_lsm() {
-                return Ok(None);
+                return Ok::<_, Error>(None);
             }
-            let mut map = HashMap::with_capacity(frag_ids.len());
-            let resolved: Vec<(u64, Option<lance_table::format::Fragment>)> =
-                futures::stream::iter(frag_ids.iter().copied())
-                    .map(|id| async move {
-                        Ok::<_, Error>((id, reader.lookup_fragment(manifest, id).await?))
-                    })
-                    .buffer_unordered(16)
-                    .try_collect()
-                    .await?;
-            for (id, frag) in resolved {
-                if let Some(frag) = frag {
-                    map.insert(id, frag);
-                }
-            }
-            Ok(Some(map))
-        }
-        let (since_fragments, latest_fragments) = futures::try_join!(
-            load_lsm_window_fragments(&reader, &checked_since, &frag_ids),
-            load_lsm_window_fragments(&reader, &dataset.manifest, &frag_ids)
-        )?;
+            lsm::lookup_fragments(&reader, manifest, &frag_ids, &dataset.state.object_store)
+                .await
+                .map(Some)
+        };
+        let (since_fragments, latest_fragments) =
+            futures::try_join!(load(&checked_since), load(&dataset.manifest))?;
         rebase.check_txns_with_fragments(
             &checked_since,
             &dataset.manifest,
@@ -1369,11 +1349,27 @@ async fn commit_transaction_inner(
                 .with_verified_clustering_schema(read_version, dataset.manifest.version);
         }
         let is_lsm_commit = dataset.manifest.is_lsm();
-        let (mut manifest, mut indices) = if is_lsm_commit {
+        if is_lsm_commit
+            && (attempt_build_config.migration_next_row_id().is_some()
+                || attempt_build_config.activate_non_reusable_field_ids())
+        {
+            return Err(Error::not_supported(
+                "ID migration requires the full Manifest LSM inventory",
+            ));
+        }
+        let checked_lsm = is_lsm_commit
+            && matches!(
+                attempt_transaction.operation,
+                Operation::Append { .. }
+                    | Operation::DataReplacement { .. }
+                    | Operation::Delete { .. }
+            );
+        let mut inputs = None;
+        let (mut manifest, mut indices) = if is_lsm_commit && !checked_lsm {
             let timestamp_nanos = attempt_build_config
                 .timestamp_nanos()
                 .unwrap_or_else(|| hooks.timestamp_nanos());
-            crate::commit::lsm::build_lsm_transaction_manifest(
+            lsm::build_other_lsm_transaction_manifest(
                 &dataset,
                 object_store,
                 commit_handler,
@@ -1414,8 +1410,15 @@ async fn commit_transaction_inner(
                         hooks.index,
                     )
                     .await?;
-                    let built = attempt_transaction.build_manifest_prepared_or_apply_error(
+                    if checked_lsm {
+                        inputs = Some(
+                            lsm::apply_inputs(&dataset, &attempt_transaction.operation, &prepared)
+                                .await?,
+                        );
+                    }
+                    let built = attempt_transaction.build_manifest_with_preimages(
                         Some(dataset.manifest.as_ref()),
+                        inputs.as_deref(),
                         prepared,
                         transaction_file,
                         &attempt_build_config,
@@ -1502,6 +1505,20 @@ async fn commit_transaction_inner(
                 &recovered,
                 target_version,
             )?;
+            if let Some(before) = &inputs {
+                lance_table::format::storage_contract::finalize_manifest_storage_version(
+                    &mut manifest,
+                )?;
+                lance_table::feature_flags::validate_data_overlay_files(&manifest)?;
+                manifest = lsm::encode_changes(
+                    &dataset,
+                    before,
+                    &manifest,
+                    &indices,
+                    &attempt_transaction.uuid,
+                )
+                .await?;
+            }
             validate_frag_reuse_history(
                 &transaction.operation,
                 &dataset,

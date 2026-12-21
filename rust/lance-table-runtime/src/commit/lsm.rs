@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Native Manifest LSM transaction builder for `Table` / `Dataset` commits.
-//!
-//! Translates Lance [`Transaction`] operations onto an LSM parent manifest (`FLAG_MANIFEST_LSM`)
-//! in `O(touched)` metadata work without ever materializing a Flat manifest or dropping
-//! `manifest_lsm`. Unhandled operations fail closed with [`Error::NotSupported`].
+//! Manifest LSM encoding for table commits. The checked path below consumes
+//! only finalized fragment and index changes from the ordinary transaction builder.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,16 +23,205 @@ use lance_table::io::manifest_lsm::{
 };
 use lance_table::rowids::version::build_version_meta;
 use lance_table::rowids::{RowIdSequence, read_row_ids, write_row_ids};
-use lance_table::transaction::{Operation, Transaction, UpdateMap};
+use lance_table::system_index::{frag_reuse::FRAG_REUSE_INDEX_NAME, mem_wal::MEM_WAL_INDEX_NAME};
+use lance_table::transaction::action::Footprint;
+use lance_table::transaction::{Operation, PreparedIndices, Transaction, UpdateMap};
 
 use crate::Table;
+
+/// Resolve the write set without replacing the parent or its cached inventory.
+pub(super) async fn apply_inputs(
+    table: &Table,
+    operation: &Operation,
+    indices: &PreparedIndices,
+) -> Result<Vec<Fragment>> {
+    let parent = table.manifest.as_ref();
+    // MemWAL derives coverage against every live fragment at the read version.
+    // Fragment reuse translates retired IDs using whole-table membership.
+    let mut segments = HashSet::new();
+    for index in indices.original() {
+        if index.name == MEM_WAL_INDEX_NAME || index.name == FRAG_REUSE_INDEX_NAME {
+            return Err(Error::not_supported(format!(
+                "Manifest LSM sparse apply cannot derive coverage for {}",
+                index.name
+            )));
+        }
+        if matches!(operation, Operation::Delete { .. })
+            && index.fragment_bitmap.is_some()
+            && !segments.insert(&index.name)
+        {
+            return Err(Error::not_supported(format!(
+                "Deleting from Manifest LSM with multiple segments of {} needs live membership",
+                index.name
+            )));
+        }
+    }
+
+    let ids = match operation {
+        Operation::Append { fragments } => {
+            // Automatic IDs start above the watermark. A previously reserved
+            // ID can be lower and still needs an occupancy check.
+            if parent.max_fragment_id.is_none()
+                && parent
+                    .manifest_lsm
+                    .as_ref()
+                    .is_some_and(|m| m.total_fragments != 0)
+            {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    "Non-empty snapshot has no fragment ID watermark",
+                ));
+            }
+            let mut ids = fragments
+                .iter()
+                .filter_map(|f| {
+                    (f.id != 0 && parent.max_fragment_id().is_some_and(|high| f.id <= high))
+                        .then_some(f.id)
+                })
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        }
+        Operation::Delete { .. } | Operation::DataReplacement { .. } => {
+            Footprint::operation_fragment_ids(operation)
+        }
+        _ => {
+            return Err(Error::internal(
+                "Unexpected operation in Manifest LSM sparse apply",
+            ));
+        }
+    };
+    let before =
+        lookup_fragments(&table.lsm_reader(), parent, &ids, &table.state.object_store).await?;
+    Ok(before.into_values().collect())
+}
+
+/// Encode the checked post-images. Membership in the input set distinguishes
+/// inserts, changes and removals without reinterpreting the submitted operation.
+pub(super) async fn encode_changes(
+    table: &Table,
+    before: &[Fragment],
+    checked: &Manifest,
+    indices: &[IndexMetadata],
+    uuid: &str,
+) -> Result<Manifest> {
+    let mut frag_actions = Vec::with_capacity(checked.fragments.len().max(before.len()));
+    let mut old = before.iter().map(|f| (f.id, f)).collect::<HashMap<_, _>>();
+    for fragment in checked.fragments.iter() {
+        let prior = old.remove(&fragment.id);
+        if let Some(previous) = prior {
+            if previous == fragment {
+                continue;
+            }
+            if previous.deletion_file != fragment.deletion_file {
+                let mut deletion_only = previous.clone();
+                deletion_only
+                    .deletion_file
+                    .clone_from(&fragment.deletion_file);
+                if deletion_only == *fragment {
+                    frag_actions.push(make_replace_deletion_action(
+                        previous,
+                        fragment.deletion_file.as_ref(),
+                    )?);
+                    continue;
+                }
+            }
+        }
+        frag_actions.push(make_upsert_frag_action(prior, fragment)?);
+    }
+    for removed in old.into_values() {
+        frag_actions.push(make_remove_frag_action(removed)?);
+    }
+    frag_actions.sort_unstable_by_key(|a| a.frag_id);
+
+    // Compare the stored list with the final list after coverage withdrawal.
+    // Unchanged segments need no index action.
+    let original = table.load_index_metadata().await?;
+    let mut prior = original
+        .iter()
+        .map(|idx| ((idx.name.as_str(), idx.uuid), idx))
+        .collect::<HashMap<_, _>>();
+    // Unchanged entries still use the parent's encoding. A new contract
+    // would require rewriting those entries as well.
+    let contract = CoveringContract::of(&table.manifest);
+    let track_minor = tracks_index_minor_versions(&table.manifest);
+    if (contract == CoveringContract::Suffix
+        && CoveringContract::of(checked) == CoveringContract::Independent)
+        || track_minor != tracks_index_minor_versions(checked)
+    {
+        return Err(Error::not_supported(
+            "A sparse Manifest LSM edit cannot change index encoding",
+        ));
+    }
+    let mut idx_actions = Vec::new();
+    for index in indices {
+        if prior.remove(&(index.name.as_str(), index.uuid)) == Some(index) {
+            continue;
+        }
+        idx_actions.push(pb::LsmIdxDeltaAction {
+            index_key: index_sort_key(&index.name, &index.uuid),
+            index_uuid: index.uuid.as_bytes().to_vec(),
+            index_name: index.name.clone(),
+            action: Some(pb::lsm_idx_delta_action::Action::UpsertIndexPb(
+                encode_index_metadata(index, contract, track_minor)?,
+            )),
+        });
+    }
+    for index in prior.into_values() {
+        idx_actions.push(pb::LsmIdxDeltaAction {
+            index_key: index_sort_key(&index.name, &index.uuid),
+            index_uuid: index.uuid.as_bytes().to_vec(),
+            index_name: index.name.clone(),
+            action: Some(pb::lsm_idx_delta_action::Action::RemoveIndex(true)),
+        });
+    }
+    idx_actions.sort_unstable_by(|a, b| a.index_key.cmp(&b.index_key));
+
+    if checked.data_storage_format != table.manifest.data_storage_format {
+        return Err(Error::not_supported(
+            "A sparse Manifest LSM edit cannot change the storage format",
+        ));
+    }
+    if checked.schema != table.manifest.schema {
+        return Err(Error::not_supported(
+            "A sparse Manifest LSM edit cannot change the schema",
+        ));
+    }
+    let mut result = build_lsm_commit_manifest(
+        &table.state.object_store,
+        &table.state.base,
+        &table.lsm_reader(),
+        &table.manifest,
+        LsmCommitDelta {
+            tx_uuid: uuid.to_owned(),
+            version: checked.version,
+            timestamp_nanos: checked.timestamp_nanos,
+            frag_actions,
+            idx_actions,
+            updated_schema: None,
+            next_max_fragment_id: checked.max_fragment_id,
+            next_row_id: checked.next_row_id,
+            next_max_allocated_field_id: checked.max_allocated_field_id,
+            next_max_clustering_id: checked.max_clustering_id,
+            transaction_file: checked.transaction_file.clone(),
+            extra_reader_flags: checked.reader_feature_flags,
+            extra_writer_flags: checked.writer_feature_flags,
+        },
+        &LsmConfig::default(),
+    )
+    .await?;
+    result.tag.clone_from(&checked.tag);
+    result.writer_version.clone_from(&checked.writer_version);
+    Ok(result)
+}
 
 /// Build the next LSM [`Manifest`] for `transaction` landing on an LSM parent `dataset`.
 ///
 /// Returns `(manifest, indices_for_cache)` where `manifest` preserves `FLAG_MANIFEST_LSM`
 /// (`manifest.fragments` empty, `manifest.index_section == None`).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn build_lsm_transaction_manifest(
+pub(super) async fn build_other_lsm_transaction_manifest(
     dataset: &Table,
     object_store: &ObjectStore,
     commit_handler: &dyn CommitHandler,
@@ -48,7 +234,7 @@ pub(super) async fn build_lsm_transaction_manifest(
     let prev = dataset.manifest.as_ref();
     if prev.manifest_lsm.is_none() {
         return Err(Error::internal(
-            "build_lsm_transaction_manifest called on non-LSM manifest",
+            "build_other_lsm_transaction_manifest called on non-LSM manifest",
         ));
     }
     let reader = dataset.lsm_reader();
@@ -58,116 +244,22 @@ pub(super) async fn build_lsm_transaction_manifest(
     let mut next_row_id = prev.next_row_id;
     let uses_stable_row_ids = prev.uses_stable_row_ids();
 
+    let mut delta = LsmCommitDelta {
+        tx_uuid: transaction.uuid.clone(),
+        version: target_version,
+        timestamp_nanos,
+        frag_actions: vec![],
+        idx_actions: vec![],
+        updated_schema: None,
+        next_max_fragment_id: prev.max_fragment_id,
+        next_row_id,
+        next_max_allocated_field_id: prev.max_allocated_field_id,
+        next_max_clustering_id: prev.max_clustering_id,
+        transaction_file: tx_file_opt,
+        extra_reader_flags: 0,
+        extra_writer_flags: 0,
+    };
     match &transaction.operation {
-        Operation::Append { fragments } => {
-            let mut new_frags = assign_new_fragment_ids(fragments, &mut next_frag_id)?;
-            if uses_stable_row_ids {
-                assign_stable_row_ids(&mut next_row_id, target_version, &mut new_frags)?;
-            }
-            let (extra_reader_flags, extra_writer_flags) = fragment_feature_flags(&new_frags);
-            let mut frag_actions = Vec::with_capacity(new_frags.len());
-            for frag in &new_frags {
-                frag_actions.push(make_upsert_frag_action(None, frag)?);
-            }
-            let max_fid = new_frags
-                .iter()
-                .map(|f| f.id as u32)
-                .max()
-                .or(prev.max_fragment_id);
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions,
-                    idx_actions: vec![],
-                    updated_schema: None,
-                    next_max_fragment_id: max_fid,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags,
-                    extra_writer_flags,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
-        }
-
-        Operation::Delete {
-            updated_fragments,
-            deleted_fragment_ids,
-            ..
-        } => {
-            let mut lookup_ids: Vec<u64> = updated_fragments
-                .iter()
-                .map(|f| f.id)
-                .chain(deleted_fragment_ids.iter().copied())
-                .collect();
-            lookup_ids.sort_unstable();
-            lookup_ids.dedup();
-
-            let resolved = lookup_fragments(&reader, prev, &lookup_ids, object_store).await?;
-            let deleted_set: HashSet<u64> = deleted_fragment_ids.iter().copied().collect();
-
-            let mut frag_actions = Vec::with_capacity(lookup_ids.len());
-            let mut extra_reader_flags = 0u64;
-            let mut extra_writer_flags = 0u64;
-
-            for updated in updated_fragments {
-                if deleted_set.contains(&updated.id) {
-                    continue;
-                }
-                let Some(old_frag) = resolved.get(&updated.id) else {
-                    continue;
-                };
-                let (rf, wf) = fragment_feature_flags(std::slice::from_ref(updated));
-                extra_reader_flags |= rf;
-                extra_writer_flags |= wf;
-                frag_actions.push(make_replace_deletion_action(
-                    old_frag,
-                    updated.deletion_file.as_ref(),
-                )?);
-            }
-            for &fid in deleted_fragment_ids {
-                let Some(old_frag) = resolved.get(&fid) else {
-                    continue;
-                };
-                frag_actions.push(make_remove_frag_action(old_frag)?);
-            }
-
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions,
-                    idx_actions: vec![],
-                    updated_schema: None,
-                    next_max_fragment_id: prev.max_fragment_id,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags,
-                    extra_writer_flags,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
-        }
-
         Operation::Update {
             removed_fragment_ids,
             updated_fragments,
@@ -228,30 +320,10 @@ pub(super) async fn build_lsm_transaction_manifest(
                 .max()
                 .max(prev.max_fragment_id);
 
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions,
-                    idx_actions: vec![],
-                    updated_schema: None,
-                    next_max_fragment_id: max_fid,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags,
-                    extra_writer_flags,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
+            delta.frag_actions = frag_actions;
+            delta.next_max_fragment_id = max_fid;
+            delta.extra_reader_flags = extra_reader_flags;
+            delta.extra_writer_flags = extra_writer_flags;
         }
 
         Operation::Rewrite {
@@ -357,30 +429,11 @@ pub(super) async fn build_lsm_transaction_manifest(
                 .max()
                 .max(prev.max_fragment_id);
 
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions,
-                    idx_actions,
-                    updated_schema: None,
-                    next_max_fragment_id: max_fid,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags,
-                    extra_writer_flags,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
+            delta.frag_actions = frag_actions;
+            delta.idx_actions = idx_actions;
+            delta.next_max_fragment_id = max_fid;
+            delta.extra_reader_flags = extra_reader_flags;
+            delta.extra_writer_flags = extra_writer_flags;
         }
 
         Operation::CreateIndex {
@@ -408,79 +461,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     )),
                 });
             }
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions: vec![],
-                    idx_actions,
-                    updated_schema: None,
-                    next_max_fragment_id: prev.max_fragment_id,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags: 0,
-                    extra_writer_flags: 0,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
-        }
-
-        Operation::DataReplacement { replacements, .. } => {
-            let mut lookup_ids: Vec<u64> = replacements.iter().map(|r| r.0).collect();
-            lookup_ids.sort_unstable();
-            lookup_ids.dedup();
-            let resolved = lookup_fragments(&reader, prev, &lookup_ids, object_store).await?;
-
-            let mut updated_map: HashMap<u64, (Fragment, Fragment)> = HashMap::new();
-            for group in replacements {
-                let Some(old_frag) = resolved.get(&group.0) else {
-                    return Err(Error::invalid_input(format!(
-                        "DataReplacement references missing fragment {}",
-                        group.0
-                    )));
-                };
-                let entry = updated_map
-                    .entry(group.0)
-                    .or_insert_with(|| (old_frag.clone(), old_frag.clone()));
-                entry.1.files.push(group.1.clone());
-            }
-            let mut frag_actions = Vec::with_capacity(updated_map.len());
-            for (_, (old_frag, new_frag)) in updated_map {
-                frag_actions.push(make_upsert_frag_action(Some(&old_frag), &new_frag)?);
-            }
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions,
-                    idx_actions: vec![],
-                    updated_schema: None,
-                    next_max_fragment_id: prev.max_fragment_id,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags: 0,
-                    extra_writer_flags: 0,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
+            delta.idx_actions = idx_actions;
         }
 
         Operation::Merge {
@@ -522,64 +503,21 @@ pub(super) async fn build_lsm_transaction_manifest(
                 }
             }
 
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions,
-                    idx_actions: vec![],
-                    updated_schema: Some(schema.clone()),
-                    next_max_fragment_id: max_fid,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags,
-                    extra_writer_flags,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
+            delta.frag_actions = frag_actions;
+            delta.updated_schema = Some(schema.clone());
+            delta.next_max_fragment_id = max_fid;
+            delta.extra_reader_flags = extra_reader_flags;
+            delta.extra_writer_flags = extra_writer_flags;
         }
 
         Operation::Project { schema, .. } => {
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions: vec![],
-                    idx_actions: vec![],
-                    updated_schema: Some(schema.clone()),
-                    next_max_fragment_id: prev.max_fragment_id,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags: 0,
-                    extra_writer_flags: 0,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
+            delta.updated_schema = Some(schema.clone());
         }
 
         Operation::UpdateConfig {
-            config_updates,
-            table_metadata_updates,
             schema_metadata_updates,
             field_metadata_updates,
+            ..
         } => {
             let mut updated_schema = None;
             if schema_metadata_updates.is_some() || !field_metadata_updates.is_empty() {
@@ -594,36 +532,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                 }
                 updated_schema = Some(schema);
             }
-            let mut manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions: vec![],
-                    idx_actions: vec![],
-                    updated_schema,
-                    next_max_fragment_id: prev.max_fragment_id,
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags: 0,
-                    extra_writer_flags: 0,
-                },
-                &config,
-            )
-            .await?;
-            if let Some(updates) = config_updates {
-                apply_update_map(&mut manifest.config, updates);
-            }
-            if let Some(updates) = table_metadata_updates {
-                apply_update_map(&mut manifest.table_metadata, updates);
-            }
-            Ok((manifest, Vec::new()))
+            delta.updated_schema = updated_schema;
         }
 
         Operation::ReserveFragments { num_fragments } => {
@@ -633,30 +542,7 @@ pub(super) async fn build_lsm_transaction_manifest(
             let max_fid = u32::try_from(reserved_max)
                 .map(Some)
                 .map_err(|_| Error::invalid_input("Reserved fragment id exceeds u32::MAX"))?;
-            let manifest = build_lsm_commit_manifest(
-                object_store,
-                &dataset.state.base,
-                &reader,
-                prev,
-                LsmCommitDelta {
-                    tx_uuid: transaction.uuid.clone(),
-                    version: target_version,
-                    timestamp_nanos,
-                    frag_actions: vec![],
-                    idx_actions: vec![],
-                    updated_schema: None,
-                    next_max_fragment_id: prev.max_fragment_id.max(max_fid),
-                    next_row_id,
-                    next_max_allocated_field_id: prev.max_allocated_field_id,
-                    next_max_clustering_id: prev.max_clustering_id,
-                    transaction_file: tx_file_opt,
-                    extra_reader_flags: 0,
-                    extra_writer_flags: 0,
-                },
-                &config,
-            )
-            .await?;
-            Ok((manifest, Vec::new()))
+            delta.next_max_fragment_id = prev.max_fragment_id.max(max_fid);
         }
 
         Operation::Overwrite {
@@ -694,7 +580,7 @@ pub(super) async fn build_lsm_transaction_manifest(
             .await?;
             manifest.version = target_version;
             manifest.next_row_id = manifest.next_row_id.max(next_row_id);
-            manifest.transaction_file = tx_file_opt;
+            manifest.transaction_file = delta.transaction_file;
             if let Some(upserts) = config_upsert_values {
                 for (k, v) in upserts {
                     manifest.config.insert(k.clone(), v.clone());
@@ -705,7 +591,7 @@ pub(super) async fn build_lsm_transaction_manifest(
                     manifest.base_paths.insert(base.id, base.clone());
                 }
             }
-            Ok((manifest, Vec::new()))
+            return Ok((manifest, Vec::new()));
         }
 
         Operation::Restore { version } => {
@@ -743,17 +629,43 @@ pub(super) async fn build_lsm_transaction_manifest(
                 &config,
             )
             .await?;
-            Ok((manifest, target_indices))
+            return Ok((manifest, target_indices));
         }
 
-        other => Err(Error::not_supported(format!(
-            "Operation '{}' is not yet supported on Manifest LSM tables",
-            other.name()
-        ))),
+        other => {
+            return Err(Error::not_supported(format!(
+                "Operation '{}' is not yet supported on Manifest LSM tables",
+                other.name()
+            )));
+        }
     }
+    delta.next_row_id = next_row_id;
+    let mut manifest = build_lsm_commit_manifest(
+        object_store,
+        &dataset.state.base,
+        &reader,
+        prev,
+        delta,
+        &config,
+    )
+    .await?;
+    if let Operation::UpdateConfig {
+        config_updates,
+        table_metadata_updates,
+        ..
+    } = &transaction.operation
+    {
+        if let Some(updates) = config_updates {
+            apply_update_map(&mut manifest.config, updates);
+        }
+        if let Some(updates) = table_metadata_updates {
+            apply_update_map(&mut manifest.table_metadata, updates);
+        }
+    }
+    Ok((manifest, Vec::new()))
 }
 
-async fn lookup_fragments(
+pub(super) async fn lookup_fragments(
     reader: &lance_table::io::manifest_lsm::LsmManifestReader,
     manifest: &Manifest,
     frag_ids: &[u64],
@@ -770,6 +682,12 @@ async fn lookup_fragments(
     let mut map = HashMap::with_capacity(entries.len());
     for (fid, found) in entries {
         if let Some(frag) = found {
+            if frag.id != fid {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("Expected fragment {fid}, resolved {}", frag.id),
+                ));
+            }
             map.insert(fid, frag);
         }
     }

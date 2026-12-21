@@ -652,6 +652,23 @@ async fn initial_fragments_for_rebase(
         Cow::Borrowed(dataset)
     };
 
+    // Row-level deletion conflicts compare the original layout and mask with
+    // each intervening post-image. External manifests have no inline base.
+    if dataset.manifest.is_lsm() && matches!(transaction.operation, Operation::Delete { .. }) {
+        let ids = modified_fragment_ids.iter().copied().collect::<Vec<_>>();
+        let fragments = crate::commit::lsm::lookup_fragments(
+            &dataset.lsm_reader(),
+            &dataset.manifest,
+            &ids,
+            &dataset.state.object_store,
+        )
+        .await?;
+        return Ok(fragments
+            .into_iter()
+            .map(|(id, fragment)| (id, (fragment, false)))
+            .collect());
+    }
+
     Ok(dataset
         .fragments()
         .iter()

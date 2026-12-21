@@ -123,31 +123,33 @@ impl<'a> TransactionRebase<'a> {
                     })
                     .collect::<Vec<_>>();
                 // We are rewriting the deletion files on the *current* dataset.
-                let files_to_rewrite = dataset
-                    .fragments()
-                    .as_slice()
-                    .iter()
-                    .filter_map(|fragment| {
-                        if fragments_ids_to_rewrite.contains(&fragment.id) {
-                            Some((fragment.id, fragment.deletion_file.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let existing_deletion_vecs = futures::stream::iter(files_to_rewrite)
-                    .map(|(fragment_id, deletion_file)| async move {
-                        let dv = match deletion_file {
-                            Some(file) => {
-                                read_table_deletion_file(dataset, fragment_id, &file).await?
-                            }
-                            None => Arc::new(DeletionVector::NoDeletions),
-                        };
-                        Ok::<_, Error>((fragment_id, dv))
-                    })
-                    .buffered(dataset.state.object_store.as_ref().io_parallelism())
-                    .try_collect::<Vec<_>>()
-                    .await?;
+                let existing_deletion_vecs =
+                    futures::stream::iter(fragments_ids_to_rewrite.iter().copied())
+                        .map(|fragment_id| async move {
+                            let current =
+                                dataset
+                                    .resolve_fragment(fragment_id)
+                                    .await?
+                                    .ok_or_else(|| {
+                                        Error::retryable_commit_conflict_source(
+                                    dataset.manifest.version,
+                                    format!(
+                                        "Fragment {fragment_id} disappeared during deletion rebase"
+                                    )
+                                    .into(),
+                                )
+                                    })?;
+                            let dv = match current.deletion_file {
+                                Some(file) => {
+                                    read_table_deletion_file(dataset, fragment_id, &file).await?
+                                }
+                                None => Arc::new(DeletionVector::NoDeletions),
+                            };
+                            Ok::<_, Error>((fragment_id, dv))
+                        })
+                        .buffered(dataset.state.object_store.as_ref().io_parallelism())
+                        .try_collect::<Vec<_>>()
+                        .await?;
 
                 // Check for row-level conflicts
                 let mut existing_deletions = RowAddrTreeMap::new();

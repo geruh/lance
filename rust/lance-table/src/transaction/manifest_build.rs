@@ -918,6 +918,44 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
+        self.build_manifest_with_preimages(
+            current_manifest,
+            None,
+            prepared,
+            transaction_file_path,
+            config,
+            read_version_state,
+        )
+    }
+
+    /// Commit-runtime entry point for a pinned parent and its resolved write set.
+    ///
+    /// With explicit preimages, the returned fragment list contains only the
+    /// checked post-images of that set. It must be encoded against the parent
+    /// before publication. Never substitute a partial snapshot for the parent.
+    #[doc(hidden)]
+    pub fn build_manifest_with_preimages(
+        &self,
+        current_manifest: Option<&Manifest>,
+        preimages: Option<&[Fragment]>,
+        prepared: PreparedIndices,
+        transaction_file_path: &str,
+        config: &ManifestBuildConfig,
+        read_version_state: Option<ReadVersionState<'_>>,
+    ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
+        if preimages.is_some()
+            && (!current_manifest.is_some_and(Manifest::is_lsm)
+                || !matches!(
+                    self.operation,
+                    Operation::Append { .. }
+                        | Operation::Delete { .. }
+                        | Operation::DataReplacement { .. }
+                ))
+        {
+            return Err(Error::invalid_input(
+                "Explicit preimages require a supported Manifest LSM operation",
+            ));
+        }
         // The production commit loop calls this path directly, so the only
         // operation that applies a definitions list has to be enforced here
         // rather than in the convenience wrapper: anything else would ignore
@@ -1107,15 +1145,13 @@ impl Transaction {
             }
         };
 
-        let maybe_existing_fragments =
-            current_manifest
-                .map(|m| m.fragments.as_ref())
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "No current manifest was provided while building manifest for operation {}",
-                        self.operation.name()
-                    ))
-                });
+        let input = current_manifest.map(|m| preimages.unwrap_or(m.fragments.as_slice()));
+        let maybe_existing_fragments = input.ok_or_else(|| {
+            Error::internal(format!(
+                "No current manifest was provided while building manifest for operation {}",
+                self.operation.name()
+            ))
+        });
 
         let new_version = current_manifest.map_or(1, |m| m.version + 1);
 
@@ -1133,7 +1169,7 @@ impl Transaction {
                 )));
             }
             Operation::Append { fragments } => {
-                final_fragments.extend(maybe_existing_fragments?.clone());
+                final_fragments.extend_from_slice(maybe_existing_fragments?);
                 let mut new_fragments =
                     Self::fragments_with_ids(fragments.clone(), &mut fragment_id)
                         .collect::<Result<Vec<_>>>()?;
@@ -1147,6 +1183,12 @@ impl Transaction {
                     }
                 }
                 for fragment in &new_fragments {
+                    if fragment.id > u64::from(u32::MAX) {
+                        return Err(Error::invalid_input(format!(
+                            "Fragment id {} exceeds the row address limit",
+                            fragment.id
+                        )));
+                    }
                     changed_clustering_references.fragment(fragment);
                 }
                 final_fragments.extend(new_fragments);
@@ -1161,7 +1203,7 @@ impl Transaction {
                 let deleted_ids: HashSet<u64> = deleted_fragment_ids.iter().copied().collect();
                 let updated_by_id: HashMap<u64, &Fragment> =
                     updated_fragments.iter().map(|f| (f.id, f)).collect();
-                final_fragments.extend(maybe_existing_fragments?.clone());
+                final_fragments.extend_from_slice(maybe_existing_fragments?);
                 final_fragments.retain(|f| !deleted_ids.contains(&f.id));
                 final_fragments.iter_mut().for_each(|f| {
                     if let Some(updated) = updated_by_id.get(&f.id) {
@@ -1429,7 +1471,7 @@ impl Transaction {
                 rewritten_indices,
                 frag_reuse_index,
             } => {
-                final_fragments.extend(maybe_existing_fragments?.clone());
+                final_fragments.extend_from_slice(maybe_existing_fragments?);
                 let current_version = current_manifest.map(|m| m.version).unwrap_or_default();
                 Self::handle_rewrite_fragments(
                     &mut final_fragments,
@@ -1580,7 +1622,7 @@ impl Transaction {
                     new_indices,
                     removed_indices,
                 )?;
-                final_fragments.extend(maybe_existing_fragments?.clone());
+                final_fragments.extend_from_slice(maybe_existing_fragments?);
                 let removed_uuids = removed_indices
                     .iter()
                     .map(|old_index| old_index.uuid)
@@ -1617,7 +1659,7 @@ impl Transaction {
                 .map_err(Error::invalid_input)?;
             }
             Operation::ReserveFragments { .. } | Operation::UpdateConfig { .. } => {
-                final_fragments.extend(maybe_existing_fragments?.clone());
+                final_fragments.extend_from_slice(maybe_existing_fragments?);
             }
             Operation::Merge { fragments, .. } => {
                 let existing_fragments = maybe_existing_fragments?;
@@ -1701,7 +1743,7 @@ impl Transaction {
                 Self::retain_relevant_indices(&mut final_indices, &schema, &final_fragments)
             }
             Operation::Project { .. } => {
-                final_fragments.extend(maybe_existing_fragments?.clone());
+                final_fragments.extend_from_slice(maybe_existing_fragments?);
 
                 // We might have removed all fields for certain data files, so
                 // we should remove the data files that are no longer relevant.
@@ -1917,7 +1959,7 @@ impl Transaction {
                 // proves the MemWAL is still present.
                 check_mem_wal_dir_id(&final_indices, dir_id)?;
                 // Updates the MemWAL index only; the fragments are unchanged.
-                final_fragments.extend(maybe_existing_fragments?.clone());
+                final_fragments.extend_from_slice(maybe_existing_fragments?);
                 update_mem_wal_index_compacted_sstables(
                     &mut final_indices,
                     new_version,
@@ -1926,7 +1968,7 @@ impl Transaction {
             }
             Operation::UpdateBases { .. } | Operation::CompactMetadata { .. } => {
                 // UpdateBases and CompactMetadata do not modify logical fragments or indices.
-                final_fragments.extend(maybe_existing_fragments?.clone());
+                final_fragments.extend_from_slice(maybe_existing_fragments?);
             }
             Operation::CompositeOperation(_) => {
                 // Handled by build_manifest_from_actions before this match.
@@ -1940,9 +1982,9 @@ impl Transaction {
         // reserved id would make unrelated new rows appear indexed. Overwrite
         // discards all indices and assigns fresh ids, so it has no such claim.
         if !matches!(self.operation, Operation::Overwrite { .. }) && !original_indices.is_empty() {
-            let existing: RoaringBitmap = current_manifest
+            let existing: RoaringBitmap = input
                 .into_iter()
-                .flat_map(|manifest| manifest.fragments.iter())
+                .flatten()
                 .filter_map(|fragment| u32::try_from(fragment.id).ok())
                 .collect();
             for fragment in &final_fragments {
