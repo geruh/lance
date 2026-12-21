@@ -517,6 +517,54 @@ async fn test_independent_domain_compaction_and_three_way_preconditions() {
     );
 }
 
+#[tokio::test]
+async fn forced_drain_keeps_clean_packs_and_consumes_short_inserts() -> lance_core::Result<()> {
+    let (store, base) = ObjectStore::from_uri("memory://").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = LsmConfig {
+        max_l1_runs: 1,
+        leaf_entries: 8,
+        sst_leaves: 1,
+        l2_rewrite_ratio: 0.0,
+        ..external_lsm_config()
+    };
+    let flat = make_flat_manifest(
+        1,
+        (0..16)
+            .map(|n| make_frag(if n < 8 { n } else { n + 1 }, 10, None))
+            .collect(),
+    );
+    let parent =
+        cutover_flat_to_lsm(&store, &base, &flat, &[], "cutover".into(), 2, 2, &cfg).await?;
+    let original = reader
+        .load_superblock(&parent)
+        .await?
+        .superblock
+        .frag_root
+        .unwrap()
+        .l2_packs;
+    let mut delta = empty_commit_delta(3);
+    append_test_fragment(&mut delta, &parent, 8);
+    append_test_fragment(&mut delta, &parent, 17);
+    let next = build_lsm_commit_manifest(&store, &base, &reader, &parent, delta, &cfg).await?;
+    let plan = plan_domain_compaction(&store, &base, &reader, &next, LsmDomain::Frag, &cfg)
+        .await?
+        .unwrap();
+    let root = plan.new_frag_root.unwrap();
+    assert!(root.l1_runs.is_empty());
+    assert_eq!(root.l2_packs.len(), 4);
+    assert_eq!(original[0], root.l2_packs[0]);
+    assert_eq!(original[1], root.l2_packs[2]);
+    assert_eq!(
+        root.l2_leaves
+            .iter()
+            .map(|leaf| leaf.visible_rows_prefix_sum)
+            .collect::<Vec<_>>(),
+        [0, 80, 90, 170]
+    );
+    Ok(())
+}
+
 /// Matrix #5: Lost-ACK idempotency BEFORE and AFTER compaction (via `_meta/txidx/`),
 /// PLUS `GapAmbiguous` when intervening versions were GC'd outside `recent_tx_index`.
 #[tokio::test]

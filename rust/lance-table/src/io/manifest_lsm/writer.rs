@@ -1413,46 +1413,51 @@ async fn selective_l2_frag_compaction(
         return Ok((l2_packs, l2_leaves, l1_runs));
     }
 
-    // Measure overlapping L1 delta bytes for each L2 base pack.
+    // Each delta partition belongs to one pack or to one gap. Never fold
+    // two gaps together across a live pack. A zero ratio requests a full
+    // drain, including short append tails and reserved IDs between packs.
     let mut overlap_bytes = vec![0u64; l2_packs.len()];
-    for run in &l1_runs {
-        for part in &run.partitions {
-            let pbytes = part.object.as_ref().map_or(0, |o| o.file_size_bytes);
-            for (i, pack) in l2_packs.iter().enumerate() {
-                if part.min_frag_id <= pack.max_frag_id && part.max_frag_id >= pack.min_frag_id {
-                    overlap_bytes[i] = overlap_bytes[i].saturating_add(pbytes);
-                }
+    let mut gaps = BTreeMap::<usize, (u64, Vec<&pb::SstRef>)>::new();
+    for part in l1_runs.iter().flat_map(|run| &run.partitions) {
+        let pos = l2_packs.partition_point(|p| p.max_frag_id < part.min_frag_id);
+        if let Some(pack) = l2_packs.get(pos)
+            && part.max_frag_id >= pack.min_frag_id
+        {
+            if part.min_frag_id < pack.min_frag_id || part.max_frag_id > pack.max_frag_id {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    "L1 partition crosses an L2 pack boundary",
+                ));
             }
+            let object = part
+                .object
+                .as_ref()
+                .ok_or_else(|| Error::corrupt_file_named("manifest_lsm", "Missing L1 partition"))?;
+            overlap_bytes[pos] = overlap_bytes[pos]
+                .checked_add(object.file_size_bytes)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", "L1 overlap size overflow")
+                })?;
+        } else {
+            let (entries, parts) = gaps.entry(pos).or_default();
+            *entries = entries
+                .checked_add(part.num_entries)
+                .ok_or_else(|| Error::corrupt_file_named("manifest_lsm", "L1 gap size overflow"))?;
+            parts.push(part);
         }
     }
-
     let mut rewrite_mask = vec![false; l2_packs.len()];
-    let mut any_rewrite = false;
     for (i, pack) in l2_packs.iter().enumerate() {
         let base_bytes = pack.object.as_ref().map_or(1, |o| o.file_size_bytes).max(1);
-        if (overlap_bytes[i] as f64) / (base_bytes as f64) >= config.l2_rewrite_ratio {
-            rewrite_mask[i] = true;
-            any_rewrite = true;
-        }
+        rewrite_mask[i] = overlap_bytes[i] != 0
+            && (overlap_bytes[i] as f64) / (base_bytes as f64) >= config.l2_rewrite_ratio;
     }
-
-    // Also promote pure-append tail L1 partitions into new L2 packs when L2 is empty or
-    // tail L1 reaches a full leaf so pure-append workloads never accumulate unbounded L1.
-    let mut promote_tail = l2_packs.is_empty();
-    let tail_min_id = l2_packs.last().map(|p| p.max_frag_id);
-    let mut tail_entries = 0u64;
-    for run in &l1_runs {
-        for part in &run.partitions {
-            if tail_min_id.is_none_or(|tk| part.min_frag_id > tk) {
-                tail_entries += part.num_entries;
-            }
-        }
-    }
-    if tail_entries >= config.leaf_entries as u64 {
-        promote_tail = true;
-    }
-
-    if !any_rewrite && !promote_tail {
+    gaps.retain(|_, (entries, _)| {
+        l2_packs.is_empty()
+            || config.l2_rewrite_ratio == 0.0
+            || *entries >= config.leaf_entries as u64
+    });
+    if gaps.is_empty() && !rewrite_mask.iter().any(|&v| v) {
         return Ok((l2_packs, l2_leaves, l1_runs));
     }
 
@@ -1560,16 +1565,10 @@ async fn selective_l2_frag_compaction(
         }
     }
 
-    if promote_tail {
-        let mut tail_parts = Vec::new();
-        for run in &l1_runs {
-            for part in &run.partitions {
-                if tail_min_id.is_none_or(|tk| part.min_frag_id > tk) {
-                    if let Some(o) = &part.object {
-                        consumed_part_paths.insert(o.relative_path.clone(), true);
-                    }
-                    tail_parts.push(part);
-                }
+    for (_, tail_parts) in gaps.into_values() {
+        for part in &tail_parts {
+            if let Some(o) = &part.object {
+                consumed_part_paths.insert(o.relative_path.clone(), true);
             }
         }
         let tail_futs: Vec<_> = tail_parts
