@@ -655,7 +655,7 @@ pub async fn write_frag_base_packs(
         .chunks(sst_cap)
         .enumerate()
         .map(|(pack_idx, sst_chunk)| async move {
-            // Pass 1: intern all DataFile shapes (O(1) via Arc ptr cache) and compute leaf metadata.
+            // Pass 1: intern all DataFile shapes by content and compute leaf metadata.
             let mut dict_builder = LayoutDictBuilder::default();
             let leaf_chunks: Vec<&[Fragment]> = sst_chunk.chunks(leaf_cap).collect();
             let mut dir_entries = Vec::with_capacity(leaf_chunks.len());
@@ -1218,7 +1218,7 @@ fn checked_directory(
     }
     for ((offset, length), section) in [dict, dir, filter]
         .into_iter()
-        .zip(trailer[..36].chunks_exact(12))
+        .zip(trailer[..36].as_chunks::<12>().0)
     {
         if section[..8] != offset.to_le_bytes() || section[8..] != length.to_le_bytes() {
             return Err(malformed());

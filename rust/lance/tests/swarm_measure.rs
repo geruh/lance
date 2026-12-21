@@ -22,7 +22,7 @@ use lance::dataset::transaction::{DataReplacementGroup, Operation};
 use lance::dataset::{CommitBuilder, NewColumnTransform, WriteParams};
 use lance::{Dataset, Error, Result};
 use lance_io::utils::tracking_store::IoStats;
-use lance_table::format::{LsmDomain, LsmSuperblockLocation, pb};
+use lance_table::format::{Fragment, LsmDomain, LsmSuperblockLocation, pb};
 use lance_table::io::manifest_lsm::LsmConfig;
 use lance_table::transaction::Transaction;
 use prost::Message;
@@ -301,7 +301,7 @@ fn retained(dir: &Path) -> std::io::Result<(u64, u64)> {
     Ok((bytes, objects))
 }
 
-async fn state(t: &Trace, uri: &str, label: &str) -> Result<()> {
+async fn state(t: &Trace, uri: &str, label: &str) -> Result<Arc<Vec<Fragment>>> {
     let ds = Dataset::open(uri).await?;
     let frags = ds.resolve_fragments().await?;
     let logical: usize = frags
@@ -358,7 +358,7 @@ async fn state(t: &Trace, uri: &str, label: &str) -> Result<()> {
         "oldest_seq":oldest_seq,"oldest_age_versions":oldest_seq.map(|seq|ds.version_id().checked_sub(seq).unwrap()),
         "partitions":partitions,"frag_directory_pb_bytes":directory_wire_bytes,
         "manifest_bytes":ds.manifest_location().size,"l0":tail,"l1":runs,"diagnostic_io":io(&stats)}));
-    Ok(())
+    Ok(frags)
 }
 
 struct Expected {
@@ -770,21 +770,60 @@ async fn wave(
     Ok(())
 }
 
+struct Checkpoint {
+    reader: Dataset,
+    pending: Option<Arc<Vec<Fragment>>>,
+}
+
 async fn checkpoint(
     t: &Trace,
     uri: &str,
     label: &str,
     expected: &Expected,
-    warm: Option<Dataset>,
-) -> Result<Dataset> {
-    state(t, uri, label).await?;
+    previous: Option<Checkpoint>,
+) -> Result<Checkpoint> {
+    // Reuse the independent accounting read. A changed field map can have
+    // identical file counts and serialized length but silently lose a column.
+    let current = state(t, uri, label).await?;
+    if let Some(before) = previous.as_ref().and_then(|p| p.pending.as_ref()) {
+        assert!(matches!(label, "drained" | "final"));
+        assert_eq!(before.len(), current.len(), "{label} fragment count");
+        let mut checked = 0usize;
+        for (old, new) in before.iter().zip(current.iter()) {
+            assert_eq!(old.id, new.id, "{label} fragment order");
+            assert_eq!(
+                old.files.len(),
+                new.files.len(),
+                "{label} fragment {}",
+                old.id
+            );
+            for (slot, (left, right)) in old.files.iter().zip(&new.files).enumerate() {
+                if left != right {
+                    t.log(
+                        "descriptor_mismatch",
+                        json!({"label":label,"fragment":old.id,
+                        "slot":slot,"before":format!("{left:?}"),"after":format!("{right:?}")}),
+                    );
+                    panic!(
+                        "descriptor changed during {label}, fragment {} slot {slot}",
+                        old.id
+                    );
+                }
+                checked += 1;
+            }
+        }
+        t.log(
+            "descriptor_identity",
+            json!({"label":label,"checked":checked}),
+        );
+    }
     let cold = scan(t, uri, label, "original", None, expected).await?;
     let warm = scan(
         t,
         uri,
         label,
         "original",
-        Some(warm.unwrap_or(cold)),
+        Some(previous.map(|p| p.reader).unwrap_or(cold)),
         expected,
     )
     .await?;
@@ -792,7 +831,10 @@ async fn checkpoint(
         scan(t, uri, label, "middle4", None, expected).await?;
     }
     scan(t, uri, label, "full", None, expected).await?;
-    Ok(warm)
+    Ok(Checkpoint {
+        reader: warm,
+        pending: matches!(label, "pending" | "additional").then_some(current),
+    })
 }
 
 // Optional concurrent reader has its own session and independent request counters.
