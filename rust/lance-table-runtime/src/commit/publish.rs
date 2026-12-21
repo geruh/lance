@@ -180,83 +180,85 @@ pub(super) async fn verify_commit_outcome(
 
     let mut backoff = Backoff::default();
     let failure = loop {
-        let failure =
-            match try_read_manifest_at(object_store, commit_handler, base_path, version).await {
-                Ok(Some((mut manifest, location))) => {
-                    // Only a guarded first publication can rule out a pending write
-                    // at the other key before inspecting the winner there.
-                    if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme)
-                        || validate_paired_feature_flags(&manifest).is_err()
-                    {
+        let failure = match try_read_manifest_at(object_store, commit_handler, base_path, version)
+            .await
+        {
+            Ok(Some((mut manifest, location))) => {
+                // Only a guarded first publication can rule out a pending write
+                // at the other key before inspecting the winner there.
+                if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme)
+                    || validate_paired_feature_flags(&manifest).is_err()
+                {
+                    return CommitOutcome::Unknown;
+                }
+                let same_receipt = manifest
+                    .manifest_lsm
+                    .as_ref()
+                    .is_some_and(|lsm| !lsm.tx_uuid.is_empty() && lsm.tx_uuid == transaction.uuid);
+                if same_receipt
+                    && manifest
+                        .manifest_lsm
+                        .as_ref()
+                        .is_some_and(|lsm| lsm.schema_ref.is_some())
+                {
+                    let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                        Arc::new(object_store.clone()),
+                        base_path.clone(),
+                    );
+                    match reader.load_schema(&manifest).await {
+                        Ok(schema) => manifest.schema = schema,
+                        Err(_) => return CommitOutcome::Unknown,
+                    }
+                }
+                if keyed_append
+                    .is_some_and(|(_, file)| manifest.transaction_file.as_deref() == Some(file))
+                {
+                    return CommitOutcome::Ours {
+                        manifest: Box::new(manifest),
+                        location,
+                    };
+                }
+                match read_manifest_transaction(object_store, base_path, &manifest, &location).await
+                {
+                    // A UUID can be reused with a different payload. A matching
+                    // receipt alone proves neither ownership nor safe disposal.
+                    Ok(Some(ref tx)) if same_receipt && tx != &transaction_pb => {
                         return CommitOutcome::Unknown;
                     }
-                    if manifest.manifest_lsm.as_ref().is_some_and(|lsm| {
-                        !lsm.tx_uuid.is_empty() && lsm.tx_uuid == transaction.uuid
-                    }) {
-                        if manifest
-                            .manifest_lsm
-                            .as_ref()
-                            .is_some_and(|lsm| lsm.schema_ref.is_some())
+                    Ok(None) if same_receipt => return CommitOutcome::Unknown,
+                    Ok(Some(committed_transaction)) => {
+                        return if keyed_append.is_none() && committed_transaction == transaction_pb
                         {
-                            let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
-                                Arc::new(object_store.clone()),
-                                base_path.clone(),
-                            );
-                            match reader.load_schema(&manifest).await {
-                                Ok(schema) => manifest.schema = schema,
-                                Err(_) => return CommitOutcome::Unknown,
+                            CommitOutcome::Ours {
+                                manifest: Box::new(manifest),
+                                location,
                             }
-                        }
-                        return CommitOutcome::Ours {
-                            manifest: Box::new(manifest),
-                            location,
+                        } else {
+                            let duplicate_append = keyed_append.is_some_and(|(key, _)| {
+                                matches!(
+                                    committed_transaction.operation,
+                                    Some(pb::transaction::Operation::Append(_))
+                                ) && key.matches_properties(
+                                    &committed_transaction.transaction_properties,
+                                )
+                            });
+                            CommitOutcome::Foreign { duplicate_append }
                         };
                     }
-                    if keyed_append
-                        .is_some_and(|(_, file)| manifest.transaction_file.as_deref() == Some(file))
-                    {
-                        return CommitOutcome::Ours {
-                            manifest: Box::new(manifest),
-                            location,
+                    Ok(None) => {
+                        return CommitOutcome::Foreign {
+                            duplicate_append: false,
                         };
                     }
-                    match read_manifest_transaction(object_store, base_path, &manifest, &location)
-                        .await
-                    {
-                        Ok(Some(committed_transaction)) => {
-                            return if keyed_append.is_none()
-                                && committed_transaction == transaction_pb
-                            {
-                                CommitOutcome::Ours {
-                                    manifest: Box::new(manifest),
-                                    location,
-                                }
-                            } else {
-                                let duplicate_append = keyed_append.is_some_and(|(key, _)| {
-                                    matches!(
-                                        committed_transaction.operation,
-                                        Some(pb::transaction::Operation::Append(_))
-                                    ) && key.matches_properties(
-                                        &committed_transaction.transaction_properties,
-                                    )
-                                });
-                                CommitOutcome::Foreign { duplicate_append }
-                            };
-                        }
-                        Ok(None) => {
-                            return CommitOutcome::Foreign {
-                                duplicate_append: false,
-                            };
-                        }
-                        Err(error) => VerificationFailure::Read(error),
-                    }
+                    Err(error) => VerificationFailure::Read(error),
                 }
-                Ok(None) if commit_handler.is_version_not_found_definitive() => {
-                    return CommitOutcome::Absent;
-                }
-                Ok(None) => VerificationFailure::NotFound,
-                Err(error) => VerificationFailure::Read(error),
-            };
+            }
+            Ok(None) if commit_handler.is_version_not_found_definitive() => {
+                return CommitOutcome::Absent;
+            }
+            Ok(None) => VerificationFailure::NotFound,
+            Err(error) => VerificationFailure::Read(error),
+        };
 
         if backoff.attempt() + 1 >= COMMIT_VERIFICATION_ATTEMPTS {
             break failure;

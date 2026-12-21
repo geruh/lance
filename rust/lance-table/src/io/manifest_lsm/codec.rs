@@ -254,6 +254,21 @@ pub(crate) struct ResolvedLayoutShape {
 }
 
 impl LayoutDictResolver {
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.shapes.capacity() * size_of::<ResolvedLayoutShape>()
+            + self
+                .shapes
+                .iter()
+                .map(|shape| {
+                    // Each of the two shared slices owns an Arc header.
+                    std::mem::size_of_val(shape.fields.as_ref())
+                        + std::mem::size_of_val(shape.column_indices.as_ref())
+                        + 4 * size_of::<usize>()
+                })
+                .sum::<usize>()
+    }
+
     /// Build a resolver from decoded [`pb::LsmLayoutDict`].
     pub fn from_proto(dict: pb::LsmLayoutDict) -> Self {
         let shapes = dict

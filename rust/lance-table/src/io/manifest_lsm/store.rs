@@ -32,7 +32,7 @@ use super::codec::{
     fragment_visible_rows, index_name_key_prefix,
 };
 use super::sst::{
-    CachedSstMeta, SstCache, fetch_leaf_batch_cached, fetch_pack_dict_cached, open_sst_meta,
+    CachedSstMeta, SstCache, fetch_leaf_batch_cached, fetch_verified_pack_leaf, open_sst_meta,
     read_whole_frag_base_pack, read_whole_sst_leaves, verify_content_hash,
 };
 
@@ -329,10 +329,8 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        if let Some(cached) = self
-            .sst_cache
-            .get_schema(full_path.as_ref(), resolved.content_hash)
-        {
+        let key = self.sst_cache.object_key(&store, &full_path);
+        if let Some(cached) = self.sst_cache.get_schema(&key, resolved.content_hash) {
             return Ok((*cached).clone());
         }
         let snap: pb::LsmSchemaSnapshot =
@@ -341,11 +339,8 @@ impl LsmManifestReader {
             fields: Fields(snap.fields),
             metadata: snap.schema_metadata,
         })?;
-        self.sst_cache.insert_schema(
-            full_path.as_ref().to_string(),
-            resolved.content_hash,
-            Arc::new(schema.clone()),
-        );
+        self.sst_cache
+            .insert_schema(key, resolved.content_hash, Arc::new(schema.clone()));
         Ok(schema)
     }
 
@@ -357,7 +352,7 @@ impl LsmManifestReader {
         match &lsm.superblock {
             LsmSuperblockLocation::Inline(inline) => {
                 let sb = inline.superblock.clone().unwrap_or_default();
-                validate_superblock(&sb)?;
+                lsm.validate(manifest.version, lsm.schema_ref.is_some())?;
                 let mut frags = Vec::with_capacity(inline.inline_fragments.len());
                 for pb_frag in &inline.inline_fragments {
                     frags.push(Fragment::try_from(pb_frag.clone())?);
@@ -378,10 +373,8 @@ impl LsmManifestReader {
                     &self.base_stores,
                     &resolved,
                 )?;
-                if let Some(cached) = self
-                    .sst_cache
-                    .get_superblock(full_path.as_ref(), resolved.content_hash)
-                {
+                let key = self.sst_cache.object_key(&store, &full_path);
+                if let Some(cached) = self.sst_cache.get_superblock(&key, resolved.content_hash) {
                     return Ok(LoadedSuperblock {
                         superblock: (*cached).clone(),
                         effective_base_id: resolved.effective_base_id,
@@ -389,14 +382,9 @@ impl LsmManifestReader {
                         inline_indices_pb: Vec::new(),
                     });
                 }
-                let sb_lock = self
-                    .sst_cache
-                    .sb_load_lock(full_path.as_ref(), resolved.content_hash);
+                let sb_lock = self.sst_cache.sb_load_lock(&key, resolved.content_hash);
                 let _sb_guard = sb_lock.lock().await;
-                if let Some(cached) = self
-                    .sst_cache
-                    .get_superblock(full_path.as_ref(), resolved.content_hash)
-                {
+                if let Some(cached) = self.sst_cache.get_superblock(&key, resolved.content_hash) {
                     return Ok(LoadedSuperblock {
                         superblock: (*cached).clone(),
                         effective_base_id: resolved.effective_base_id,
@@ -407,11 +395,8 @@ impl LsmManifestReader {
                 let sb: pb::LsmSuperblock =
                     read_meta_proto(&store, &full_path, &resolved.content_hash).await?;
                 validate_superblock(&sb)?;
-                self.sst_cache.insert_superblock(
-                    full_path.as_ref().to_string(),
-                    resolved.content_hash,
-                    Arc::new(sb.clone()),
-                );
+                self.sst_cache
+                    .insert_superblock(key, resolved.content_hash, Arc::new(sb.clone()));
                 Ok(LoadedSuperblock {
                     superblock: sb,
                     effective_base_id: resolved.effective_base_id,
@@ -931,24 +916,9 @@ impl LsmManifestReader {
                     &self.base_stores,
                     &resolved,
                 )?;
-                // 1 parallel RTT on cold pack: fetch pack LayoutDict and Arrow IPC leaf concurrently!
-                let (dict, batch) = tokio::try_join!(
-                    fetch_pack_dict_cached(
-                        &store,
-                        &full_path,
-                        pack.dict_offset,
-                        pack.dict_len,
-                        Some(&self.sst_cache),
-                    ),
-                    fetch_leaf_batch_cached(
-                        &store,
-                        &full_path,
-                        leaf.offset,
-                        leaf.length,
-                        &leaf.content_hash,
-                        Some(&self.sst_cache),
-                    ),
-                )?;
+                let (dict, batch) =
+                    fetch_verified_pack_leaf(&store, &full_path, pack, leaf, &self.sst_cache)
+                        .await?;
                 if let Some(mut frag) = lookup_frag_base_batch_by_id(&batch, frag_id, &dict)? {
                     inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
                     base_record = Some(frag);
@@ -1070,23 +1040,8 @@ impl LsmManifestReader {
                 &self.base_stores,
                 &resolved,
             )?;
-            let (dict, batch) = tokio::try_join!(
-                fetch_pack_dict_cached(
-                    &store,
-                    &full_path,
-                    pack.dict_offset,
-                    pack.dict_len,
-                    Some(&self.sst_cache),
-                ),
-                fetch_leaf_batch_cached(
-                    &store,
-                    &full_path,
-                    leaf.offset,
-                    leaf.length,
-                    &leaf.content_hash,
-                    Some(&self.sst_cache),
-                ),
-            )?;
+            let (dict, batch) =
+                fetch_verified_pack_leaf(&store, &full_path, pack, leaf, &self.sst_cache).await?;
             let local_in_leaf = target_offset.saturating_sub(leaf.visible_rows_prefix_sum);
             if let Some((mut frag, local_off)) =
                 lookup_frag_base_batch_by_offset(&batch, local_in_leaf, &dict)?
@@ -1498,23 +1453,14 @@ impl LsmManifestReader {
                         let Some((leaf, leaf_start_vis)) = target_leaf else {
                             return Ok(None);
                         };
-                        let (dict, batch) = tokio::try_join!(
-                            fetch_pack_dict_cached(
-                                &store,
-                                &full_path,
-                                pack.dict_offset,
-                                pack.dict_len,
-                                Some(&self.sst_cache),
-                            ),
-                            fetch_leaf_batch_cached(
-                                &store,
-                                &full_path,
-                                leaf.offset,
-                                leaf.length,
-                                &leaf.content_hash,
-                                Some(&self.sst_cache),
-                            ),
-                        )?;
+                        let (dict, batch) = fetch_verified_pack_leaf(
+                            &store,
+                            &full_path,
+                            pack,
+                            leaf,
+                            &self.sst_cache,
+                        )
+                        .await?;
                         let local_in_leaf = local_in_region.saturating_sub(leaf_start_vis);
                         if let Some((mut frag, local_off)) =
                             lookup_frag_base_batch_by_offset(&batch, local_in_leaf, &dict)?
@@ -1743,21 +1689,13 @@ impl LsmManifestReader {
                         let mut by_id: HashMap<u64, Fragment> = HashMap::new();
                         let delta_batches = if sid % 2 == 1 {
                             let target_leaf = pack_leaves[sid / 2];
-                            let (dict, batch, batches) = tokio::try_join!(
-                                fetch_pack_dict_cached(
+                            let ((dict, batch), batches) = tokio::try_join!(
+                                fetch_verified_pack_leaf(
                                     &store,
                                     &full_path,
-                                    pack.dict_offset,
-                                    pack.dict_len,
-                                    Some(&self.sst_cache),
-                                ),
-                                fetch_leaf_batch_cached(
-                                    &store,
-                                    &full_path,
-                                    target_leaf.offset,
-                                    target_leaf.length,
-                                    &target_leaf.content_hash,
-                                    Some(&self.sst_cache),
+                                    pack,
+                                    target_leaf,
+                                    &self.sst_cache
                                 ),
                                 delta_fetch_fut
                             )?;
@@ -2108,6 +2046,7 @@ impl LsmManifestReader {
         let mut out = LsmReachableFiles::default();
 
         if let Some(schema_ref) = &lsm.schema_ref {
+            self.load_schema(manifest).await?;
             let r = resolve_nested_ref(None, schema_ref, &manifest.base_paths)?;
             out.meta_objects
                 .insert((r.effective_base_id, r.relative_path));
@@ -2122,6 +2061,7 @@ impl LsmManifestReader {
         let loaded_sb = self.load_superblock(manifest).await?;
         let sb_base = loaded_sb.effective_base_id;
         if let Some(tx_ref) = &loaded_sb.superblock.recent_tx_index_ref {
+            self.load_recent_tx_index(manifest, &loaded_sb).await?;
             let r = resolve_nested_ref(sb_base, tx_ref, &manifest.base_paths)?;
             out.meta_objects
                 .insert((r.effective_base_id, r.relative_path));
@@ -2131,10 +2071,14 @@ impl LsmManifestReader {
                           parent_base: Option<u32>,
                           obj: Option<&pb::RelativeObjectRef>|
          -> Result<()> {
-            if let Some(obj) = obj {
-                let r = resolve_nested_ref(parent_base, obj, &manifest.base_paths)?;
-                meta_objects.insert((r.effective_base_id, r.relative_path));
-            }
+            let obj = obj.ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    "Missing metadata object in reachable file graph",
+                )
+            })?;
+            let r = resolve_nested_ref(parent_base, obj, &manifest.base_paths)?;
+            meta_objects.insert((r.effective_base_id, r.relative_path));
             Ok(())
         };
 
@@ -2159,12 +2103,29 @@ impl LsmManifestReader {
             }
         }
         for entry in lsm.frag_l0_tail.iter().chain(lsm.idx_l0_tail.iter()) {
-            if let Some(pb::l0_entry::Payload::SpilledSst(sst)) = &entry.payload {
+            let payload = entry.payload.as_ref().ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("Missing payload for L0 sequence {}", entry.seq),
+                )
+            })?;
+            if let pb::l0_entry::Payload::SpilledSst(sst) = payload {
                 record_obj(&mut out.meta_objects, None, sst.object.as_ref())?;
             }
         }
 
         out.fragments = self.resolve_all_fragments(manifest).await?;
+        if out.fragments.len() as u64 != lsm.total_fragments {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!(
+                    "Incomplete reachability at version {}: expected {} fragments, found {}",
+                    manifest.version,
+                    lsm.total_fragments,
+                    out.fragments.len()
+                ),
+            ));
+        }
         out.indices = self.resolve_all_indices(manifest).await?;
         Ok(out)
     }

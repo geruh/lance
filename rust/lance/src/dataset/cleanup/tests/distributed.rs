@@ -1246,3 +1246,105 @@ async fn managed_namespace_allows_only_an_empty_sweep() -> Result<()> {
     assert!(ds.table_state.object_store.exists(&orphan).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn manifest_lsm_interrupted_compaction_and_tagged_history() -> Result<()> {
+    use lance_table::format::LsmDomain;
+    use lance_table::io::manifest_lsm::{LsmConfig, plan_domain_compaction};
+
+    let dir = tempfile::tempdir()?;
+    let uri = dir.path().to_str().unwrap();
+    let data = arrow_array::record_batch!(("id", Int32, [0, 1, 2, 3]))?;
+    let input = || RecordBatchIterator::new([Ok(data.clone())], data.schema());
+    let mut ds = Dataset::write(
+        input(),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let config = LsmConfig {
+        inline_micro_table_bytes: 0,
+        leaf_entries: 1,
+        sst_leaves: 1,
+        ..Default::default()
+    };
+    ds.upgrade_manifest_to_lsm(Some(config.clone())).await?;
+    let pinned = ds.version_id();
+    ds.tags().create("before", pinned).await?;
+    let old = std::fs::read_dir(dir.path().join("_meta/sst"))?
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sst"))
+        .unwrap();
+    ds.append(input(), None).await?;
+    let plan = plan_domain_compaction(
+        &ds.table_state.object_store,
+        &ds.table_state.base,
+        &ds.lsm_reader(),
+        ds.manifest(),
+        LsmDomain::Frag,
+        &config,
+    )
+    .await?
+    .unwrap();
+    let orphan = dir.path().join(
+        plan.staged_paths
+            .iter()
+            .find(|path| path.ends_with(".sst"))
+            .unwrap(),
+    );
+
+    // The planner could still publish. Leave all fresh, unverified objects alone.
+    let keep_history = CleanupPolicy {
+        before_version: Some(1),
+        ..Default::default()
+    };
+    parity(ds.cleanup(keep_history), None, None).await?;
+    assert!(orphan.exists());
+    assert!(ds.compact_metadata(LsmDomain::Frag, Some(config)).await?);
+
+    // The first plan was abandoned. Simulate an incomplete tagged snapshot before
+    // reclaiming the loser's objects, then repeat after repairing it.
+    let policy = CleanupPolicy {
+        before_version: Some(ds.version_id()),
+        delete_unverified: true,
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    };
+    let hidden = dir.path().join("hidden");
+    std::fs::rename(&old, &hidden)?;
+    let local = ds
+        .cleanup(policy.clone())
+        .execute()
+        .await
+        .err()
+        .expect("missing tagged SST");
+    let distributed = prepare(&ds.cleanup(policy.clone()), None)
+        .await
+        .err()
+        .expect("missing tagged SST");
+    for error in [local, distributed] {
+        assert!(
+            error.is_not_found() || error.to_string().contains(".sst"),
+            "{error}"
+        );
+    }
+    assert!(orphan.exists());
+    std::fs::rename(hidden, &old)?;
+    parity(ds.cleanup(policy), None, None).await?;
+    assert!(!orphan.exists());
+    assert!(old.exists());
+    let head = Dataset::open(uri).await?;
+    assert_eq!(head.resolve_fragments().await?.len(), 3);
+    assert_eq!(
+        head.checkout_version(pinned)
+            .await?
+            .resolve_fragments()
+            .await?
+            .len(),
+        2
+    );
+    Ok(())
+}

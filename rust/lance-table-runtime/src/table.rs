@@ -2033,11 +2033,12 @@ impl Table {
                 return Ok(false);
             };
 
-            let tx = lance_table::transaction::Transaction::new(
+            let mut tx = lance_table::transaction::Transaction::new(
                 self.manifest.version,
                 plan.to_operation(),
                 None,
             );
+            tx.uuid.clone_from(&tx_uuid);
             let pb_tx = pb::Transaction::try_from(&tx)?;
             let naming_scheme = self.state.manifest_location.naming_scheme;
             match self

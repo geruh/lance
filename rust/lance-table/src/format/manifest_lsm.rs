@@ -3,11 +3,13 @@
 
 //! Validated wire types for Disaggregated Metadata LSM manifests (`FLAG_MANIFEST_LSM`).
 
+use std::collections::HashSet;
 use std::fmt;
 
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use prost::Message;
+use roaring::RoaringBitmap;
 
 use crate::format::pb;
 
@@ -251,32 +253,119 @@ pub fn validate_pack_ref(pack: &pb::LsmSstPackRef, label: &str) -> Result<()> {
         )
     })?;
     validate_relative_object_ref(obj, label)?;
-    if pack.num_entries > 0 && pack.min_frag_id > pack.max_frag_id {
+    if pack.num_entries == 0
+        || pack.min_frag_id > pack.max_frag_id
+        || pack.max_frag_id > u64::from(u32::MAX)
+    {
         return Err(Error::corrupt_file_named(
             "manifest_lsm",
             format!(
-                "{label} ('{}') has inverted frag_id range [{}, {}]",
-                obj.relative_path, pack.min_frag_id, pack.max_frag_id
+                "{label} has invalid frag_id range [{}, {}] for {} entries",
+                pack.min_frag_id, pack.max_frag_id, pack.num_entries
             ),
         ));
     }
-    let size = obj.file_size_bytes;
-    if pack.dict_len > 0 && pack.dict_offset.saturating_add(u64::from(pack.dict_len)) > size {
+    // Base packs contain no filter. The directory must end exactly at the trailer.
+    let trailer = crate::io::manifest_lsm::sst::SST_TRAILER_LEN as u64;
+    if pack.dir_len == 0
+        || pack.dict_offset.checked_add(u64::from(pack.dict_len)) != Some(pack.dir_offset)
+        || pack
+            .dir_offset
+            .checked_add(u64::from(pack.dir_len) + trailer)
+            != Some(obj.file_size_bytes)
+    {
         return Err(Error::corrupt_file_named(
             "manifest_lsm",
-            format!(
-                "{label} ('{}') dict range exceeds file size",
-                obj.relative_path
-            ),
+            format!("{label} has inconsistent dictionary, directory or trailer bounds"),
         ));
     }
-    if pack.dir_len > 0 && pack.dir_offset.saturating_add(u64::from(pack.dir_len)) > size {
+    Ok(())
+}
+
+// Point reads use flat leaf pointers. Scans can read whole packs. Validate that both
+// routes describe the same ordered inventory before trusting either for pruning.
+fn validate_frag_directory(root: &pb::FragDomainRoot) -> Result<()> {
+    let known = !root.l2_leaves.iter().any(|l| l.has_unknown_visible_rows);
+    let mut prefix = 0u64;
+    let mut next = 0;
+    let mut previous_max = None;
+    for (idx, pack) in root.l2_packs.iter().enumerate() {
+        validate_pack_ref(pack, &format!("frag_root.l2_packs[{idx}]"))?;
+        if previous_max.is_some_and(|max| max >= pack.min_frag_id) {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!("frag_root.l2_packs[{idx}] overlaps or is out of order with previous pack"),
+            ));
+        }
+        let mut end = 0u64;
+        let mut count = 0u64;
+        let mut rows = 0u64;
+        let mut unknown = false;
+        while let Some(leaf) = root.l2_leaves.get(next)
+            && leaf.pack_idx as usize == idx
+        {
+            let corrupt = |message: &str| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("frag_root.l2_leaves[{next}] {message}"),
+                )
+            };
+            if leaf.num_entries == 0
+                || leaf.min_frag_id > leaf.max_frag_id
+                || leaf.max_frag_id > pack.max_frag_id
+                || leaf.max_frag_id - leaf.min_frag_id + 1 < u64::from(leaf.num_entries)
+                || (leaf.num_entries == 1 && leaf.min_frag_id != leaf.max_frag_id)
+                || (count == 0 && leaf.min_frag_id != pack.min_frag_id)
+                || previous_max.is_some_and(|max| max >= leaf.min_frag_id)
+            {
+                return Err(corrupt("has invalid or overlapping fragment IDs"));
+            }
+            previous_max = Some(leaf.max_frag_id);
+            count = count
+                .checked_add(u64::from(leaf.num_entries))
+                .ok_or_else(|| corrupt("entry count overflow"))?;
+            if leaf.content_hash.len() != 32 {
+                return Err(corrupt("has invalid content_hash length"));
+            }
+            if leaf.length == 0 || leaf.offset != end {
+                return Err(corrupt("has a missing or overlapping leaf byte range"));
+            }
+            end = end
+                .checked_add(u64::from(leaf.length))
+                .ok_or_else(|| corrupt("byte range overflow"))?;
+            if leaf.visible_rows_prefix_sum != prefix {
+                return Err(corrupt("has incorrect global visible_rows_prefix_sum"));
+            }
+            if leaf.has_unknown_visible_rows && leaf.leaf_visible_rows != 0 {
+                return Err(corrupt("has a row count despite unknown visibility"));
+            }
+            unknown |= leaf.has_unknown_visible_rows;
+            rows = rows
+                .checked_add(leaf.leaf_visible_rows)
+                .ok_or_else(|| corrupt("pack visible_rows overflow"))?;
+            if known {
+                prefix = prefix
+                    .checked_add(leaf.leaf_visible_rows)
+                    .ok_or_else(|| corrupt("global visible_rows overflow"))?;
+            }
+            next += 1;
+        }
+        if previous_max != Some(pack.max_frag_id)
+            || count != pack.num_entries
+            || end != pack.dict_offset
+            || pack.has_unknown_visible_rows != unknown
+            || pack.visible_rows != (!unknown).then_some(rows)
+        {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!("frag_root.l2_packs[{idx}] disagrees with its leaf coverage or counts"),
+            ));
+        }
+    }
+    if next != root.l2_leaves.len() {
         return Err(Error::corrupt_file_named(
             "manifest_lsm",
-            format!(
-                "{label} ('{}') dir range exceeds file size",
-                obj.relative_path
-            ),
+            format!("frag_root.l2_leaves[{next}] references invalid pack_idx"),
         ));
     }
     Ok(())
@@ -285,71 +374,7 @@ pub fn validate_pack_ref(pack: &pb::LsmSstPackRef, label: &str) -> Result<()> {
 /// Validate a [`pb::LsmSuperblock`] decoded from inline or external storage.
 pub fn validate_superblock(sb: &pb::LsmSuperblock) -> Result<()> {
     if let Some(frag_root) = &sb.frag_root {
-        let mut prev_pack_max: Option<u64> = None;
-        for (idx, pack) in frag_root.l2_packs.iter().enumerate() {
-            validate_pack_ref(pack, &format!("frag_root.l2_packs[{idx}]"))?;
-            if let Some(prev) = prev_pack_max
-                && prev >= pack.min_frag_id
-            {
-                return Err(Error::corrupt_file_named(
-                    "manifest_lsm",
-                    format!(
-                        "frag_root.l2_packs[{idx}] overlaps or is out of order with previous pack"
-                    ),
-                ));
-            }
-            if pack.num_entries > 0 {
-                prev_pack_max = Some(pack.max_frag_id);
-            }
-        }
-        let mut prev_leaf_max: Option<u64> = None;
-        for (idx, leaf) in frag_root.l2_leaves.iter().enumerate() {
-            let pack = frag_root.l2_packs.get(leaf.pack_idx as usize).ok_or_else(|| {
-                Error::corrupt_file_named(
-                    "manifest_lsm",
-                    format!(
-                        "frag_root.l2_leaves[{idx}] references invalid pack_idx {} (packs len {})",
-                        leaf.pack_idx,
-                        frag_root.l2_packs.len()
-                    ),
-                )
-            })?;
-            let pack_size = pack.object.as_ref().map_or(0, |o| o.file_size_bytes);
-            if leaf.offset.saturating_add(u64::from(leaf.length)) > pack_size {
-                return Err(Error::corrupt_file_named(
-                    "manifest_lsm",
-                    format!("frag_root.l2_leaves[{idx}] byte range exceeds pack file size"),
-                ));
-            }
-            if leaf.content_hash.len() != 32 {
-                return Err(Error::corrupt_file_named(
-                    "manifest_lsm",
-                    format!(
-                        "frag_root.l2_leaves[{idx}] has invalid content_hash length {}, expected 32",
-                        leaf.content_hash.len()
-                    ),
-                ));
-            }
-            if leaf.num_entries > 0 && leaf.min_frag_id > leaf.max_frag_id {
-                return Err(Error::corrupt_file_named(
-                    "manifest_lsm",
-                    format!("frag_root.l2_leaves[{idx}] has inverted frag_id range"),
-                ));
-            }
-            if let Some(prev) = prev_leaf_max
-                && prev >= leaf.min_frag_id
-            {
-                return Err(Error::corrupt_file_named(
-                    "manifest_lsm",
-                    format!(
-                        "frag_root.l2_leaves[{idx}] overlaps or is out of order with previous leaf"
-                    ),
-                ));
-            }
-            if leaf.num_entries > 0 {
-                prev_leaf_max = Some(leaf.max_frag_id);
-            }
-        }
+        validate_frag_directory(frag_root)?;
         for (run_idx, run) in frag_root.l1_runs.iter().enumerate() {
             if run.min_seq > run.max_seq {
                 return Err(Error::corrupt_file_named(
@@ -473,8 +498,51 @@ fn validate_l0_tail(
             ));
         }
         match &entry.payload {
-            Some(pb::l0_entry::Payload::InlineDelta(_)) => {}
+            Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
+                let corrupt = |reason: &str| {
+                    Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!("{domain}_l0_tail[{idx}] {reason}"),
+                    )
+                };
+                // Uniqueness is per entry. Later commits may touch the same key.
+                match domain {
+                    LsmDomain::Frag => {
+                        if delta.frag_actions.is_empty() || !delta.idx_actions.is_empty() {
+                            return Err(corrupt(
+                                "must contain only fragment actions and be nonempty",
+                            ));
+                        }
+                        let mut seen = RoaringBitmap::new();
+                        for action in &delta.frag_actions {
+                            let id = u32::try_from(action.frag_id).map_err(|_| {
+                                corrupt("fragment ID exceeds the row address limit")
+                            })?;
+                            if !seen.insert(id) {
+                                return Err(corrupt("has a duplicate fragment ID"));
+                            }
+                        }
+                    }
+                    LsmDomain::Idx => {
+                        if delta.idx_actions.is_empty() || !delta.frag_actions.is_empty() {
+                            return Err(corrupt("must contain only index actions and be nonempty"));
+                        }
+                        let mut seen = HashSet::new();
+                        for action in &delta.idx_actions {
+                            if !seen.insert(action.index_key.as_slice()) {
+                                return Err(corrupt("has a duplicate index key"));
+                            }
+                        }
+                    }
+                }
+            }
             Some(pb::l0_entry::Payload::SpilledSst(sst)) => {
+                if sst.num_entries == 0 || sst.min_seq != entry.seq || sst.max_seq != entry.seq {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!("{domain}_l0_tail[{idx}] has an empty or misversioned spilled SST"),
+                    ));
+                }
                 validate_sst_ref(
                     sst,
                     expected_domain,
@@ -521,6 +589,19 @@ impl ManifestLsmMetadata {
         }
         let (frag_mat_seq, idx_mat_seq) = match &self.superblock {
             LsmSuperblockLocation::Inline(inline) => {
+                let mut previous = None;
+                for frag in &inline.inline_fragments {
+                    if frag.id > u64::from(u32::MAX) || previous.is_some_and(|id| id >= frag.id) {
+                        return Err(Error::corrupt_file_named(
+                            "manifest_lsm",
+                            format!(
+                                "inline_fragments requires strictly increasing 32-bit fragment IDs, found {} after {previous:?}",
+                                frag.id
+                            ),
+                        ));
+                    }
+                    previous = Some(frag.id);
+                }
                 if let Some(sb) = &inline.superblock {
                     validate_superblock(sb)?;
                     if !inline.inline_fragments.is_empty()

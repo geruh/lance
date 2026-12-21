@@ -21,11 +21,10 @@
 //!
 //! Every leaf page is a standard, unmodified Arrow IPC Stream with built-in Zstd buffer
 //! compression — zero custom leaf wire format and zero outer Zstd wrapper:
-//! - Cold L2 base lookup uses Superblock `l2_packs` + `l2_leaves` directly (`parallel(dict rGET, leaf rGET)`).
+//! - Cold L2 lookup verifies the entire pack for a missing dictionary, then uses authenticated leaf ranges.
 //! - Warm leaf cache holds decoded zero-copy `Arc<RecordBatch>` for O(log N) lazy 1-row lookups (~1 us).
 //! - Full L2 scan fetches each pack in 1 parallel whole-object GET and decodes leaves in parallel via `rayon`.
-//! - Cold delta/index SST open fetches `[dict..filter_end]` in 1 contiguous Range GET (or 1 whole GET
-//!   for small SSTs <= 64 KiB, pre-warming all `RecordBatch` leaves in the same RTT).
+//! - Directory and filter misses require a verified whole SST until they have independent digests.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -34,6 +33,7 @@ use std::sync::{Arc, Mutex, Weak};
 use arrow_array::RecordBatch;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -47,6 +47,7 @@ use crate::format::{Fragment, pb};
 use super::arrow_leaf::{
     decode_ipc_leaf_stream, encode_frag_base_leaf_ipc, encode_frag_delta_leaf_ipc,
     encode_idx_base_leaf_ipc, encode_idx_delta_leaf_ipc, materialize_frag_base_batch,
+    validate_frag_base_leaf,
 };
 use super::codec::{
     LayoutDictBuilder, LayoutDictResolver, action_visible_rows_delta, fragment_visible_rows,
@@ -67,7 +68,7 @@ const SMALL_SST_WHOLE_FETCH_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_LEAF_ENTRIES: usize = 2_048;
 /// Default maximum leaves per L2 pack (~65,536 fragments -> ~2-3 MiB compressed per pack).
 pub const DEFAULT_SST_LEAVES: usize = 32;
-/// Default nominal cache budget constant retained for callers constructing [`SstCache::with_capacity`].
+/// Default decoded byte budget for [`SstCache::with_capacity`].
 pub const DEFAULT_SST_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Default maximum cached SST metadata entries (directories, layout dicts, Roaring filters).
 pub const DEFAULT_SST_META_CACHE_ENTRIES: usize = 4_096;
@@ -78,18 +79,22 @@ pub const DEFAULT_SCHEMA_CACHE_ENTRIES: usize = 1_024;
 /// Default maximum cached decompressed immutable SST leaf pages.
 pub const DEFAULT_LEAF_PAGE_CACHE_ENTRIES: usize = 4_096;
 
-/// Bounded LRU map with deterministic entry-count eviction and zero external dependencies.
+/// Bounded LRU map with entry and decoded-byte limits.
 struct BoundedLru<K, V> {
     max_entries: usize,
+    budget: usize,
+    used: usize,
     tick: u64,
-    entries: HashMap<K, (V, u64)>,
+    entries: HashMap<K, (V, u64, usize)>,
     order: BTreeMap<u64, K>,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_entries: usize, budget: usize) -> Self {
         Self {
             max_entries,
+            budget,
+            used: 0,
             tick: 0,
             entries: HashMap::new(),
             order: BTreeMap::new(),
@@ -102,7 +107,7 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
     }
 
     fn get(&mut self, key: &K) -> Option<V> {
-        let (val, old_tick) = self.entries.get(key)?.clone();
+        let (val, old_tick, _) = self.entries.get(key)?.clone();
         self.order.remove(&old_tick);
         let new_tick = self.next_tick();
         if let Some(entry) = self.entries.get_mut(key) {
@@ -112,27 +117,32 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
         Some(val)
     }
 
-    fn insert(&mut self, key: K, val: V) {
-        if self.max_entries == 0 {
+    fn insert(&mut self, key: K, val: V, weight: usize) {
+        if let Some((_, old_tick, previous)) = self.entries.remove(&key) {
+            self.order.remove(&old_tick);
+            self.used -= previous;
+        }
+        // Both maps own a key. The caller accounts for the two string buffers.
+        let weight = weight.saturating_add(2 * size_of::<K>() + size_of::<(V, u64, usize)>());
+        if self.max_entries == 0 || weight > self.budget {
             return;
         }
-        if let Some((_, old_tick)) = self.entries.remove(&key) {
-            self.order.remove(&old_tick);
-        }
-        while self.entries.len() >= self.max_entries {
-            if let Some((oldest_tick, oldest_key)) = self.order.pop_first() {
-                let _ = oldest_tick;
-                self.entries.remove(&oldest_key);
-            } else {
-                break;
+        while self.entries.len() >= self.max_entries || self.used > self.budget - weight {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                return;
+            };
+            if let Some((_, _, bytes)) = self.entries.remove(&oldest) {
+                self.used -= bytes;
             }
         }
+        self.used += weight;
         let tick = self.next_tick();
         self.order.insert(tick, key.clone());
-        self.entries.insert(key, (val, tick));
+        self.entries.insert(key, (val, tick, weight));
     }
 
     fn clear(&mut self) {
+        self.used = 0;
         self.entries.clear();
         self.order.clear();
     }
@@ -179,6 +189,7 @@ type MetaCacheKey = (String, [u8; 32]);
 /// RoaringBitmap filters, verified Superblocks, external Schemas, and decoded Arrow `RecordBatch`
 /// leaf pages, with weak-referenced singleflight deduplication for concurrent cold loads.
 pub struct SstCache {
+    namespaces: Mutex<Vec<(Weak<dyn object_store::ObjectStore>, Uuid)>>,
     pack_dicts: Mutex<BoundedLru<String, Arc<LayoutDictResolver>>>,
     ssts: Mutex<BoundedLru<String, CachedSstMeta>>,
     superblocks: Mutex<BoundedLru<MetaCacheKey, Arc<pb::LsmSuperblock>>>,
@@ -197,9 +208,10 @@ impl Default for SstCache {
 }
 
 impl SstCache {
-    /// Create a cache with default bounded entry limits.
-    pub fn with_capacity(_capacity_bytes: usize) -> Self {
-        Self::with_limits(
+    /// Reserve half of the decoded byte budget for leaves and equal shares for the other caches.
+    pub fn with_capacity(capacity_bytes: usize) -> Self {
+        Self::with_budgets(
+            capacity_bytes,
             DEFAULT_SST_META_CACHE_ENTRIES,
             DEFAULT_SUPERBLOCK_CACHE_ENTRIES,
             DEFAULT_SCHEMA_CACHE_ENTRIES,
@@ -214,17 +226,52 @@ impl SstCache {
         max_schemas: usize,
         max_leaf_pages: usize,
     ) -> Self {
+        Self::with_budgets(
+            DEFAULT_SST_CACHE_BYTES,
+            max_ssts,
+            max_superblocks,
+            max_schemas,
+            max_leaf_pages,
+        )
+    }
+
+    fn with_budgets(
+        bytes: usize,
+        max_ssts: usize,
+        max_superblocks: usize,
+        max_schemas: usize,
+        max_leaf_pages: usize,
+    ) -> Self {
         Self {
-            pack_dicts: Mutex::new(BoundedLru::new(max_ssts)),
-            ssts: Mutex::new(BoundedLru::new(max_ssts)),
-            superblocks: Mutex::new(BoundedLru::new(max_superblocks)),
-            schemas: Mutex::new(BoundedLru::new(max_schemas)),
-            leaf_pages: Mutex::new(BoundedLru::new(max_leaf_pages)),
+            namespaces: Mutex::default(),
+            pack_dicts: Mutex::new(BoundedLru::new(max_ssts, bytes / 8)),
+            ssts: Mutex::new(BoundedLru::new(max_ssts, bytes / 8)),
+            superblocks: Mutex::new(BoundedLru::new(max_superblocks, bytes / 8)),
+            schemas: Mutex::new(BoundedLru::new(max_schemas, bytes / 8)),
+            leaf_pages: Mutex::new(BoundedLru::new(max_leaf_pages, bytes / 2)),
             dict_load_locks: InflightLocks::default(),
             sst_open_locks: InflightLocks::default(),
             sb_load_locks: InflightLocks::default(),
             leaf_load_locks: InflightLocks::default(),
         }
+    }
+
+    // Backend identity is independent of the path, even for two memory stores
+    // with the same URL. A weak reference prevents address reuse aliasing.
+    pub(crate) fn object_key(&self, store: &ObjectStore, path: &Path) -> String {
+        let backend = Arc::downgrade(&store.inner);
+        let mut namespaces = self.namespaces.lock().unwrap_or_else(|e| e.into_inner());
+        namespaces.retain(|(weak, _)| weak.strong_count() > 0);
+        let id = if let Some((_, id)) = namespaces.iter().find(|(weak, _)| weak.ptr_eq(&backend)) {
+            *id
+        } else {
+            let id = Uuid::new_v4();
+            if namespaces.len() < 256 {
+                namespaces.push((backend, id));
+            }
+            id
+        };
+        format!("{id}/{SST_FORMAT_VERSION}/{path}")
     }
 
     pub fn get_pack_dict(&self, key: &str) -> Option<Arc<LayoutDictResolver>> {
@@ -235,10 +282,11 @@ impl SstCache {
     }
 
     pub fn insert_pack_dict(&self, key: String, dict: Arc<LayoutDictResolver>) {
+        let bytes = 2 * key.capacity() + dict.decoded_bytes();
         self.pack_dicts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, dict);
+            .insert(key, dict, bytes);
     }
 
     pub fn get(&self, key: &str) -> Option<CachedSstMeta> {
@@ -249,10 +297,27 @@ impl SstCache {
     }
 
     pub fn insert(&self, key: String, meta: CachedSstMeta) {
+        let bytes = 2 * key.capacity()
+            + meta.cache_key.capacity()
+            + meta.layout_dict.decoded_bytes()
+            + meta.leaf_dir.capacity() * size_of::<pb::LsmLeafDirEntry>()
+            + meta
+                .leaf_dir
+                .iter()
+                .map(|entry| {
+                    entry.min_key.capacity()
+                        + entry.max_key.capacity()
+                        + entry.content_hash.capacity()
+                })
+                .sum::<usize>()
+            + meta
+                .frag_filter
+                .as_ref()
+                .map_or(0, |filter| 4 * filter.serialized_size());
         self.ssts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, meta);
+            .insert(key, meta, bytes);
     }
 
     pub fn get_superblock(&self, path: &str, hash: [u8; 32]) -> Option<Arc<pb::LsmSuperblock>> {
@@ -263,10 +328,29 @@ impl SstCache {
     }
 
     pub fn insert_superblock(&self, path: String, hash: [u8; 32], sb: Arc<pb::LsmSuperblock>) {
+        let runs = |runs: &Vec<pb::L1Run>| {
+            runs.capacity() * size_of::<pb::L1Run>()
+                + runs
+                    .iter()
+                    .map(|r| r.partitions.capacity() * size_of::<pb::SstRef>())
+                    .sum::<usize>()
+        };
+        // Charge the repeated struct storage separately from variable-length protobuf payloads.
+        let bytes = 2 * path.capacity()
+            + size_of::<pb::LsmSuperblock>()
+            + 2 * sb.encoded_len()
+            + sb.frag_root.as_ref().map_or(0, |root| {
+                runs(&root.l1_runs)
+                    + root.l2_packs.capacity() * size_of::<pb::LsmSstPackRef>()
+                    + root.l2_leaves.capacity() * size_of::<pb::LsmFlatLeafPtr>()
+            })
+            + sb.idx_root.as_ref().map_or(0, |root| {
+                runs(&root.l1_runs) + root.l2_base.capacity() * size_of::<pb::SstRef>()
+            });
         self.superblocks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((path, hash), sb);
+            .insert((path, hash), sb, bytes);
     }
 
     pub fn get_schema(&self, path: &str, hash: [u8; 32]) -> Option<Arc<LanceSchema>> {
@@ -277,10 +361,11 @@ impl SstCache {
     }
 
     pub fn insert_schema(&self, path: String, hash: [u8; 32], schema: Arc<LanceSchema>) {
+        let bytes = 2 * path.capacity() + schema.as_ref().deep_size_of();
         self.schemas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((path, hash), schema);
+            .insert((path, hash), schema, bytes);
     }
 
     pub fn get_leaf_batch(&self, sst_key: &str, leaf_offset: u64) -> Option<Arc<RecordBatch>> {
@@ -291,10 +376,12 @@ impl SstCache {
     }
 
     pub fn insert_leaf_batch(&self, sst_key: String, leaf_offset: u64, batch: Arc<RecordBatch>) {
+        let bytes =
+            2 * sst_key.capacity() + batch.get_array_memory_size() + size_of::<RecordBatch>();
         self.leaf_pages
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((sst_key, leaf_offset), batch);
+            .insert((sst_key, leaf_offset), batch, bytes);
     }
 
     pub(crate) fn dict_load_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -390,17 +477,36 @@ pub fn verify_content_hash(bytes: &[u8], expected: &[u8], path: &Path) -> Result
 }
 
 fn zstd_compress(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.len() > DEFAULT_SST_CACHE_BYTES {
+        return Err(Error::invalid_input(
+            "Metadata dictionary or directory exceeds 64 MiB",
+        ));
+    }
     zstd::bulk::compress(raw, ZSTD_LEVEL)
         .map_err(|e| Error::internal(format!("Failed to Zstd-compress LSM SST block: {e}")))
 }
 
 fn zstd_decompress(compressed: &[u8], path: &Path, label: &str) -> Result<Vec<u8>> {
-    zstd::stream::decode_all(compressed).map_err(|e| {
-        Error::corrupt_file(
+    use std::io::Read;
+    let mut raw = Vec::new();
+    zstd::stream::read::Decoder::new(compressed)
+        .and_then(|r| {
+            r.take(DEFAULT_SST_CACHE_BYTES as u64 + 1)
+                .read_to_end(&mut raw)
+        })
+        .map_err(|e| {
+            Error::corrupt_file(
+                path.clone(),
+                format!("Failed to Zstd-decompress LSM SST {label}: {e}"),
+            )
+        })?;
+    if raw.len() > DEFAULT_SST_CACHE_BYTES {
+        return Err(Error::corrupt_file(
             path.clone(),
-            format!("Failed to Zstd-decompress LSM SST {label}: {e}"),
-        )
-    })
+            format!("{label} exceeds 64 MiB decompression budget"),
+        ));
+    }
+    Ok(raw)
 }
 
 /// Section offsets returned by [`write_packed_sst`].
@@ -1046,7 +1152,98 @@ fn decode_filter_block(raw: &[u8], path: &Path) -> Result<RoaringBitmap> {
     })
 }
 
-/// Fetch and cache an L2 pack's `LayoutDictResolver` (0 GETs warm, 1 exact Range GET cold).
+fn leaf_key(key: &str, length: u32, hash: &[u8]) -> String {
+    format!("{key}/ipc/{length}/{hash:02x?}")
+}
+
+fn dict_key(key: &str, pack: &pb::LsmSstPackRef, hash: &[u8]) -> String {
+    format!(
+        "{key}/dict/{}/{}/{hash:02x?}",
+        pack.dict_offset, pack.dict_len
+    )
+}
+
+fn sst_key(key: &str, sst: &pb::SstRef, hash: &[u8]) -> String {
+    format!(
+        "{key}/meta/{}/{hash:02x?}",
+        blake3::hash(&sst.encode_to_vec())
+    )
+}
+
+fn checked_span(
+    offset: u64,
+    length: u32,
+    size: usize,
+    path: &Path,
+) -> Result<std::ops::Range<usize>> {
+    let start = usize::try_from(offset)
+        .map_err(|_| Error::corrupt_file(path.clone(), "SST offset overflow"))?;
+    let end = start
+        .checked_add(length as usize)
+        .filter(|&end| end <= size)
+        .ok_or_else(|| Error::corrupt_file(path.clone(), "SST range out of bounds"))?;
+    Ok(start..end)
+}
+
+// This format authenticates the dictionary only as part of the entire pack.
+// Extract the requested leaf from the same verified GET on a cold miss.
+pub(crate) async fn fetch_verified_pack_leaf(
+    store: &ObjectStore,
+    path: &Path,
+    pack: &pb::LsmSstPackRef,
+    leaf: &pb::LsmFlatLeafPtr,
+    cache: &SstCache,
+) -> Result<(Arc<LayoutDictResolver>, Arc<RecordBatch>)> {
+    let obj = pack
+        .object
+        .as_ref()
+        .ok_or_else(|| Error::corrupt_file(path.clone(), "Missing L2 pack object"))?;
+    let key = cache.object_key(store, path);
+    let dict_key = dict_key(&key, pack, &obj.content_hash);
+    let resolver = if pack.dict_len == 0 {
+        Arc::new(LayoutDictResolver::default())
+    } else if let Some(dict) = cache.get_pack_dict(&dict_key) {
+        dict
+    } else {
+        let lock = cache.dict_load_lock(&dict_key);
+        let _guard = lock.lock().await;
+        if let Some(dict) = cache.get_pack_dict(&dict_key) {
+            dict
+        } else {
+            let raw = store.read_object(path).await?.bytes().await?;
+            verify_content_hash(&raw, &obj.content_hash, path)?;
+            let span = checked_span(pack.dict_offset, pack.dict_len, raw.len(), path)?;
+            let dict = Arc::new(decode_layout_dict_block(&raw[span], path)?);
+            let span = checked_span(leaf.offset, leaf.length, raw.len(), path)?;
+            verify_content_hash(&raw[span.clone()], &leaf.content_hash, path)?;
+            // A sliced Bytes would retain the full underlying pack in a single cache entry.
+            let batch =
+                decode_ipc_leaf_stream(bytes::Bytes::copy_from_slice(&raw[span]), "L2 leaf")?;
+            validate_frag_base_leaf(&batch, leaf)?;
+            cache.insert_leaf_batch(
+                leaf_key(&key, leaf.length, &leaf.content_hash),
+                leaf.offset,
+                Arc::clone(&batch),
+            );
+            cache.insert_pack_dict(dict_key, Arc::clone(&dict));
+            return Ok((dict, batch));
+        }
+    };
+    let batch = fetch_leaf_batch_cached(
+        store,
+        path,
+        leaf.offset,
+        leaf.length,
+        &leaf.content_hash,
+        Some(cache),
+    )
+    .await?;
+    validate_frag_base_leaf(&batch, leaf)?;
+    Ok((resolver, batch))
+}
+
+/// Raw dictionary utility. The range lacks an independent digest, so it is isolated
+/// from the verified cache used for all manifest reads.
 pub async fn fetch_pack_dict_cached(
     object_store: &ObjectStore,
     full_path: &Path,
@@ -1057,7 +1254,14 @@ pub async fn fetch_pack_dict_cached(
     if dict_len == 0 {
         return Ok(Arc::new(LayoutDictResolver::default()));
     }
-    let cache_key = full_path.to_string();
+    let cache_key = cache
+        .map(|sc| {
+            format!(
+                "{}/raw-dict/{dict_offset}/{dict_len}",
+                sc.object_key(object_store, full_path)
+            )
+        })
+        .unwrap_or_default();
     if let Some(sc) = cache
         && let Some(cached) = sc.get_pack_dict(&cache_key)
     {
@@ -1095,7 +1299,15 @@ pub async fn fetch_leaf_batch_cached(
     expected_hash: &[u8],
     cache: Option<&SstCache>,
 ) -> Result<Arc<RecordBatch>> {
-    let cache_key = full_path.to_string();
+    let cache_key = cache
+        .map(|sc| {
+            leaf_key(
+                &sc.object_key(object_store, full_path),
+                leaf_length,
+                expected_hash,
+            )
+        })
+        .unwrap_or_default();
     if let Some(sc) = cache
         && let Some(batch) = sc.get_leaf_batch(&cache_key, leaf_offset)
     {
@@ -1148,42 +1360,23 @@ pub async fn read_whole_frag_base_pack(
         full_path,
     )?);
     if let Some(sc) = cache {
-        sc.insert_pack_dict(full_path.to_string(), Arc::clone(&resolver));
+        sc.insert_pack_dict(
+            dict_key(&sc.object_key(object_store, full_path), pack, expected_hash),
+            Arc::clone(&resolver),
+        );
     }
 
-    let spans: Vec<(usize, usize)> = pack_leaves
-        .iter()
+    let per_leaf = pack_leaves
+        .par_iter()
         .map(|leaf| {
-            let start = leaf.offset as usize;
-            let end = start
-                .checked_add(leaf.length as usize)
-                .filter(|&e| e <= raw.len())
-                .ok_or_else(|| {
-                    Error::corrupt_file(full_path.clone(), "L2 pack leaf range out of bounds")
-                })?;
-            Ok((start, end))
+            let span = checked_span(leaf.offset, leaf.length, raw.len(), full_path)?;
+            verify_content_hash(&raw[span.clone()], &leaf.content_hash, full_path)?;
+            let batch = decode_ipc_leaf_stream(raw.slice(span), "L2 leaf_page")?;
+            validate_frag_base_leaf(&batch, leaf)?;
+            materialize_frag_base_batch(&batch, &resolver)
         })
         .collect::<Result<Vec<_>>>()?;
-
-    let per_leaf: Vec<Vec<Fragment>> = if spans.len() > 1 {
-        spans
-            .par_iter()
-            .map(|&(start, end)| {
-                let batch = decode_ipc_leaf_stream(raw.slice(start..end), "L2 leaf_page")?;
-                materialize_frag_base_batch(&batch, &resolver)
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        spans
-            .iter()
-            .map(|&(start, end)| {
-                let batch = decode_ipc_leaf_stream(raw.slice(start..end), "L2 leaf_page")?;
-                materialize_frag_base_batch(&batch, &resolver)
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    let mut out = Vec::with_capacity(pack.num_entries as usize);
+    let mut out = Vec::with_capacity(per_leaf.iter().map(Vec::len).sum());
     for frags in per_leaf {
         out.extend(frags);
     }
@@ -1195,7 +1388,7 @@ pub async fn read_whole_frag_base_pack(
 /// - Warm hit: 0 GETs.
 /// - Cold small SST (`<= 64 KiB`): 1 whole-object GET that populates both `CachedSstMeta` AND
 ///   every decompressed leaf page into `SstCache` in a single RTT.
-/// - Cold large SST (`> 64 KiB`): 1 single contiguous Range GET over `[dict_offset .. filter_end]`.
+/// - Cold large SST (`> 64 KiB`): verify the whole object before trusting the filter.
 pub async fn open_sst_meta(
     object_store: &ObjectStore,
     full_path: &Path,
@@ -1204,7 +1397,15 @@ pub async fn open_sst_meta(
     file_size_bytes: u64,
     cache: Option<&SstCache>,
 ) -> Result<CachedSstMeta> {
-    let cache_key = full_path.to_string();
+    let cache_key = cache
+        .map(|sc| {
+            sst_key(
+                &sc.object_key(object_store, full_path),
+                sst_ref,
+                expected_hash,
+            )
+        })
+        .unwrap_or_default();
     if let Some(sc) = cache
         && let Some(cached) = sc.get(&cache_key)
     {
@@ -1221,56 +1422,33 @@ pub async fn open_sst_meta(
         return Ok(cached);
     }
 
-    let meta = if file_size_bytes > 0 && file_size_bytes <= SMALL_SST_WHOLE_FETCH_BYTES {
-        let raw = object_store.read_object(full_path).await?.bytes().await?;
-        verify_content_hash(&raw, expected_hash, full_path)?;
-        let (dict, dir, filter) = parse_suffix_from_slice(&raw, 0, sst_ref, full_path)?;
-        // Pre-warm all decoded RecordBatch leaves from the already-fetched buffer so follow-up reads take 0 GETs.
-        if let Some(sc) = cache {
-            for entry in &dir {
-                let s = entry.offset as usize;
-                let e = s.saturating_add(entry.length as usize);
-                if e <= raw.len() {
-                    let batch = decode_ipc_leaf_stream(raw.slice(s..e), "small_sst_leaf")?;
-                    sc.insert_leaf_batch(cache_key.clone(), entry.offset, batch);
-                }
-            }
+    let raw = object_store.read_object(full_path).await?.bytes().await?;
+    verify_content_hash(&raw, expected_hash, full_path)?;
+    let (dict, dir, filter) = parse_suffix_from_slice(&raw, 0, sst_ref, full_path)?;
+    if file_size_bytes <= SMALL_SST_WHOLE_FETCH_BYTES
+        && let Some(sc) = cache
+    {
+        let key = sc.object_key(object_store, full_path);
+        for entry in &dir {
+            let span = checked_span(entry.offset, entry.length, raw.len(), full_path)?;
+            verify_content_hash(&raw[span.clone()], &entry.content_hash, full_path)?;
+            let batch = decode_ipc_leaf_stream(
+                bytes::Bytes::copy_from_slice(&raw[span]),
+                "small_sst_leaf",
+            )?;
+            sc.insert_leaf_batch(
+                leaf_key(&key, entry.length, &entry.content_hash),
+                entry.offset,
+                batch,
+            );
         }
-        CachedSstMeta {
-            cache_key: cache_key.clone(),
-            layout_dict: Arc::new(dict),
-            leaf_dir: Arc::new(dir),
-            frag_filter: filter.map(Arc::new),
-        }
-    } else {
-        // Contiguous `[dict][dir][filter]` suffix -> 1 single Range GET!
-        let suffix_start = if sst_ref.dict_len > 0 {
-            sst_ref.dict_offset
-        } else {
-            sst_ref.dir_offset
-        };
-        let suffix_end = if sst_ref.filter_len > 0 {
-            sst_ref
-                .filter_offset
-                .saturating_add(u64::from(sst_ref.filter_len))
-        } else {
-            sst_ref
-                .dir_offset
-                .saturating_add(u64::from(sst_ref.dir_len))
-        };
-        let suffix = object_store
-            .read_range(full_path, suffix_start..suffix_end)
-            .await?;
-        let (dict, dir, filter) =
-            parse_suffix_from_slice(&suffix, suffix_start, sst_ref, full_path)?;
-        CachedSstMeta {
-            cache_key: cache_key.clone(),
-            layout_dict: Arc::new(dict),
-            leaf_dir: Arc::new(dir),
-            frag_filter: filter.map(Arc::new),
-        }
+    }
+    let meta = CachedSstMeta {
+        cache_key: cache_key.clone(),
+        layout_dict: Arc::new(dict),
+        leaf_dir: Arc::new(dir),
+        frag_filter: filter.map(Arc::new),
     };
-
     if let Some(sc) = cache {
         sc.insert(cache_key, meta.clone());
     }
@@ -1338,7 +1516,15 @@ pub async fn read_whole_sst_leaves(
     let raw = object_store.read_object(full_path).await?.bytes().await?;
     verify_content_hash(&raw, expected_hash, full_path)?;
     let (dict, dir, filter) = parse_suffix_from_slice(&raw, 0, sst_ref, full_path)?;
-    let cache_key = full_path.to_string();
+    let cache_key = cache
+        .map(|sc| {
+            sst_key(
+                &sc.object_key(object_store, full_path),
+                sst_ref,
+                expected_hash,
+            )
+        })
+        .unwrap_or_default();
 
     let spans: Vec<(u64, usize, usize)> = dir
         .iter()
@@ -1350,6 +1536,7 @@ pub async fn read_whole_sst_leaves(
                 .ok_or_else(|| {
                     Error::corrupt_file(full_path.clone(), "SST leaf byte range out of bounds")
                 })?;
+            verify_content_hash(&raw[s..e], &entry.content_hash, full_path)?;
             Ok((entry.offset, s, e))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1357,18 +1544,27 @@ pub async fn read_whole_sst_leaves(
     let batches: Vec<Arc<RecordBatch>> = if spans.len() > 1 {
         spans
             .par_iter()
-            .map(|&(_, s, e)| decode_ipc_leaf_stream(raw.slice(s..e), "sst_leaf"))
+            .map(|&(_, s, e)| {
+                decode_ipc_leaf_stream(bytes::Bytes::copy_from_slice(&raw[s..e]), "sst_leaf")
+            })
             .collect::<Result<Vec<_>>>()?
     } else {
         spans
             .iter()
-            .map(|&(_, s, e)| decode_ipc_leaf_stream(raw.slice(s..e), "sst_leaf"))
+            .map(|&(_, s, e)| {
+                decode_ipc_leaf_stream(bytes::Bytes::copy_from_slice(&raw[s..e]), "sst_leaf")
+            })
             .collect::<Result<Vec<_>>>()?
     };
 
     if let Some(sc) = cache {
-        for ((offset, _, _), batch) in spans.iter().zip(&batches) {
-            sc.insert_leaf_batch(cache_key.clone(), *offset, Arc::clone(batch));
+        let key = sc.object_key(object_store, full_path);
+        for (entry, batch) in dir.iter().zip(&batches) {
+            sc.insert_leaf_batch(
+                leaf_key(&key, entry.length, &entry.content_hash),
+                entry.offset,
+                Arc::clone(batch),
+            );
         }
     }
     let meta = CachedSstMeta {
@@ -1389,6 +1585,25 @@ mod tests {
     use crate::format::{DataFile, DeletionFile, DeletionFileType};
     use lance_file::version::ConcreteFileVersion;
     use std::num::NonZero;
+
+    #[test]
+    fn decoded_cache_evicts_by_bytes_and_skips_oversized_entries() {
+        let mut lru = BoundedLru::new(100, 1024);
+        lru.insert(1, 1, 700);
+        lru.insert(2, 2, 700);
+        assert_eq!(lru.get(&1), None);
+        assert_eq!(lru.get(&2), Some(2));
+        lru.insert(3, 3, 2048);
+        assert_eq!(lru.len(), 1);
+        lru.clear();
+        assert_eq!(lru.used, 0);
+
+        let cache = SstCache::with_capacity(1);
+        cache.insert_pack_dict("dict".into(), Arc::default());
+        cache.insert_superblock("sb".into(), [0; 32], Arc::default());
+        assert!(cache.get_pack_dict("dict").is_none());
+        assert!(cache.get_superblock("sb", [0; 32]).is_none());
+    }
 
     #[tokio::test]
     async fn test_frag_base_and_delta_sst_roundtrip_and_filter() {
@@ -1434,24 +1649,70 @@ mod tests {
         let pack_obj = packs[0].object.as_ref().unwrap();
         let full_path =
             super::super::store::join_relative_path(&base, &pack_obj.relative_path).unwrap();
-        let (dict, leaf1_batch) = tokio::try_join!(
-            fetch_pack_dict_cached(
-                &store,
-                &full_path,
-                packs[0].dict_offset,
-                packs[0].dict_len,
-                Some(&cache),
-            ),
-            fetch_leaf_batch_cached(
-                &store,
-                &full_path,
-                leaves[1].offset,
-                leaves[1].length,
-                &leaves[1].content_hash,
-                Some(&cache),
-            ),
-        )
-        .unwrap();
+        store.io_stats_incremental();
+        let (dict, leaf1_batch) =
+            fetch_verified_pack_leaf(&store, &full_path, &packs[0], &leaves[1], &cache)
+                .await
+                .unwrap();
+        let cold = store.io_stats_incremental();
+        assert_eq!(
+            (cold.read_iops, cold.read_bytes),
+            (1, pack_obj.file_size_bytes)
+        );
+        fetch_verified_pack_leaf(&store, &full_path, &packs[0], &leaves[1], &cache)
+            .await
+            .unwrap();
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
+        fetch_verified_pack_leaf(&store, &full_path, &packs[0], &leaves[2], &cache)
+            .await
+            .unwrap();
+        let warm = store.io_stats_incremental();
+        assert_eq!(
+            (warm.read_iops, warm.read_bytes),
+            (1, u64::from(leaves[2].length))
+        );
+
+        let mut wrong = leaves[1].clone();
+        wrong.leaf_visible_rows += 1;
+        assert!(
+            fetch_verified_pack_leaf(&store, &full_path, &packs[0], &wrong, &cache)
+                .await
+                .is_err()
+        );
+        wrong = leaves[1].clone();
+        wrong.max_frag_id += 1;
+        assert!(
+            fetch_verified_pack_leaf(&store, &full_path, &packs[0], &wrong, &cache)
+                .await
+                .is_err()
+        );
+        wrong = leaves[1].clone();
+        wrong.num_entries += 1;
+        assert!(
+            fetch_verified_pack_leaf(&store, &full_path, &packs[0], &wrong, &cache)
+                .await
+                .is_err()
+        );
+        let other = ObjectStore::memory();
+        assert!(
+            fetch_verified_pack_leaf(&other, &full_path, &packs[0], &leaves[1], &cache)
+                .await
+                .is_err()
+        );
+        let mut corrupt = leaves[1].clone();
+        corrupt.content_hash[0] ^= 1;
+        assert!(
+            fetch_verified_pack_leaf(&store, &full_path, &packs[0], &corrupt, &cache)
+                .await
+                .is_err()
+        );
+        let mut corrupt = packs[0].clone();
+        corrupt.object.as_mut().unwrap().content_hash[0] ^= 1;
+        assert!(
+            fetch_verified_pack_leaf(&store, &full_path, &corrupt, &leaves[1], &cache)
+                .await
+                .is_err()
+        );
         let decoded = materialize_frag_base_batch(&leaf1_batch, &dict).unwrap();
         assert_eq!(decoded.len(), 7);
         assert_eq!(decoded[0], sorted[7]);

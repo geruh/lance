@@ -329,8 +329,16 @@ pub async fn cutover_flat_to_lsm(
             "Cannot run flat-to-LSM cutover on a manifest that is already in LSM format",
         ));
     }
-    let mut sorted_fragments = flat_manifest.fragments.as_ref().clone();
-    sorted_fragments.sort_by_key(|f| f.id);
+    let sorted_fragments = flat_manifest.fragments.as_slice();
+    if let Some(pair) = sorted_fragments
+        .windows(2)
+        .find(|pair| pair[0].id >= pair[1].id)
+    {
+        return Err(Error::invalid_input(format!(
+            "Manifest LSM cutover requires strictly increasing fragment IDs, found {} followed by {}",
+            pair[0].id, pair[1].id
+        )));
+    }
 
     let mut shell = flat_manifest.clone();
     // The flat reader can infer a missing watermark from the inventory.
@@ -353,7 +361,7 @@ pub async fn cutover_flat_to_lsm(
         shell,
         Some(flat_manifest.version),
         tx_uuid,
-        &sorted_fragments,
+        sorted_fragments,
         flat_indices,
         None,
         config,
@@ -624,6 +632,21 @@ pub async fn build_lsm_commit_manifest(
     Ok(next_manifest)
 }
 
+// A reset drops both L0 tails, including their unarchived retry receipts.
+fn reset_receipts(manifest: &Manifest, uuid: &str, version: u64) -> Vec<(String, u64)> {
+    let mut entries = vec![(uuid.to_owned(), version)];
+    if let Some(lsm) = &manifest.manifest_lsm {
+        entries.extend(
+            lsm.frag_l0_tail
+                .iter()
+                .chain(&lsm.idx_l0_tail)
+                .filter(|entry| !entry.tx_uuid.is_empty())
+                .map(|entry| (entry.tx_uuid.clone(), entry.seq)),
+        );
+    }
+    entries
+}
+
 /// Build an Overwrite base-reset LSM `Manifest` preserving monotonic high-water marks,
 /// sticky flags, `table_uuid`, and `recent_tx_index_ref`.
 #[allow(clippy::too_many_arguments)]
@@ -655,7 +678,7 @@ pub async fn build_lsm_overwrite_manifest(
                     reader,
                     curr,
                     &sb,
-                    &[(tx_uuid.clone(), m.version)],
+                    &reset_receipts(curr, &tx_uuid, m.version),
                     config,
                 )
                 .await?
@@ -809,25 +832,13 @@ pub async fn build_lsm_restore_manifest(
 
     let tx_index_ref = if current_manifest.is_lsm() {
         let curr_sb = reader.load_superblock(current_manifest).await?;
-        let mut extra = vec![(tx_uuid.clone(), shell.version)];
-        if let Some(curr_lsm) = &current_manifest.manifest_lsm {
-            for e in curr_lsm
-                .frag_l0_tail
-                .iter()
-                .chain(curr_lsm.idx_l0_tail.iter())
-            {
-                if !e.tx_uuid.is_empty() {
-                    extra.push((e.tx_uuid.clone(), e.seq));
-                }
-            }
-        }
         update_recent_tx_index(
             object_store,
             base_path,
             reader,
             current_manifest,
             &curr_sb,
-            &extra,
+            &reset_receipts(current_manifest, &tx_uuid, shell.version),
             config,
         )
         .await?
@@ -879,9 +890,28 @@ impl PlannedCompaction {
     }
 }
 
+// A compactor publishing a receipt index also depends on the shared parent index.
+// If there was no index yet, another compactor may safely install identical contents.
+fn compaction_root_hash(
+    domain: LsmDomain,
+    sb: &pb::LsmSuperblock,
+    staged: Option<&pb::RelativeObjectRef>,
+) -> [u8; 32] {
+    let root = compute_domain_root_hash(domain, sb);
+    let Some(staged) = staged else {
+        return root;
+    };
+    let parent = sb.recent_tx_index_ref.as_ref().unwrap_or(staged);
+    *blake3::Hasher::new()
+        .update(&root)
+        .update(&parent.content_hash)
+        .finalize()
+        .as_bytes()
+}
+
 /// Validate ALL THREE Compaction parent-state preconditions against `latest_manifest` and its
 /// decoded `latest_sb`:
-/// 1. `compute_domain_root_hash(plan.domain, latest_sb) == plan.expected_domain_root_hash`
+/// 1. The domain root and any shared receipt dependency still match.
 /// 2. `latest_domain_materialized_seq == plan.expected_materialized_seq`
 /// 3. `compute_l0_prefix_digest(latest_l0_tail[seq <= plan.to_seq]) == plan.expected_l0_digest`
 pub fn validate_compaction_preconditions(
@@ -892,7 +922,8 @@ pub fn validate_compaction_preconditions(
     let Some(lsm) = &latest_manifest.manifest_lsm else {
         return false;
     };
-    let actual_root_hash = compute_domain_root_hash(plan.domain, latest_sb);
+    let actual_root_hash =
+        compaction_root_hash(plan.domain, latest_sb, plan.new_tx_index_ref.as_ref());
     if actual_root_hash != plan.expected_domain_root_hash {
         return false;
     }
@@ -994,7 +1025,6 @@ async fn plan_domain_compaction_impl(
                 return Ok(None);
             }
 
-            let expected_domain_root_hash = compute_domain_root_hash(LsmDomain::Frag, sb);
             let expected_materialized_seq = root.materialized_seq;
             let to_seq = lsm
                 .frag_l0_tail
@@ -1184,7 +1214,11 @@ async fn plan_domain_compaction_impl(
                 domain: LsmDomain::Frag,
                 from_seq: expected_materialized_seq,
                 to_seq,
-                expected_domain_root_hash,
+                expected_domain_root_hash: compaction_root_hash(
+                    domain,
+                    sb,
+                    new_tx_index_ref.as_ref(),
+                ),
                 expected_materialized_seq,
                 expected_l0_digest,
                 new_frag_root: Some(new_frag_root),
@@ -1201,7 +1235,6 @@ async fn plan_domain_compaction_impl(
                 return Ok(None);
             }
 
-            let expected_domain_root_hash = compute_domain_root_hash(LsmDomain::Idx, sb);
             let expected_materialized_seq = root.materialized_seq;
             let to_seq = lsm
                 .idx_l0_tail
@@ -1320,7 +1353,11 @@ async fn plan_domain_compaction_impl(
                 domain: LsmDomain::Idx,
                 from_seq: expected_materialized_seq,
                 to_seq,
-                expected_domain_root_hash,
+                expected_domain_root_hash: compaction_root_hash(
+                    domain,
+                    sb,
+                    new_tx_index_ref.as_ref(),
+                ),
                 expected_materialized_seq,
                 expected_l0_digest,
                 new_frag_root: None,
@@ -1749,7 +1786,9 @@ async fn update_recent_tx_index(
     config: &LsmConfig,
 ) -> Result<Option<pb::RelativeObjectRef>> {
     if new_entries.is_empty() {
-        return Ok(loaded_sb.superblock.recent_tx_index_ref.clone());
+        // The latest superblock already owns the shared index. L1-only maintenance
+        // must neither claim it as staged nor replace a sibling's newer index.
+        return Ok(None);
     }
     let mut existing = reader
         .load_recent_tx_index(manifest, loaded_sb)

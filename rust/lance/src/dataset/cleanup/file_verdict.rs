@@ -84,7 +84,7 @@ impl ListedFile {
             let valid = matches!(
                 (subdir, ext),
                 ("sb", Some("sb"))
-                    | ("sst", Some("lance"))
+                    | ("sst", Some("sst"))
                     | ("schema", Some("pb"))
                     | ("txidx", Some("pb"))
             );
@@ -276,10 +276,10 @@ mod tests {
         )
     )]
     #[case::lsm_sst(
-        "_meta/sst/fb-0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.lance",
+        "_meta/sst/fb-0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.sst",
         listed(
             Kind::TemporaryManifest,
-            Ref::MetaObject(path("_meta/sst/fb-0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.lance"))
+            Ref::MetaObject(path("_meta/sst/fb-0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90.sst"))
         )
     )]
     #[case::lsm_schema(
@@ -383,7 +383,7 @@ mod tests {
             tx_paths: [path("_transactions/1-abc.txn")].into(),
             index_uuids: [UUID.to_string()].into(),
             frag_reuse_map_ids: ["map-1".to_string()].into(),
-            meta_paths: [path("_meta/sst/fb-1.lance")].into(),
+            meta_paths: [path("_meta/sst/fb-1.sst")].into(),
         }
     }
 
@@ -395,7 +395,7 @@ mod tests {
     #[case::transaction_file("_transactions/1-abc.txn")]
     #[case::index_file(&format!("_indices/{UUID}/index.idx"))]
     #[case::row_map_file("_fri/map-1/part-0.lance")]
-    #[case::lsm_meta_file("_meta/sst/fb-1.lance")]
+    #[case::lsm_meta_file("_meta/sst/fb-1.sst")]
     fn manifests_reference_files_by_their_key(#[case] relative_path: &str) {
         let file = ListedFile::classify(&path(relative_path)).unwrap();
         assert!(manifests_naming_one_of_each().contains(&file.reference));

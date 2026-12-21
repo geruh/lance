@@ -136,7 +136,16 @@ fn ipc_zstd_write_options() -> Result<IpcWriteOptions> {
         .map_err(|e| Error::internal(format!("Failed to configure Arrow IPC Zstd options: {e}")))
 }
 
+// Experimental per-leaf decoded buffer budget. The writer must refuse a leaf
+// that the reader cannot safely decode, before publishing its parent manifest.
+const MAX_LEAF_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
 fn write_batch_to_ipc_stream(batch: &RecordBatch) -> Result<Vec<u8>> {
+    if batch.get_array_memory_size() > MAX_LEAF_BUFFER_BYTES {
+        return Err(Error::invalid_input(format!(
+            "Metadata leaf exceeds {MAX_LEAF_BUFFER_BYTES} decoded bytes, use a smaller leaf size"
+        )));
+    }
     let options = ipc_zstd_write_options()?;
     let mut out = Vec::with_capacity(batch.num_rows() * 64 + 1024);
     let mut writer = StreamWriter::try_new_with_options(&mut out, &batch.schema(), options)
@@ -260,6 +269,33 @@ pub fn decode_ipc_leaf_stream(data: Bytes, label: &str) -> Result<Arc<RecordBatc
             )
         })?;
 
+    // Arrow allocates from each compressed buffer's signed size prefix. Check
+    // the aggregate before handing the batch to FileDecoder.
+    let invalid = || {
+        Error::corrupt_file_named(
+            "manifest_lsm",
+            format!("Arrow IPC leaf ({label}) contains an invalid buffer range or decoded size"),
+        )
+    };
+    let record = batch_msg.header_as_record_batch().ok_or_else(invalid)?;
+    let body = &bytes[batch_meta_end..batch_end];
+    let mut remaining = MAX_LEAF_BUFFER_BYTES;
+    for buffer in record.buffers().ok_or_else(invalid)? {
+        let start = usize::try_from(buffer.offset()).map_err(|_| invalid())?;
+        let len = usize::try_from(buffer.length()).map_err(|_| invalid())?;
+        let end = start.checked_add(len).ok_or_else(invalid)?;
+        let encoded = body.get(start..end).ok_or_else(invalid)?;
+        let decoded = if record.compression().is_some() && !encoded.is_empty() {
+            let prefix = encoded.first_chunk::<8>().ok_or_else(invalid)?;
+            match i64::from_le_bytes(*prefix) {
+                -1 => encoded.len() - 8,
+                n => usize::try_from(n).map_err(|_| invalid())?,
+            }
+        } else {
+            encoded.len()
+        };
+        remaining = remaining.checked_sub(decoded).ok_or_else(invalid)?;
+    }
     let slice = data.slice(batch_off..batch_end);
     let buffer = Buffer::from(slice);
     let block = Block::new(0, (8 + batch_meta_len) as i32, batch_body_len as i64);
@@ -755,6 +791,45 @@ impl<'a> FragBaseCols<'a> {
     }
 }
 
+pub(crate) fn validate_frag_base_leaf(
+    batch: &RecordBatch,
+    leaf: &pb::LsmFlatLeafPtr,
+) -> Result<()> {
+    let ids = downcast_col::<UInt64Array>(batch, 0, "frag_id")?;
+    let visible = downcast_col::<UInt64Array>(batch, 1, "visible_rows")?;
+    let rows = if visible.null_count() != 0 {
+        None
+    } else {
+        Some(
+            visible
+                .values()
+                .iter()
+                .copied()
+                .try_fold(0u64, u64::checked_add)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", "L2 visible rows overflow")
+                })?,
+        )
+    };
+    if ids.null_count() != 0
+        || ids.len() != leaf.num_entries as usize
+        || ids.values().first() != Some(&leaf.min_frag_id)
+        || ids.values().last() != Some(&leaf.max_frag_id)
+        || ids.values().windows(2).any(|pair| pair[0] >= pair[1])
+        || rows.is_none() != leaf.has_unknown_visible_rows
+        || rows.unwrap_or_default() != leaf.leaf_visible_rows
+    {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!(
+                "L2 leaf at offset {} has out-of-order IDs or disagrees with its directory",
+                leaf.offset
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Materialize all [`Fragment`]s in a decoded L2 base leaf `RecordBatch`.
 pub fn materialize_frag_base_batch(
     batch: &RecordBatch,
@@ -767,6 +842,22 @@ pub fn materialize_frag_base_batch(
         out.push(cols.materialize_row(i, dict)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_oversized_buffer_before_ipc_decode() {
+        let mut raw = encode_frag_delta_leaf_ipc(&[pb::LsmFragDeltaAction::default()]).unwrap();
+        let batch = 8 + u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        let body =
+            batch + 8 + u32::from_le_bytes(raw[batch + 4..batch + 8].try_into().unwrap()) as usize;
+        raw[body..body + 8].copy_from_slice(&(MAX_LEAF_BUFFER_BYTES as i64 + 1).to_le_bytes());
+        let error = decode_ipc_leaf_stream(Bytes::from(raw), "delta").unwrap_err();
+        assert!(error.to_string().contains("decoded size"), "{error}");
+    }
 }
 
 /// `O(log N)` binary search on `frag_id` followed by lazy single-row materialization.
@@ -845,6 +936,7 @@ pub fn materialize_frag_delta_batch(
     batch: &RecordBatch,
     dict: &LayoutDictResolver,
 ) -> Result<Vec<pb::LsmFragDeltaAction>> {
+    let frag_ids = downcast_col::<UInt64Array>(batch, 0, "frag_id")?;
     let action_pbs = downcast_col::<BinaryArray>(batch, 1, "action_pb")?;
     let mut out = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
@@ -854,6 +946,12 @@ pub fn materialize_frag_delta_batch(
                 format!("Failed to decode LsmFragDeltaAction from Arrow leaf: {e}"),
             )
         })?;
+        if raw.frag_id != frag_ids.value(i) {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                "Delta action ID disagrees with Arrow key",
+            ));
+        }
         out.push(materialize_delta_action(raw, Some(dict))?);
     }
     Ok(out)
@@ -878,6 +976,12 @@ pub fn lookup_frag_delta_batch_by_id(
                 format!("Failed to decode LsmFragDeltaAction from Arrow leaf: {e}"),
             )
         })?;
+        if raw.frag_id != frag_ids.value(i) {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                "Delta action ID disagrees with Arrow key",
+            ));
+        }
         out.push(materialize_delta_action(raw, Some(dict))?);
         i += 1;
     }

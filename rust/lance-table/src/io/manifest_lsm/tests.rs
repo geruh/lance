@@ -1207,8 +1207,8 @@ async fn test_superblock_flat_leaf_directory_and_canonical_frag_id_order() {
     let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
     let cfg = external_lsm_config();
 
-    // Unordered input fragments must normalize to canonical `frag.id` ascending on cutover.
-    let frags: Vec<Fragment> = (0..24u64).rev().map(|id| make_frag(id, 10, None)).collect();
+    // Cutover must preserve the existing canonical fragment order.
+    let frags: Vec<Fragment> = (0..24u64).map(|id| make_frag(id, 10, None)).collect();
     let flat = make_flat_manifest(1, frags);
     let v2 = cutover_flat_to_lsm(
         &store,
@@ -1805,4 +1805,188 @@ async fn sparse_commit_preserves_watermark_and_distinguishes_physical_rows() {
         reader.lookup_fragment(&snapshot, 5).await.unwrap(),
         Some(changed)
     );
+}
+
+#[rstest]
+#[case::fragment_first(LsmDomain::Frag, LsmDomain::Idx)]
+#[case::index_first(LsmDomain::Idx, LsmDomain::Frag)]
+#[tokio::test]
+async fn independent_compactors_do_not_forget_receipts(
+    #[case] first: LsmDomain,
+    #[case] second: LsmDomain,
+) {
+    let (store, base) = ObjectStore::from_uri("memory://").await.unwrap();
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = external_lsm_config();
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let v2 = cutover_flat_to_lsm(&store, &base, &flat, &[], "cutover".into(), 2, 2, &cfg)
+        .await
+        .unwrap();
+    let mut both = empty_commit_delta(3);
+    append_test_fragment(&mut both, &v2, 1);
+    both.idx_actions.push(add_test_index("both"));
+    let v3 = build_lsm_commit_manifest(&store, &base, &reader, &v2, both, &cfg)
+        .await
+        .unwrap();
+    let stale = plan_domain_compaction(&store, &base, &reader, &v3, second, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut delta = empty_commit_delta(4);
+    match first {
+        LsmDomain::Frag => append_test_fragment(&mut delta, &v3, 2),
+        LsmDomain::Idx => delta.idx_actions.push(add_test_index("index-only")),
+    }
+    let v4 = build_lsm_commit_manifest(&store, &base, &reader, &v3, delta, &cfg)
+        .await
+        .unwrap();
+    let fresh = plan_domain_compaction(&store, &base, &reader, &v4, first, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let sb4 = reader.load_superblock(&v4).await.unwrap();
+    let v5 = build_compacted_manifest(&store, &base, &v4, &sb4, &fresh, "first".into(), 5)
+        .await
+        .unwrap()
+        .unwrap();
+    let sb5 = reader.load_superblock(&v5).await.unwrap();
+    let before = reader
+        .load_recent_tx_index(&v5, &sb5)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        before
+            .entries
+            .iter()
+            .any(|e| e.tx_uuid == "tx-4" && e.version == 4)
+    );
+    let v6 = build_compacted_manifest(&store, &base, &v5, &sb5, &stale, "second".into(), 6)
+        .await
+        .unwrap();
+    assert!(v6.is_none(), "a stale receipt index must force replanning");
+    let retry = plan_domain_compaction(&store, &base, &reader, &v5, second, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let v6 = build_compacted_manifest(&store, &base, &v5, &sb5, &retry, "second".into(), 6)
+        .await
+        .unwrap()
+        .unwrap();
+    let cold = LsmManifestReader::new(store.clone(), base.clone());
+    // No intervening commit objects in this store. This exercises the same lookup as after GC.
+    let status = check_tx_idempotency(&store, &RenameCommitHandler, &base, &cold, &v6, 3, "tx-4")
+        .await
+        .unwrap();
+    assert_eq!(status, TxIdempotencyCheck::AlreadyCommitted { version: 4 });
+    let sb6 = cold.load_superblock(&v6).await.unwrap();
+    let after = cold.load_recent_tx_index(&v6, &sb6).await.unwrap().unwrap();
+    assert_eq!(after.entries, before.entries);
+}
+
+// L1-only maintenance inherits the existing receipt object. Failed plans may
+// discard only objects they created, even if publication definitely failed.
+#[tokio::test]
+async fn receipt_staging_excludes_parent_objects() {
+    let (store, base) = ObjectStore::from_uri("memory://").await.unwrap();
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = LsmConfig {
+        max_l0_entries: 1,
+        max_l1_runs: 2,
+        ..external_lsm_config()
+    };
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let mut curr = cutover_flat_to_lsm(&store, &base, &flat, &[], "cutover".into(), 2, 2, &cfg)
+        .await
+        .unwrap();
+    for id in 1..=2 {
+        let mut delta = empty_commit_delta(curr.version + 1);
+        append_test_fragment(&mut delta, &curr, id);
+        curr = build_lsm_commit_manifest(&store, &base, &reader, &curr, delta, &cfg)
+            .await
+            .unwrap();
+    }
+    assert!(curr.manifest_lsm.as_ref().unwrap().frag_l0_tail.is_empty());
+    let sb = reader.load_superblock(&curr).await.unwrap();
+    let inherited = sb.superblock.recent_tx_index_ref.as_ref().unwrap();
+    let live = reader.collect_reachable_files(&curr).await.unwrap();
+    assert!(
+        live.meta_objects
+            .contains(&(None, inherited.relative_path.clone()))
+    );
+    let plan = plan_domain_compaction(&store, &base, &reader, &curr, LsmDomain::Frag, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!plan.staged_paths.is_empty());
+    for path in &plan.staged_paths {
+        assert!(
+            !live.meta_objects.contains(&(None, path.clone())),
+            "staged path already live in v4: {path}"
+        );
+    }
+    let next = build_compacted_manifest(&store, &base, &curr, &sb, &plan, "compact".into(), 5)
+        .await
+        .unwrap()
+        .unwrap();
+    let fresh = LsmManifestReader::new(store, base);
+    let sb5 = fresh.load_superblock(&next).await.unwrap();
+    assert_eq!(sb5.superblock.recent_tx_index_ref.as_ref(), Some(inherited));
+    assert_eq!(
+        fresh
+            .load_recent_tx_index(&next, &sb5)
+            .await
+            .unwrap()
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn receipt_overwrite_preserves_pending_versions() {
+    let (store, base) = ObjectStore::from_uri("memory://").await.unwrap();
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = external_lsm_config();
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let v2 = cutover_flat_to_lsm(&store, &base, &flat, &[], "cutover".into(), 2, 2, &cfg)
+        .await
+        .unwrap();
+    let mut data = empty_commit_delta(3);
+    append_test_fragment(&mut data, &v2, 1);
+    let v3 = build_lsm_commit_manifest(&store, &base, &reader, &v2, data, &cfg)
+        .await
+        .unwrap();
+    let mut index = empty_commit_delta(4);
+    index.idx_actions.push(add_test_index("before_overwrite"));
+    let v4 = build_lsm_commit_manifest(&store, &base, &reader, &v3, index, &cfg)
+        .await
+        .unwrap();
+    let v5 = build_lsm_overwrite_manifest(
+        &store,
+        &base,
+        &reader,
+        Some(&v4),
+        test_schema(),
+        &[make_frag(2, 10, None)],
+        "overwrite".into(),
+        5,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    for version in [3, 4] {
+        let uuid = format!("tx-{version}");
+        let before =
+            check_tx_idempotency(&store, &RenameCommitHandler, &base, &reader, &v4, 2, &uuid)
+                .await
+                .unwrap();
+        assert_eq!(before, TxIdempotencyCheck::AlreadyCommitted { version });
+        let after =
+            check_tx_idempotency(&store, &RenameCommitHandler, &base, &reader, &v5, 2, &uuid)
+                .await
+                .unwrap();
+        assert_eq!(after, before);
+    }
 }

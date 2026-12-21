@@ -372,7 +372,22 @@ async fn read_cleanup_manifest<'p>(
             &manifest,
             needs_full_index_metadata,
         )
-        .await?
+        .await
+        .map_err(|err| {
+            // Once the parent was decoded, a missing external index is not a
+            // concurrently removed manifest. Skipping it could delete live data.
+            if manifest.is_lsm() && err.is_not_found() {
+                Error::corrupt_file(
+                    location.path.clone(),
+                    format!(
+                        "Incomplete metadata reachability for version {}: {err}",
+                        manifest.version
+                    ),
+                )
+            } else {
+                err
+            }
+        })?
     } else {
         Vec::new()
     };

@@ -693,3 +693,104 @@ async fn execute_with_decision_final_attempt_overwrite_rebases() {
     assert_eq!(committed.version_id(), initial_version + 3);
     assert_eq!(committed.count_fragments(), 0);
 }
+
+#[tokio::test]
+async fn lsm_uuid_collision_does_not_confirm_a_different_payload() {
+    use crate::commit::publish::{CommitOutcome, verify_commit_outcome};
+
+    let mut table = test_commit_table(4, 2).await;
+    table.upgrade_manifest_to_lsm(None).await.unwrap();
+    let winner = append_transaction(&table, "winner.lance", &[51]).await;
+    let mut attempted = append_transaction(&table, "other.lance", &[61]).await;
+    attempted.uuid.clone_from(&winner.uuid);
+    let committed = CommitBuilder::new(table)
+        .execute(winner.clone())
+        .await
+        .unwrap();
+    for (transaction, same_payload) in [(&winner, true), (&attempted, false)] {
+        let result = verify_commit_outcome(
+            &committed.state.object_store,
+            committed.state.commit_handler.as_ref(),
+            &committed.state.base,
+            committed.version_id(),
+            None,
+            transaction,
+            None,
+        )
+        .await;
+        if same_payload {
+            assert!(matches!(result, CommitOutcome::Ours { .. }));
+        } else {
+            assert!(matches!(result, CommitOutcome::Unknown));
+        }
+    }
+}
+
+#[tokio::test]
+async fn lsm_compaction_transaction_identity() {
+    let mut table = test_commit_table(4, 2).await;
+    table.upgrade_manifest_to_lsm(None).await.unwrap();
+    let tx = append_transaction(&table, "next.lance", &[57, 58]).await;
+    let mut advanced = CommitBuilder::new(table).execute(tx).await.unwrap();
+    assert!(
+        advanced
+            .compact_metadata(lance_table::format::LsmDomain::Frag, None)
+            .await
+            .unwrap()
+    );
+    let receipt = advanced.manifest.manifest_lsm.as_ref().unwrap();
+    let recorded = advanced.read_transaction().await.unwrap().unwrap();
+    assert_eq!(receipt.tx_uuid, recorded.uuid);
+}
+
+#[rstest::rstest]
+#[case::verified(InjectedConflict::AfterWrite)]
+#[case::unverifiable(InjectedConflict::AfterWriteWithoutVerification)]
+#[tokio::test]
+async fn lsm_lost_ack_preserves_published_files(#[case] conflict: InjectedConflict) {
+    let mut table = test_commit_table(4, 2).await;
+    table.upgrade_manifest_to_lsm(None).await.unwrap();
+    let version = table.version_id() + 1;
+    let tx = append_transaction(&table, "lost-ack.lance", &[41, 42]).await;
+    let uuid = tx.uuid.clone();
+    let Operation::Append { fragments } = &tx.operation else {
+        unreachable!()
+    };
+    let assets = crate::commit::CommitArtifacts::new().with_data_fragments(fragments.clone());
+    let handler = Arc::new(ConflictHandler {
+        conflict,
+        ..Default::default()
+    });
+    let mut publication = ManifestPublication::NotPublished;
+    let result = CommitBuilder::new(Arc::new(table.clone()))
+        .with_commit_handler(handler.clone())
+        .with_artifacts(assets)
+        .execute_with_publication(tx, None, Some(&mut publication))
+        .await;
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    if matches!(conflict, InjectedConflict::AfterWriteWithoutVerification) {
+        assert!(result.unwrap_err().is_commit_status_unknown());
+        assert_eq!(publication, ManifestPublication::Unknown);
+    } else {
+        assert_eq!(result.unwrap().version_id(), version);
+        assert_eq!(publication, ManifestPublication::Published(version));
+    }
+    let reopened = crate::TableBuilder::from_uri(table.uri())
+        .with_session(table.session())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version_id(), version);
+    assert_eq!(
+        reopened.read_transaction().await.unwrap().unwrap().uuid,
+        uuid
+    );
+    let actual = reopened
+        .take(&[0, 3, 4, 5], &reopened.schema().project(&["a"]).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        actual["a"].as_any().downcast_ref::<Int32Array>().unwrap(),
+        &Int32Array::from(vec![0, 3, 41, 42])
+    );
+}
