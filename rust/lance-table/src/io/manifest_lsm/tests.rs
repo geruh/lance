@@ -13,6 +13,7 @@ use lance_core::datatypes::Schema;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use roaring::RoaringBitmap;
+use rstest::rstest;
 use uuid::Uuid;
 
 use crate::feature_flags::{
@@ -29,6 +30,7 @@ use crate::io::commit::{
 use crate::io::manifest::read_manifest;
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::Operation;
+use crate::transaction::test_support::sample_index_metadata;
 
 use super::*;
 
@@ -1626,4 +1628,103 @@ fn test_sst_cache_bounded_lru_eviction() {
     assert!(cache.get_superblock("sb1", [1u8; 32]).is_some());
     assert!(cache.get_superblock("sb3", [3u8; 32]).is_some());
     assert!(cache.get_superblock("sb2", [2u8; 32]).is_none());
+}
+
+fn empty_commit_delta(version: u64) -> LsmCommitDelta {
+    LsmCommitDelta {
+        tx_uuid: format!("tx-{version}"),
+        version,
+        timestamp_nanos: u128::from(version) * 1_000_000_000,
+        frag_actions: vec![],
+        idx_actions: vec![],
+        updated_schema: None,
+        next_max_fragment_id: None,
+        next_row_id: 0,
+        next_max_allocated_field_id: None,
+        next_max_clustering_id: 0,
+        transaction_file: None,
+        extra_reader_flags: 0,
+        extra_writer_flags: 0,
+    }
+}
+
+fn append_test_fragment(delta: &mut LsmCommitDelta, parent: &Manifest, id: u64) {
+    delta.next_max_fragment_id = parent.max_fragment_id.max(Some(id as u32));
+    delta
+        .frag_actions
+        .push(make_upsert_frag_action(None, &make_frag(id, 10, None)).unwrap());
+}
+
+fn add_test_index(name: &str) -> pb::LsmIdxDeltaAction {
+    let idx = sample_index_metadata(name);
+    let bytes =
+        encode_index_metadata(&idx, crate::feature_flags::CoveringContract::Suffix, false).unwrap();
+    pb::LsmIdxDeltaAction {
+        index_key: index_sort_key(&idx.name, &idx.uuid),
+        index_uuid: idx.uuid.as_bytes().to_vec(),
+        index_name: idx.name,
+        action: Some(pb::lsm_idx_delta_action::Action::UpsertIndexPb(bytes)),
+    }
+}
+
+#[rstest]
+#[case::fragment_flush(LsmDomain::Frag)]
+#[case::index_flush(LsmDomain::Idx)]
+#[tokio::test]
+async fn foreground_flush_preserves_both_domains(#[case] domain: LsmDomain) {
+    let (store, base) = ObjectStore::from_uri("memory://").await.unwrap();
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = LsmConfig::default();
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let idx = sample_index_metadata("initial");
+    let v2 = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat,
+        std::slice::from_ref(&idx),
+        "cutover".into(),
+        2,
+        2,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        v2.manifest_lsm.as_ref().unwrap().superblock,
+        LsmSuperblockLocation::Inline(_)
+    ));
+    let mut curr = v2.clone();
+    for n in 1..=cfg.max_l0_entries as u64 {
+        let mut delta = empty_commit_delta(curr.version + 1);
+        match domain {
+            LsmDomain::Frag => append_test_fragment(&mut delta, &curr, n),
+            LsmDomain::Idx => delta.idx_actions.push(add_test_index(&format!("new{n}"))),
+        }
+        curr = build_lsm_commit_manifest(&store, &base, &reader, &curr, delta, &cfg)
+            .await
+            .unwrap();
+    }
+    let path = base
+        .clone()
+        .join("_versions")
+        .join(format!("{}.manifest", curr.version));
+    write_manifest_file_to_path(&store, &mut curr, None, &path, None)
+        .await
+        .unwrap();
+    let curr = read_manifest(&store, &path, None).await.unwrap();
+    ensure_can_read_manifest(&curr).unwrap();
+    let cold = LsmManifestReader::new(store, base);
+    let root = curr.manifest_lsm.as_ref().unwrap();
+    assert!(root.frag_l0_tail.is_empty() && root.idx_l0_tail.is_empty());
+    let frags = cold.resolve_all_fragments(&curr).await.unwrap();
+    let indices = cold.resolve_all_indices(&curr).await.unwrap();
+    assert_eq!(frags.len() as u64, root.total_fragments);
+    assert_eq!(frags[0], flat.fragments[0]);
+    assert_eq!(indices.iter().filter(|x| x.uuid == idx.uuid).count(), 1);
+    assert_eq!(
+        indices.len(),
+        1 + usize::from(domain == LsmDomain::Idx) * cfg.max_l0_entries
+    );
+    assert_eq!(cold.resolve_all_fragments(&v2).await.unwrap().len(), 1);
+    assert_eq!(cold.resolve_all_indices(&v2).await.unwrap().len(), 1);
 }

@@ -2,8 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::commit::{CommitLifecycleHook, ManifestPublication};
+use crate::commit::{
+    CommitLifecycleHook, ManifestPublication, TransactionReadSource, load_and_sort_new_transactions,
+};
 use crate::{InsertBuilder, WriteParams};
+use arrow_array::record_batch;
+use lance_table::io::manifest_lsm::LsmConfig;
+use lance_table::transaction::DataReplacementGroup;
 use std::sync::{Mutex, mpsc};
 use tokio::sync::oneshot;
 
@@ -145,6 +150,162 @@ async fn local_initial_create_has_one_winner(#[case] winner_v2: bool, #[case] lo
             .count(),
         1
     );
+}
+
+#[rstest::rstest]
+#[case::flat_changed(false, true)]
+#[case::flat_relocated(false, false)]
+#[case::lsm_changed(true, true)]
+#[case::lsm_relocated(true, false)]
+#[tokio::test]
+async fn indexed_fragment_edits(#[case] lsm: bool, #[case] data_change: bool) {
+    let table = test_commit_table(4, 2).await;
+    let coverage = Some(RoaringBitmap::from_iter([0, 1]));
+    let mut expected = vec![
+        opaque_segment("a_idx", coverage.clone()),
+        opaque_segment("b_idx", coverage),
+    ];
+    expected[1].fields = vec![1];
+    let create = Transaction::new_from_version(
+        table.version_id(),
+        Operation::CreateIndex {
+            new_indices: expected.clone(),
+            removed_indices: vec![],
+        },
+    );
+    let mut indexed = CommitBuilder::new(table).execute(create).await.unwrap();
+    if lsm {
+        indexed
+            .upgrade_manifest_to_lsm(Some(LsmConfig {
+                inline_micro_table_bytes: 0,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+
+    let offset = if data_change { 70 } else { 0 };
+    let batch = record_batch!(("a", Int32, [offset, offset + 1])).unwrap();
+    let file = write_file(
+        &indexed.state.object_store,
+        &indexed.state.base,
+        "replacement.lance",
+        &batch,
+        ConcreteFileVersion::V2_1,
+    )
+    .await;
+    let replace = Transaction::new_from_version(
+        indexed.version_id(),
+        Operation::DataReplacement {
+            replacements: vec![DataReplacementGroup(0, file)],
+            data_change,
+        },
+    );
+    let append = append_transaction(&indexed, "new.lance", &[4, 5]).await;
+    let replaced = CommitBuilder::new(&indexed).execute(replace).await.unwrap();
+
+    // A cached transaction can outlive its weak reference to the index listing.
+    indexed.index_cache().clear().await;
+    let stored = read_stored_indices(&replaced).await;
+    for source in [
+        TransactionReadSource::Storage,
+        TransactionReadSource::SessionCache,
+    ] {
+        let (latest, _) = load_and_sort_new_transactions(&indexed, source)
+            .await
+            .unwrap();
+        assert_eq!(latest.version_id(), replaced.version_id());
+        assert_eq!(
+            latest.load_index_metadata().await.unwrap().as_ref(),
+            &stored
+        );
+    }
+    let appended = CommitBuilder::new(&indexed).execute(append).await.unwrap();
+    assert_eq!(appended.version_id(), replaced.version_id() + 1);
+    let delete = Transaction::new_from_version(
+        appended.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![1],
+            predicate: "a IN (2, 3)".into(),
+        },
+    );
+    let deleted = CommitBuilder::new(&appended).execute(delete).await.unwrap();
+
+    // A single segment retains its stored bitmap for retired IDs. Only
+    // changed values invalidate coverage, and only for dependent fields.
+    assert_eq!(read_stored_indices(&indexed).await, expected);
+    if data_change {
+        expected[0].fragment_bitmap = Some(RoaringBitmap::from_iter([1]));
+    }
+    for snapshot in [&replaced, &appended, &deleted] {
+        let location = snapshot.manifest_location();
+        let store = &snapshot.state.object_store;
+        let manifest = read_manifest(store, &location.path, location.size)
+            .await
+            .unwrap();
+        let stored = read_manifest_indexes(store, location, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(stored, expected, "version {}", snapshot.version_id());
+        assert_eq!(
+            snapshot.load_index_metadata().await.unwrap().as_ref(),
+            &stored
+        );
+    }
+
+    // Reusing the retired ID would silently apply the surviving entries to new rows.
+    let mut claim = append_transaction(&deleted, "reused.lance", &[6, 7]).await;
+    let Operation::Append { fragments } = &mut claim.operation else {
+        unreachable!();
+    };
+    fragments[0].id = 1;
+    let error = CommitBuilder::new(&deleted)
+        .execute(claim)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("coverage"), "{error}");
+    assert_eq!(
+        deleted.latest_version_id().await.unwrap(),
+        deleted.version_id()
+    );
+}
+
+#[tokio::test]
+async fn lsm_rejects_sparse_delete_with_multiple_index_segments() {
+    let table = test_commit_table(4, 2).await;
+    let create = Transaction::new_from_version(
+        table.version_id(),
+        Operation::CreateIndex {
+            new_indices: vec![
+                opaque_segment("a_idx", Some(RoaringBitmap::from_iter([0]))),
+                opaque_segment("a_idx", Some(RoaringBitmap::from_iter([1]))),
+            ],
+            removed_indices: vec![],
+        },
+    );
+    let mut indexed = CommitBuilder::new(table).execute(create).await.unwrap();
+    indexed.upgrade_manifest_to_lsm(None).await.unwrap();
+    let version = indexed.version_id();
+    let delete = Transaction::new_from_version(
+        version,
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![1],
+            predicate: "a IN (2, 3)".into(),
+        },
+    );
+    let error = CommitBuilder::new(&indexed)
+        .execute(delete)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("multiple segments of a_idx"),
+        "{error}"
+    );
+    assert_eq!(indexed.latest_version_id().await.unwrap(), version);
 }
 
 /// A handler whose commit never returns in time.

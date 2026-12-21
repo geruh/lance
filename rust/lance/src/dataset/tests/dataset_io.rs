@@ -79,6 +79,7 @@ use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_table::io::commit::{ConditionalPutCommitHandler, write_manifest_file_to_path};
 use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest_lsm::LsmConfig;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -516,6 +517,95 @@ async fn test_create_data_file_uses_base_object_store() {
 
     assert_eq!(data_file.base_id, Some(base.id));
     assert!(tracker.incremental_stats().read_iops > 0);
+}
+
+#[tokio::test]
+async fn test_lsm_sparse_commit_reads_only_target_pack() -> Result<()> {
+    let dir = TempStrDir::default();
+    let input = arrow_array::record_batch!(("id", Int32, [0, 1, 2, 3]))?;
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let replacement = dataset
+        .get_fragment(2)
+        .unwrap()
+        .write_columns(
+            futures::stream::iter([Ok(arrow_array::record_batch!(("id", Int32, [20]))?)]),
+            dataset.schema(),
+        )
+        .await?;
+    dataset
+        .upgrade_manifest_to_lsm(Some(LsmConfig {
+            inline_micro_table_bytes: 0,
+            leaf_entries: 1,
+            sst_leaves: 1,
+            ..Default::default()
+        }))
+        .await?;
+    let root = dataset
+        .lsm_reader()
+        .load_superblock(dataset.manifest())
+        .await?
+        .superblock
+        .frag_root
+        .unwrap();
+    assert_eq!(root.l2_packs.len(), 4);
+
+    // Each cold handle starts with an empty cache. Track distinct L2 objects
+    // from open through publication, including any reads during rebase.
+    let packs_read = |ds: &Dataset| {
+        let io = ds.table_state.object_store.io_stats_incremental();
+        root.l2_packs
+            .iter()
+            .filter(|pack| {
+                let path = &pack.object.as_ref().unwrap().relative_path;
+                io.requests.iter().any(|r| r.path.as_ref().ends_with(path))
+            })
+            .map(|pack| pack.min_frag_id)
+            .collect::<Vec<_>>()
+    };
+    let control = Dataset::open(&dir).await?;
+    assert_eq!(control.resolve_fragments().await?.len(), 4);
+    assert_eq!(packs_read(&control), [0, 1, 2, 3]);
+
+    let stale = Arc::new(Dataset::open(&dir).await?);
+    let mut writer = Dataset::open(&dir).await?;
+    let append = arrow_array::record_batch!(("id", Int32, [4]))?;
+    writer
+        .append(RecordBatchIterator::new([Ok(append)], input.schema()), None)
+        .await?;
+    assert!(packs_read(&writer).is_empty());
+
+    let replace = Operation::DataReplacement {
+        replacements: vec![replacement],
+        data_change: true,
+    };
+    CommitBuilder::new(stale.clone())
+        .execute(Transaction::new(stale.version_id(), replace, None))
+        .await?;
+    assert_eq!(packs_read(&stale), [2]);
+
+    let current = Arc::new(Dataset::open(&dir).await?);
+    let delete = Operation::Delete {
+        updated_fragments: vec![],
+        deleted_fragment_ids: vec![1],
+        predicate: "id = 1".to_string(),
+    };
+    CommitBuilder::new(current.clone())
+        .execute(Transaction::new(current.version_id(), delete, None))
+        .await?;
+    assert_eq!(packs_read(&current), [1]);
+
+    let reopened = Dataset::open(&dir).await?;
+    let expected = arrow_array::record_batch!(("id", Int32, [0, 20, 3, 4]))?;
+    assert_eq!(reopened.scan().try_into_batch().await?, expected);
+    Ok(())
 }
 
 #[tokio::test]

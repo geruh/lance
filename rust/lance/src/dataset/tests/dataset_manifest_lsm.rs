@@ -3,17 +3,23 @@
 
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use chrono::{TimeDelta, Utc};
+use futures::stream;
+use lance_core::utils::address::RowAddress;
 use lance_table::format::LsmDomain;
 use lance_table::io::manifest_lsm::LsmConfig;
+use rstest::rstest;
 use tempfile::tempdir;
 
-use crate::Dataset;
 use crate::dataset::cleanup::CleanupPolicyBuilder;
+use crate::dataset::fragment::FileFragment;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::{WriteMode, WriteParams};
+use crate::dataset::transaction::{DataReplacementGroup, Operation};
+use crate::dataset::{CommitBuilder, DeleteBuilder, WriteMode, WriteParams};
+use crate::{Dataset, Error, Result};
 
 fn make_batch(start: i32, count: usize) -> RecordBatch {
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -50,6 +56,244 @@ fn external_lsm_config() -> LsmConfig {
         sst_leaves: 2,
         ..LsmConfig::default()
     }
+}
+
+async fn transaction_dataset(uri: &str, lsm: bool) -> Result<Dataset> {
+    let batch = make_batch(0, 3);
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(
+            [Ok(batch.slice(0, 2)), Ok(batch.slice(2, 1))],
+            batch.schema(),
+        ),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    if lsm {
+        ds.upgrade_manifest_to_lsm(Some(external_lsm_config()))
+            .await?;
+    }
+    let ds = Dataset::open(uri).await?;
+    assert_eq!(ds.is_manifest_lsm(), lsm);
+    assert_eq!(ds.count_fragments(), 2);
+    Ok(ds)
+}
+
+async fn stage_labels(ds: &Dataset, id: u64, count: usize) -> Result<DataReplacementGroup> {
+    let fragment = ds.table_view().resolve_fragment(id).await?.unwrap();
+    let labels = make_batch(20, count).project(&[1])?;
+    FileFragment::new(Arc::new(ds.clone()), fragment)
+        .write_columns(
+            stream::iter([Ok(labels)]),
+            &ds.schema().project(&["label"])?,
+        )
+        .await
+}
+
+async fn commit(ds: &Dataset, operation: Operation) -> Result<Dataset> {
+    Dataset::commit(
+        Arc::new(ds.clone()),
+        operation,
+        Some(ds.version_id()),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+}
+
+#[rstest]
+#[case::flat(false)]
+#[case::lsm(true)]
+#[tokio::test]
+async fn checked_replacement_rebases_over_append_and_delete(#[case] lsm: bool) -> Result<()> {
+    let dir = tempdir()?;
+    let uri = dir.path().to_str().unwrap();
+    let base = transaction_dataset(uri, lsm).await?;
+    let replacement = stage_labels(&base, 0, 2).await?;
+    let removed_target = stage_labels(&base, 1, 1).await?;
+
+    let mut writer = Dataset::open(uri).await?;
+    let batch = make_batch(3, 2);
+    let schema = batch.schema();
+    writer
+        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+        .await?;
+    // Fragment 0 keeps a physical slot for the deleted row. Fragment 1 disappears.
+    writer.delete("id = 0 OR id = 2").await?;
+    assert_eq!(writer.count_fragments(), 2);
+    let replace = |group| Operation::DataReplacement {
+        replacements: vec![group],
+        data_change: true,
+    };
+    let err = commit(&base, replace(removed_target)).await.unwrap_err();
+    assert!(
+        matches!(err, Error::IncompatibleTransaction { .. }),
+        "{err}"
+    );
+    assert!(err.to_string().contains("fragment 1"), "{err}");
+    assert_eq!(Dataset::open(uri).await?.version_id(), writer.version_id());
+
+    let mut current = commit(&base, replace(replacement)).await?;
+    assert_eq!(current.version_id(), writer.version_id() + 1);
+    for compact in [false, true] {
+        if compact {
+            if !lsm {
+                break;
+            }
+            let config = LsmConfig {
+                max_l1_runs: 0,
+                l2_rewrite_ratio: 0.0,
+                ..external_lsm_config()
+            };
+            assert!(
+                current
+                    .compact_metadata(LsmDomain::Frag, Some(config))
+                    .await?
+            );
+        }
+        let fresh = Dataset::open(uri).await?;
+        assert_eq!(fresh.is_manifest_lsm(), lsm);
+        assert_eq!(fresh.count_rows(None).await?, 3);
+        let all = fresh.scan().try_into_batch().await?;
+        assert_eq!(collect_ids(&all), [1, 3, 4]);
+        assert_eq!(
+            all["label"].as_string::<i32>(),
+            &StringArray::from(vec!["row-21", "row-3", "row-4"])
+        );
+        for field in ["id", "label"] {
+            let projected = fresh.scan().project(&[field])?.try_into_batch().await?;
+            assert_eq!(&projected[field], &all[field]);
+        }
+        let take = fresh.take(&[1, 0, 1], fresh.schema().clone()).await?;
+        assert_eq!(collect_ids(&take), [3, 1, 3]);
+        assert_eq!(take["label"].as_string::<i32>().value(1), "row-21");
+        let address = u64::from(RowAddress::new_from_parts(0, 1));
+        let point = fresh.take_rows(&[address], fresh.schema().clone()).await?;
+        assert_eq!(point["label"].as_string::<i32>().value(0), "row-21");
+        let fragment = fresh.table_view().resolve_fragment(0).await?.unwrap();
+        FileFragment::new(Arc::new(fresh), fragment)
+            .validate()
+            .await?;
+    }
+    let history = current.checkout_version(writer.version_id()).await?;
+    let old = history.scan().try_into_batch().await?;
+    assert_eq!(collect_ids(&old), [1, 3, 4]);
+    assert_eq!(old["label"].as_string::<i32>().value(0), "row-1");
+    Ok(())
+}
+
+#[rstest]
+#[case::flat(false)]
+#[case::lsm(true)]
+#[tokio::test]
+async fn checked_replacement_requires_physical_rows(#[case] lsm: bool) -> Result<()> {
+    let dir = tempdir()?;
+    let uri = dir.path().to_str().unwrap();
+    let mut ds = transaction_dataset(uri, lsm).await?;
+    ds.delete("id = 0").await?;
+    // A valid file from the second fragment matches the first fragment's visible
+    // count, but has no slot for its deleted row. Check the actual footer at commit.
+    let DataReplacementGroup(_, file) = stage_labels(&ds, 1, 1).await?;
+    let err = commit(
+        &ds,
+        Operation::DataReplacement {
+            replacements: vec![DataReplacementGroup(0, file)],
+            data_change: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("physical_rows"), "{err}");
+    let fresh = Dataset::open(uri).await?;
+    assert_eq!(fresh.version_id(), ds.version_id());
+    assert_eq!(collect_ids(&fresh.scan().try_into_batch().await?), [1, 2]);
+    Ok(())
+}
+
+#[rstest]
+#[case::flat_disjoint(false, false)]
+#[case::lsm_disjoint(true, false)]
+#[case::flat_overlap(false, true)]
+#[case::lsm_overlap(true, true)]
+#[tokio::test]
+async fn checked_delete_rebase(#[case] lsm: bool, #[case] overlap: bool) -> Result<()> {
+    let dir = tempdir()?;
+    let uri = dir.path().to_str().unwrap();
+    let base = Arc::new(transaction_dataset(uri, lsm).await?);
+    let pending = DeleteBuilder::new(base.clone(), "id = 0")
+        .execute_uncommitted()
+        .await?;
+    let winner = DeleteBuilder::new(base, if overlap { "id = 0" } else { "id = 1" })
+        .execute()
+        .await?
+        .new_dataset;
+
+    // Commit the original offsets directly so predicate retries cannot hide
+    // a lost deletion or a spurious conflict on the shared fragment.
+    let result = CommitBuilder::new(uri)
+        .with_affected_rows(pending.affected_rows.unwrap())
+        .execute(pending.transaction)
+        .await;
+    let fresh = Dataset::open(uri).await?;
+    if overlap {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, Error::RetryableCommitConflict { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("both modified rows"), "{err}");
+        assert_eq!(fresh.version_id(), winner.version_id());
+        assert_eq!(collect_ids(&fresh.scan().try_into_batch().await?), [1, 2]);
+    } else {
+        assert_eq!(result?.version_id(), winner.version_id() + 1);
+        assert_eq!(fresh.version_id(), winner.version_id() + 1);
+        assert_eq!(fresh.count_rows(None).await?, 1);
+        assert_eq!(fresh.count_fragments(), 1);
+        assert_eq!(collect_ids(&fresh.scan().try_into_batch().await?), [2]);
+        assert_eq!(collect_ids(&winner.scan().try_into_batch().await?), [0, 2]);
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::flat(false)]
+#[case::lsm(true)]
+#[tokio::test]
+async fn checked_append_rejects_live_id(#[case] lsm: bool) -> Result<()> {
+    let dir = tempdir()?;
+    let uri = dir.path().to_str().unwrap();
+    let ds = transaction_dataset(uri, lsm).await?;
+    let batch = make_batch(90, 1);
+    let schema = batch.schema();
+    let mut fragment =
+        FileFragment::create(uri, 1, RecordBatchIterator::new([Ok(batch)], schema), None).await?;
+    fragment.id = 1;
+    let err = commit(
+        &ds,
+        Operation::Append {
+            fragments: vec![fragment],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("id"), "{err}");
+    let fresh = Dataset::open(uri).await?;
+    assert_eq!(fresh.version_id(), ds.version_id());
+    let address = u64::from(RowAddress::first_row(1));
+    let point = fresh.take_rows(&[address], fresh.schema().clone()).await?;
+    assert_eq!(collect_ids(&point), [2]);
+    assert_eq!(
+        collect_ids(&fresh.scan().try_into_batch().await?),
+        [0, 1, 2]
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -401,4 +645,34 @@ async fn test_manifest_lsm_row_visibility_cache_no_collision_without_etag() {
         1,
         "index-only LSM L0 updates should reuse row_visibility_cache"
     );
+}
+
+#[rstest]
+#[case::stable_row_ids(true)]
+#[case::non_reusable_field_ids(false)]
+#[tokio::test]
+async fn lsm_rejects_id_migration_before_publication(#[case] row_ids: bool) -> Result<()> {
+    let dir = tempdir()?;
+    let uri = dir.path().to_str().unwrap();
+    let mut ds = transaction_dataset(uri, true).await?;
+    let before = ds.manifest.clone();
+    assert!(!before.uses_stable_row_ids());
+    assert!(!before.uses_non_reusable_field_ids());
+
+    let result = if row_ids {
+        ds.migrate_to_stable_row_ids().await
+    } else {
+        ds.migrate_to_non_reusable_field_ids().await
+    };
+    let err = result.unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains("Manifest LSM"), "{err}");
+    assert_eq!(ds.manifest, before);
+    let fresh = Dataset::open(uri).await?;
+    assert_eq!(fresh.manifest, before);
+    assert_eq!(
+        collect_ids(&fresh.scan().try_into_batch().await?),
+        [0, 1, 2]
+    );
+    Ok(())
 }
