@@ -1728,3 +1728,33 @@ async fn foreground_flush_preserves_both_domains(#[case] domain: LsmDomain) {
     assert_eq!(cold.resolve_all_fragments(&v2).await.unwrap().len(), 1);
     assert_eq!(cold.resolve_all_indices(&v2).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn sparse_commit_preserves_watermark_and_distinguishes_physical_rows() {
+    let (store, base) = ObjectStore::from_uri("memory://").await.unwrap();
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = LsmConfig::default();
+    let mut flat = make_flat_manifest(1, vec![make_frag(5, 10, None)]);
+    flat.max_fragment_id = None;
+    let parent = cutover_flat_to_lsm(&store, &base, &flat, &[], "cutover".into(), 2, 2, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(parent.max_fragment_id(), Some(5));
+
+    let mut delta = empty_commit_delta(3);
+    let mut changed = make_frag(5, 10, Some(3));
+    changed.files[0].path = "moved.lance".into();
+    delta
+        .frag_actions
+        .push(make_upsert_frag_action(Some(&flat.fragments[0]), &changed).unwrap());
+    let snapshot = build_lsm_commit_manifest(&store, &base, &reader, &parent, delta, &cfg)
+        .await
+        .unwrap();
+    let root = snapshot.manifest_lsm.as_ref().unwrap();
+    assert_eq!(root.visible_rows, Some(7));
+    assert!(root.total_rows.is_none_or(|n| n == 10));
+    assert_eq!(
+        reader.lookup_fragment(&snapshot, 5).await.unwrap(),
+        Some(changed)
+    );
+}

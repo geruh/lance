@@ -333,6 +333,17 @@ pub async fn cutover_flat_to_lsm(
     sorted_fragments.sort_by_key(|f| f.id);
 
     let mut shell = flat_manifest.clone();
+    // The flat reader can infer a missing watermark from the inventory.
+    // Persist it before the inventory moves out of the manifest.
+    if let Some(last) = sorted_fragments.last() {
+        let high = u32::try_from(last.id).map_err(|_| {
+            Error::invalid_input(format!(
+                "Fragment id {} exceeds the row address limit",
+                last.id
+            ))
+        })?;
+        shell.max_fragment_id = shell.max_fragment_id.max(Some(high));
+    }
     shell.version = target_version;
     shell.timestamp_nanos = flat_manifest.timestamp_nanos.max(timestamp_nanos);
 
@@ -399,7 +410,10 @@ pub async fn build_lsm_commit_manifest(
                 any_unknown_total = true;
             } else if !was_present {
                 total_rows_delta += i128::from(pb_frag.physical_rows);
-            } else if act.prev_visible_rows.is_none() {
+            } else if act.prev_visible_rows.is_none()
+                || act.prev_deletion_digest != act.new_deletion_digest
+            {
+                // A new mask changes visibility independently of physical rows.
                 any_unknown_total = true;
             } else {
                 total_rows_delta += i128::from(vd);
@@ -1689,10 +1703,28 @@ async fn apply_compaction_in_place(
         new_sb.recent_tx_index_ref = Some(tx_ref.clone());
     }
 
-    let sb_ref = write_superblock(object_store, base_path, &new_sb).await?;
-
     let mut next_lsm = latest_lsm.clone();
-    next_lsm.superblock = LsmSuperblockLocation::External(sb_ref);
+    // Inline base records live outside the encoded superblock. Retain the
+    // untouched domain until its own flush has moved those records to packs.
+    match &mut next_lsm.superblock {
+        LsmSuperblockLocation::Inline(inline)
+            if match plan.domain {
+                LsmDomain::Frag => !inline.inline_indices_pb.is_empty(),
+                LsmDomain::Idx => !inline.inline_fragments.is_empty(),
+            } =>
+        {
+            inline.superblock = Some(new_sb);
+            match plan.domain {
+                LsmDomain::Frag => inline.inline_fragments.clear(),
+                LsmDomain::Idx => inline.inline_indices_pb.clear(),
+            }
+        }
+        _ => {
+            next_lsm.superblock = LsmSuperblockLocation::External(
+                write_superblock(object_store, base_path, &new_sb).await?,
+            );
+        }
+    }
     match plan.domain {
         LsmDomain::Frag => {
             next_lsm.frag_l0_tail.retain(|e| e.seq > plan.to_seq);
