@@ -1297,34 +1297,23 @@ async fn manifest_lsm_interrupted_compaction_and_tagged_history() -> Result<()> 
     );
 
     // The planner could still publish. Leave all fresh, unverified objects alone.
-    let keep_history = CleanupPolicy {
-        before_version: Some(1),
-        ..Default::default()
-    };
-    parity(ds.cleanup(keep_history), None, None).await?;
+    parity(ds.cleanup(expire_below(1, false)), None, None).await?;
     assert!(orphan.exists());
     assert!(ds.compact_metadata(LsmDomain::Frag, Some(config)).await?);
 
     // The first plan was abandoned. Simulate an incomplete tagged snapshot before
     // reclaiming the loser's objects, then repeat after repairing it.
-    let policy = CleanupPolicy {
-        before_version: Some(ds.version_id()),
-        delete_unverified: true,
-        error_if_tagged_old_versions: false,
-        ..Default::default()
-    };
+    let policy = expire_below(ds.version_id(), true);
     let hidden = dir.path().join("hidden");
     std::fs::rename(&old, &hidden)?;
     let local = ds
         .cleanup(policy.clone())
         .execute()
         .await
-        .err()
-        .expect("missing tagged SST");
-    let distributed = prepare(&ds.cleanup(policy.clone()), None)
-        .await
-        .err()
-        .expect("missing tagged SST");
+        .expect_err("missing tagged SST");
+    let Err(distributed) = prepare(&ds.cleanup(policy.clone()), None).await else {
+        panic!("distributed plan must reject a missing tagged SST");
+    };
     for error in [local, distributed] {
         assert!(
             error.is_not_found() || error.to_string().contains(".sst"),
@@ -1338,13 +1327,38 @@ async fn manifest_lsm_interrupted_compaction_and_tagged_history() -> Result<()> 
     assert!(old.exists());
     let head = Dataset::open(uri).await?;
     assert_eq!(head.resolve_fragments().await?.len(), 3);
+    // Overwrite removes all head references to the original packs. Only the tag
+    // protects them now. Dropping the tag must make those exact packs collectible.
+    let reset = Dataset::write(
+        input(),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    assert!(reset.is_manifest_lsm());
+    let expire_history = expire_below(reset.version_id(), false);
+    parity(reset.cleanup(expire_history.clone()), None, None).await?;
+    assert!(old.exists());
+    let tagged = Dataset::open(uri).await?.checkout_version(pinned).await?;
+    assert_eq!(tagged.resolve_fragments().await?.len(), 2);
     assert_eq!(
-        head.checkout_version(pinned)
+        tagged.scan().try_into_batch().await?.columns(),
+        data.columns()
+    );
+    reset.tags().delete("before").await?;
+    parity(reset.cleanup(expire_history), None, None).await?;
+    assert!(!old.exists());
+    assert_eq!(
+        Dataset::open(uri)
             .await?
-            .resolve_fragments()
+            .scan()
+            .try_into_batch()
             .await?
-            .len(),
-        2
+            .columns(),
+        data.columns()
     );
     Ok(())
 }

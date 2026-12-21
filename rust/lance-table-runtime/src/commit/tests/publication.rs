@@ -726,20 +726,50 @@ async fn lsm_uuid_collision_does_not_confirm_a_different_payload() {
     }
 }
 
+#[rstest::rstest]
+#[case::success(None)]
+#[case::lost_ack(Some(InjectedConflict::AfterWrite))]
+#[case::unverifiable(Some(InjectedConflict::AfterWriteWithoutVerification))]
 #[tokio::test]
-async fn lsm_compaction_transaction_identity() {
+async fn lsm_compaction_transaction_identity(#[case] conflict: Option<InjectedConflict>) {
     let mut table = test_commit_table(4, 2).await;
     table.upgrade_manifest_to_lsm(None).await.unwrap();
     let tx = append_transaction(&table, "next.lance", &[57, 58]).await;
     let mut advanced = CommitBuilder::new(table).execute(tx).await.unwrap();
-    assert!(
-        advanced
-            .compact_metadata(lance_table::format::LsmDomain::Frag, None)
-            .await
-            .unwrap()
-    );
-    let receipt = advanced.manifest.manifest_lsm.as_ref().unwrap();
-    let recorded = advanced.read_transaction().await.unwrap().unwrap();
+    let version = advanced.version_id() + 1;
+    let handler = conflict.map(|conflict| {
+        Arc::new(ConflictHandler {
+            conflict,
+            ..Default::default()
+        })
+    });
+    if let Some(handler) = &handler {
+        advanced.state.commit_handler = handler.clone();
+    }
+    let result = advanced
+        .compact_metadata(lance_table::format::LsmDomain::Frag, None)
+        .await;
+    if matches!(
+        conflict,
+        Some(InjectedConflict::AfterWriteWithoutVerification)
+    ) {
+        assert!(result.unwrap_err().is_commit_status_unknown());
+    } else {
+        assert!(result.unwrap());
+        assert_eq!(advanced.version_id(), version);
+    }
+    if let Some(handler) = handler {
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    }
+    let reopened = crate::TableBuilder::from_uri(advanced.uri())
+        .with_session(advanced.session())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version_id(), version);
+    assert_eq!(reopened.resolve_fragments().await.unwrap().len(), 3);
+    let receipt = reopened.manifest.manifest_lsm.as_ref().unwrap();
+    let recorded = reopened.read_transaction().await.unwrap().unwrap();
     assert_eq!(receipt.tx_uuid, recorded.uuid);
 }
 

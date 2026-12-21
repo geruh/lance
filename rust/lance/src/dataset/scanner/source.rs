@@ -771,7 +771,12 @@ impl Scanner {
             None => mask,
         };
         let index_result = IndexExprResult::exact(mask);
-        let fragments_covered = self.dataset.table_state.fragment_bitmap.as_ref().clone();
+        // LSM resolves the scan scope lazily. Its manifest has no flat bitmap.
+        let fragments_covered = if self.dataset.is_manifest_lsm() {
+            self.get_fragments_as_bitmap()
+        } else {
+            self.dataset.table_state.fragment_bitmap.as_ref().clone()
+        };
         let format = self.index_expr_result_format();
         let batch = index_result.serialize(&fragments_covered, format)?;
         // An index result is one control frame. Preserve both rows even when

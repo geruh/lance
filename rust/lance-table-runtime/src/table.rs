@@ -20,7 +20,7 @@ use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
-use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
+use lance_table::io::commit::{CommitError, ManifestNamingScheme, list_canonical_manifests};
 use lance_table::io::{
     commit::{CommitHandler, ManifestLocation, VersionTagResolver},
     manifest::read_manifest,
@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::base::{BaseObjectStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
+use crate::commit::{CommitOutcome, verify_commit_outcome};
 use crate::manifest::TaggedManifest;
 use crate::refs::{self, BranchIdentifier, BranchReservation, Branches, Refs, Tags};
 use crate::{FileFragment, TableBuilder, TableSession};
@@ -2041,7 +2042,8 @@ impl Table {
             tx.uuid.clone_from(&tx_uuid);
             let pb_tx = pb::Transaction::try_from(&tx)?;
             let naming_scheme = self.state.manifest_location.naming_scheme;
-            match self
+            self.view().ensure_branch_exists().await?;
+            let error = match self
                 .state
                 .commit_handler
                 .commit(
@@ -2056,18 +2058,55 @@ impl Table {
                 .await
             {
                 Ok(committed_loc) => {
+                    self.view().ensure_branch_exists().await?;
                     self.state
                         .set_manifest(&mut self.manifest, Arc::new(compacted), committed_loc);
                     return Ok(true);
                 }
-                Err(lance_table::io::commit::CommitError::CommitConflict)
-                    if attempt + 1 < MAX_COMPACT_CAS_RETRIES =>
-                {
+                Err(error) => error,
+            };
+            // An acknowledged conflict can be the second PUT of a successful
+            // first attempt. Verify ownership before invalidating the plan.
+            let outcome = verify_commit_outcome(
+                &self.state.object_store,
+                self.state.commit_handler.as_ref(),
+                &self.state.base,
+                compacted.version,
+                Some(naming_scheme),
+                &tx,
+                None,
+            )
+            .await;
+            self.view().ensure_branch_exists().await?;
+            match outcome {
+                CommitOutcome::Ours { manifest, location } => {
+                    self.state
+                        .set_manifest(&mut self.manifest, Arc::from(manifest), location);
+                    if let CommitError::OtherError(err) = error
+                        && self
+                            .state
+                            .commit_handler
+                            .propagate_commit_error_after_success()
+                    {
+                        return Err(err);
+                    }
+                    return Ok(true);
+                }
+                CommitOutcome::Unknown | CommitOutcome::Absent => {
+                    return Err(Error::commit_status_unknown_source(
+                        compacted.version,
+                        Box::new(Error::from(error)),
+                    ));
+                }
+                CommitOutcome::Foreign { .. } => {}
+            }
+            match error {
+                CommitError::CommitConflict if attempt + 1 < MAX_COMPACT_CAS_RETRIES => {
                     // Reload latest snapshot and re-apply the pre-built compaction plan with
                     // zero SST recomputation while preserving post-watermark concurrent deltas.
                     self.checkout_latest().await?;
                 }
-                Err(lance_table::io::commit::CommitError::CommitConflict) => {
+                CommitError::CommitConflict => {
                     return Err(Error::commit_conflict_source(
                         compacted.version,
                         format!(
@@ -2076,7 +2115,7 @@ impl Table {
                         .into(),
                     ));
                 }
-                Err(lance_table::io::commit::CommitError::OtherError(err)) => return Err(err),
+                CommitError::OtherError(err) => return Err(err),
             }
         }
         Ok(false)

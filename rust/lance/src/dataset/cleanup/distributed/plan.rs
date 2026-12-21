@@ -489,6 +489,7 @@ impl DistributedCleanupPlan {
             dataset.indices_dir(),
             dataset.deletions_dir(),
             base.clone().join("_fri"),
+            base.clone().join(lance_table::io::manifest_lsm::META_DIR),
         ] {
             self.work.push((id, Scan::List(dir)));
         }

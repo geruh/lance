@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, Weak};
 
 use arrow_array::RecordBatch;
@@ -36,6 +37,7 @@ use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use object_store::path::Path;
 use prost::Message;
 use rayon::prelude::*;
@@ -45,9 +47,9 @@ use uuid::Uuid;
 use crate::format::{Fragment, pb};
 
 use super::arrow_leaf::{
-    decode_ipc_leaf_stream, encode_frag_base_leaf_ipc, encode_frag_delta_leaf_ipc,
-    encode_idx_base_leaf_ipc, encode_idx_delta_leaf_ipc, materialize_frag_base_batch,
-    validate_frag_base_leaf,
+    decode_ipc_leaf_stream, decode_ipc_leaf_stream_with_budget, encode_frag_base_leaf_ipc,
+    encode_frag_delta_leaf_ipc, encode_idx_base_leaf_ipc, encode_idx_delta_leaf_ipc,
+    lookup_frag_base_batch_by_id, materialize_frag_base_batch, validate_frag_base_leaf,
 };
 use super::codec::{
     LayoutDictBuilder, LayoutDictResolver, action_visible_rows_delta, fragment_visible_rows,
@@ -1185,6 +1187,87 @@ fn checked_span(
     Ok(start..end)
 }
 
+// The trailer and the caller's reference must describe the same immutable
+// bytes. Only enter this path after verifying a whole-object digest.
+fn checked_directory(
+    raw: &[u8],
+    path: &Path,
+    object: Option<&pb::RelativeObjectRef>,
+    dict: (u64, u32),
+    dir: (u64, u32),
+    filter: Option<(u64, u32)>,
+) -> Result<Vec<pb::LsmLeafDirEntry>> {
+    let malformed =
+        || Error::corrupt_file(path.clone(), "Invalid SST size, section bounds or trailer");
+    let trailer = raw.last_chunk::<SST_TRAILER_LEN>().ok_or_else(malformed)?;
+    let trailer_offset = (raw.len() - SST_TRAILER_LEN) as u64;
+    let filter = filter.unwrap_or((trailer_offset, 0));
+    if object.map(|obj| obj.file_size_bytes) != Some(raw.len() as u64)
+        || trailer[44..] != SST_MAGIC
+        || dir.1 == 0
+        || dict.0.checked_add(u64::from(dict.1)) != Some(dir.0)
+        || dir.0.checked_add(u64::from(dir.1)) != Some(filter.0)
+        || filter.0.checked_add(u64::from(filter.1)) != Some(trailer_offset)
+    {
+        return Err(malformed());
+    }
+    if trailer[40..44] != SST_FORMAT_VERSION.to_le_bytes() {
+        return Err(Error::not_supported(format!(
+            "Unsupported SST version at {path}"
+        )));
+    }
+    for ((offset, length), section) in [dict, dir, filter]
+        .into_iter()
+        .zip(trailer[..36].chunks_exact(12))
+    {
+        if section[..8] != offset.to_le_bytes() || section[8..] != length.to_le_bytes() {
+            return Err(malformed());
+        }
+    }
+    let entries = decode_leaf_dir_block(&raw[checked_span(dir.0, dir.1, raw.len(), path)?], path)?;
+    if entries.is_empty() || trailer[36..40] != (entries.len() as u32).to_le_bytes() {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            "SST leaf count disagrees with trailer",
+        ));
+    }
+    let mut end = 0;
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.leaf_idx as usize != i
+            || entry.num_entries == 0
+            || entry.offset != end
+            || entry.length == 0
+            || entry.content_hash.len() != 32
+        {
+            return Err(malformed());
+        }
+        end = end
+            .checked_add(u64::from(entry.length))
+            .ok_or_else(malformed)?;
+    }
+    if end != dict.0 {
+        return Err(malformed());
+    }
+    Ok(entries)
+}
+
+fn checked_pack_dict(
+    raw: &[u8],
+    path: &Path,
+    pack: &pb::LsmSstPackRef,
+) -> Result<Arc<LayoutDictResolver>> {
+    checked_directory(
+        raw,
+        path,
+        pack.object.as_ref(),
+        (pack.dict_offset, pack.dict_len),
+        (pack.dir_offset, pack.dir_len),
+        None,
+    )?;
+    let span = checked_span(pack.dict_offset, pack.dict_len, raw.len(), path)?;
+    Ok(Arc::new(decode_layout_dict_block(&raw[span], path)?))
+}
+
 // This format authenticates the dictionary only as part of the entire pack.
 // Extract the requested leaf from the same verified GET on a cold miss.
 pub(crate) async fn fetch_verified_pack_leaf(
@@ -1212,8 +1295,7 @@ pub(crate) async fn fetch_verified_pack_leaf(
         } else {
             let raw = store.read_object(path).await?.bytes().await?;
             verify_content_hash(&raw, &obj.content_hash, path)?;
-            let span = checked_span(pack.dict_offset, pack.dict_len, raw.len(), path)?;
-            let dict = Arc::new(decode_layout_dict_block(&raw[span], path)?);
+            let dict = checked_pack_dict(&raw, path, pack)?;
             let span = checked_span(leaf.offset, leaf.length, raw.len(), path)?;
             verify_content_hash(&raw[span.clone()], &leaf.content_hash, path)?;
             // A sliced Bytes would retain the full underlying pack in a single cache entry.
@@ -1240,6 +1322,105 @@ pub(crate) async fn fetch_verified_pack_leaf(
     .await?;
     validate_frag_base_leaf(&batch, leaf)?;
     Ok((resolver, batch))
+}
+
+// The caller groups sorted unique IDs by leaf, then by immutable pack.
+// Keep the wire ranges together for scheduling, but decode only one missed
+// batch at a time. Every ID gets an explicit hit or verified absence.
+pub(crate) async fn lookup_pack_ids(
+    store: &Arc<ObjectStore>,
+    path: &Path,
+    pack: &pb::LsmSstPackRef,
+    groups: &[(&pb::LsmFlatLeafPtr, Vec<u64>)],
+    cache: &SstCache,
+) -> Result<Vec<(u64, Option<Fragment>)>> {
+    let mut out = Vec::new();
+    if let [(leaf, ids)] = groups {
+        let (dict, batch) = fetch_verified_pack_leaf(store, path, pack, leaf, cache).await?;
+        for &id in ids {
+            out.push((id, lookup_frag_base_batch_by_id(&batch, id, &dict)?));
+        }
+        return Ok(out);
+    }
+
+    let obj = pack
+        .object
+        .as_ref()
+        .ok_or_else(|| Error::corrupt_file(path.clone(), "Missing L2 pack object"))?;
+    let key = cache.object_key(store, path);
+    let dict_key = dict_key(&key, pack, &obj.content_hash);
+    let mut raw = None;
+    let dict = if pack.dict_len == 0 {
+        Arc::new(LayoutDictResolver::default())
+    } else if let Some(dict) = cache.get_pack_dict(&dict_key) {
+        dict
+    } else {
+        let bytes = store.read_object(path).await?.bytes().await?;
+        verify_content_hash(&bytes, &obj.content_hash, path)?;
+        let dict = checked_pack_dict(&bytes, path, pack)?;
+        cache.insert_pack_dict(dict_key, Arc::clone(&dict));
+        raw = Some(bytes);
+        dict
+    };
+
+    let mut missing = Vec::new();
+    let mut ranges = Vec::new();
+    for (leaf, ids) in groups {
+        let batch_key = leaf_key(&key, leaf.length, &leaf.content_hash);
+        if let Some(batch) = cache.get_leaf_batch(&batch_key, leaf.offset) {
+            validate_frag_base_leaf(&batch, leaf)?;
+            for &id in ids {
+                out.push((id, lookup_frag_base_batch_by_id(&batch, id, &dict)?));
+            }
+        } else {
+            let end = leaf
+                .offset
+                .checked_add(u64::from(leaf.length))
+                .filter(|&end| end <= obj.file_size_bytes)
+                .ok_or_else(|| Error::corrupt_file(path.clone(), "Invalid L2 leaf range"))?;
+            ranges.push(leaf.offset..end);
+            missing.push((*leaf, ids, batch_key));
+        }
+    }
+    let buffers = if let Some(bytes) = raw {
+        ranges
+            .into_iter()
+            .map(|range| {
+                let span = checked_span(
+                    range.start,
+                    (range.end - range.start) as u32,
+                    bytes.len(),
+                    path,
+                )?;
+                Ok::<_, Error>(bytes.slice(span))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else if !ranges.is_empty() {
+        let scheduler = ScanScheduler::new(
+            Arc::clone(store),
+            SchedulerConfig::new(DEFAULT_SST_CACHE_BYTES as u64),
+        );
+        let file = scheduler.open_file_for_ranges(path).await?;
+        file.submit_request(ranges, 0).await?
+    } else {
+        Vec::new()
+    };
+    if buffers.len() != missing.len() {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            "Incomplete L2 range response",
+        ));
+    }
+    for ((leaf, ids, batch_key), bytes) in missing.into_iter().zip(buffers) {
+        verify_content_hash(&bytes, &leaf.content_hash, path)?;
+        let batch = decode_ipc_leaf_stream(bytes::Bytes::copy_from_slice(&bytes), "L2 leaf")?;
+        validate_frag_base_leaf(&batch, leaf)?;
+        for &id in ids {
+            out.push((id, lookup_frag_base_batch_by_id(&batch, id, &dict)?));
+        }
+        cache.insert_leaf_batch(batch_key, leaf.offset, batch);
+    }
+    Ok(out)
 }
 
 /// Raw dictionary utility. The range lacks an independent digest, so it is isolated
@@ -1348,17 +1529,7 @@ pub async fn read_whole_frag_base_pack(
     let raw = object_store.read_object(full_path).await?.bytes().await?;
     verify_content_hash(&raw, expected_hash, full_path)?;
 
-    let dict_start = pack.dict_offset as usize;
-    let dict_end = dict_start
-        .checked_add(pack.dict_len as usize)
-        .filter(|&e| e <= raw.len())
-        .ok_or_else(|| {
-            Error::corrupt_file(full_path.clone(), "L2 pack dict range out of bounds")
-        })?;
-    let resolver = Arc::new(decode_layout_dict_block(
-        &raw[dict_start..dict_end],
-        full_path,
-    )?);
+    let resolver = checked_pack_dict(&raw, full_path, pack)?;
     if let Some(sc) = cache {
         sc.insert_pack_dict(
             dict_key(&sc.object_key(object_store, full_path), pack, expected_hash),
@@ -1424,7 +1595,7 @@ pub async fn open_sst_meta(
 
     let raw = object_store.read_object(full_path).await?.bytes().await?;
     verify_content_hash(&raw, expected_hash, full_path)?;
-    let (dict, dir, filter) = parse_suffix_from_slice(&raw, 0, sst_ref, full_path)?;
+    let (dict, dir, filter) = parse_sst_metadata(&raw, sst_ref, full_path)?;
     if file_size_bytes <= SMALL_SST_WHOLE_FETCH_BYTES
         && let Some(sc) = cache
     {
@@ -1455,9 +1626,8 @@ pub async fn open_sst_meta(
     Ok(meta)
 }
 
-fn parse_suffix_from_slice(
+fn parse_sst_metadata(
     buf: &[u8],
-    base_offset: u64,
     sst_ref: &pb::SstRef,
     full_path: &Path,
 ) -> Result<(
@@ -1465,38 +1635,26 @@ fn parse_suffix_from_slice(
     Vec<pb::LsmLeafDirEntry>,
     Option<RoaringBitmap>,
 )> {
-    let slice_for = |off: u64, len: u32, label: &str| -> Result<&[u8]> {
-        if len == 0 {
-            return Ok(&[]);
-        }
-        let rel = off.checked_sub(base_offset).ok_or_else(|| {
-            Error::corrupt_file(
-                full_path.clone(),
-                format!("SST {label} offset before suffix base"),
-            )
-        })? as usize;
-        let end = rel
-            .checked_add(len as usize)
-            .filter(|&e| e <= buf.len())
-            .ok_or_else(|| {
-                Error::corrupt_file(
-                    full_path.clone(),
-                    format!("SST {label} range out of bounds"),
-                )
-            })?;
-        Ok(&buf[rel..end])
-    };
-    let dict = decode_layout_dict_block(
-        slice_for(sst_ref.dict_offset, sst_ref.dict_len, "dict")?,
+    let dir = checked_directory(
+        buf,
         full_path,
+        sst_ref.object.as_ref(),
+        (sst_ref.dict_offset, sst_ref.dict_len),
+        (sst_ref.dir_offset, sst_ref.dir_len),
+        Some((sst_ref.filter_offset, sst_ref.filter_len)),
     )?;
-    let dir = decode_leaf_dir_block(
-        slice_for(sst_ref.dir_offset, sst_ref.dir_len, "dir")?,
+    let dict = decode_layout_dict_block(
+        &buf[checked_span(sst_ref.dict_offset, sst_ref.dict_len, buf.len(), full_path)?],
         full_path,
     )?;
     let filter = if sst_ref.filter_len > 0 {
         Some(decode_filter_block(
-            slice_for(sst_ref.filter_offset, sst_ref.filter_len, "filter")?,
+            &buf[checked_span(
+                sst_ref.filter_offset,
+                sst_ref.filter_len,
+                buf.len(),
+                full_path,
+            )?],
             full_path,
         )?)
     } else {
@@ -1513,9 +1671,21 @@ pub async fn read_whole_sst_leaves(
     expected_hash: &[u8],
     cache: Option<&SstCache>,
 ) -> Result<(CachedSstMeta, Vec<Arc<RecordBatch>>)> {
+    read_whole_sst_leaves_with_budget(object_store, full_path, sst_ref, expected_hash, cache, None)
+        .await
+}
+
+pub(super) async fn read_whole_sst_leaves_with_budget(
+    object_store: &ObjectStore,
+    full_path: &Path,
+    sst_ref: &pb::SstRef,
+    expected_hash: &[u8],
+    cache: Option<&SstCache>,
+    prefix_budget: Option<&AtomicUsize>,
+) -> Result<(CachedSstMeta, Vec<Arc<RecordBatch>>)> {
     let raw = object_store.read_object(full_path).await?.bytes().await?;
     verify_content_hash(&raw, expected_hash, full_path)?;
-    let (dict, dir, filter) = parse_suffix_from_slice(&raw, 0, sst_ref, full_path)?;
+    let (dict, dir, filter) = parse_sst_metadata(&raw, sst_ref, full_path)?;
     let cache_key = cache
         .map(|sc| {
             sst_key(
@@ -1541,20 +1711,17 @@ pub async fn read_whole_sst_leaves(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let batches: Vec<Arc<RecordBatch>> = if spans.len() > 1 {
-        spans
-            .par_iter()
-            .map(|&(_, s, e)| {
-                decode_ipc_leaf_stream(bytes::Bytes::copy_from_slice(&raw[s..e]), "sst_leaf")
-            })
-            .collect::<Result<Vec<_>>>()?
+    let decode = |&(_, s, e): &(u64, usize, usize)| {
+        decode_ipc_leaf_stream_with_budget(
+            bytes::Bytes::copy_from_slice(&raw[s..e]),
+            "sst_leaf",
+            prefix_budget,
+        )
+    };
+    let batches = if spans.len() > 1 {
+        spans.par_iter().map(decode).collect::<Result<Vec<_>>>()?
     } else {
-        spans
-            .iter()
-            .map(|&(_, s, e)| {
-                decode_ipc_leaf_stream(bytes::Bytes::copy_from_slice(&raw[s..e]), "sst_leaf")
-            })
-            .collect::<Result<Vec<_>>>()?
+        spans.iter().map(decode).collect::<Result<Vec<_>>>()?
     };
 
     if let Some(sc) = cache {
@@ -1693,6 +1860,38 @@ mod tests {
                 .await
                 .is_err()
         );
+        // A cold dictionary costs the entire pack even for a single logical key.
+        // A verified dictionary permits the scheduler to coalesce adjacent misses.
+        let grouped = SstCache::default();
+        store.io_stats_incremental();
+        let one = [(&leaves[2], vec![17])];
+        let _ = lookup_pack_ids(&store, &full_path, &packs[0], &one, &grouped)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.io_stats_incremental().read_bytes,
+            pack_obj.file_size_bytes
+        );
+        let two = [(&leaves[0], vec![0, 3]), (&leaves[1], vec![9, 12])];
+        let fetched = lookup_pack_ids(&store, &full_path, &packs[0], &two, &grouped)
+            .await
+            .unwrap();
+        assert_eq!(fetched.len(), 4);
+        for (id, fragment) in fetched {
+            assert_eq!(fragment.as_ref(), sorted.get(id as usize));
+        }
+        let grouped_io = store.io_stats_incremental();
+        assert_eq!(grouped_io.read_iops, 1);
+        assert_eq!(
+            grouped_io.read_bytes,
+            u64::from(leaves[0].length + leaves[1].length)
+        );
+        assert!(grouped_io.read_bytes < pack_obj.file_size_bytes);
+        let _ = lookup_pack_ids(&store, &full_path, &packs[0], &two, &grouped)
+            .await
+            .unwrap();
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
+
         let other = ObjectStore::memory();
         assert!(
             fetch_verified_pack_leaf(&other, &full_path, &packs[0], &leaves[1], &cache)
@@ -1764,6 +1963,21 @@ mod tests {
         let delta_obj = delta_ref.object.as_ref().unwrap();
         let delta_path =
             super::super::store::join_relative_path(&base, &delta_obj.relative_path).unwrap();
+        let raw = store
+            .read_object(&delta_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let mut wrong_size = delta_ref.clone();
+        wrong_size.object.as_mut().unwrap().file_size_bytes += 1;
+        assert!(parse_sst_metadata(&raw, &wrong_size, &delta_path).is_err());
+        for offset in [0, 12, 24, 36, 40, 44] {
+            let mut corrupt = raw.to_vec();
+            corrupt[raw.len() - SST_TRAILER_LEN + offset] ^= 1;
+            assert!(parse_sst_metadata(&corrupt, &delta_ref, &delta_path).is_err());
+        }
         let dmeta = open_sst_meta(
             &store,
             &delta_path,

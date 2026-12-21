@@ -42,6 +42,7 @@ pub use migration::{
     BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_needs_migration,
     migrate_fragments,
 };
+pub(crate) use publish::{CommitOutcome, verify_commit_outcome};
 #[doc(hidden)]
 pub use publish::{
     MAX_INLINE_TRANSACTION_BYTES, read_transaction_file, write_manifest_file,

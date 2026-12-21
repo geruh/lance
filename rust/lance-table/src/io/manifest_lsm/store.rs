@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema;
@@ -25,15 +26,17 @@ use crate::format::{BasePath, Fragment, IndexMetadata, Manifest, pb};
 use super::arrow_leaf::{
     lookup_frag_base_batch_by_id, lookup_frag_base_batch_by_offset, lookup_frag_delta_batch_by_id,
     lookup_idx_base_batch_by_prefix, materialize_frag_base_batch, materialize_frag_delta_batch,
-    materialize_idx_base_batch, materialize_idx_delta_batch,
+    materialize_frag_delta_batch_with_budget, materialize_idx_base_batch,
+    materialize_idx_delta_batch,
 };
 use super::codec::{
     apply_frag_action_to_state, coalesce_frag_actions, decode_index_metadata_bytes,
     fragment_visible_rows, index_name_key_prefix,
 };
 use super::sst::{
-    CachedSstMeta, SstCache, fetch_leaf_batch_cached, fetch_verified_pack_leaf, open_sst_meta,
-    read_whole_frag_base_pack, read_whole_sst_leaves, verify_content_hash,
+    CachedSstMeta, SstCache, fetch_leaf_batch_cached, fetch_verified_pack_leaf, lookup_pack_ids,
+    open_sst_meta, read_whole_frag_base_pack, read_whole_sst_leaves,
+    read_whole_sst_leaves_with_budget, verify_content_hash,
 };
 
 /// Top-level directory under a dataset root holding all Metadata LSM objects.
@@ -349,10 +352,11 @@ impl LsmManifestReader {
         let lsm = manifest.manifest_lsm.as_ref().ok_or_else(|| {
             Error::invalid_input("Manifest is not an LSM manifest (missing manifest_lsm)")
         })?;
+        // A valid cached external superblock does not authenticate the caller's L0 tail.
+        lsm.validate(manifest.version, lsm.schema_ref.is_some())?;
         match &lsm.superblock {
             LsmSuperblockLocation::Inline(inline) => {
                 let sb = inline.superblock.clone().unwrap_or_default();
-                lsm.validate(manifest.version, lsm.schema_ref.is_some())?;
                 let mut frags = Vec::with_capacity(inline.inline_fragments.len());
                 for pb_frag in &inline.inline_fragments {
                     frags.push(Fragment::try_from(pb_frag.clone())?);
@@ -437,6 +441,17 @@ impl LsmManifestReader {
         parent_base_id: Option<u32>,
         sst_ref: &pb::SstRef,
     ) -> Result<Vec<pb::LsmFragDeltaAction>> {
+        self.read_all_frag_delta_sst_with_budget(manifest, parent_base_id, sst_ref, None)
+            .await
+    }
+
+    pub(super) async fn read_all_frag_delta_sst_with_budget(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        sst_ref: &pb::SstRef,
+        prefix_budget: Option<&AtomicUsize>,
+    ) -> Result<Vec<pb::LsmFragDeltaAction>> {
         let obj = sst_ref.object.as_ref().ok_or_else(|| {
             Error::corrupt_file_named("manifest_lsm", "Delta SstRef missing object")
         })?;
@@ -448,17 +463,20 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        let (meta, batches) = read_whole_sst_leaves(
+        let (meta, batches) = read_whole_sst_leaves_with_budget(
             &store,
             &full_path,
             sst_ref,
             &resolved.content_hash,
             Some(&self.sst_cache),
+            prefix_budget,
         )
         .await?;
         let mut actions = Vec::new();
         for batch in batches {
-            for mut act in materialize_frag_delta_batch(&batch, &meta.layout_dict)? {
+            for mut act in
+                materialize_frag_delta_batch_with_budget(&batch, &meta.layout_dict, prefix_budget)?
+            {
                 stamp_action_base_id(&mut act, resolved.effective_base_id);
                 actions.push(act);
             }
@@ -680,6 +698,90 @@ impl LsmManifestReader {
         let mut ordered: Vec<Fragment> = by_id.into_values().collect();
         ordered.sort_by_key(|f| f.id);
         Ok(ordered)
+    }
+
+    // Footprint and reserved-ID checks return sorted, unique IDs. Group
+    // clean L2 lookups while preserving an explicit entry for each absence.
+    pub(crate) async fn lookup_fragments(
+        &self,
+        manifest: &Manifest,
+        ids: &[u64],
+    ) -> Result<Vec<(u64, Option<Fragment>)>> {
+        if ids.len() > 1
+            && manifest
+                .manifest_lsm
+                .as_ref()
+                .is_some_and(|lsm| lsm.frag_l0_tail.is_empty())
+        {
+            let loaded = self.load_superblock(manifest).await?;
+            if let Some(root) = loaded.superblock.frag_root
+                && root.l1_runs.is_empty()
+                && !root.l2_packs.is_empty()
+            {
+                let mut out = Vec::with_capacity(ids.len());
+                let mut packs = BTreeMap::<u32, BTreeMap<usize, Vec<u64>>>::new();
+                for &id in ids {
+                    let idx = root.l2_leaves.partition_point(|leaf| leaf.max_frag_id < id);
+                    if let Some(leaf) = root
+                        .l2_leaves
+                        .get(idx)
+                        .filter(|leaf| leaf.min_frag_id <= id)
+                    {
+                        packs
+                            .entry(leaf.pack_idx)
+                            .or_default()
+                            .entry(idx)
+                            .or_default()
+                            .push(id);
+                    } else {
+                        out.push((id, None));
+                    }
+                }
+                let mut requests = Vec::with_capacity(packs.len());
+                for (idx, group) in packs {
+                    let pack = root.l2_packs.get(idx as usize).ok_or_else(|| {
+                        Error::corrupt_file_named("manifest_lsm", "Invalid pack index")
+                    })?;
+                    let obj = pack.object.as_ref().ok_or_else(|| {
+                        Error::corrupt_file_named("manifest_lsm", "Missing L2 pack")
+                    })?;
+                    let resolved =
+                        resolve_nested_ref(loaded.effective_base_id, obj, &manifest.base_paths)?;
+                    let (store, path) = resolve_object_store_and_path(
+                        &self.primary_store,
+                        &self.primary_base,
+                        &manifest.base_paths,
+                        &self.base_stores,
+                        &resolved,
+                    )?;
+                    let groups = group
+                        .into_iter()
+                        .map(|(index, ids)| (&root.l2_leaves[index], ids))
+                        .collect::<Vec<_>>();
+                    requests.push(async move {
+                        let mut rows =
+                            lookup_pack_ids(&store, &path, pack, &groups, &self.sst_cache).await?;
+                        for (_, fragment) in &mut rows {
+                            if let Some(fragment) = fragment {
+                                inherit_fragment_base_id(fragment, resolved.effective_base_id);
+                            }
+                        }
+                        Ok::<_, Error>(rows)
+                    });
+                }
+                let mut batches = stream::iter(requests).buffered(LSM_READ_CONCURRENCY);
+                while let Some(rows) = batches.try_next().await? {
+                    out.extend(rows);
+                }
+                out.sort_unstable_by_key(|(id, _)| *id);
+                return Ok(out);
+            }
+        }
+        stream::iter(ids.iter().copied())
+            .map(|id| async move { Ok((id, self.lookup_fragment(manifest, id).await?)) })
+            .buffered(LSM_READ_CONCURRENCY)
+            .try_collect()
+            .await
     }
 
     /// Point lookup for one fragment by `frag_id`:

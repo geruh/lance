@@ -5,6 +5,7 @@
 //! Per-Domain Watermark Compaction for Disaggregated Metadata LSM manifests.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::AtomicUsize;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema;
@@ -369,6 +370,21 @@ pub async fn cutover_flat_to_lsm(
     .await
 }
 
+// A cloned external superblock can still own relative references in either
+// domain and in the shared transaction index. Rewriting it locally would
+// silently change the base of every untouched reference. Do not admit a tail
+// that cannot subsequently be flushed safely.
+fn require_local_superblock(lsm: &ManifestLsmMetadata) -> Result<()> {
+    if let LsmSuperblockLocation::External(obj) = &lsm.superblock
+        && obj.base_id.is_some()
+    {
+        return Err(Error::not_supported(
+            "Incremental writes and compaction on an inherited Manifest LSM superblock require rebasing nested object references",
+        ));
+    }
+    Ok(())
+}
+
 /// Build the next incremental LSM Commit Pointer from `parent_manifest` + [`LsmCommitDelta`].
 ///
 /// - Normal small commits (`<= config.inline_l0_bytes`) embed `L0InlineDelta` directly (0 SST writes).
@@ -387,6 +403,7 @@ pub async fn build_lsm_commit_manifest(
         .manifest_lsm
         .as_ref()
         .ok_or_else(|| Error::invalid_input("Parent manifest is not in LSM format"))?;
+    require_local_superblock(parent_lsm)?;
 
     let mut frag_count_delta: i128 = 0;
     let mut visible_delta: i128 = 0;
@@ -943,15 +960,24 @@ pub fn validate_compaction_preconditions(
             &lsm.idx_l0_tail,
         ),
     };
-    if actual_mat_seq != plan.expected_materialized_seq {
+    if actual_mat_seq != plan.expected_materialized_seq
+        || plan.from_seq != actual_mat_seq
+        || plan.to_seq < plan.from_seq
+    {
         return false;
     }
-    let prefix: Vec<pb::L0Entry> = tail
-        .iter()
-        .filter(|e| e.seq <= plan.to_seq)
-        .cloned()
-        .collect();
-    compute_l0_prefix_digest(&prefix) == plan.expected_l0_digest
+    // Removing the prefix without installing the matching replacement would
+    // silently discard all consumed edits.
+    let output_seq = match (&plan.domain, &plan.new_frag_root, &plan.new_idx_root) {
+        (LsmDomain::Frag, Some(root), None) => root.materialized_seq,
+        (LsmDomain::Idx, None, Some(root)) => root.materialized_seq,
+        _ => return false,
+    };
+    let prefix = &tail[..tail.partition_point(|entry| entry.seq <= plan.to_seq)];
+    output_seq == plan.to_seq
+        && prefix.last().map_or(actual_mat_seq, |entry| entry.seq) == plan.to_seq
+        && prefix.iter().any(|entry| !entry.tx_uuid.is_empty()) == plan.new_tx_index_ref.is_some()
+        && compute_l0_prefix_digest(prefix) == plan.expected_l0_digest
 }
 
 /// Plan a pure `O(L0)` flush (`l0_tail -> 1 new L1 run`) for foreground backpressure.
@@ -1001,6 +1027,34 @@ pub async fn plan_domain_compaction(
     .await
 }
 
+// Experimental per-domain limits. The caller can explicitly drain to L2 without
+// relying on another writer or a service. Keep that path available at the limit.
+const MAX_PENDING_RUNS: usize = 8;
+
+fn check_run_budget(runs: &[pb::L1Run], partitions_limit: usize, bytes_limit: u64) -> Result<()> {
+    if runs.len() > MAX_PENDING_RUNS {
+        return Err(Error::not_supported(format!(
+            "Metadata maintenance required for {} pending runs, drain with compact_metadata (max_l1_runs=1, l2_rewrite_ratio=0).",
+            runs.len()
+        )));
+    }
+    let mut bytes = 0u64;
+    for (i, part) in runs.iter().flat_map(|run| &run.partitions).enumerate() {
+        let object = part
+            .object
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("Missing L1 partition object"))?;
+        bytes = bytes.saturating_add(object.file_size_bytes);
+        if i >= partitions_limit || bytes > bytes_limit {
+            return Err(Error::not_supported(format!(
+                "Metadata maintenance required, {} partitions or {bytes} bytes exceed budgets {partitions_limit}/{bytes_limit}. Drain with compact_metadata (max_l1_runs=1, l2_rewrite_ratio=0).",
+                i + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn plan_domain_compaction_impl(
     object_store: &ObjectStore,
     base_path: &Path,
@@ -1013,8 +1067,23 @@ async fn plan_domain_compaction_impl(
     let Some(lsm) = &snapshot_manifest.manifest_lsm else {
         return Ok(None);
     };
+    require_local_superblock(lsm)?;
     let loaded_sb = reader.load_superblock(snapshot_manifest).await?;
     let sb = &loaded_sb.superblock;
+
+    if l0_flush_only {
+        let runs = match domain {
+            LsmDomain::Frag => sb.frag_root.as_ref().map(|r| r.l1_runs.as_slice()),
+            LsmDomain::Idx => sb.idx_root.as_ref().map(|r| r.l1_runs.as_slice()),
+        }
+        .unwrap_or_default();
+        if runs.len() >= MAX_PENDING_RUNS {
+            return Err(Error::not_supported(format!(
+                "Metadata maintenance required for {domain:?} before another flush ({} pending runs). Drain with compact_metadata (max_l1_runs=1, l2_rewrite_ratio=0).",
+                runs.len()
+            )));
+        }
+    }
 
     match domain {
         LsmDomain::Frag => {
@@ -1120,8 +1189,18 @@ async fn plan_domain_compaction_impl(
             let (new_l2_packs, new_l2_leaves, new_l1_runs) = if l0_flush_only {
                 (l2_packs, l2_leaves, l1_runs)
             } else {
-                // If L1 runs reached cap, merge L1 runs into 1 partitioned run.
-                if l1_runs.len() >= config.max_l1_runs {
+                // Pure L1 maintenance can merge a contiguous prefix without changing
+                // precedence. A forced drain always processes the complete suffix.
+                let prefix_only =
+                    !has_l0 && config.max_l1_runs >= 2 && config.l2_rewrite_ratio == 1.0;
+                let newer = if prefix_only {
+                    let newer = l1_runs.split_off(2);
+                    check_run_budget(&l1_runs, 32, 4 << 20)?;
+                    newer
+                } else {
+                    vec![]
+                };
+                if prefix_only || l1_runs.len() >= config.max_l1_runs {
                     let mut min_seq = u64::MAX;
                     let mut max_seq = 0u64;
                     let mut all_parts = Vec::new();
@@ -1132,24 +1211,28 @@ async fn plan_domain_compaction_impl(
                             all_parts.push(part);
                         }
                     }
+                    let prefix_budget = prefix_only.then(|| AtomicUsize::new(32 << 20));
                     let part_futs: Vec<_> = all_parts
                         .into_iter()
                         .map(|part| {
-                            reader.read_all_frag_delta_sst(
+                            reader.read_all_frag_delta_sst_with_budget(
                                 snapshot_manifest,
                                 loaded_sb.effective_base_id,
                                 part,
+                                prefix_budget.as_ref(),
                             )
                         })
                         .collect();
-                    let batches: Vec<Vec<pb::LsmFragDeltaAction>> = stream::iter(part_futs)
-                        .buffered(LSM_READ_CONCURRENCY)
-                        .try_collect()
-                        .await?;
+                    let mut pending = stream::iter(part_futs).buffered(if prefix_only {
+                        1
+                    } else {
+                        LSM_READ_CONCURRENCY
+                    });
                     let mut merged_actions = Vec::new();
-                    for batch in batches {
+                    while let Some(batch) = pending.try_next().await? {
                         merged_actions.extend(batch);
                     }
+                    drop(pending);
                     let coalesced = coalesce_action_list(merged_actions)?;
                     let partitions = write_partitioned_frag_l1(
                         object_store,
@@ -1173,22 +1256,28 @@ async fn plan_domain_compaction_impl(
                     };
                 }
 
-                selective_l2_frag_compaction(
-                    object_store,
-                    base_path,
-                    reader,
-                    snapshot_manifest,
-                    loaded_sb.effective_base_id,
-                    to_seq,
-                    l2_packs,
-                    l2_leaves,
-                    l1_runs,
-                    config,
-                    &mut staged_paths,
-                )
-                .await?
+                if prefix_only {
+                    l1_runs.extend(newer);
+                    (l2_packs, l2_leaves, l1_runs)
+                } else {
+                    selective_l2_frag_compaction(
+                        object_store,
+                        base_path,
+                        reader,
+                        snapshot_manifest,
+                        loaded_sb.effective_base_id,
+                        to_seq,
+                        l2_packs,
+                        l2_leaves,
+                        l1_runs,
+                        config,
+                        &mut staged_paths,
+                    )
+                    .await?
+                }
             };
 
+            check_run_budget(&new_l1_runs, 256, 64 << 20)?;
             let new_tx_index_ref = update_recent_tx_index(
                 object_store,
                 base_path,
@@ -1329,6 +1418,7 @@ async fn plan_domain_compaction_impl(
                 (vec![], new_l2)
             };
 
+            check_run_budget(&new_l1_runs, 256, 64 << 20)?;
             let new_tx_index_ref = update_recent_tx_index(
                 object_store,
                 base_path,
@@ -1689,9 +1779,6 @@ pub async fn build_compacted_manifest(
     tx_uuid: String,
     timestamp_nanos: u128,
 ) -> Result<Option<Manifest>> {
-    if !validate_compaction_preconditions(latest_manifest, &latest_sb.superblock, plan) {
-        return Ok(None);
-    }
     let Some(mut updated) =
         apply_compaction_in_place(object_store, base_path, latest_manifest, latest_sb, plan)
             .await?
@@ -1721,6 +1808,7 @@ async fn apply_compaction_in_place(
         .manifest_lsm
         .as_ref()
         .ok_or_else(|| Error::invalid_input("Latest manifest is not an LSM manifest"))?;
+    require_local_superblock(latest_lsm)?;
 
     let mut new_sb = latest_sb.superblock.clone();
     match plan.domain {

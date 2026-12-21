@@ -29,11 +29,10 @@ use crate::format::storage_contract::{
 };
 use crate::io::manifest_lsm::{
     LsmCommitDelta, LsmManifestReader, make_remove_frag_action, make_replace_deletion_action,
-    make_upsert_frag_action, store::LSM_READ_CONCURRENCY,
+    make_upsert_frag_action,
 };
 use crate::transaction::action::Footprint;
 use crate::transaction::validate_non_reusable_field_id_transition;
-use futures::stream::{self, StreamExt, TryStreamExt};
 
 // The clustering object visits the last `build_manifest` performed, so a test
 // can assert on the real commit path rather than on the accumulator alone.
@@ -103,14 +102,7 @@ impl<'a> ResolvedFragments<'a> {
         parent: &'a Manifest,
         ids: &[u64],
     ) -> Result<Self> {
-        let entries = stream::iter(ids.iter().copied())
-            .map(|id| async move {
-                let found = reader.lookup_fragment(parent, id).await?;
-                Ok::<_, Error>((id, found))
-            })
-            .buffered(LSM_READ_CONCURRENCY)
-            .try_collect()
-            .await?;
+        let entries = reader.lookup_fragments(parent, ids).await?;
         Ok(Self { parent, entries })
     }
 

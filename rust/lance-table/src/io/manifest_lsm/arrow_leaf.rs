@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::builder::{
@@ -162,6 +163,30 @@ fn write_batch_to_ipc_stream(batch: &RecordBatch) -> Result<Vec<u8>> {
 /// Zero-copy decode of a single-batch Arrow IPC Stream (uncompressed or native Zstd)
 /// from owned `Bytes` using `arrow_ipc::reader::FileDecoder`.
 pub fn decode_ipc_leaf_stream(data: Bytes, label: &str) -> Result<Arc<RecordBatch>> {
+    decode_ipc_leaf_stream_with_budget(data, label, None)
+}
+
+// Prefix SSTs may decode leaves in parallel. Reserve each page's declared
+// buffer bytes before allocation, sharing the same balance across all SSTs.
+fn charge_prefix_bytes(remaining: &AtomicUsize, bytes: usize) -> Result<()> {
+    if remaining
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(bytes)
+        })
+        .is_err()
+    {
+        return Err(Error::not_supported(
+            "Metadata maintenance required, decoded prefix exceeds 32 MiB. Drain with compact_metadata (max_l1_runs=1, l2_rewrite_ratio=0).",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn decode_ipc_leaf_stream_with_budget(
+    data: Bytes,
+    label: &str,
+    prefix_budget: Option<&AtomicUsize>,
+) -> Result<Arc<RecordBatch>> {
     let bytes = data.as_ref();
     if bytes.len() < 8 || bytes[..4] != IPC_CONTINUATION {
         return Err(Error::corrupt_file_named(
@@ -217,7 +242,10 @@ pub fn decode_ipc_leaf_stream(data: Bytes, label: &str) -> Result<Arc<RecordBatc
     let batch_meta_len =
         u32::from_le_bytes(bytes[batch_off + 4..batch_off + 8].try_into().unwrap()) as usize;
     if batch_meta_len == 0 {
-        return Ok(Arc::new(RecordBatch::new_empty(schema)));
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!("Arrow IPC leaf ({label}) contains no batch"),
+        ));
     }
     let batch_meta_end = batch_off
         .checked_add(8)
@@ -278,6 +306,12 @@ pub fn decode_ipc_leaf_stream(data: Bytes, label: &str) -> Result<Arc<RecordBatc
         )
     };
     let record = batch_msg.header_as_record_batch().ok_or_else(invalid)?;
+    if record.length() <= 0 || bytes[batch_end..] != [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0] {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!("Arrow IPC leaf ({label}) requires one nonempty batch followed by EOS"),
+        ));
+    }
     let body = &bytes[batch_meta_end..batch_end];
     let mut remaining = MAX_LEAF_BUFFER_BYTES;
     for buffer in record.buffers().ok_or_else(invalid)? {
@@ -295,6 +329,9 @@ pub fn decode_ipc_leaf_stream(data: Bytes, label: &str) -> Result<Arc<RecordBatc
             encoded.len()
         };
         remaining = remaining.checked_sub(decoded).ok_or_else(invalid)?;
+    }
+    if let Some(budget) = prefix_budget {
+        charge_prefix_bytes(budget, MAX_LEAF_BUFFER_BYTES - remaining)?;
     }
     let slice = data.slice(batch_off..batch_end);
     let buffer = Buffer::from(slice);
@@ -844,22 +881,6 @@ pub fn materialize_frag_base_batch(
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reject_oversized_buffer_before_ipc_decode() {
-        let mut raw = encode_frag_delta_leaf_ipc(&[pb::LsmFragDeltaAction::default()]).unwrap();
-        let batch = 8 + u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-        let body =
-            batch + 8 + u32::from_le_bytes(raw[batch + 4..batch + 8].try_into().unwrap()) as usize;
-        raw[body..body + 8].copy_from_slice(&(MAX_LEAF_BUFFER_BYTES as i64 + 1).to_le_bytes());
-        let error = decode_ipc_leaf_stream(Bytes::from(raw), "delta").unwrap_err();
-        assert!(error.to_string().contains("decoded size"), "{error}");
-    }
-}
-
 /// `O(log N)` binary search on `frag_id` followed by lazy single-row materialization.
 pub fn lookup_frag_base_batch_by_id(
     batch: &RecordBatch,
@@ -936,6 +957,22 @@ pub fn materialize_frag_delta_batch(
     batch: &RecordBatch,
     dict: &LayoutDictResolver,
 ) -> Result<Vec<pb::LsmFragDeltaAction>> {
+    materialize_frag_delta_batch_with_budget(batch, dict, None)
+}
+
+pub(super) fn materialize_frag_delta_batch_with_budget(
+    batch: &RecordBatch,
+    dict: &LayoutDictResolver,
+    prefix_budget: Option<&AtomicUsize>,
+) -> Result<Vec<pb::LsmFragDeltaAction>> {
+    if let Some(budget) = prefix_budget {
+        charge_prefix_bytes(
+            budget,
+            batch
+                .num_rows()
+                .saturating_mul(std::mem::size_of::<pb::LsmFragDeltaAction>()),
+        )?;
+    }
     let frag_ids = downcast_col::<UInt64Array>(batch, 0, "frag_id")?;
     let action_pbs = downcast_col::<BinaryArray>(batch, 1, "action_pb")?;
     let mut out = Vec::with_capacity(batch.num_rows());
@@ -952,7 +989,16 @@ pub fn materialize_frag_delta_batch(
                 "Delta action ID disagrees with Arrow key",
             ));
         }
-        out.push(materialize_delta_action(raw, Some(dict))?);
+        let action = materialize_delta_action(raw, Some(dict))?;
+        if let Some(budget) = prefix_budget {
+            // Account for expanded layouts before retaining the next action.
+            charge_prefix_bytes(budget, action.encoded_len())?;
+            if let Some(pb::lsm_frag_delta_action::Action::UpsertFragment(f)) = &action.action {
+                use lance_core::deepsize::DeepSizeOf;
+                charge_prefix_bytes(budget, Fragment::try_from(f.clone())?.deep_size_of())?;
+            }
+        }
+        out.push(action);
     }
     Ok(out)
 }
@@ -1084,4 +1130,36 @@ pub fn materialize_idx_delta_batch(batch: &RecordBatch) -> Result<Vec<pb::LsmIdx
         out.push(act);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_one_batch_and_exact_eos() {
+        let raw = encode_frag_delta_leaf_ipc(&[pb::LsmFragDeltaAction::default()]).unwrap();
+        let eos = raw.len() - 8;
+        let batch = 8 + u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        let mut two_batches = raw[..eos].to_vec();
+        two_batches.extend_from_slice(&raw[batch..]);
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        let mut no_batch = raw[..batch].to_vec();
+        no_batch.extend_from_slice(&raw[eos..]);
+        for invalid in [raw[..eos].to_vec(), two_batches, trailing, no_batch] {
+            assert!(decode_ipc_leaf_stream(Bytes::from(invalid), "delta").is_err());
+        }
+    }
+
+    #[test]
+    fn reject_oversized_buffer_before_ipc_decode() {
+        let mut raw = encode_frag_delta_leaf_ipc(&[pb::LsmFragDeltaAction::default()]).unwrap();
+        let batch = 8 + u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        let body =
+            batch + 8 + u32::from_le_bytes(raw[batch + 4..batch + 8].try_into().unwrap()) as usize;
+        raw[body..body + 8].copy_from_slice(&(MAX_LEAF_BUFFER_BYTES as i64 + 1).to_le_bytes());
+        let error = decode_ipc_leaf_stream(Bytes::from(raw), "delta").unwrap_err();
+        assert!(error.to_string().contains("decoded size"), "{error}");
+    }
 }

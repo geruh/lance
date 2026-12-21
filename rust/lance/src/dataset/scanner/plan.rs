@@ -359,6 +359,111 @@ impl Scanner {
         LexOrdering::new(sort_exprs)
     }
 
+    // A plain projection can be concatenated in pack order. Keep operators with
+    // table-wide semantics (including row offsets and strict batch sizing) on
+    // the existing single-plan path.
+    async fn stream_clean_packs(&self) -> Result<Option<DatasetRecordBatchStream>> {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        let Some(lsm) = &self.dataset.manifest.manifest_lsm else {
+            return Ok(None);
+        };
+        if self.fragments.is_some()
+            || !lsm.frag_l0_tail.is_empty()
+            || self.filter.expr_filter.is_some()
+            || self.filter.query_filter.is_some()
+            || self.nearest.is_some()
+            || self.minhash_query.is_some()
+            || self.full_text_query.is_some()
+            || self.aggregate.is_some()
+            || self.offset.is_some()
+            || self.limit.is_some()
+            || self.ordering.is_some()
+            || self.strict_batch_size
+            || self.scan_stats_callback.is_some()
+            || self.include_deleted_rows
+            || self.physical_row_addr_prefilter.is_some()
+            || self.external_row_mask.is_some()
+            || self.projection_plan.must_add_row_offset
+            || self
+                .projection_plan
+                .requested_output_expr
+                .iter()
+                .any(|c| !matches!(c.expr, Expr::Column(_)))
+            || self
+                .dataset
+                .manifest
+                .data_storage_format
+                .lance_file_format()
+                == ConcreteFileVersion::V1
+        {
+            return Ok(None);
+        }
+        let loaded = self
+            .dataset
+            .lsm_reader()
+            .load_superblock(&self.dataset.manifest)
+            .await?;
+        let Some(root) = loaded.superblock.frag_root else {
+            return Ok(None);
+        };
+        if !root.l1_runs.is_empty() || root.l2_packs.is_empty() {
+            return Ok(None);
+        }
+        if root
+            .l2_packs
+            .iter()
+            .try_fold(0u64, |count, pack| count.checked_add(pack.num_entries))
+            != Some(lsm.total_fragments)
+        {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                "L2 pack counts disagree with the snapshot",
+            ));
+        }
+
+        let parent = loaded.effective_base_id;
+        let leaves = Arc::new(root.l2_leaves);
+        let template = self.clone();
+        let mut streams = futures::stream::iter(root.l2_packs.into_iter().enumerate())
+            .then(move |(index, pack)| {
+                let mut scanner = template.clone();
+                let leaves = Arc::clone(&leaves);
+                async move {
+                    let start = leaves.partition_point(|leaf| (leaf.pack_idx as usize) < index);
+                    let end = leaves.partition_point(|leaf| (leaf.pack_idx as usize) <= index);
+                    let selected = leaves[start..end].iter().collect::<Vec<_>>();
+                    let fragments = scanner
+                        .dataset
+                        .lsm_reader()
+                        .read_all_frag_base_pack(
+                            &scanner.dataset.manifest,
+                            parent,
+                            &pack,
+                            &selected,
+                        )
+                        .await?;
+                    scanner.with_fragments(fragments);
+                    let plan = scanner.create_native_plan().await?;
+                    Ok::<_, datafusion::error::DataFusionError>(execute_plan(
+                        plan,
+                        scanner.execution_options(),
+                    )?)
+                }
+            })
+            .boxed();
+        let Some(first) = streams.try_next().await? else {
+            return Ok(None);
+        };
+        let schema = first.schema();
+        let batches = futures::stream::once(async move { Ok(first) })
+            .chain(streams)
+            .try_flatten();
+        Ok(Some(DatasetRecordBatchStream::new(Box::pin(
+            RecordBatchStreamAdapter::new(schema, batches),
+        ))))
+    }
+
     /// Create a stream from the Scanner.
     pub fn try_into_stream(&self) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         self.try_into_stream_with_output_limit(None)
@@ -386,6 +491,11 @@ impl Scanner {
                 return Err(Error::invalid_input(
                     "paginated scans require try_into_stream_with_metadata to receive next_page_token",
                 ));
+            }
+            if output_limit.is_none() && self.dataset.is_manifest_lsm()
+                && let Some(stream) = self.stream_clean_packs().await?
+            {
+                return Ok(stream);
             }
             let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
@@ -1275,6 +1385,8 @@ impl Scanner {
             let can_use_lsm_range_fast_path = self.filter.expr_filter.is_none()
                 && self.filter.query_filter.is_none()
                 && self.nearest.is_none()
+                && self.minhash_query.is_none()
+                && self.external_row_mask.is_none()
                 && self.full_text_query.is_none()
                 && self.ordering.is_none()
                 && !self.include_deleted_rows
@@ -1312,7 +1424,12 @@ impl Scanner {
                         .lookup_fragment_by_row_offset(&self.dataset.manifest, cursor)
                         .await?
                     else {
-                        break;
+                        return Err(Error::corrupt_file_named(
+                            "manifest_lsm",
+                            format!(
+                                "No fragment for row offset {cursor} within {total_rows} visible rows"
+                            ),
+                        ));
                     };
                     if first_local_offset.is_none() {
                         first_local_offset = i64::try_from(local_vis).ok();

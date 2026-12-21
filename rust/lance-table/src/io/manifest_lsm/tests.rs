@@ -397,6 +397,34 @@ async fn test_independent_domain_compaction_and_three_way_preconditions() {
         .unwrap()
         .unwrap();
 
+    let sb3 = reader.load_superblock(&v3).await.unwrap();
+    for plan in [&frag_plan_a, &idx_plan] {
+        let mut incomplete = plan.clone();
+        incomplete.new_frag_root = None;
+        incomplete.new_idx_root = None;
+        assert!(
+            build_compacted_manifest(
+                &store,
+                &base,
+                &v3,
+                &sb3,
+                &incomplete,
+                "incomplete".into(),
+                4
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        let mut invalid = plan.clone();
+        invalid.from_seq += 1;
+        assert!(!validate_compaction_preconditions(
+            &v3,
+            &sb3.superblock,
+            &invalid
+        ));
+    }
+
     // Meanwhile, a foreground writer commits v4 appending frag 21!
     let f21 = make_frag(21, 50, None);
     let v4 = build_lsm_commit_manifest(
@@ -561,6 +589,70 @@ async fn forced_drain_keeps_clean_packs_and_consumes_short_inserts() -> lance_co
             .map(|leaf| leaf.visible_rows_prefix_sum)
             .collect::<Vec<_>>(),
         [0, 80, 90, 170]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_prefix_preserves_newer_runs_and_hard_stop_allows_drain() -> lance_core::Result<()>
+{
+    let (store, base) = ObjectStore::from_uri("memory://").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let mut cfg = LsmConfig {
+        max_l0_entries: 1,
+        max_l1_runs: 4,
+        l2_rewrite_ratio: 1.0,
+        ..external_lsm_config()
+    };
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let mut head =
+        cutover_flat_to_lsm(&store, &base, &flat, &[], "cutover".into(), 2, 2, &cfg).await?;
+    for id in 1..=8 {
+        let mut delta = empty_commit_delta(head.version + 1);
+        append_test_fragment(&mut delta, &head, id);
+        head = build_lsm_commit_manifest(&store, &base, &reader, &head, delta, &cfg).await?;
+    }
+    let mut blocked = empty_commit_delta(head.version + 1);
+    append_test_fragment(&mut blocked, &head, 9);
+    let err = build_lsm_commit_manifest(&store, &base, &reader, &head, blocked, &cfg)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Metadata maintenance required"),
+        "{err}"
+    );
+    let sb = reader.load_superblock(&head).await?;
+    let before = sb.superblock.frag_root.as_ref().unwrap();
+    let plan = plan_domain_compaction(&store, &base, &reader, &head, LsmDomain::Frag, &cfg)
+        .await?
+        .unwrap();
+    let after = plan.new_frag_root.as_ref().unwrap();
+    assert_eq!(after.l1_runs.len(), 7);
+    assert_eq!(after.l1_runs[1..], before.l1_runs[2..]);
+    assert_eq!(after.l1_runs[0].min_seq, before.l1_runs[0].min_seq);
+    assert_eq!(after.l1_runs[0].max_seq, before.l1_runs[1].max_seq);
+    assert_eq!(after.l2_packs, before.l2_packs);
+    let head = build_compacted_manifest(&store, &base, &head, &sb, &plan, "prefix".into(), 11)
+        .await?
+        .unwrap();
+    cfg.max_l1_runs = 1;
+    cfg.l2_rewrite_ratio = 0.0;
+    let sb = reader.load_superblock(&head).await?;
+    let plan = plan_domain_compaction(&store, &base, &reader, &head, LsmDomain::Frag, &cfg)
+        .await?
+        .unwrap();
+    assert!(plan.new_frag_root.as_ref().unwrap().l1_runs.is_empty());
+    let head = build_compacted_manifest(&store, &base, &head, &sb, &plan, "drain".into(), 12)
+        .await?
+        .unwrap();
+    let mut delta = empty_commit_delta(head.version + 1);
+    append_test_fragment(&mut delta, &head, 9);
+    let resumed = build_lsm_commit_manifest(&store, &base, &reader, &head, delta, &cfg).await?;
+    assert_eq!(
+        reader.resolve_all_fragments(&resumed).await?,
+        (0..10)
+            .map(|id| make_frag(id, 10, None))
+            .collect::<Vec<_>>()
     );
     Ok(())
 }
@@ -931,6 +1023,70 @@ async fn test_shallow_clone_nested_base_id_and_gc_reachability() {
             .iter()
             .all(|(bid, path)| *bid == Some(0) && path.starts_with("_meta/"))
     );
+}
+
+#[tokio::test]
+async fn inherited_superblock_cannot_publish_a_local_prefix_merge() -> lance_core::Result<()> {
+    let (store, root) = ObjectStore::from_uri("memory://").await?;
+    let source = root.clone().join("source");
+    let target = root.join("target");
+    let reader = LsmManifestReader::new(store.clone(), source.clone());
+    let cfg = LsmConfig {
+        max_l0_entries: 1,
+        max_l1_runs: 2,
+        l2_rewrite_ratio: 1.0,
+        ..external_lsm_config()
+    };
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let mut head =
+        cutover_flat_to_lsm(&store, &source, &flat, &[], "cutover".into(), 2, 2, &cfg).await?;
+    for id in 1..=3 {
+        let mut delta = empty_commit_delta(head.version + 1);
+        append_test_fragment(&mut delta, &head, id);
+        head = build_lsm_commit_manifest(&store, &source, &reader, &head, delta, &cfg).await?;
+    }
+    let plan = plan_domain_compaction(&store, &source, &reader, &head, LsmDomain::Frag, &cfg)
+        .await?
+        .unwrap();
+    let cloned = head.shallow_clone(
+        Some("main".into()),
+        source.to_string(),
+        0,
+        Some("branch".into()),
+        "1-clone.txn".into(),
+    );
+    let reader = LsmManifestReader::new(store.clone(), target.clone());
+    let loaded = reader.load_superblock(&cloned).await?;
+    assert_eq!(loaded.effective_base_id, Some(0));
+    let saved = reader.resolve_all_fragments(&cloned).await?;
+    assert_eq!(saved.len(), 4);
+    let mut append = empty_commit_delta(cloned.version + 1);
+    append_test_fragment(&mut append, &cloned, 4);
+    let _ = store.io_stats_incremental();
+    // The source and clone have the same domain hash. Recheck the destination
+    // even when the caller supplies a plan prepared against the original.
+    for error in [
+        build_compacted_manifest(&store, &target, &cloned, &loaded, &plan, "merge".into(), 6)
+            .await
+            .unwrap_err(),
+        plan_domain_compaction(&store, &target, &reader, &cloned, LsmDomain::Frag, &cfg)
+            .await
+            .unwrap_err(),
+        build_lsm_commit_manifest(&store, &target, &reader, &cloned, append, &cfg)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("inherited Manifest LSM superblock"),
+            "{error}"
+        );
+    }
+    assert_eq!(store.io_stats_incremental().write_iops, 0);
+    assert_eq!(reader.resolve_all_fragments(&cloned).await?, saved);
+    Ok(())
 }
 
 /// Matrix #8: Corrupt input rejection suite (format_version, half-set flags, non-empty fragments,
@@ -1989,4 +2145,84 @@ async fn receipt_overwrite_preserves_pending_versions() {
                 .unwrap();
         assert_eq!(after, before);
     }
+}
+
+#[rstest]
+#[case::fragment(LsmDomain::Frag)]
+#[case::index(LsmDomain::Idx)]
+#[tokio::test]
+async fn compaction_rejects_missing_delta_payload(
+    #[case] domain: LsmDomain,
+) -> lance_core::Result<()> {
+    let (store, base) = ObjectStore::from_uri("memory://").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = external_lsm_config();
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let parent =
+        cutover_flat_to_lsm(&store, &base, &flat, &[], "cutover".into(), 2, 2, &cfg).await?;
+    let mut delta = empty_commit_delta(3);
+    match domain {
+        LsmDomain::Frag => append_test_fragment(&mut delta, &parent, 1),
+        LsmDomain::Idx => delta.idx_actions.push(add_test_index("new")),
+    }
+    let mut current =
+        build_lsm_commit_manifest(&store, &base, &reader, &parent, delta, &cfg).await?;
+    let lsm = current.manifest_lsm.as_mut().unwrap();
+    let tail = match domain {
+        LsmDomain::Frag => &mut lsm.frag_l0_tail,
+        LsmDomain::Idx => &mut lsm.idx_l0_tail,
+    };
+    tail[0].payload = None;
+    let error = plan_domain_compaction(&store, &base, &reader, &current, domain, &cfg)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("payload"),
+        "{error}"
+    );
+    assert!(reader.collect_reachable_files(&current).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prefix_decode_budget_spans_parallel_leaves_and_successive_ssts() -> lance_core::Result<()>
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (store, base) = ObjectStore::from_uri("memory://").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let manifest = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let actions = [
+        make_remove_frag_action(&make_frag(1, 10, None))?,
+        make_remove_frag_action(&make_frag(2, 10, None))?,
+    ];
+    let first = sst::write_frag_delta_sst(&store, &base, 2, 2, &actions, 1).await?;
+    let second = sst::write_frag_delta_sst(&store, &base, 3, 3, &actions, 1).await?;
+    let measure = AtomicUsize::new(usize::MAX);
+    reader
+        .read_all_frag_delta_sst_with_budget(&manifest, None, &first, Some(&measure))
+        .await?;
+    let bytes = usize::MAX - measure.load(Ordering::Relaxed);
+    let retained = actions
+        .iter()
+        .map(|action| std::mem::size_of_val(action) + prost::Message::encoded_len(action))
+        .sum::<usize>();
+    assert!(bytes > retained, "must also charge decoded Arrow buffers");
+    // Each object fits, but their four leaves together exceed the balance by one byte.
+    let balance = AtomicUsize::new(2 * bytes - 1);
+    reader
+        .read_all_frag_delta_sst_with_budget(&manifest, None, &first, Some(&balance))
+        .await?;
+    assert_eq!(balance.load(Ordering::Relaxed), bytes - 1);
+    let err = reader
+        .read_all_frag_delta_sst_with_budget(&manifest, None, &second, Some(&balance))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("decoded prefix"), "{err}");
+    assert_eq!(
+        reader
+            .read_all_frag_delta_sst(&manifest, None, &second)
+            .await?,
+        actions
+    );
+    Ok(())
 }

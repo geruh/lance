@@ -574,6 +574,43 @@ async fn test_lsm_sparse_commit_reads_only_target_pack() -> Result<()> {
     assert_eq!(control.resolve_fragments().await?.len(), 4);
     assert_eq!(packs_read(&control), [0, 1, 2, 3]);
 
+    // A clean ordered projection can deliver its first batch before requesting
+    // any later pack. Consumption of the stream must still yield every row.
+    let scan = Dataset::open(&dir).await?;
+    let mut batches = scan.scan().project(&["id"])?.try_into_stream().await?;
+    for id in 0..4 {
+        let batch = batches.try_next().await?.unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            id
+        );
+        assert_eq!(packs_read(&scan), [id as u64]);
+    }
+    assert!(batches.try_next().await?.is_none());
+
+    // LIMIT counts surviving rows. An allowed row can be outside the first
+    // pack even when the requested result is a single row.
+    let last = if scan.manifest().uses_stable_row_ids() {
+        3
+    } else {
+        3u64 << 32
+    };
+    let mask =
+        lance_select::RowAddrMask::from_allowed(lance_select::RowAddrTreeMap::from_iter([last]));
+    let masked = scan
+        .scan()
+        .with_row_id_prefilter(mask)
+        .limit(Some(1), None)?
+        .try_into_batch()
+        .await?;
+    assert_eq!(masked, arrow_array::record_batch!(("id", Int32, [3]))?);
+
     let stale = Arc::new(Dataset::open(&dir).await?);
     let mut writer = Dataset::open(&dir).await?;
     let append = arrow_array::record_batch!(("id", Int32, [4]))?;
@@ -605,6 +642,37 @@ async fn test_lsm_sparse_commit_reads_only_target_pack() -> Result<()> {
     let reopened = Dataset::open(&dir).await?;
     let expected = arrow_array::record_batch!(("id", Int32, [0, 20, 3, 4]))?;
     assert_eq!(reopened.scan().try_into_batch().await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lsm_range_lookup_must_not_return_a_partial_result() -> Result<()> {
+    let dir = TempStrDir::default();
+    let input = arrow_array::record_batch!(("id", Int32, [0, 1]))?;
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+        &dir,
+        None,
+    )
+    .await?;
+    ds.upgrade_manifest_to_lsm(None).await?;
+    // The first lookup succeeds, but the advertised last offset has no owner.
+    Arc::make_mut(&mut ds.manifest)
+        .manifest_lsm
+        .as_mut()
+        .unwrap()
+        .visible_rows = Some(3);
+    let err = ds
+        .scan()
+        .limit(Some(3), None)?
+        .try_into_batch()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+    assert!(
+        err.to_string().contains("No fragment for row offset 2"),
+        "{err}"
+    );
     Ok(())
 }
 
