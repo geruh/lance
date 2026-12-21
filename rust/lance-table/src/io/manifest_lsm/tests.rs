@@ -2616,3 +2616,163 @@ async fn test_grouped_dirty_lookup_fragments_parity_and_single_sst_open() -> lan
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn test_stream_fragment_batches_dirty_gaps_and_count_mismatch() -> lance_core::Result<()> {
+    use futures::TryStreamExt;
+    let (store, base) = ObjectStore::from_uri("memory://stream-frag-batches").await?;
+    let cfg = LsmConfig {
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        max_l0_entries: 16,
+        max_l1_runs: 16,
+        leaf_entries: 4,
+        sst_leaves: 2,
+        ..LsmConfig::default()
+    };
+
+    // Leave a gap between ids 0..8 and 16..24, plus a trailing gap above 23.
+    let mut frags: Vec<Fragment> = (0..8u64).map(|id| make_frag(id, 10, None)).collect();
+    frags.extend((16..24u64).map(|id| make_frag(id, 10, None)));
+    let flat = make_flat_manifest(1, frags.clone());
+    let v2 = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat,
+        &[],
+        "tx-cutover".into(),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await?;
+
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    // Clean stream parity.
+    let clean_batches: Vec<Vec<Fragment>> = reader
+        .stream_fragment_batches(Arc::new(v2.clone()))
+        .await?
+        .try_collect()
+        .await?;
+    assert!(clean_batches.len() >= 2, "expected multiple L2 packs");
+    let clean_flat: Vec<Fragment> = clean_batches.into_iter().flatten().collect();
+    assert_eq!(clean_flat, reader.resolve_all_fragments(&v2).await?);
+
+    // Dirty snapshot: insert into middle gap (id 10), trailing gap (id 30), delete in pack 0,
+    // and remove from pack 1.
+    let del = DeletionFile {
+        read_version: 3,
+        id: 1,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(3),
+        base_id: None,
+        path: None,
+        inline: None,
+    };
+    let v3 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v2,
+        LsmCommitDelta {
+            tx_uuid: "tx-v3".into(),
+            version: 3,
+            timestamp_nanos: 3_000_000_000,
+            frag_actions: vec![
+                make_replace_deletion_action(&frags[2], Some(&del))?,
+                make_upsert_frag_action(None, &make_frag(10, 20, None))?,
+                make_remove_frag_action(&frags[12])?,
+                make_upsert_frag_action(None, &make_frag(30, 15, None))?,
+            ],
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(30),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await?;
+
+    // Flush to L1 and add an inline L0 update on frag 10.
+    let flush_cfg = LsmConfig {
+        max_l0_entries: 1,
+        max_l1_runs: 16,
+        ..cfg.clone()
+    };
+    let l1_plan = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Frag, &flush_cfg)
+        .await?
+        .expect("L0 flush plan");
+    let sb3 = reader.load_superblock(&v3).await?;
+    let v4 = build_compacted_manifest(
+        &store,
+        &base,
+        &v3,
+        &sb3,
+        &l1_plan,
+        "tx-v4".into(),
+        4_000_000_000,
+    )
+    .await?
+    .expect("v4 manifest");
+    let v5 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v4,
+        LsmCommitDelta {
+            tx_uuid: "tx-v5".into(),
+            version: 5,
+            timestamp_nanos: 5_000_000_000,
+            frag_actions: vec![make_replace_deletion_action(
+                &make_frag(10, 20, None),
+                Some(&del),
+            )?],
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(30),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &LsmConfig {
+            inline_l0_bytes: 64 * 1024,
+            ..cfg.clone()
+        },
+    )
+    .await?;
+
+    let dirty_batches: Vec<Vec<Fragment>> = reader
+        .stream_fragment_batches(Arc::new(v5.clone()))
+        .await?
+        .try_collect()
+        .await?;
+    let dirty_flat: Vec<Fragment> = dirty_batches.into_iter().flatten().collect();
+    assert_eq!(dirty_flat, reader.resolve_all_fragments(&v5).await?);
+    assert!(
+        dirty_flat.windows(2).all(|w| w[0].id < w[1].id),
+        "streamed fragments must be strictly sorted by frag_id"
+    );
+
+    // Corrupt total_fragments must fail loudly.
+    let mut bad = v5.clone();
+    bad.manifest_lsm.as_mut().unwrap().total_fragments += 1;
+    let err = reader
+        .stream_fragment_batches(Arc::new(bad))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Fragment count mismatch"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}

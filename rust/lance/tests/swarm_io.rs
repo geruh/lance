@@ -227,3 +227,112 @@ async fn field_span_probe() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_lsm_packs_matches_native_plan_clean_and_dirty() -> Result<()> {
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::TryStreamExt;
+    use lance::dataset::{Dataset, WriteMode, WriteParams};
+    use lance_table::io::manifest_lsm::LsmConfig;
+
+    let dir = tempfile::tempdir()?;
+    let uri = dir.path().join("stream_packs.lance");
+    let uri_str = uri.to_str().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let mk_batch = |start: i64, count: usize| -> Result<RecordBatch> {
+        let ids: Vec<i64> = (start..start + count as i64).collect();
+        let labels: Vec<String> = ids.iter().map(|i| format!("row-{i}")).collect();
+        Ok(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(ids)), Arc::new(StringArray::from(labels))],
+        )?)
+    };
+
+    // 8 packs × 10 rows per fragment, tiny leaf/sst sizes so LSM creates multiple L2 packs.
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(mk_batch(0, 80)?)], Arc::clone(&schema)),
+        uri_str,
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            mode: WriteMode::Create,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let cfg = LsmConfig {
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        max_l0_entries: 16,
+        max_l1_runs: 16,
+        leaf_entries: 2,
+        sst_leaves: 1,
+        ..LsmConfig::default()
+    };
+    ds.upgrade_manifest_to_lsm(Some(cfg)).await?;
+
+    let check_parity = |ds: Dataset| async move {
+        let clean_ids = |batches: Vec<RecordBatch>| -> Vec<(i64, String)> {
+            let mut rows = Vec::new();
+            for b in batches {
+                let id_col = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                let lbl_col = b.column_by_name("label").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+                for i in 0..b.num_rows() {
+                    rows.push((id_col.value(i), lbl_col.value(i).to_string()));
+                }
+            }
+            rows
+        };
+
+        // Reordered column projection + _rowid goes through stream_lsm_packs.
+        let mut streamed_scanner = ds.scan();
+        streamed_scanner.project(&["label", "id"])?.with_row_id();
+        let streamed_batches: Vec<RecordBatch> = streamed_scanner
+            .try_into_stream()
+            .await?
+            .try_collect()
+            .await?;
+        assert_eq!(streamed_batches[0].schema().field(0).name(), "label");
+        assert_eq!(streamed_batches[0].schema().field(1).name(), "id");
+        assert!(streamed_batches[0].column_by_name("_rowid").is_some());
+
+        // Compare against single-plan path (strict_batch_size bypasses stream_lsm_packs).
+        let mut oracle_scanner = ds.scan();
+        oracle_scanner
+            .project(&["label", "id"])?
+            .with_row_id()
+            .batch_size(4096)
+            .strict_batch_size(true);
+        let oracle_batches: Vec<RecordBatch> = oracle_scanner
+            .try_into_stream()
+            .await?
+            .try_collect()
+            .await?;
+
+        let mut got = clean_ids(streamed_batches);
+        let mut exp = clean_ids(oracle_batches);
+        got.sort();
+        exp.sort();
+        assert_eq!(got, exp);
+        Result::Ok(())
+    };
+
+    // 1. Clean multi-pack LSM scan parity.
+    check_parity(ds.clone()).await?;
+
+    // 2. Dirty LSM scan parity: delete rows + append new fragments on top of L2 packs.
+    ds.delete("id IN (5, 15, 42, 79)").await?;
+    ds.append(
+        RecordBatchIterator::new([Ok(mk_batch(80, 20)?)], Arc::clone(&schema)),
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    check_parity(ds).await?;
+    Ok(())
+}

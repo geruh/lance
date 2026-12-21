@@ -359,17 +359,16 @@ impl Scanner {
         LexOrdering::new(sort_exprs)
     }
 
-    // A plain projection can be concatenated in pack order. Keep operators with
-    // table-wide semantics (including row offsets and strict batch sizing) on
+    // Stream plain projections across both clean and dirty LSM snapshots without
+    // per-pack DataFusion planning or full-table fragment hydration. Keep operators
+    // with table-wide semantics (including row offsets and strict batch sizing) on
     // the existing single-plan path.
-    async fn stream_clean_packs(&self) -> Result<Option<DatasetRecordBatchStream>> {
+    async fn stream_lsm_packs(&self) -> Result<Option<DatasetRecordBatchStream>> {
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use super::source::ScanOptions;
 
-        let Some(lsm) = &self.dataset.manifest.manifest_lsm else {
-            return Ok(None);
-        };
-        if self.fragments.is_some()
-            || !lsm.frag_l0_tail.is_empty()
+        if !self.dataset.is_manifest_lsm()
+            || self.fragments.is_some()
             || self.filter.expr_filter.is_some()
             || self.filter.query_filter.is_some()
             || self.nearest.is_some()
@@ -399,65 +398,93 @@ impl Scanner {
         {
             return Ok(None);
         }
-        let loaded = self
+
+        let physical = &self.projection_plan.physical_projection;
+        let ordered = if physical.with_row_last_updated_at_version
+            || physical.with_row_created_at_version
+        {
+            // Version columns require ordered scanning because version metadata
+            // is indexed by position within each fragment.
+            true
+        } else {
+            self.ordered
+        };
+        let scan_options = ScanOptions {
+            with_row_id: physical.with_row_id,
+            with_row_address: physical.with_row_addr,
+            with_row_last_updated_at_version: physical.with_row_last_updated_at_version,
+            with_row_created_at_version: physical.with_row_created_at_version,
+            with_make_deletions_null: false,
+            ordered,
+        };
+        let projection = Arc::new(physical.to_bare_schema());
+        let exec_options = self.execution_options();
+
+        let mut fragment_stream = self
             .dataset
             .lsm_reader()
-            .load_superblock(&self.dataset.manifest)
+            .stream_fragment_batches(Arc::clone(&self.dataset.manifest))
             .await?;
-        let Some(root) = loaded.superblock.frag_root else {
-            return Ok(None);
-        };
-        if !root.l1_runs.is_empty() || root.l2_packs.is_empty() {
-            return Ok(None);
-        }
-        if root
-            .l2_packs
-            .iter()
-            .try_fold(0u64, |count, pack| count.checked_add(pack.num_entries))
-            != Some(lsm.total_fragments)
-        {
-            return Err(Error::corrupt_file_named(
-                "manifest_lsm",
-                "L2 pack counts disagree with the snapshot",
-            ));
-        }
 
-        let parent = loaded.effective_base_id;
-        let leaves = Arc::new(root.l2_leaves);
-        let template = self.clone();
-        let mut streams = futures::stream::iter(root.l2_packs.into_iter().enumerate())
-            .then(move |(index, pack)| {
-                let mut scanner = template.clone();
-                let leaves = Arc::clone(&leaves);
-                async move {
-                    let start = leaves.partition_point(|leaf| (leaf.pack_idx as usize) < index);
-                    let end = leaves.partition_point(|leaf| (leaf.pack_idx as usize) <= index);
-                    let selected = leaves[start..end].iter().collect::<Vec<_>>();
-                    let fragments = scanner
-                        .dataset
-                        .lsm_reader()
-                        .read_all_frag_base_pack(
-                            &scanner.dataset.manifest,
-                            parent,
-                            &pack,
-                            &selected,
-                        )
-                        .await?;
-                    scanner.with_fragments(fragments);
-                    let plan = scanner.create_native_plan().await?;
-                    Ok::<_, datafusion::error::DataFusionError>(execute_plan(
-                        plan,
-                        scanner.execution_options(),
-                    )?)
-                }
-            })
-            .boxed();
-        let Some(first) = streams.try_next().await? else {
+        let Some(first_fragments) = fragment_stream.try_next().await? else {
             return Ok(None);
         };
-        let schema = first.schema();
-        let batches = futures::stream::once(async move { Ok(first) })
-            .chain(streams)
+        let first_scan = self.scan_fragments(
+            scan_options,
+            Arc::clone(&projection),
+            Arc::new(first_fragments),
+            None,
+        );
+        let final_projection = self.calculate_final_projection(first_scan.schema().as_ref())?;
+        let is_identity_proj = first_scan.schema().fields().len() == final_projection.len()
+            && first_scan
+                .schema()
+                .fields()
+                .iter()
+                .zip(final_projection.iter())
+                .all(|(field, (expr, out_name))| {
+                    field.name() == out_name
+                        && expr
+                            .downcast_ref::<expressions::Column>()
+                            .is_some_and(|col| col.name() == field.name())
+                });
+        let first_plan: Arc<dyn ExecutionPlan> = if is_identity_proj {
+            first_scan
+        } else {
+            Arc::new(DFProjectionExec::try_new(
+                final_projection.clone(),
+                first_scan,
+            )?)
+        };
+        let schema = first_plan.schema();
+        let first_batches = execute_plan(first_plan, exec_options.clone())?;
+
+        let template = self.clone();
+        let final_projection = if is_identity_proj {
+            None
+        } else {
+            Some(Arc::new(final_projection))
+        };
+        let rest_streams = fragment_stream.map(move |batch_res| {
+            let scanner = template.clone();
+            let projection = Arc::clone(&projection);
+            let exec_options = exec_options.clone();
+            let final_projection = final_projection.clone();
+            let fragments = batch_res?;
+            let scan = scanner.scan_fragments(
+                scan_options,
+                projection,
+                Arc::new(fragments),
+                None,
+            );
+            let plan: Arc<dyn ExecutionPlan> = match final_projection {
+                None => scan,
+                Some(fp) => Arc::new(DFProjectionExec::try_new(fp.as_ref().clone(), scan)?),
+            };
+            Ok::<_, datafusion::error::DataFusionError>(execute_plan(plan, exec_options)?)
+        });
+        let batches = futures::stream::once(async move { Ok(first_batches) })
+            .chain(rest_streams)
             .try_flatten();
         Ok(Some(DatasetRecordBatchStream::new(Box::pin(
             RecordBatchStreamAdapter::new(schema, batches),
@@ -493,7 +520,7 @@ impl Scanner {
                 ));
             }
             if output_limit.is_none() && self.dataset.is_manifest_lsm()
-                && let Some(stream) = self.stream_clean_packs().await?
+                && let Some(stream) = self.stream_lsm_packs().await?
             {
                 return Ok(stream);
             }

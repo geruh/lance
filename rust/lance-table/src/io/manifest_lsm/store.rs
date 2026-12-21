@@ -274,6 +274,7 @@ pub struct LsmReachableFiles {
 }
 
 /// Reader for Disaggregated Metadata LSM manifests with bounded [`SstCache`].
+#[derive(Clone)]
 pub struct LsmManifestReader {
     primary_store: Arc<ObjectStore>,
     primary_base: Path,
@@ -717,6 +718,445 @@ impl LsmManifestReader {
         let mut ordered: Vec<Fragment> = by_id.into_values().collect();
         ordered.sort_by_key(|f| f.id);
         Ok(ordered)
+    }
+
+    async fn read_frag_delta_sst_range(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        sst_ref: &pb::SstRef,
+        min_id: u64,
+        max_id: u64,
+    ) -> Result<Vec<pb::LsmFragDeltaAction>> {
+        let obj = sst_ref.object.as_ref().ok_or_else(|| {
+            Error::corrupt_file_named("manifest_lsm", "Delta SstRef missing object")
+        })?;
+        let resolved = resolve_nested_ref(parent_base_id, obj, &manifest.base_paths)?;
+        let (store, full_path) = resolve_object_store_and_path(
+            &self.primary_store,
+            &self.primary_base,
+            &manifest.base_paths,
+            &self.base_stores,
+            &resolved,
+        )?;
+        let meta = open_sst_meta(
+            &store,
+            &full_path,
+            sst_ref,
+            &resolved.content_hash,
+            resolved.file_size_bytes,
+            Some(&self.sst_cache),
+        )
+        .await?;
+        let leaf_futs = meta
+            .leaf_dir
+            .iter()
+            .filter(|d| d.max_frag_id >= min_id && d.min_frag_id <= max_id)
+            .map(|d| {
+                fetch_leaf_batch_cached(
+                    &store,
+                    &full_path,
+                    d.offset,
+                    d.length,
+                    &d.content_hash,
+                    Some(&self.sst_cache),
+                )
+            })
+            .collect::<Vec<_>>();
+        let batches = stream::iter(leaf_futs)
+            .buffered(LSM_READ_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut matched = Vec::new();
+        for batch in batches {
+            for mut act in materialize_frag_delta_batch(&batch, &meta.layout_dict)? {
+                if act.frag_id >= min_id && act.frag_id <= max_id {
+                    stamp_action_base_id(&mut act, resolved.effective_base_id);
+                    matched.push(act);
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Stream live fragments in canonical `frag_id` ascending order in bounded-memory region
+    /// batches (`Gap_0, Pack_0, Gap_1, ..., Gap_M`) for both clean and dirty snapshots.
+    ///
+    /// Peak memory is `O(1 L2 pack + overlapping region deltas)` rather than full-table hydration.
+    /// Verifies that the total number of yielded fragments matches `manifest_lsm.total_fragments`.
+    pub async fn stream_fragment_batches(
+        &self,
+        manifest: Arc<Manifest>,
+    ) -> Result<futures::stream::BoxStream<'static, Result<Vec<Fragment>>>> {
+        let Some(lsm) = manifest.manifest_lsm.clone() else {
+            let frags = manifest.fragments.to_vec();
+            let s = if frags.is_empty() {
+                stream::empty().boxed()
+            } else {
+                stream::once(async move { Ok(frags) }).boxed()
+            };
+            return Ok(s);
+        };
+        let loaded_sb = self.load_superblock(&manifest).await?;
+        let frag_root = loaded_sb
+            .superblock
+            .frag_root
+            .clone()
+            .unwrap_or_default();
+        let expected_total = lsm.total_fragments;
+        let reader = self.clone();
+
+        if !loaded_sb.inline_fragments.is_empty() || frag_root.l2_packs.is_empty() {
+            return Ok(stream::once(async move {
+                let ordered = reader.resolve_all_fragments(&manifest).await?;
+                if ordered.len() as u64 != expected_total {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!(
+                            "Fragment count mismatch: streamed {}, manifest expects {expected_total}",
+                            ordered.len()
+                        ),
+                    ));
+                }
+                Ok(ordered)
+            })
+            .filter(|res| {
+                let keep = !matches!(res, Ok(v) if v.is_empty());
+                async move { keep }
+            })
+            .boxed());
+        }
+
+        // Validate L2 packs are strictly ascending and non-overlapping.
+        let mut prev_max: Option<u64> = None;
+        for pack in &frag_root.l2_packs {
+            if pack.num_entries > 0 {
+                if pack.min_frag_id > pack.max_frag_id {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        "L2 pack has min_frag_id > max_frag_id",
+                    ));
+                }
+                if let Some(pm) = prev_max
+                    && pack.min_frag_id <= pm
+                {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        "L2 packs overlap or are out of order",
+                    ));
+                }
+                prev_max = Some(pack.max_frag_id);
+            }
+        }
+
+        // Clean fast path: zero delta steps, verify pack sum up front and stream each pack directly.
+        if lsm.frag_l0_tail.is_empty() && frag_root.l1_runs.is_empty() {
+            let sum = frag_root
+                .l2_packs
+                .iter()
+                .try_fold(0u64, |acc, p| acc.checked_add(p.num_entries));
+            if sum != Some(expected_total) {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    "L2 pack counts disagree with the snapshot",
+                ));
+            }
+            let parent = loaded_sb.effective_base_id;
+            let leaves = Arc::new(frag_root.l2_leaves);
+            let s = stream::iter(frag_root.l2_packs.into_iter().enumerate()).then(
+                move |(index, pack)| {
+                    let reader = reader.clone();
+                    let manifest = Arc::clone(&manifest);
+                    let leaves = Arc::clone(&leaves);
+                    async move {
+                        let start = leaves.partition_point(|l| (l.pack_idx as usize) < index);
+                        let end = leaves.partition_point(|l| (l.pack_idx as usize) <= index);
+                        let selected: Vec<&pb::LsmFlatLeafPtr> =
+                            leaves[start..end].iter().collect();
+                        reader
+                            .read_all_frag_base_pack(&manifest, parent, &pack, &selected)
+                            .await
+                    }
+                },
+            );
+            return Ok(s
+                .filter(|res| {
+                    let keep = !matches!(res, Ok(v) if v.is_empty());
+                    async move { keep }
+                })
+                .boxed());
+        }
+
+        // Dirty path: build disjoint sorted regions covering [0, u64::MAX] around L2 packs.
+        enum StreamRegion {
+            Gap {
+                min_id: u64,
+                max_id: u64,
+            },
+            Pack {
+                pack_idx: usize,
+                min_id: u64,
+                max_id: u64,
+            },
+        }
+        let mut regions = Vec::with_capacity(frag_root.l2_packs.len() * 2 + 1);
+        let mut cursor: Option<u64> = Some(0);
+        for (idx, pack) in frag_root.l2_packs.iter().enumerate() {
+            if pack.num_entries == 0 {
+                continue;
+            }
+            if let Some(c) = cursor
+                && c < pack.min_frag_id
+            {
+                regions.push(StreamRegion::Gap {
+                    min_id: c,
+                    max_id: pack.min_frag_id - 1,
+                });
+            }
+            regions.push(StreamRegion::Pack {
+                pack_idx: idx,
+                min_id: pack.min_frag_id,
+                max_id: pack.max_frag_id,
+            });
+            cursor = pack.max_frag_id.checked_add(1);
+        }
+        if let Some(c) = cursor {
+            regions.push(StreamRegion::Gap {
+                min_id: c,
+                max_id: u64::MAX,
+            });
+        }
+
+        // Capture owned chronological delta source descriptors once.
+        enum OwnedDeltaStep {
+            Inline(Vec<pb::LsmFragDeltaAction>),
+            Sst {
+                parent_base_id: Option<u32>,
+                sst_ref: pb::SstRef,
+            },
+        }
+        let mut delta_steps = Vec::new();
+        for run in &frag_root.l1_runs {
+            for part in &run.partitions {
+                delta_steps.push(OwnedDeltaStep::Sst {
+                    parent_base_id: loaded_sb.effective_base_id,
+                    sst_ref: part.clone(),
+                });
+            }
+        }
+        for entry in &lsm.frag_l0_tail {
+            match &entry.payload {
+                Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
+                    delta_steps.push(OwnedDeltaStep::Inline(delta.frag_actions.clone()));
+                }
+                Some(pb::l0_entry::Payload::SpilledSst(sst)) => {
+                    delta_steps.push(OwnedDeltaStep::Sst {
+                        parent_base_id: None,
+                        sst_ref: sst.clone(),
+                    });
+                }
+                None => {}
+            }
+        }
+
+        let parent = loaded_sb.effective_base_id;
+        let packs = Arc::new(frag_root.l2_packs);
+        let leaves = Arc::new(frag_root.l2_leaves);
+        let delta_steps = Arc::new(delta_steps);
+
+        struct RegionStreamState {
+            reader: LsmManifestReader,
+            manifest: Arc<Manifest>,
+            parent: Option<u32>,
+            packs: Arc<Vec<pb::LsmSstPackRef>>,
+            leaves: Arc<Vec<pb::LsmFlatLeafPtr>>,
+            delta_steps: Arc<Vec<OwnedDeltaStep>>,
+            regions: std::vec::IntoIter<StreamRegion>,
+            yielded: u64,
+            expected_total: u64,
+            done: bool,
+        }
+
+        let state = RegionStreamState {
+            reader,
+            manifest,
+            parent,
+            packs,
+            leaves,
+            delta_steps,
+            regions: regions.into_iter(),
+            yielded: 0,
+            expected_total,
+            done: false,
+        };
+
+        let s = stream::unfold(state, |mut st| async move {
+            if st.done {
+                return None;
+            }
+            loop {
+                let Some(region) = st.regions.next() else {
+                    st.done = true;
+                    if st.yielded != st.expected_total {
+                        return Some((
+                            Err(Error::corrupt_file_named(
+                                "manifest_lsm",
+                                format!(
+                                    "Fragment count mismatch: streamed {}, manifest expects {}",
+                                    st.yielded, st.expected_total
+                                ),
+                            )),
+                            st,
+                        ));
+                    }
+                    return None;
+                };
+                let (pack_idx, min_id, max_id) = match region {
+                    StreamRegion::Gap { min_id, max_id } => (None, min_id, max_id),
+                    StreamRegion::Pack {
+                        pack_idx,
+                        min_id,
+                        max_id,
+                    } => (Some(pack_idx), min_id, max_id),
+                };
+
+                // Pre-filter overlapping delta steps for this region.
+                let mut step_futs = Vec::new();
+                let mut inline_hits: Vec<(usize, Vec<pb::LsmFragDeltaAction>)> = Vec::new();
+                for (step_idx, step) in st.delta_steps.iter().enumerate() {
+                    match step {
+                        OwnedDeltaStep::Inline(acts) => {
+                            let matched: Vec<pb::LsmFragDeltaAction> = acts
+                                .iter()
+                                .filter(|a| a.frag_id >= min_id && a.frag_id <= max_id)
+                                .cloned()
+                                .collect();
+                            if !matched.is_empty() {
+                                inline_hits.push((step_idx, matched));
+                            }
+                        }
+                        OwnedDeltaStep::Sst {
+                            parent_base_id,
+                            sst_ref,
+                        } => {
+                            let overlaps = sst_ref.num_entries == 0
+                                || (sst_ref.max_frag_id >= min_id
+                                    && sst_ref.min_frag_id <= max_id);
+                            if overlaps {
+                                step_futs.push((step_idx, *parent_base_id, sst_ref.clone()));
+                            }
+                        }
+                    }
+                }
+
+                // If gap has zero overlapping deltas, skip in 0 GETs.
+                if pack_idx.is_none() && inline_hits.is_empty() && step_futs.is_empty() {
+                    continue;
+                }
+
+                let mut by_id: HashMap<u64, Fragment> = HashMap::new();
+                if let Some(pidx) = pack_idx {
+                    let pack = &st.packs[pidx];
+                    let start = st.leaves.partition_point(|l| (l.pack_idx as usize) < pidx);
+                    let end = st.leaves.partition_point(|l| (l.pack_idx as usize) <= pidx);
+                    let selected: Vec<&pb::LsmFlatLeafPtr> =
+                        st.leaves[start..end].iter().collect();
+                    let base_frags = match st
+                        .reader
+                        .read_all_frag_base_pack(&st.manifest, st.parent, pack, &selected)
+                        .await
+                    {
+                        Ok(f) => f,
+                        Err(e) => {
+                            st.done = true;
+                            return Some((Err(e), st));
+                        }
+                    };
+                    for frag in base_frags {
+                        if by_id.insert(frag.id, frag).is_some() {
+                            st.done = true;
+                            return Some((
+                                Err(Error::corrupt_file_named(
+                                    "manifest_lsm",
+                                    "Duplicate frag_id in L2 base pack",
+                                )),
+                                st,
+                            ));
+                        }
+                    }
+                }
+
+                // Fetch overlapping SST deltas concurrently, then merge with inline hits in exact
+                // chronological step order.
+                let sst_futs = step_futs
+                    .into_iter()
+                    .map(|(step_idx, pbase, sst_ref)| {
+                        let reader = st.reader.clone();
+                        let manifest = Arc::clone(&st.manifest);
+                        async move {
+                            let acts = reader
+                                .read_frag_delta_sst_range(&manifest, pbase, &sst_ref, min_id, max_id)
+                                .await?;
+                            Ok::<_, Error>((step_idx, acts))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let sst_hits: Vec<(usize, Vec<pb::LsmFragDeltaAction>)> =
+                    match stream::iter(sst_futs)
+                        .buffered(LSM_READ_CONCURRENCY)
+                        .try_collect()
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            st.done = true;
+                            return Some((Err(e), st));
+                        }
+                    };
+
+                let mut chronological = inline_hits;
+                chronological.extend(sst_hits);
+                chronological.sort_by_key(|(idx, _)| *idx);
+                for (_, acts) in chronological {
+                    for act in acts {
+                        let fid = act.frag_id;
+                        let prev = by_id.remove(&fid);
+                        match apply_frag_action_to_state(prev, act) {
+                            Ok(Some(next)) => {
+                                by_id.insert(fid, next);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                st.done = true;
+                                return Some((Err(e), st));
+                            }
+                        }
+                    }
+                }
+
+                if by_id.is_empty() {
+                    continue;
+                }
+                let mut batch: Vec<Fragment> = by_id.into_values().collect();
+                batch.sort_by_key(|f| f.id);
+                st.yielded = match st.yielded.checked_add(batch.len() as u64) {
+                    Some(v) => v,
+                    None => {
+                        st.done = true;
+                        return Some((
+                            Err(Error::corrupt_file_named(
+                                "manifest_lsm",
+                                "Fragment count overflow while streaming",
+                            )),
+                            st,
+                        ));
+                    }
+                };
+                return Some((Ok(batch), st));
+            }
+        });
+
+        Ok(s.boxed())
     }
 
     /// Batch lookup for an arbitrary slice of fragment IDs across both clean and dirty snapshots
