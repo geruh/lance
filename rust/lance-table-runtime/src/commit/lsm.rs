@@ -19,122 +19,28 @@ use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::io::manifest_lsm::{
     LsmCommitDelta, LsmConfig, build_lsm_commit_manifest, build_lsm_overwrite_manifest,
     build_lsm_restore_manifest, encode_index_metadata, index_sort_key, make_remove_frag_action,
-    make_replace_deletion_action, make_upsert_frag_action,
+    make_upsert_frag_action,
 };
 use lance_table::rowids::version::build_version_meta;
 use lance_table::rowids::{RowIdSequence, read_row_ids, write_row_ids};
-use lance_table::system_index::{frag_reuse::FRAG_REUSE_INDEX_NAME, mem_wal::MEM_WAL_INDEX_NAME};
-use lance_table::transaction::action::Footprint;
-use lance_table::transaction::{Operation, PreparedIndices, Transaction, UpdateMap};
+use lance_table::transaction::{Operation, Transaction, UpdateMap};
 
 use crate::Table;
 
-/// Resolve the write set without replacing the parent or its cached inventory.
-pub(super) async fn apply_inputs(
-    table: &Table,
-    operation: &Operation,
-    indices: &PreparedIndices,
-) -> Result<Vec<Fragment>> {
-    let parent = table.manifest.as_ref();
-    // MemWAL derives coverage against every live fragment at the read version.
-    // Fragment reuse translates retired IDs using whole-table membership.
-    let mut segments = HashSet::new();
-    for index in indices.original() {
-        if index.name == MEM_WAL_INDEX_NAME || index.name == FRAG_REUSE_INDEX_NAME {
-            return Err(Error::not_supported(format!(
-                "Manifest LSM sparse apply cannot derive coverage for {}",
-                index.name
-            )));
-        }
-        if matches!(operation, Operation::Delete { .. })
-            && index.fragment_bitmap.is_some()
-            && !segments.insert(&index.name)
-        {
-            return Err(Error::not_supported(format!(
-                "Deleting from Manifest LSM with multiple segments of {} needs live membership",
-                index.name
-            )));
-        }
-    }
-
-    let ids = match operation {
-        Operation::Append { fragments } => {
-            // Automatic IDs start above the watermark. A previously reserved
-            // ID can be lower and still needs an occupancy check.
-            if parent.max_fragment_id.is_none()
-                && parent
-                    .manifest_lsm
-                    .as_ref()
-                    .is_some_and(|m| m.total_fragments != 0)
-            {
-                return Err(Error::corrupt_file_named(
-                    "manifest_lsm",
-                    "Non-empty snapshot has no fragment ID watermark",
-                ));
-            }
-            let mut ids = fragments
-                .iter()
-                .filter_map(|f| {
-                    (f.id != 0 && parent.max_fragment_id().is_some_and(|high| f.id <= high))
-                        .then_some(f.id)
-                })
-                .collect::<Vec<_>>();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        }
-        Operation::Delete { .. } | Operation::DataReplacement { .. } => {
-            Footprint::operation_fragment_ids(operation)
-        }
-        _ => {
-            return Err(Error::internal(
-                "Unexpected operation in Manifest LSM sparse apply",
-            ));
-        }
-    };
-    let before =
-        lookup_fragments(&table.lsm_reader(), parent, &ids, &table.state.object_store).await?;
-    Ok(before.into_values().collect())
-}
-
-/// Encode the checked post-images. Membership in the input set distinguishes
-/// inserts, changes and removals without reinterpreting the submitted operation.
+/// Finalize the index domain after runtime coverage migration, then
+/// encode the checked fragment changes against this attempt's parent.
 pub(super) async fn encode_changes(
     table: &Table,
-    before: &[Fragment],
-    checked: &Manifest,
+    mut delta: LsmCommitDelta,
     indices: &[IndexMetadata],
-    uuid: &str,
+    tag: Option<String>,
 ) -> Result<Manifest> {
-    let mut frag_actions = Vec::with_capacity(checked.fragments.len().max(before.len()));
-    let mut old = before.iter().map(|f| (f.id, f)).collect::<HashMap<_, _>>();
-    for fragment in checked.fragments.iter() {
-        let prior = old.remove(&fragment.id);
-        if let Some(previous) = prior {
-            if previous == fragment {
-                continue;
-            }
-            if previous.deletion_file != fragment.deletion_file {
-                let mut deletion_only = previous.clone();
-                deletion_only
-                    .deletion_file
-                    .clone_from(&fragment.deletion_file);
-                if deletion_only == *fragment {
-                    frag_actions.push(make_replace_deletion_action(
-                        previous,
-                        fragment.deletion_file.as_ref(),
-                    )?);
-                    continue;
-                }
-            }
-        }
-        frag_actions.push(make_upsert_frag_action(prior, fragment)?);
+    if table.manifest.version.checked_add(1) != Some(delta.version) {
+        return Err(Error::internal(format!(
+            "Delta version {} cannot land on parent {}",
+            delta.version, table.manifest.version
+        )));
     }
-    for removed in old.into_values() {
-        frag_actions.push(make_remove_frag_action(removed)?);
-    }
-    frag_actions.sort_unstable_by_key(|a| a.frag_id);
-
     // Compare the stored list with the final list after coverage withdrawal.
     // Unchanged segments need no index action.
     let original = table.load_index_metadata().await?;
@@ -142,19 +48,9 @@ pub(super) async fn encode_changes(
         .iter()
         .map(|idx| ((idx.name.as_str(), idx.uuid), idx))
         .collect::<HashMap<_, _>>();
-    // Unchanged entries still use the parent's encoding. A new contract
-    // would require rewriting those entries as well.
     let contract = CoveringContract::of(&table.manifest);
     let track_minor = tracks_index_minor_versions(&table.manifest);
-    if (contract == CoveringContract::Suffix
-        && CoveringContract::of(checked) == CoveringContract::Independent)
-        || track_minor != tracks_index_minor_versions(checked)
-    {
-        return Err(Error::not_supported(
-            "A sparse Manifest LSM edit cannot change index encoding",
-        ));
-    }
-    let mut idx_actions = Vec::new();
+    let idx_actions = &mut delta.idx_actions;
     for index in indices {
         if prior.remove(&(index.name.as_str(), index.uuid)) == Some(index) {
             continue;
@@ -178,41 +74,17 @@ pub(super) async fn encode_changes(
     }
     idx_actions.sort_unstable_by(|a, b| a.index_key.cmp(&b.index_key));
 
-    if checked.data_storage_format != table.manifest.data_storage_format {
-        return Err(Error::not_supported(
-            "A sparse Manifest LSM edit cannot change the storage format",
-        ));
-    }
-    if checked.schema != table.manifest.schema {
-        return Err(Error::not_supported(
-            "A sparse Manifest LSM edit cannot change the schema",
-        ));
-    }
     let mut result = build_lsm_commit_manifest(
         &table.state.object_store,
         &table.state.base,
         &table.lsm_reader(),
         &table.manifest,
-        LsmCommitDelta {
-            tx_uuid: uuid.to_owned(),
-            version: checked.version,
-            timestamp_nanos: checked.timestamp_nanos,
-            frag_actions,
-            idx_actions,
-            updated_schema: None,
-            next_max_fragment_id: checked.max_fragment_id,
-            next_row_id: checked.next_row_id,
-            next_max_allocated_field_id: checked.max_allocated_field_id,
-            next_max_clustering_id: checked.max_clustering_id,
-            transaction_file: checked.transaction_file.clone(),
-            extra_reader_flags: checked.reader_feature_flags,
-            extra_writer_flags: checked.writer_feature_flags,
-        },
+        delta,
         &LsmConfig::default(),
     )
     .await?;
-    result.tag.clone_from(&checked.tag);
-    result.writer_version.clone_from(&checked.writer_version);
+    result.tag = tag;
+    result.writer_version = Some(Default::default());
     Ok(result)
 }
 

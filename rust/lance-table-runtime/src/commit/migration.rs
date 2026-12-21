@@ -49,19 +49,28 @@ pub(super) async fn migrate_manifest(
     manifest: &mut Manifest,
     recompute_stats: bool,
 ) -> Result<()> {
+    manifest.fragments =
+        migrate_fragment_stats(dataset, Arc::clone(&manifest.fragments), recompute_stats).await?;
+    Ok(())
+}
+
+pub(super) async fn migrate_fragment_stats(
+    dataset: &Table,
+    fragments: Arc<Vec<Fragment>>,
+    recompute_stats: bool,
+) -> Result<Arc<Vec<Fragment>>> {
     if !recompute_stats
-        && manifest.fragments.iter().all(|f| {
+        && fragments.iter().all(|f| {
             f.num_rows().map(|n| n > 0).unwrap_or(false)
                 && f.files.iter().all(|f| f.file_size_bytes.get().is_some())
         })
     {
-        return Ok(());
+        return Ok(fragments);
     }
 
-    manifest.fragments =
-        Arc::new(migrate_fragments(dataset, &manifest.fragments, recompute_stats).await?);
-
-    Ok(())
+    migrate_fragments(dataset, &fragments, recompute_stats)
+        .await
+        .map(Arc::new)
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
+use futures::future::Either;
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, strong_etag};
@@ -39,7 +40,7 @@ use super::index::{
 };
 use super::lineage::load_attempt_lineage;
 use super::lsm;
-use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
+use super::migration::{check_fragment_ids, fix_schema, migrate_fragment_stats, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
     verify_commit_outcome, write_manifest_file_for_transaction_with_barrier,
@@ -1364,8 +1365,8 @@ async fn commit_transaction_inner(
                     | Operation::DataReplacement { .. }
                     | Operation::Delete { .. }
             );
-        let mut inputs = None;
-        let (mut manifest, mut indices) = if is_lsm_commit && !checked_lsm {
+        let complete = |(manifest, indices)| (Either::Left(manifest), indices);
+        let (mut built, mut indices) = if is_lsm_commit && !checked_lsm {
             let timestamp_nanos = attempt_build_config
                 .timestamp_nanos()
                 .unwrap_or_else(|| hooks.timestamp_nanos());
@@ -1379,7 +1380,8 @@ async fn commit_transaction_inner(
                 &attempt_build_config,
                 timestamp_nanos,
             )
-            .await?
+            .await
+            .map(complete)?
         } else {
             match attempt_transaction.operation {
                 Operation::Restore { version } => {
@@ -1394,7 +1396,8 @@ async fn commit_transaction_inner(
                         transaction_file,
                         &dataset.manifest,
                     )
-                    .await?
+                    .await
+                    .map(complete)?
                 }
                 _ => {
                     let frag_reuse = match tagged_rewrite.take() {
@@ -1410,20 +1413,35 @@ async fn commit_transaction_inner(
                         hooks.index,
                     )
                     .await?;
-                    if checked_lsm {
-                        inputs = Some(
-                            lsm::apply_inputs(&dataset, &attempt_transaction.operation, &prepared)
-                                .await?,
-                        );
-                    }
-                    let built = attempt_transaction.build_manifest_with_preimages(
-                        Some(dataset.manifest.as_ref()),
-                        inputs.as_deref(),
-                        prepared,
-                        transaction_file,
-                        &attempt_build_config,
-                        read_version_state,
-                    )?;
+                    let built = if checked_lsm {
+                        let (delta, indices) = Box::pin(attempt_transaction.build_lsm_delta(
+                            &dataset.manifest,
+                            &dataset.lsm_reader(),
+                            prepared,
+                            transaction_file,
+                            &attempt_build_config,
+                            read_version_state,
+                            |fragments| {
+                                migrate_fragment_stats(
+                                    &dataset,
+                                    fragments,
+                                    dataset.manifest.writer_version.is_none(),
+                                )
+                            },
+                        ))
+                        .await?;
+                        Ok((Either::Right(delta), indices))
+                    } else {
+                        attempt_transaction
+                            .build_manifest_prepared_or_apply_error(
+                                Some(dataset.manifest.as_ref()),
+                                prepared,
+                                transaction_file,
+                                &attempt_build_config,
+                                read_version_state,
+                            )?
+                            .map(complete)
+                    };
                     // Only a rejection can come from a concurrent commit; Unsupported
                     // and Internal would recur on retry. At the read version the
                     // replay would repeat this apply.
@@ -1467,32 +1485,34 @@ async fn commit_transaction_inner(
             }
         };
 
-        manifest.version = target_version;
+        if let Either::Left(manifest) = &mut built {
+            manifest.version = target_version;
 
-        let previous_writer_version = &dataset.manifest.writer_version;
-        // The versions of Lance prior to when we started writing the writer version
-        // sometimes wrote incorrect `Fragment.physical_rows` values, so we should
-        // make sure to recompute them.
-        // See: https://github.com/lance-format/lance/issues/1531
-        let recompute_stats = previous_writer_version.is_none();
+            let previous_writer_version = &dataset.manifest.writer_version;
+            // The versions of Lance prior to when we started writing the writer version
+            // sometimes wrote incorrect `Fragment.physical_rows` values, so we should
+            // make sure to recompute them.
+            // See: https://github.com/lance-format/lance/issues/1531
+            let recompute_stats = previous_writer_version.is_none();
 
-        migrate_manifest(&dataset, &mut manifest, recompute_stats).await?;
+            migrate_manifest(&dataset, manifest, recompute_stats).await?;
 
-        fix_schema(&mut manifest)?;
-        validate_non_reusable_field_id_transition(
-            &dataset.manifest,
-            &manifest,
-            &attempt_transaction.operation,
-        )?;
+            fix_schema(manifest)?;
+            validate_non_reusable_field_id_transition(
+                &dataset.manifest,
+                manifest,
+                &attempt_transaction.operation,
+            )?;
 
-        lance_table::format::storage_contract::check_manifest_storage_version_for_commit(
-            &mut manifest,
-        )?;
-        check_fragment_ids(&manifest)?;
+            lance_table::format::storage_contract::check_manifest_storage_version_for_commit(
+                manifest,
+            )?;
+            check_fragment_ids(manifest)?;
+        }
 
         // Runs after the coverage derivation and can replace a fragment bitmap
         // while keeping its UUID, so anything it narrowed loses its position.
-        Box::pin(async {
+        let mut manifest = Box::pin(async {
             let recovered = finalize_index_coverage(
                 &dataset,
                 &attempt_transaction.operation,
@@ -1505,20 +1525,13 @@ async fn commit_transaction_inner(
                 &recovered,
                 target_version,
             )?;
-            if let Some(before) = &inputs {
-                lance_table::format::storage_contract::finalize_manifest_storage_version(
-                    &mut manifest,
-                )?;
-                lance_table::feature_flags::validate_data_overlay_files(&manifest)?;
-                manifest = lsm::encode_changes(
-                    &dataset,
-                    before,
-                    &manifest,
-                    &indices,
-                    &attempt_transaction.uuid,
-                )
-                .await?;
-            }
+            let manifest = match built {
+                Either::Left(manifest) => manifest,
+                Either::Right(delta) => {
+                    lsm::encode_changes(&dataset, delta, &indices, attempt_transaction.tag.clone())
+                        .await?
+                }
+            };
             validate_frag_reuse_history(
                 &transaction.operation,
                 &dataset,
@@ -1537,7 +1550,8 @@ async fn commit_transaction_inner(
                 &manifest,
                 &indices,
             )
-            .await
+            .await?;
+            Ok::<_, Error>(manifest)
         })
         .await?;
 

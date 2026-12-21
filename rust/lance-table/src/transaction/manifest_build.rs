@@ -11,18 +11,29 @@
 //! metadata it stamps, the validation that runs before it.
 
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
-    FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
+    AUTO_CLEANUP_INTERVAL_KEY, CoveringContract, FLAG_COVERED_INDEX_METADATA,
+    FLAG_FRAGMENT_REUSE_INDEX, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS,
+    FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY,
+    ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags,
+    apply_index_minor_versions, apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
     apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
     enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
     inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    tracks_index_minor_versions, validate_auto_cleanup_config, validate_data_overlay_files,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
+use crate::format::storage_contract::{
+    check_manifest_storage_version_for_commit, finalize_manifest_storage_version,
+};
+use crate::io::manifest_lsm::{
+    LsmCommitDelta, LsmManifestReader, make_remove_frag_action, make_replace_deletion_action,
+    make_upsert_frag_action, store::LSM_READ_CONCURRENCY,
+};
+use crate::transaction::action::Footprint;
+use crate::transaction::validate_non_reusable_field_id_transition;
+use futures::stream::{self, StreamExt, TryStreamExt};
 
 // The clustering object visits the last `build_manifest` performed, so a test
 // can assert on the real commit path rather than on the accumulator alone.
@@ -78,6 +89,82 @@ use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// A missing entry means the lookup was never completed. An explicit None
+/// proves absence on this exact landing snapshot, including a reserved ID.
+struct ResolvedFragments<'a> {
+    parent: &'a Manifest,
+    entries: Vec<(u64, Option<Fragment>)>,
+}
+
+impl<'a> ResolvedFragments<'a> {
+    async fn resolve(
+        reader: &LsmManifestReader,
+        parent: &'a Manifest,
+        ids: &[u64],
+    ) -> Result<Self> {
+        let entries = stream::iter(ids.iter().copied())
+            .map(|id| async move {
+                let found = reader.lookup_fragment(parent, id).await?;
+                Ok::<_, Error>((id, found))
+            })
+            .buffered(LSM_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(Self { parent, entries })
+    }
+
+    fn into_preimages(
+        self,
+        parent: &Manifest,
+        ids: &[u64],
+        operation: &Operation,
+    ) -> Result<Vec<Fragment>> {
+        if !std::ptr::eq(self.parent, parent) {
+            return Err(Error::invalid_input(format!(
+                "Resolved fragment inputs belong to another snapshot (resolved version {}, landing version {})",
+                self.parent.version, parent.version
+            )));
+        }
+        let mut entries = self.entries.into_iter();
+        let mut before = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let Some((key, found)) = entries.next() else {
+                return Err(Error::internal(format!(
+                    "Unresolved fragment {id} at version {}",
+                    parent.version
+                )));
+            };
+            if key != id || found.as_ref().is_some_and(|fragment| fragment.id != id) {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "Expected fragment {id}, received key {key} and fragment {:?} at version {}",
+                        found.as_ref().map(|fragment| fragment.id),
+                        parent.version
+                    ),
+                ));
+            }
+            match found {
+                Some(fragment) => before.push(fragment),
+                None if matches!(operation, Operation::Append { .. }) => {}
+                None => {
+                    return Err(Error::invalid_input(format!(
+                        "Required fragment {id} is absent at version {}",
+                        parent.version
+                    )));
+                }
+            }
+        }
+        if let Some((id, _)) = entries.next() {
+            return Err(Error::internal(format!(
+                "Unexpected fragment lookup {id} at version {}",
+                parent.version
+            )));
+        }
+        Ok(before)
+    }
+}
 
 /// Table config key that opts a table into re-encoding its inline row id
 /// sequences in the smallest wire form (`RowIdSequence::reencode`), clustered
@@ -928,11 +1015,8 @@ impl Transaction {
         )
     }
 
-    /// Commit-runtime entry point for a pinned parent and its resolved write set.
-    ///
-    /// With explicit preimages, the returned fragment list contains only the
-    /// checked post-images of that set. It must be encoded against the parent
-    /// before publication. Never substitute a partial snapshot for the parent.
+    /// This compatibility entry point can only return complete flat manifests.
+    /// External commits must consume a delta bound to the landing parent.
     #[doc(hidden)]
     pub fn build_manifest_with_preimages(
         &self,
@@ -943,19 +1027,234 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
-        if preimages.is_some()
-            && (!current_manifest.is_some_and(Manifest::is_lsm)
-                || !matches!(
-                    self.operation,
-                    Operation::Append { .. }
-                        | Operation::Delete { .. }
-                        | Operation::DataReplacement { .. }
-                ))
-        {
-            return Err(Error::invalid_input(
-                "Explicit preimages require a supported Manifest LSM operation",
+        if preimages.is_some() || current_manifest.is_some_and(Manifest::is_lsm) {
+            return Err(Error::not_supported(
+                "A flat manifest cannot be built from a partial inventory or Manifest LSM parent",
             ));
         }
+        self.apply_to_fragments(
+            current_manifest,
+            None,
+            prepared,
+            transaction_file_path,
+            config,
+            read_version_state,
+        )
+    }
+
+    /// Apply against one immutable external parent. Only an LSM delta and
+    /// the index list may leave this function. The local scratch manifest
+    /// describes the touched records and cannot be passed to publication.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_lsm_delta<F>(
+        &self,
+        parent: &Manifest,
+        reader: &LsmManifestReader,
+        prepared: PreparedIndices,
+        transaction_file_path: &str,
+        config: &ManifestBuildConfig,
+        read_version_state: Option<ReadVersionState<'_>>,
+        migrate: impl FnOnce(Arc<Vec<Fragment>>) -> F,
+    ) -> Result<(LsmCommitDelta, Vec<IndexMetadata>)>
+    where
+        F: Future<Output = Result<Arc<Vec<Fragment>>>>,
+    {
+        let operation = &self.operation;
+        if !parent.is_lsm()
+            || config.migration_next_row_id().is_some()
+            || config.activate_non_reusable_field_ids()
+        {
+            return Err(Error::not_supported(
+                "Sparse apply requires a Manifest LSM parent without an ID migration",
+            ));
+        }
+        // MemWAL derives coverage against every live fragment at the read version.
+        // Fragment reuse translates retired IDs using whole-table membership.
+        let mut segments = HashSet::new();
+        for index in prepared.original() {
+            if index.name == MEM_WAL_INDEX_NAME || index.name == FRAG_REUSE_INDEX_NAME {
+                return Err(Error::not_supported(format!(
+                    "Manifest LSM sparse apply cannot derive coverage for {}",
+                    index.name
+                )));
+            }
+            if matches!(operation, Operation::Delete { .. })
+                && index.fragment_bitmap.is_some()
+                && !segments.insert(&index.name)
+            {
+                return Err(Error::not_supported(format!(
+                    "Deleting from Manifest LSM with multiple segments of {} needs live membership",
+                    index.name
+                )));
+            }
+        }
+
+        let ids = match operation {
+            Operation::Append { fragments } => {
+                // Automatic IDs start above the watermark. A previously reserved
+                // ID can be lower and still needs an occupancy check.
+                if parent.max_fragment_id.is_none()
+                    && parent
+                        .manifest_lsm
+                        .as_ref()
+                        .is_some_and(|m| m.total_fragments != 0)
+                {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        "Non-empty snapshot has no fragment ID watermark",
+                    ));
+                }
+                let mut ids = fragments
+                    .iter()
+                    .filter_map(|f| {
+                        (f.id != 0 && parent.max_fragment_id().is_some_and(|high| f.id <= high))
+                            .then_some(f.id)
+                    })
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
+            Operation::Delete { .. } | Operation::DataReplacement { .. } => {
+                Footprint::operation_fragment_ids(operation)
+            }
+            _ => {
+                return Err(Error::not_supported(
+                    "Operation cannot be applied to sparse Manifest LSM inputs",
+                ));
+            }
+        };
+
+        let before = ResolvedFragments::resolve(reader, parent, &ids)
+            .await?
+            .into_preimages(parent, &ids, operation)?;
+        let (mut checked, indices) = self
+            .apply_to_fragments(
+                Some(parent),
+                Some(&before),
+                prepared,
+                transaction_file_path,
+                config,
+                read_version_state,
+            )?
+            .map_err(Error::from)?;
+        // Old files may lack row counts or sizes. A migration may only
+        // enrich the same records, never remove a required output.
+        let migrated = migrate(Arc::clone(&checked.fragments)).await?;
+        if !Arc::ptr_eq(&checked.fragments, &migrated)
+            && !checked
+                .fragments
+                .iter()
+                .map(|f| f.id)
+                .eq(migrated.iter().map(|f| f.id))
+        {
+            return Err(Error::internal(
+                "Migration changed the sparse fragment write set",
+            ));
+        }
+        checked.fragments = migrated;
+        if let Some(pair) = checked
+            .fragments
+            .windows(2)
+            .find(|pair| pair[0].id >= pair[1].id)
+        {
+            return Err(Error::invalid_input(format!(
+                "Fragment ids must be strictly ordered and unique, found {} and {}",
+                pair[0].id, pair[1].id
+            )));
+        }
+        if let Some((id, field)) = Self::duplicate_file_field_id(&checked.fragments) {
+            return Err(Error::invalid_input(format!(
+                "Fragment {id} has multiple providers of field {field}"
+            )));
+        }
+        validate_non_reusable_field_id_transition(parent, &checked, operation)?;
+        check_manifest_storage_version_for_commit(&mut checked)?;
+        finalize_manifest_storage_version(&mut checked)?;
+        validate_data_overlay_files(&checked)?;
+        if checked.data_storage_format != parent.data_storage_format {
+            return Err(Error::not_supported(
+                "A sparse Manifest LSM edit cannot change the storage format",
+            ));
+        }
+        if checked.schema != parent.schema {
+            return Err(Error::not_supported(
+                "A sparse Manifest LSM edit cannot change the schema",
+            ));
+        }
+
+        // Unchanged entries still use the parent's encoding. A new contract
+        // would require rewriting those entries as well.
+        let contract = CoveringContract::of(parent);
+        let track_minor = tracks_index_minor_versions(parent);
+        if (contract == CoveringContract::Suffix
+            && CoveringContract::of(&checked) == CoveringContract::Independent)
+            || track_minor != tracks_index_minor_versions(&checked)
+        {
+            return Err(Error::not_supported(
+                "A sparse Manifest LSM edit cannot change index encoding",
+            ));
+        }
+
+        let mut frag_actions = Vec::with_capacity(checked.fragments.len().max(before.len()));
+        let mut old = before.iter().map(|f| (f.id, f)).collect::<HashMap<_, _>>();
+        for fragment in checked.fragments.iter() {
+            let prior = old.remove(&fragment.id);
+            if let Some(previous) = prior {
+                if previous == fragment {
+                    continue;
+                }
+                if previous.deletion_file != fragment.deletion_file {
+                    let mut deletion_only = previous.clone();
+                    deletion_only
+                        .deletion_file
+                        .clone_from(&fragment.deletion_file);
+                    if deletion_only == *fragment {
+                        frag_actions.push(make_replace_deletion_action(
+                            previous,
+                            fragment.deletion_file.as_ref(),
+                        )?);
+                        continue;
+                    }
+                }
+            }
+            frag_actions.push(make_upsert_frag_action(prior, fragment)?);
+        }
+        for removed in old.into_values() {
+            frag_actions.push(make_remove_frag_action(removed)?);
+        }
+        frag_actions.sort_unstable_by_key(|a| a.frag_id);
+
+        Ok((
+            LsmCommitDelta {
+                tx_uuid: self.uuid.clone(),
+                version: checked.version,
+                timestamp_nanos: checked.timestamp_nanos,
+                frag_actions,
+                idx_actions: Vec::new(),
+                updated_schema: None,
+                next_max_fragment_id: checked.max_fragment_id,
+                next_row_id: checked.next_row_id,
+                next_max_allocated_field_id: checked.max_allocated_field_id,
+                next_max_clustering_id: checked.max_clustering_id,
+                transaction_file: checked.transaction_file.clone(),
+                extra_reader_flags: checked.reader_feature_flags,
+                extra_writer_flags: checked.writer_feature_flags,
+            },
+            indices,
+        ))
+    }
+
+    fn apply_to_fragments(
+        &self,
+        current_manifest: Option<&Manifest>,
+        preimages: Option<&[Fragment]>,
+        prepared: PreparedIndices,
+        transaction_file_path: &str,
+        config: &ManifestBuildConfig,
+        read_version_state: Option<ReadVersionState<'_>>,
+    ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
         // The production commit loop calls this path directly, so the only
         // operation that applies a definitions list has to be enforced here
         // rather than in the convenience wrapper: anything else would ignore
@@ -4245,6 +4544,111 @@ mod tests {
             error.to_string().contains("assembled by the commit path"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn sparse_lookup_distinguishes_unresolved_reserved_and_missing_inputs() {
+        let parent = sample_manifest_with_fragments(0..2);
+        let reserved = Operation::Append {
+            fragments: vec![Fragment::new(5)],
+        };
+        let missing = ResolvedFragments {
+            parent: &parent,
+            entries: Vec::new(),
+        };
+        let err = missing
+            .into_preimages(&parent, &[5], &reserved)
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }), "{err}");
+        assert!(err.to_string().contains("Unresolved fragment 5"), "{err}");
+
+        let absent = || ResolvedFragments {
+            parent: &parent,
+            entries: vec![(5, None)],
+        };
+        assert!(
+            absent()
+                .into_preimages(&parent, &[5], &reserved)
+                .unwrap()
+                .is_empty()
+        );
+        let delete = Operation::Delete {
+            updated_fragments: Vec::new(),
+            deleted_fragment_ids: vec![5],
+            predicate: "true".into(),
+        };
+        let err = absent().into_preimages(&parent, &[5], &delete).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string().contains("Required fragment 5 is absent"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sparse_lookup_requires_every_target_and_the_same_snapshot() {
+        let parent = sample_manifest_with_fragments(0..2);
+        let other = sample_manifest_with_fragments(0..2);
+        assert_eq!(parent.version, other.version);
+        let delete = Operation::Delete {
+            updated_fragments: Vec::new(),
+            deleted_fragment_ids: vec![0, 1],
+            predicate: "true".into(),
+        };
+        let lookup = |entries| ResolvedFragments {
+            parent: &parent,
+            entries,
+        };
+        let first = (0, Some(parent.fragments[0].clone()));
+        let second = (1, Some(parent.fragments[1].clone()));
+        let ids = Footprint::operation_fragment_ids(&delete);
+        let err = lookup(vec![first.clone()])
+            .into_preimages(&parent, &ids, &delete)
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }), "{err}");
+        assert!(err.to_string().contains("Unresolved fragment 1"), "{err}");
+        let err = lookup(vec![first.clone(), first.clone()])
+            .into_preimages(&parent, &ids, &delete)
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+        assert!(err.to_string().contains("Expected fragment 1"), "{err}");
+        let err = lookup(vec![first.clone(), second.clone()])
+            .into_preimages(&other, &ids, &delete)
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("another snapshot"), "{err}");
+        let found = lookup(vec![first, second])
+            .into_preimages(&parent, &ids, &delete)
+            .unwrap();
+        assert_eq!(&found, parent.fragments.as_ref());
+    }
+
+    #[test]
+    fn sparse_preimages_cannot_escape_as_a_flat_manifest() {
+        let parent = sample_manifest_with_fragments(0..2);
+        let transaction = Transaction::new(parent.version, row_mutation("delete"), None);
+        let config = default_build_config();
+        let prepared = transaction
+            .prepare_indices(
+                Some(&parent),
+                Vec::new(),
+                &config,
+                None,
+                FragReuseUpdate::None,
+            )
+            .unwrap();
+        let err = transaction
+            .build_manifest_with_preimages(
+                Some(&parent),
+                Some(&parent.fragments[..1]),
+                prepared,
+                "sparse.txn",
+                &config,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+        assert!(err.to_string().contains("partial inventory"), "{err}");
     }
 
     fn sample_manifest_with_fragments(ids: std::ops::Range<u64>) -> Manifest {
