@@ -89,6 +89,7 @@ struct Trace {
     train_every: usize,
     soft: usize,
     hard: usize,
+    audit_additions: bool,
 }
 
 impl Trace {
@@ -869,6 +870,134 @@ async fn run_wave(
     Ok(())
 }
 
+// Size probe only. No writer consumes this envelope. The surrounding action
+// already carries the fragment ID, visibility and deletion preconditions.
+#[derive(Clone, Message)]
+struct Addition {
+    #[prost(uint64, tag = "1")]
+    parent: u64,
+    #[prost(bytes, tag = "2")]
+    digest: Vec<u8>,
+    #[prost(message, required, tag = "3")]
+    file: pb::DataFile,
+}
+
+impl Addition {
+    fn replay(&self, version: u64, before: &pb::DataFragment) -> Option<pb::DataFragment> {
+        if version != self.parent
+            || self.digest.as_slice() != blake3::hash(&before.encode_to_vec()).as_bytes()
+            || before.files.iter().any(|f| {
+                f.path == self.file.path || f.fields.iter().any(|id| self.file.fields.contains(id))
+            })
+        {
+            return None;
+        }
+        let mut after = before.clone();
+        after.files.push(self.file.clone());
+        Some(after)
+    }
+}
+
+// Audit retained publications after the timed workload. Every nested field we
+// resize has a one-byte key (files, post-image, action, inline delta, L0 entry).
+async fn audit_additions(t: &Trace, writer: &Dataset, first: u64) -> Result<()> {
+    let frame = |n: usize| 1 + prost::length_delimiter_len(n) + n;
+    let archive = Dataset::open(writer.uri()).await?;
+    let store = archive.object_store(None).await?;
+    assert_ne!(
+        store.io_tracker().counter_id(),
+        writer.object_store(None).await?.io_tracker().counter_id()
+    );
+    let mut previous = archive
+        .checkout_version(first)
+        .await?
+        .resolve_fragments()
+        .await?;
+    assert!(
+        !archive.manifest().uses_stable_row_ids(),
+        "lineage updates require a different action"
+    );
+    let mut evidence = std::collections::HashMap::new();
+    let mut step = 0usize;
+    for v in first + 1..=writer.version_id() {
+        let ds = archive.checkout_version(v).await?;
+        assert_eq!(ds.version_id(), v);
+        let lsm = ds.manifest().manifest_lsm.as_ref().unwrap();
+        assert_eq!(lsm.parent_version, Some(v - 1));
+        let current = ds.resolve_fragments().await?;
+        assert_eq!((previous.len(), current.len()), (t.fragments, t.fragments));
+        let changed = previous != current;
+        if changed {
+            step += 1;
+            for (old, new) in previous.iter().zip(current.iter()) {
+                let before = pb::DataFragment::from(old);
+                let after = pb::DataFragment::from(new);
+                // Never generalize protobuf byte equality to unordered metadata maps.
+                assert!(before.metadata.is_empty() && after.metadata.is_empty());
+                let file = after.files.last().unwrap().clone();
+                assert_eq!(file.fields, [ds.schema().fields[step + 1].id]);
+                let probe = Addition {
+                    parent: v - 1,
+                    digest: blake3::hash(&before.encode_to_vec()).as_bytes().to_vec(),
+                    file,
+                }
+                .encode_to_vec();
+                let action = Addition::decode(probe.as_slice())?;
+                assert_eq!(action.replay(v - 1, &before).as_ref(), Some(&after));
+                assert!(action.replay(v, &before).is_none());
+                assert!(action.replay(v - 1, &after).is_none());
+                let mut stale = before.clone();
+                stale.files[0].path.push('x');
+                assert!(action.replay(v - 1, &stale).is_none());
+                let files: usize = before.files.iter().map(Message::encoded_len).sum();
+                let framed: usize = before.files.iter().map(|f| frame(f.encoded_len())).sum();
+                let hash = blake3::hash(&after.encode_to_vec());
+                assert!(
+                    evidence
+                        .insert((v, old.id), (hash, files, framed, probe.len()))
+                        .is_none()
+                );
+            }
+        }
+        let (mut actual, mut guarded, mut repeated, mut repeated_framed) =
+            (0usize, 0usize, 0usize, 0usize);
+        let mut entries = 0usize;
+        let (mut inline, mut spills) = (0, 0);
+        for entry in &lsm.frag_l0_tail {
+            let Some(pb::l0_entry::Payload::InlineDelta(delta)) = &entry.payload else {
+                spills += 1;
+                continue;
+            };
+            inline += 1;
+            assert_eq!(delta.frag_actions.len(), t.fragments);
+            let mut compact = delta.encoded_len();
+            for a in &delta.frag_actions {
+                let Some(pb::lsm_frag_delta_action::Action::UpsertFragment(image)) = &a.action
+                else {
+                    panic!("expected full fragment addition");
+                };
+                let (hash, files, framed, payload) = evidence[&(entry.seq, a.frag_id)];
+                assert_eq!(hash, blake3::hash(&image.encode_to_vec()));
+                repeated += files;
+                repeated_framed += framed;
+                let size = a.encoded_len() - frame(image.encoded_len()) + frame(payload);
+                compact = compact - frame(a.encoded_len()) + frame(size);
+            }
+            entries += entry.encoded_len();
+            actual += frame(entry.encoded_len());
+            guarded += frame(entry.encoded_len() - frame(delta.encoded_len()) + frame(compact));
+        }
+        t.log("addition_probe", json!({"version":v,"parent":v-1,"step":step,
+            "validated":if changed {t.fragments} else {0},"inline":inline,"spills":spills,
+            "inline_entry_pb_bytes":entries,"inline_queue_bytes":actual,"guarded_queue_bytes":guarded,
+            "previous_file_pb_bytes":repeated,"previous_file_framed_bytes":repeated_framed,
+            "diagnostic_io":io(&store.io_stats_incremental())}));
+        previous = current;
+    }
+    assert_eq!(step, t.groups + 1);
+    Ok(())
+}
+
 async fn exercise(t: &Trace, uri: &str, lsm: bool, trial: usize) -> Result<()> {
     if lsm {
         let start = Instant::now();
@@ -889,6 +1018,7 @@ async fn exercise(t: &Trace, uri: &str, lsm: bool, trial: usize) -> Result<()> {
     let elapsed = start.elapsed();
     let counts = allocations();
     assert_eq!(ds.is_manifest_lsm(), lsm);
+    let first = ds.version_id();
     let store = ds.object_store(None).await?;
     t.log("open",json!({"elapsed_ns":elapsed.as_nanos(),"allocs_bytes":counts,"io":io(&store.io_stats_incremental())}));
     let mut expected = Expected {
@@ -1034,6 +1164,9 @@ async fn exercise(t: &Trace, uri: &str, lsm: bool, trial: usize) -> Result<()> {
     }
     checkpoint(t, uri, "final", &expected, Some(reader)).await?;
     costs.report(t);
+    if lsm && t.audit_additions {
+        Box::pin(audit_additions(t, &ds, first)).await?;
+    }
     Ok(())
 }
 
@@ -1074,6 +1207,7 @@ async fn paired_local_dataset_traces() -> Result<()> {
         train_every: number("LSM_TRAIN_EVERY", 0),
         soft: number("LSM_SOFT", 0),
         hard: number("LSM_HARD", 8),
+        audit_additions: number("LSM_AUDIT_ADDITIONS", 0) == 1,
         case,
     };
     assert!(trials > 0 && t.fragments > 0 && t.rows > 0 && t.groups > 0 && t.width > 0);
@@ -1086,6 +1220,9 @@ async fn paired_local_dataset_traces() -> Result<()> {
             (550, 100, 1, 10)
         );
         assert!(matches!(t.shape.as_str(), "contiguous" | "scattered"));
+    }
+    if t.audit_additions {
+        assert!(t.case == "evolution" && t.width == 1 && mode != "flat");
     }
     let fixture = tempfile::tempdir()?;
     Box::pin(seed(&t, fixture.path().to_str().unwrap())).await?;
@@ -1106,7 +1243,10 @@ async fn paired_local_dataset_traces() -> Result<()> {
                 "group_width":t.width,"updates":t.updates,"touch":t.touch,"shape":t.shape,
                 "writers":t.writers,"train_every":t.train_every,"soft":t.soft,"hard":t.hard,"trial":trial,"order":order,"lsm":lsm,
                 "leaf_entries":config().leaf_entries,"pack_leaves":config().sst_leaves});
-            t.log("start", json!({"seed":9244+trial}));
+            t.log(
+                "start",
+                json!({"seed":9244+trial,"audit_additions":t.audit_additions}),
+            );
             let result = Box::pin(exercise(&t, table.to_str().unwrap(), lsm, trial)).await;
             if let Err(ref error) = result {
                 t.log("error",json!({"message":error.to_string(),"refused":matches!(error,Error::NotSupported{..})}));
