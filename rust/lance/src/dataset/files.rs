@@ -30,7 +30,7 @@ use crate::Dataset;
 use crate::dataset::files::arrow::{TRACKED_FILES_SCHEMA, TrackedFileBatch};
 use crate::dataset::files::file_types::FileType;
 use crate::dataset::files::scan::{ManifestScan, scan_manifests};
-use crate::dataset::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
+use crate::dataset::{DATA_DIR, TRANSACTIONS_DIR};
 use lance_core::utils::blob::blob_path;
 use lance_core::{Error, Result};
 use lance_table::io::deletion::relative_deletion_file_path;
@@ -195,54 +195,53 @@ fn manifest_file_batches<'a>(
 }
 
 async fn get_index_files(
-    uuids: impl IntoIterator<Item = Uuid>,
-    base: &Path,
-    object_store: &lance_io::object_store::ObjectStore,
-    cache: &mut HashMap<Uuid, Vec<object_store::ObjectMeta>>,
-) -> Result<Vec<Path>> {
-    let uuids: Vec<Uuid> = uuids.into_iter().collect();
-
-    // Phase 1: list uncached UUID directories concurrently.
-    let uncached: Vec<Uuid> = uuids
-        .iter()
-        .filter(|uuid| !cache.contains_key(*uuid))
-        .copied()
-        .collect();
-    if !uncached.is_empty() {
-        let parallelism = object_store.io_parallelism();
-        // Clone for use in async move closures (ObjectStore is Arc-backed).
-        let base_owned = base.clone();
-        let os = object_store.clone();
-        let new_entries: Vec<(Uuid, Vec<object_store::ObjectMeta>)> =
-            futures::stream::iter(uncached)
-                .map(|uuid| {
-                    let base = base_owned.clone();
-                    let os = os.clone();
-                    async move {
-                        let prefix = base.join(INDICES_DIR).join(uuid.to_string());
-                        let files: Vec<object_store::ObjectMeta> =
-                            os.list(Some(prefix)).try_collect().await?;
-                        lance_core::Result::Ok((uuid, files))
-                    }
-                })
-                .buffer_unordered(parallelism)
-                .try_collect()
-                .await?;
-
-        // Phase 2: insert results into cache (serial, no contention).
-        cache.extend(new_entries);
+    version: u64,
+    indexes: &[IndexMetadata],
+    base_paths: &HashMap<u32, lance_table::format::BasePath>,
+    default_uri: &str,
+    storage: &TableStorage,
+    cache: &mut HashMap<(String, Uuid), Vec<Path>>,
+) -> Result<Vec<RecordBatch>> {
+    let mut by_base: HashMap<String, Vec<Path>> = HashMap::new();
+    for idx in indexes {
+        let base_uri = idx
+            .base_id
+            .and_then(|id| base_paths.get(&id))
+            .map_or(default_uri, |bp| bp.path.as_str());
+        let key = (base_uri.to_string(), idx.uuid);
+        let paths = if let Some(cached) = cache.get(&key) {
+            cached.clone()
+        } else {
+            let store = storage.object_store(idx.base_id, base_paths).await?;
+            let indices_dir = storage.indice_files_dir(idx, base_paths)?;
+            let prefix = indices_dir.clone().join(idx.uuid.to_string());
+            let base_root = match idx.base_id.and_then(|id| base_paths.get(&id)) {
+                Some(bp) if bp.is_dataset_root => {
+                    let parts: Vec<_> = indices_dir.parts().collect();
+                    Path::from_iter(parts.into_iter().rev().skip(1).rev())
+                }
+                Some(_) => indices_dir,
+                None => storage.base.clone(),
+            };
+            let listed: Vec<object_store::ObjectMeta> =
+                store.list(Some(prefix)).try_collect().await?;
+            let rel: Vec<Path> = listed
+                .into_iter()
+                .map(|meta| remove_prefix(&meta.location, &base_root))
+                .collect();
+            cache.insert(key.clone(), rel.clone());
+            rel
+        };
+        if !paths.is_empty() {
+            by_base.entry(key.0).or_default().extend(paths);
+        }
     }
 
-    // Phase 3: collect paths for the requested UUIDs in order.
-    let mut paths = Vec::new();
-    for uuid in &uuids {
-        paths.extend(
-            cache[uuid]
-                .iter()
-                .map(|meta| remove_prefix(&meta.location, base)),
-        );
+    let mut batches = Vec::with_capacity(by_base.len());
+    for (base_uri, paths) in by_base {
+        batches.push(index_file_batch(version, &base_uri, &paths).await?);
     }
-    Ok(paths)
+    Ok(batches)
 }
 
 async fn index_file_batch(version: u64, base_uri: &str, paths: &[Path]) -> Result<RecordBatch> {
@@ -643,7 +642,6 @@ impl Dataset {
     ) -> SendableRecordBatchStream {
         let uri = self.uri().to_string();
         let object_store = self.table_state.object_store.clone();
-        let base = self.table_state.base.clone();
         let storage = Arc::new(self.table_state.to_storage());
 
         // Pipeline architecture:
@@ -659,8 +657,11 @@ impl Dataset {
         // Output channel: Emitter, IndexLister, and BlobScanner all send batches here.
         let (tx, rx) = tokio::sync::mpsc::channel::<datafusion::error::Result<RecordBatch>>(4);
         // Index channel: Emitter -> IndexLister.
-        let (tx_indexes, mut rx_indexes) =
-            tokio::sync::mpsc::channel::<(u64, Vec<IndexMetadata>)>(8);
+        let (tx_indexes, mut rx_indexes) = tokio::sync::mpsc::channel::<(
+            u64,
+            Vec<IndexMetadata>,
+            HashMap<u32, lance_table::format::BasePath>,
+        )>(8);
         // Blob channel: Emitter -> BlobScanner (only receives manifests with Blob v2 fields).
         let (tx_blobs, mut rx_blobs) = tokio::sync::mpsc::channel::<Arc<Manifest>>(4);
 
@@ -702,11 +703,21 @@ impl Dataset {
                 // of the scan's memory budget.
                 let version = scanned.manifest.version;
                 let indexes = std::mem::take(&mut scanned.indexes);
+                let base_paths = if indexes.is_empty() {
+                    HashMap::new()
+                } else {
+                    scanned.manifest.base_paths.clone()
+                };
                 let blob_manifest = (!blob_leaf_paths(&scanned.manifest.schema).is_empty())
                     .then(|| Arc::clone(&scanned.manifest));
                 drop(scanned);
 
-                if !indexes.is_empty() && tx_indexes.send((version, indexes)).await.is_err() {
+                if !indexes.is_empty()
+                    && tx_indexes
+                        .send((version, indexes, base_paths))
+                        .await
+                        .is_err()
+                {
                     return;
                 }
                 if let Some(manifest) = blob_manifest
@@ -729,24 +740,23 @@ impl Dataset {
         // Lists index directories and emits index file batches.
         let tx_idx = tx.clone();
         let uri_idx = uri.clone();
-        let os_idx = object_store.clone();
-        let base_idx = base;
+        let storage_idx = Arc::clone(&storage);
         lance_core::utils::tokio::spawn(async move {
-            let mut uuid_cache: HashMap<Uuid, Vec<object_store::ObjectMeta>> = HashMap::new();
-            while let Some((version, indexes)) = rx_indexes.recv().await {
-                let uuids: Vec<Uuid> = indexes.iter().map(|idx| idx.uuid).collect();
-                match get_index_files(uuids, &base_idx, &os_idx, &mut uuid_cache).await {
-                    Ok(index_paths) if !index_paths.is_empty() => {
-                        match index_file_batch(version, &uri_idx, &index_paths).await {
-                            Ok(batch) => {
-                                if tx_idx.send(Ok(batch)).await.is_err() {
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx_idx
-                                    .send(Err(datafusion::error::DataFusionError::from(e)))
-                                    .await;
+            let mut uuid_cache: HashMap<(String, Uuid), Vec<Path>> = HashMap::new();
+            while let Some((version, indexes, base_paths)) = rx_indexes.recv().await {
+                match get_index_files(
+                    version,
+                    &indexes,
+                    &base_paths,
+                    &uri_idx,
+                    &storage_idx,
+                    &mut uuid_cache,
+                )
+                .await
+                {
+                    Ok(batches) => {
+                        for batch in batches {
+                            if tx_idx.send(Ok(batch)).await.is_err() {
                                 return;
                             }
                         }
@@ -757,7 +767,6 @@ impl Dataset {
                             .await;
                         return;
                     }
-                    _ => {}
                 }
             }
         });
@@ -1050,6 +1059,40 @@ mod tests {
             "expected 'index file' rows after vector index creation; got types: {:?}",
             types
         );
+    }
+
+    #[tokio::test]
+    async fn test_tracked_files_index_shallow_clone() {
+        let source_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let clone_dir = lance_core::utils::tempfile::TempStrDir::default();
+
+        let mut source = Dataset::write(some_batch(), source_dir.as_str(), None)
+            .await
+            .unwrap();
+        let params = VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 5);
+        source
+            .create_index(&["indexable"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+
+        let cloned = source
+            .shallow_clone(clone_dir.as_str(), source.version().version, None)
+            .await
+            .unwrap();
+        let batches = collect_rows(cloned.tracked_files().await).await;
+
+        let index_base_uris: Vec<String> = collect_column_values(&batches, "type")
+            .into_iter()
+            .zip(collect_column_values(&batches, "base_uri"))
+            .filter_map(|(t, uri)| (t == "index file").then_some(uri))
+            .collect();
+        assert!(
+            !index_base_uris.is_empty(),
+            "expected inherited 'index file' rows from source base in shallow-cloned tracked_files()"
+        );
+        for base_uri in index_base_uris {
+            assert_eq!(base_uri, source.uri());
+        }
     }
 
     fn collect_versions(batches: &[RecordBatch]) -> Vec<i64> {
