@@ -510,12 +510,8 @@ pub async fn hamming_clustering_for_sample(
     })?;
     validate_hash_column(column, &field.data_type())?;
 
-    // Get total row count
-    let total_rows: usize = dataset
-        .get_fragments()
-        .iter()
-        .filter_map(|f| f.metadata().physical_rows)
-        .sum();
+    // Get total live row count (excluding deleted rows and honoring legacy manifests)
+    let total_rows = dataset.count_rows(None).await?;
 
     let use_sampling = sample_size.is_some_and(|s| s < total_rows);
     let effective_sample = sample_size.unwrap_or(total_rows).min(total_rows);
@@ -1314,6 +1310,51 @@ mod tests {
         let clusters = collect_clusters(reader);
         // With sampling, we may get fewer clusters
         assert!(clusters.len() <= 10);
+    }
+
+    #[tokio::test]
+    async fn test_hamming_clustering_for_sample_with_deletions() {
+        use arrow_array::{FixedSizeListArray, Int32Array, RecordBatchIterator, UInt8Array};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_arrow::FixedSizeListArrayExt;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "hash",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), 8),
+                false,
+            ),
+        ]));
+        let num_rows = 100;
+        let ids = Int32Array::from_iter_values(0..num_rows as i32);
+        let mut hash_bytes = Vec::with_capacity(num_rows * 8);
+        for i in 0..num_rows {
+            let hash = (i / 5) as u64;
+            hash_bytes.extend_from_slice(&hash.to_le_bytes());
+        }
+        let hash_array =
+            FixedSizeListArray::try_new_from_values(UInt8Array::from(hash_bytes), 8).unwrap();
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(ids), Arc::new(hash_array)],
+        )
+        .unwrap();
+
+        let temp_dir = tempdir().unwrap();
+        let uri = temp_dir.path().to_str().unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let mut dataset = crate::Dataset::write(reader, uri, None).await.unwrap();
+        dataset.delete("id >= 50").await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 50);
+
+        // Requesting sample_size = 60 (> 50 live rows, < 100 physical rows) must not OOB in take().
+        let reader = hamming_clustering_for_sample(&dataset, "hash", Some(60), 0)
+            .await
+            .unwrap();
+        let _clusters = collect_clusters(reader);
     }
 
     #[tokio::test]
