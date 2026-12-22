@@ -2695,3 +2695,30 @@ fn test_merge_aba_deletion_cycle_conflicts() {
         Verdict::Compatible(_)
     ));
 }
+
+#[test]
+fn window_live_preserves_spilled_row_lineage_data_files() {
+    let mut since = table();
+    let lineage_file_a = field_file("rowid-0-a", lance_core::ROW_ID_FIELD_ID);
+    let lineage_file_b = field_file("rowid-0-b", lance_core::ROW_ID_FIELD_ID);
+    {
+        let fragments = Arc::make_mut(&mut since.fragments);
+        fragments[0].row_id_meta = Some(RowIdMeta::Column);
+        fragments[0].files.push(lineage_file_a);
+    }
+
+    let mut latest = since.clone();
+    {
+        let fragments = Arc::make_mut(&mut latest.fragments);
+        fragments[0]
+            .files
+            .retain(|f| f.fields.as_ref() != [lance_core::ROW_ID_FIELD_ID]);
+        fragments[0].files.push(lineage_file_b);
+    }
+
+    let window = Window::new(&since, &latest, vec![]);
+    assert!(
+        window.piece_changed(0, &Part::DataFiles(0)),
+        "replacing a spilled row-lineage DataFile must be detected by Part::DataFiles"
+    );
+}

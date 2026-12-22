@@ -211,7 +211,15 @@ impl<'a> Window<'a> {
     /// the drop does not count as a write of the fragment.
     fn live(&self, fragment: &Fragment) -> Fragment {
         let schema = &self.latest.schema;
-        let is_live = |field: &i32| *field >= 0 && schema.field_by_id(*field).is_some();
+        let is_live = |field: &i32| {
+            (*field >= 0 && schema.field_by_id(*field).is_some())
+                || matches!(
+                    *field,
+                    crate::format::ROW_ID_FIELD_ID
+                        | crate::format::ROW_CREATED_AT_VERSION_FIELD_ID
+                        | crate::format::ROW_LAST_UPDATED_AT_VERSION_FIELD_ID
+                )
+        };
         let tombstone_dead = |fields: &[i32]| -> Vec<i32> {
             fields
                 .iter()
@@ -239,7 +247,7 @@ impl<'a> Window<'a> {
 
     /// Whether the piece of fragment `id` that `part` names differs between
     /// the `since` and the latest manifest, or the fragment is in only one.
-    fn piece_changed(&self, id: u64, part: &Part) -> bool {
+    pub(super) fn piece_changed(&self, id: u64, part: &Part) -> bool {
         let live = |manifest: &Manifest| {
             self.fragment(manifest, id)
                 .map(|fragment| self.live(fragment))
