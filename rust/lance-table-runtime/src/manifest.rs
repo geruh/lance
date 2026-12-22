@@ -1366,6 +1366,9 @@ impl TableView<'_> {
         &self,
         recent_transactions: usize,
     ) -> Result<Vec<Option<Transaction>>> {
+        if recent_transactions == 0 {
+            return Ok(vec![]);
+        }
         let mut transactions = vec![];
         let mut table = self.to_table();
 
@@ -1375,12 +1378,18 @@ impl TableView<'_> {
 
             if transactions.len() >= recent_transactions {
                 break;
-            } else {
-                match table.checkout_version(table.version_id() - 1).await {
-                    Ok(checked_out) => table = checked_out,
-                    Err(Error::DatasetNotFound { .. }) => break,
-                    Err(err) => return Err(err),
-                }
+            }
+            let Some(prev_version) = table.version_id().checked_sub(1) else {
+                break;
+            };
+            match table.checkout_version(prev_version).await {
+                Ok(checked_out) => table = checked_out,
+                Err(
+                    Error::DatasetNotFound { .. }
+                    | Error::NotFound { .. }
+                    | Error::VersionNotFound { .. },
+                ) => break,
+                Err(err) => return Err(err),
             }
         }
 
@@ -1707,5 +1716,15 @@ mod tests {
         .unwrap();
         let decoded = decode_inline_transaction(&known.encode_to_vec(), 42).unwrap();
         assert!(matches!(decoded.operation, Operation::Append { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_get_transactions_zero_returns_empty() {
+        let table = crate::test_util::test_commit_table(4, 2).await;
+        let txns = table.view().get_transactions(0).await.unwrap();
+        assert!(
+            txns.is_empty(),
+            "expected empty vec for limit 0, got {txns:?}"
+        );
     }
 }

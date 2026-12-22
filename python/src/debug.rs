@@ -112,6 +112,9 @@ pub fn list_transactions(
     let mut dataset = dataset.bind(py).borrow().ds.clone();
 
     rt().block_on(Some(py), async move {
+        if max_transactions == 0 {
+            return Ok(vec![]);
+        }
         let mut transactions = vec![];
 
         loop {
@@ -126,19 +129,22 @@ pub fn list_transactions(
 
             if transactions.len() >= max_transactions {
                 break;
-            } else {
-                match dataset
-                    .checkout_version(dataset.version().version - 1)
-                    .await
-                {
-                    Ok(ds) => dataset = Arc::new(ds),
-                    Err(Error::DatasetNotFound { .. }) => break,
-                    Err(err) => {
-                        return Err(PyIOError::new_err(format!(
-                            "Failed to checkout version: {:?}",
-                            err
-                        )));
-                    }
+            }
+            let Some(prev_version) = dataset.version_id().checked_sub(1) else {
+                break;
+            };
+            match dataset.checkout_version(prev_version).await {
+                Ok(ds) => dataset = Arc::new(ds),
+                Err(
+                    Error::DatasetNotFound { .. }
+                    | Error::NotFound { .. }
+                    | Error::VersionNotFound { .. },
+                ) => break,
+                Err(err) => {
+                    return Err(PyIOError::new_err(format!(
+                        "Failed to checkout version: {:?}",
+                        err
+                    )));
                 }
             }
         }
