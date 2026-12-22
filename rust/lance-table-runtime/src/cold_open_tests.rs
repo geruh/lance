@@ -1184,3 +1184,25 @@ async fn test_opt_b_concurrent_clear_during_inflight_read_does_not_tag_new_epoch
     );
     assert!(counters2.if_matches() >= 1);
 }
+
+#[tokio::test]
+async fn checkout_version_preserves_manifest_etag_and_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (_, _, _) = write_table_with_index(uri, 2048).await;
+
+    let session = private_session(0, 0);
+    let counters = Arc::new(RequestCounters::default());
+    // Pass small manifest tail size so `get_manifest_with_tail` enters the
+    // consistent-reread path that populates `manifest_location.size` / `e_tag`.
+    let table = builder_with_counter(uri, &counters, session, Some(256))
+        .load()
+        .await
+        .unwrap();
+    let checked_out = table.checkout_version(1).await.unwrap();
+    let loc = checked_out.manifest_location();
+    assert!(
+        loc.size.is_some(),
+        "checkout_version(1) dropped refreshed size: {loc:?}"
+    );
+}

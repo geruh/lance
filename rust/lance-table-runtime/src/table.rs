@@ -498,7 +498,7 @@ impl<'a> TableView<'a> {
         } else {
             let (manifest, _) = Table::get_manifest_with_tail(
                 &self.state.object_store,
-                &mut manifest_location.clone(),
+                &mut manifest_location,
                 &new_location.uri,
                 &self.state.session,
                 None,
