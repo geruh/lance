@@ -24,8 +24,7 @@ use crate::format::manifest_lsm::{
 use crate::format::{BasePath, Fragment, IndexMetadata, Manifest, pb};
 
 use super::arrow_leaf::{
-    lookup_frag_base_batch_by_id, lookup_frag_base_batch_by_offset, lookup_frag_delta_batch_by_id,
-    lookup_idx_base_batch_by_prefix, materialize_frag_base_batch, materialize_frag_delta_batch,
+    lookup_frag_delta_batch_by_id, lookup_idx_base_batch_by_prefix, materialize_frag_delta_batch,
     materialize_frag_delta_batch_with_budget, materialize_idx_base_batch,
     materialize_idx_delta_batch,
 };
@@ -34,10 +33,15 @@ use super::codec::{
     fragment_visible_rows, index_name_key_prefix,
 };
 use super::sst::{
-    CachedSstMeta, SstCache, fetch_leaf_batch_cached, fetch_verified_pack_leaf, lookup_pack_ids,
-    open_sst_meta, read_whole_frag_base_pack, read_whole_sst_leaves,
+    CachedSstMeta, SstCache, fetch_leaf_batch_cached, open_sst_meta, read_whole_sst_leaves,
     read_whole_sst_leaves_with_budget, verify_content_hash,
 };
+use super::sst_2d::{
+    filter_fragment_files, group_intersects_projection, lookup_pack_ids_projected,
+    lookup_pack_leaf_by_offset_projected, lookup_supplemental_pack_ids_projected,
+    read_frag_base_pack_projected, read_supplemental_field_group_pack_projected,
+};
+use super::writer::LsmConfig;
 
 /// Top-level directory under a dataset root holding all Metadata LSM objects.
 pub const META_DIR: &str = "_meta";
@@ -502,13 +506,65 @@ impl LsmManifestReader {
         Ok(actions)
     }
 
-    /// Read all fragments from a single L2 fragment base pack in 1 whole-object GET with nested `base_id`.
+    /// Read all fragments from a single L2 fragment base pack with optional field projection and nested `base_id`.
     pub async fn read_all_frag_base_pack(
         &self,
         manifest: &Manifest,
         parent_base_id: Option<u32>,
         pack: &pb::LsmSstPackRef,
         pack_leaves: &[&pb::LsmFlatLeafPtr],
+    ) -> Result<Vec<Fragment>> {
+        self.read_frag_base_pack_projected_inner(manifest, parent_base_id, pack, pack_leaves, None)
+            .await
+    }
+
+    pub(crate) async fn read_all_supplemental_fg_pack(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        fg_pack: &pb::LsmSstPackRef,
+    ) -> Result<Vec<(u64, crate::format::DataFile)>> {
+        let obj = fg_pack.object.as_ref().ok_or_else(|| {
+            Error::corrupt_file_named("manifest_lsm", "Missing supplemental fg pack object")
+        })?;
+        let resolved = resolve_nested_ref(parent_base_id, obj, &manifest.base_paths)?;
+        let (store, full_path) = resolve_object_store_and_path(
+            &self.primary_store,
+            &self.primary_base,
+            &manifest.base_paths,
+            &self.base_stores,
+            &resolved,
+        )?;
+        let coalesce_gap = LsmConfig::from_manifest_config(&manifest.config)
+            .two_dim
+            .coalesce_gap_bytes;
+        let mut rows = read_supplemental_field_group_pack_projected(
+            &store,
+            &full_path,
+            &resolved.content_hash,
+            fg_pack,
+            None,
+            coalesce_gap,
+            Some(&self.sst_cache),
+        )
+        .await?;
+        if let Some(bid) = resolved.effective_base_id {
+            for (_, df) in &mut rows {
+                if df.base_id.is_none() {
+                    df.base_id = Some(bid);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    pub(crate) async fn read_frag_base_pack_projected_inner(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        pack: &pb::LsmSstPackRef,
+        pack_leaves: &[&pb::LsmFlatLeafPtr],
+        projected_field_ids: Option<&[i32]>,
     ) -> Result<Vec<Fragment>> {
         let obj = pack
             .object
@@ -522,12 +578,17 @@ impl LsmManifestReader {
             &self.base_stores,
             &resolved,
         )?;
-        let mut frags = read_whole_frag_base_pack(
+        let coalesce_gap = LsmConfig::from_manifest_config(&manifest.config)
+            .two_dim
+            .coalesce_gap_bytes;
+        let mut frags = read_frag_base_pack_projected(
             &store,
             &full_path,
             &resolved.content_hash,
             pack,
             pack_leaves,
+            projected_field_ids,
+            coalesce_gap,
             Some(&self.sst_cache),
         )
         .await?;
@@ -537,12 +598,214 @@ impl LsmManifestReader {
         Ok(frags)
     }
 
+    /// Join matching supplemental consolidated field-group packs (`l2_field_group_packs`) onto
+    /// already-loaded authoritative RowSpine fragments within `[min_id..=max_id]`.
+    #[allow(clippy::too_many_arguments)]
+    async fn join_supplemental_fg_packs_into_slice(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        fg_packs: &[pb::LsmSstPackRef],
+        min_id: u64,
+        max_id: u64,
+        projected_field_ids: Option<&[i32]>,
+        frags: &mut [Fragment],
+    ) -> Result<()> {
+        if fg_packs.is_empty() || frags.is_empty() || projected_field_ids == Some(&[]) {
+            return Ok(());
+        }
+        let matching: Vec<&pb::LsmSstPackRef> = fg_packs
+            .iter()
+            .filter(|p| {
+                p.min_frag_id <= max_id
+                    && p.max_frag_id >= min_id
+                    && p.field_groups
+                        .iter()
+                        .any(|g| group_intersects_projection(g, projected_field_ids))
+            })
+            .collect();
+        if matching.is_empty() {
+            return Ok(());
+        }
+        let coalesce_gap = LsmConfig::from_manifest_config(&manifest.config)
+            .two_dim
+            .coalesce_gap_bytes;
+        let futs: Vec<_> = matching
+            .into_iter()
+            .map(|pack| async move {
+                let obj = pack.object.as_ref().ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", "Supplemental pack missing object")
+                })?;
+                let resolved = resolve_nested_ref(parent_base_id, obj, &manifest.base_paths)?;
+                let (store, full_path) = resolve_object_store_and_path(
+                    &self.primary_store,
+                    &self.primary_base,
+                    &manifest.base_paths,
+                    &self.base_stores,
+                    &resolved,
+                )?;
+                let mut rows = read_supplemental_field_group_pack_projected(
+                    &store,
+                    &full_path,
+                    &resolved.content_hash,
+                    pack,
+                    projected_field_ids,
+                    coalesce_gap,
+                    Some(&self.sst_cache),
+                )
+                .await?;
+                if let Some(bid) = resolved.effective_base_id {
+                    for (_, df) in &mut rows {
+                        if df.base_id.is_none() {
+                            df.base_id = Some(bid);
+                        }
+                    }
+                }
+                Ok::<Vec<(u64, crate::format::DataFile)>, Error>(rows)
+            })
+            .collect();
+        let batches: Vec<Vec<(u64, crate::format::DataFile)>> = stream::iter(futs)
+            .buffered(LSM_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        let mut idx_by_id: HashMap<u64, usize> = HashMap::with_capacity(frags.len());
+        for (pos, f) in frags.iter().enumerate() {
+            idx_by_id.insert(f.id, pos);
+        }
+        for batch in batches {
+            for (fid, df) in batch {
+                if let Some(&pos) = idx_by_id.get(&fid) {
+                    merge_supplemental_file_into_fragment(&mut frags[pos], df);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn join_supplemental_fg_packs_for_ids(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        fg_packs: &[pb::LsmSstPackRef],
+        all_l2_leaves: &[pb::LsmFlatLeafPtr],
+        ids: &[u64],
+        projected_field_ids: Option<&[i32]>,
+        by_id: &mut HashMap<u64, Fragment>,
+    ) -> Result<()> {
+        if fg_packs.is_empty() || ids.is_empty() || projected_field_ids == Some(&[]) {
+            return Ok(());
+        }
+        let coalesce_gap = LsmConfig::from_manifest_config(&manifest.config)
+            .two_dim
+            .coalesce_gap_bytes;
+        let futs: Vec<_> = fg_packs
+            .iter()
+            .filter_map(|pack| {
+                if !pack
+                    .field_groups
+                    .iter()
+                    .any(|g| group_intersects_projection(g, projected_field_ids))
+                {
+                    return None;
+                }
+                let matched_ids: Vec<u64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| id >= pack.min_frag_id && id <= pack.max_frag_id)
+                    .collect();
+                if matched_ids.is_empty() {
+                    return None;
+                }
+                let tile_bounds: Vec<(u64, u64)> = all_l2_leaves
+                    .iter()
+                    .filter(|l| {
+                        l.min_frag_id >= pack.min_frag_id && l.max_frag_id <= pack.max_frag_id
+                    })
+                    .map(|l| (l.min_frag_id, l.max_frag_id))
+                    .collect();
+                Some(async move {
+                    let obj = pack.object.as_ref().ok_or_else(|| {
+                        Error::corrupt_file_named("manifest_lsm", "Supplemental pack missing object")
+                    })?;
+                    let resolved = resolve_nested_ref(parent_base_id, obj, &manifest.base_paths)?;
+                    let (store, full_path) = resolve_object_store_and_path(
+                        &self.primary_store,
+                        &self.primary_base,
+                        &manifest.base_paths,
+                        &self.base_stores,
+                        &resolved,
+                    )?;
+                    let mut map = lookup_supplemental_pack_ids_projected(
+                        &store,
+                        &full_path,
+                        pack,
+                        &tile_bounds,
+                        &matched_ids,
+                        projected_field_ids,
+                        coalesce_gap,
+                        &self.sst_cache,
+                    )
+                    .await?;
+                    if let Some(bid) = resolved.effective_base_id {
+                        for files in map.values_mut() {
+                            for df in files {
+                                if df.base_id.is_none() {
+                                    df.base_id = Some(bid);
+                                }
+                            }
+                        }
+                    }
+                    Ok::<HashMap<u64, Vec<crate::format::DataFile>>, Error>(map)
+                })
+            })
+            .collect();
+        if futs.is_empty() {
+            return Ok(());
+        }
+        let results: Vec<HashMap<u64, Vec<crate::format::DataFile>>> = stream::iter(futs)
+            .buffered(LSM_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        for map in results {
+            for (fid, files) in map {
+                if let Some(frag) = by_id.get_mut(&fid) {
+                    for df in files {
+                        merge_supplemental_file_into_fragment(frag, df);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Read all live [`Fragment`]s in exact `frag.id` ascending order by merging L2 + L1 + L0.
     ///
     /// Issues 1 parallel whole-object GET per L2 pack and per delta SST (zero footer round-trips).
     pub async fn resolve_all_fragments(&self, manifest: &Manifest) -> Result<Vec<Fragment>> {
+        self.resolve_all_fragments_projected(manifest, None).await
+    }
+
+    /// Read all live [`Fragment`]s in exact `frag.id` ascending order, projecting ONLY
+    /// `RowSpine` + field-group blocks and deltas intersecting `projected_field_ids`.
+    ///
+    /// - `None`: all fields (`SELECT *`).
+    /// - `Some(&[])`: `RowSpine` only (0 field-group blocks fetched).
+    /// - `Some(fields)`: `RowSpine` + only field groups & deltas intersecting `fields`.
+    pub async fn resolve_all_fragments_projected(
+        &self,
+        manifest: &Manifest,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Vec<Fragment>> {
         let Some(lsm) = &manifest.manifest_lsm else {
-            return Ok(manifest.fragments.as_ref().clone());
+            let mut frags = manifest.fragments.as_ref().clone();
+            if projected_field_ids.is_some() {
+                for f in &mut frags {
+                    filter_fragment_files(f, projected_field_ids);
+                }
+            }
+            return Ok(frags);
         };
         let loaded_sb = self.load_superblock(manifest).await?;
         let frag_root = loaded_sb
@@ -552,30 +815,51 @@ impl LsmManifestReader {
             .cloned()
             .unwrap_or_default();
 
-        // Fast path: clean L2 base with 0 L1/L0 deltas -> parallel whole-pack decode directly into
-        // sorted Vec<Fragment> (skips HashMap build + sort over 100K+ fragments!).
+        let any_relevant_delta = frag_root.l1_runs.iter().any(|run| {
+            run.partitions
+                .iter()
+                .any(|p| sst_delta_is_relevant(p, projected_field_ids))
+        }) || lsm
+            .frag_l0_tail
+            .iter()
+            .any(|e| l0_entry_is_relevant(e, projected_field_ids));
+
+        // Fast path: clean L2 base (or all pending deltas disjoint from projection!)
         if loaded_sb.inline_fragments.is_empty()
             && !frag_root.l2_packs.is_empty()
-            && frag_root.l1_runs.is_empty()
-            && lsm.frag_l0_tail.is_empty()
+            && !any_relevant_delta
         {
             let mut leaves_by_pack: Vec<Vec<&pb::LsmFlatLeafPtr>> =
                 vec![Vec::new(); frag_root.l2_packs.len()];
             for leaf in &frag_root.l2_leaves {
                 leaves_by_pack[leaf.pack_idx as usize].push(leaf);
             }
+            let fg_packs = &frag_root.l2_field_group_packs;
             let base_futs: Vec<_> = frag_root
                 .l2_packs
                 .iter()
                 .zip(leaves_by_pack)
                 .map(|(pack, pack_leaves)| async move {
-                    self.read_all_frag_base_pack(
+                    let mut frags = self
+                        .read_frag_base_pack_projected_inner(
+                            manifest,
+                            loaded_sb.effective_base_id,
+                            pack,
+                            &pack_leaves,
+                            projected_field_ids,
+                        )
+                        .await?;
+                    self.join_supplemental_fg_packs_into_slice(
                         manifest,
                         loaded_sb.effective_base_id,
-                        pack,
-                        &pack_leaves,
+                        fg_packs,
+                        pack.min_frag_id,
+                        pack.max_frag_id,
+                        projected_field_ids,
+                        &mut frags,
                     )
-                    .await
+                    .await?;
+                    Ok::<Vec<Fragment>, Error>(frags)
                 })
                 .collect();
             let base_batches: Vec<Vec<Fragment>> = stream::iter(base_futs)
@@ -587,7 +871,8 @@ impl LsmManifestReader {
             let mut prev_id: Option<u64> = None;
             let mut strictly_sorted = true;
             for batch in base_batches {
-                for frag in batch {
+                for mut frag in batch {
+                    filter_fragment_files(&mut frag, projected_field_ids);
                     if let Some(prev) = prev_id {
                         if frag.id == prev {
                             return Err(Error::corrupt_file_named(
@@ -615,10 +900,11 @@ impl LsmManifestReader {
             return Ok(ordered);
         }
 
-        // 1. Load L2 base packs concurrently (1 whole GET per pack) and L1/L0 deltas concurrently.
+        // 1. Load L2 base packs concurrently (projected) + matching supplemental fg packs.
         let mut by_id: HashMap<u64, Fragment> = HashMap::new();
         if !loaded_sb.inline_fragments.is_empty() {
-            for frag in loaded_sb.inline_fragments {
+            for mut frag in loaded_sb.inline_fragments {
+                filter_fragment_files(&mut frag, projected_field_ids);
                 if by_id.insert(frag.id, frag).is_some() {
                     return Err(Error::corrupt_file_named(
                         "manifest_lsm",
@@ -632,18 +918,32 @@ impl LsmManifestReader {
             for leaf in &frag_root.l2_leaves {
                 leaves_by_pack[leaf.pack_idx as usize].push(leaf);
             }
+            let fg_packs = &frag_root.l2_field_group_packs;
             let base_futs: Vec<_> = frag_root
                 .l2_packs
                 .iter()
                 .zip(leaves_by_pack)
                 .map(|(pack, pack_leaves)| async move {
-                    self.read_all_frag_base_pack(
+                    let mut frags = self
+                        .read_frag_base_pack_projected_inner(
+                            manifest,
+                            loaded_sb.effective_base_id,
+                            pack,
+                            &pack_leaves,
+                            projected_field_ids,
+                        )
+                        .await?;
+                    self.join_supplemental_fg_packs_into_slice(
                         manifest,
                         loaded_sb.effective_base_id,
-                        pack,
-                        &pack_leaves,
+                        fg_packs,
+                        pack.min_frag_id,
+                        pack.max_frag_id,
+                        projected_field_ids,
+                        &mut frags,
                     )
-                    .await
+                    .await?;
+                    Ok::<Vec<Fragment>, Error>(frags)
                 })
                 .collect();
             let base_batches: Vec<Vec<Fragment>> = stream::iter(base_futs)
@@ -662,8 +962,7 @@ impl LsmManifestReader {
             }
         }
 
-        // 2. Fetch all L1 delta partitions and spilled L0 delta SSTs concurrently while preserving
-        //    strict chronological application order (L1 oldest -> newest, then L0 oldest -> newest).
+        // 2. Fetch ONLY relevant L1 delta partitions and L0 delta entries concurrently!
         enum ScanDeltaStep<'a> {
             Inline(&'a [pb::LsmFragDeltaAction]),
             Sst(Option<u32>, &'a pb::SstRef),
@@ -671,10 +970,16 @@ impl LsmManifestReader {
         let mut steps = Vec::new();
         for run in &frag_root.l1_runs {
             for part in &run.partitions {
+                if !sst_delta_is_relevant(part, projected_field_ids) {
+                    continue;
+                }
                 steps.push(ScanDeltaStep::Sst(loaded_sb.effective_base_id, part));
             }
         }
         for entry in &lsm.frag_l0_tail {
+            if !l0_entry_is_relevant(entry, projected_field_ids) {
+                continue;
+            }
             match &entry.payload {
                 Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
                     steps.push(ScanDeltaStep::Inline(&delta.frag_actions));
@@ -706,7 +1011,8 @@ impl LsmManifestReader {
             for action in actions {
                 let fid = action.frag_id;
                 let prev = by_id.remove(&fid);
-                if let Some(next) = apply_frag_action_to_state(prev, action)? {
+                if let Some(mut next) = apply_frag_action_to_state(prev, action)? {
+                    filter_fragment_files(&mut next, projected_field_ids);
                     by_id.insert(fid, next);
                 }
             }
@@ -714,6 +1020,9 @@ impl LsmManifestReader {
 
         // 3. Return fragments in canonical `frag.id` ascending order.
         let mut ordered: Vec<Fragment> = by_id.into_values().collect();
+        for f in &mut ordered {
+            filter_fragment_files(f, projected_field_ids);
+        }
         ordered.sort_by_key(|f| f.id);
         Ok(ordered)
     }
@@ -786,8 +1095,23 @@ impl LsmManifestReader {
         &self,
         manifest: Arc<Manifest>,
     ) -> Result<futures::stream::BoxStream<'static, Result<Vec<Fragment>>>> {
+        self.stream_fragment_batches_projected(manifest, None).await
+    }
+
+    /// Stream live fragments in canonical `frag_id` ascending order, projecting ONLY
+    /// `RowSpine` + field-group blocks and deltas intersecting `projected_field_ids`.
+    pub async fn stream_fragment_batches_projected(
+        &self,
+        manifest: Arc<Manifest>,
+        projected_field_ids: Option<Arc<[i32]>>,
+    ) -> Result<futures::stream::BoxStream<'static, Result<Vec<Fragment>>>> {
         let Some(lsm) = manifest.manifest_lsm.clone() else {
-            let frags = manifest.fragments.to_vec();
+            let mut frags = manifest.fragments.to_vec();
+            if let Some(proj) = projected_field_ids.as_deref() {
+                for f in &mut frags {
+                    filter_fragment_files(f, Some(proj));
+                }
+            }
             let s = if frags.is_empty() {
                 stream::empty().boxed()
             } else {
@@ -802,7 +1126,9 @@ impl LsmManifestReader {
 
         if !loaded_sb.inline_fragments.is_empty() || frag_root.l2_packs.is_empty() {
             return Ok(stream::once(async move {
-                let ordered = reader.resolve_all_fragments(&manifest).await?;
+                let ordered = reader
+                    .resolve_all_fragments_projected(&manifest, projected_field_ids.as_deref())
+                    .await?;
                 if ordered.len() as u64 != expected_total {
                     return Err(Error::corrupt_file_named(
                         "manifest_lsm",
@@ -843,8 +1169,17 @@ impl LsmManifestReader {
             }
         }
 
-        // Clean fast path: zero delta steps, verify pack sum up front and stream each pack directly.
-        if lsm.frag_l0_tail.is_empty() && frag_root.l1_runs.is_empty() {
+        let any_relevant_delta = frag_root.l1_runs.iter().any(|run| {
+            run.partitions
+                .iter()
+                .any(|p| sst_delta_is_relevant(p, projected_field_ids.as_deref()))
+        }) || lsm
+            .frag_l0_tail
+            .iter()
+            .any(|e| l0_entry_is_relevant(e, projected_field_ids.as_deref()));
+
+        // Clean fast path: zero relevant deltas -> verify pack sum up front and stream each pack directly!
+        if !any_relevant_delta {
             let sum = frag_root
                 .l2_packs
                 .iter()
@@ -857,19 +1192,43 @@ impl LsmManifestReader {
             }
             let parent = loaded_sb.effective_base_id;
             let leaves = Arc::new(frag_root.l2_leaves);
+            let fg_packs = Arc::new(frag_root.l2_field_group_packs);
             let s = stream::iter(frag_root.l2_packs.into_iter().enumerate()).then(
                 move |(index, pack)| {
                     let reader = reader.clone();
                     let manifest = Arc::clone(&manifest);
                     let leaves = Arc::clone(&leaves);
+                    let fg_packs = Arc::clone(&fg_packs);
+                    let proj = projected_field_ids.clone();
                     async move {
                         let start = leaves.partition_point(|l| (l.pack_idx as usize) < index);
                         let end = leaves.partition_point(|l| (l.pack_idx as usize) <= index);
                         let selected: Vec<&pb::LsmFlatLeafPtr> =
                             leaves[start..end].iter().collect();
+                        let mut frags = reader
+                            .read_frag_base_pack_projected_inner(
+                                &manifest,
+                                parent,
+                                &pack,
+                                &selected,
+                                proj.as_deref(),
+                            )
+                            .await?;
                         reader
-                            .read_all_frag_base_pack(&manifest, parent, &pack, &selected)
-                            .await
+                            .join_supplemental_fg_packs_into_slice(
+                                &manifest,
+                                parent,
+                                &fg_packs,
+                                pack.min_frag_id,
+                                pack.max_frag_id,
+                                proj.as_deref(),
+                                &mut frags,
+                            )
+                            .await?;
+                        for f in &mut frags {
+                            filter_fragment_files(f, proj.as_deref());
+                        }
+                        Ok::<Vec<Fragment>, Error>(frags)
                     }
                 },
             );
@@ -921,7 +1280,7 @@ impl LsmManifestReader {
             });
         }
 
-        // Capture owned chronological delta source descriptors once.
+        // Capture ONLY relevant chronological delta source descriptors!
         enum OwnedDeltaStep {
             Inline(Vec<pb::LsmFragDeltaAction>),
             Sst {
@@ -932,6 +1291,9 @@ impl LsmManifestReader {
         let mut delta_steps = Vec::new();
         for run in &frag_root.l1_runs {
             for part in &run.partitions {
+                if !sst_delta_is_relevant(part, projected_field_ids.as_deref()) {
+                    continue;
+                }
                 delta_steps.push(OwnedDeltaStep::Sst {
                     parent_base_id: loaded_sb.effective_base_id,
                     sst_ref: Box::new(part.clone()),
@@ -939,6 +1301,9 @@ impl LsmManifestReader {
             }
         }
         for entry in &lsm.frag_l0_tail {
+            if !l0_entry_is_relevant(entry, projected_field_ids.as_deref()) {
+                continue;
+            }
             match &entry.payload {
                 Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
                     delta_steps.push(OwnedDeltaStep::Inline(delta.frag_actions.clone()));
@@ -956,6 +1321,7 @@ impl LsmManifestReader {
         let parent = loaded_sb.effective_base_id;
         let packs = Arc::new(frag_root.l2_packs);
         let leaves = Arc::new(frag_root.l2_leaves);
+        let fg_packs = Arc::new(frag_root.l2_field_group_packs);
         let delta_steps = Arc::new(delta_steps);
 
         struct RegionStreamState {
@@ -964,7 +1330,9 @@ impl LsmManifestReader {
             parent: Option<u32>,
             packs: Arc<Vec<pb::LsmSstPackRef>>,
             leaves: Arc<Vec<pb::LsmFlatLeafPtr>>,
+            fg_packs: Arc<Vec<pb::LsmSstPackRef>>,
             delta_steps: Arc<Vec<OwnedDeltaStep>>,
+            projected_field_ids: Option<Arc<[i32]>>,
             regions: std::vec::IntoIter<StreamRegion>,
             yielded: u64,
             expected_total: u64,
@@ -977,7 +1345,9 @@ impl LsmManifestReader {
             parent,
             packs,
             leaves,
+            fg_packs,
             delta_steps,
+            projected_field_ids,
             regions: regions.into_iter(),
             yielded: 0,
             expected_total,
@@ -1014,7 +1384,6 @@ impl LsmManifestReader {
                     } => (Some(pack_idx), min_id, max_id),
                 };
 
-                // Pre-filter overlapping delta steps for this region.
                 let mut step_futs = Vec::new();
                 let mut inline_hits: Vec<(usize, Vec<pb::LsmFragDeltaAction>)> = Vec::new();
                 for (step_idx, step) in st.delta_steps.iter().enumerate() {
@@ -1042,7 +1411,6 @@ impl LsmManifestReader {
                     }
                 }
 
-                // If gap has zero overlapping deltas, skip in 0 GETs.
                 if pack_idx.is_none() && inline_hits.is_empty() && step_futs.is_empty() {
                     continue;
                 }
@@ -1053,9 +1421,15 @@ impl LsmManifestReader {
                     let start = st.leaves.partition_point(|l| (l.pack_idx as usize) < pidx);
                     let end = st.leaves.partition_point(|l| (l.pack_idx as usize) <= pidx);
                     let selected: Vec<&pb::LsmFlatLeafPtr> = st.leaves[start..end].iter().collect();
-                    let base_frags = match st
+                    let mut base_frags = match st
                         .reader
-                        .read_all_frag_base_pack(&st.manifest, st.parent, pack, &selected)
+                        .read_frag_base_pack_projected_inner(
+                            &st.manifest,
+                            st.parent,
+                            pack,
+                            &selected,
+                            st.projected_field_ids.as_deref(),
+                        )
                         .await
                     {
                         Ok(f) => f,
@@ -1064,6 +1438,22 @@ impl LsmManifestReader {
                             return Some((Err(e), st));
                         }
                     };
+                    if let Err(e) = st
+                        .reader
+                        .join_supplemental_fg_packs_into_slice(
+                            &st.manifest,
+                            st.parent,
+                            &st.fg_packs,
+                            pack.min_frag_id,
+                            pack.max_frag_id,
+                            st.projected_field_ids.as_deref(),
+                            &mut base_frags,
+                        )
+                        .await
+                    {
+                        st.done = true;
+                        return Some((Err(e), st));
+                    }
                     for frag in base_frags {
                         if by_id.insert(frag.id, frag).is_some() {
                             st.done = true;
@@ -1078,8 +1468,6 @@ impl LsmManifestReader {
                     }
                 }
 
-                // Fetch overlapping SST deltas concurrently, then merge with inline hits in exact
-                // chronological step order.
                 let sst_futs = step_futs
                     .into_iter()
                     .map(|(step_idx, pbase, sst_ref)| {
@@ -1116,7 +1504,8 @@ impl LsmManifestReader {
                         let fid = act.frag_id;
                         let prev = by_id.remove(&fid);
                         match apply_frag_action_to_state(prev, act) {
-                            Ok(Some(next)) => {
+                            Ok(Some(mut next)) => {
+                                filter_fragment_files(&mut next, st.projected_field_ids.as_deref());
                                 by_id.insert(fid, next);
                             }
                             Ok(None) => {}
@@ -1132,6 +1521,9 @@ impl LsmManifestReader {
                     continue;
                 }
                 let mut batch: Vec<Fragment> = by_id.into_values().collect();
+                for f in &mut batch {
+                    filter_fragment_files(f, st.projected_field_ids.as_deref());
+                }
                 batch.sort_by_key(|f| f.id);
                 st.yielded = match st.yielded.checked_add(batch.len() as u64) {
                     Some(v) => v,
@@ -1165,18 +1557,39 @@ impl LsmManifestReader {
         manifest: &Manifest,
         ids: &[u64],
     ) -> Result<Vec<(u64, Option<Fragment>)>> {
+        self.lookup_fragments_projected(manifest, ids, None).await
+    }
+
+    /// Projected batch lookup for an arbitrary slice of fragment IDs across L0 + L1 + L2 +
+    /// supplemental field-group packs, skipping irrelevant deltas and unrelated field groups!
+    pub async fn lookup_fragments_projected(
+        &self,
+        manifest: &Manifest,
+        ids: &[u64],
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Vec<(u64, Option<Fragment>)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         if ids.len() == 1 {
             let id = ids[0];
-            return Ok(vec![(id, self.lookup_fragment(manifest, id).await?)]);
+            return Ok(vec![(
+                id,
+                self.lookup_fragment_projected(manifest, id, projected_field_ids)
+                    .await?,
+            )]);
         }
         let Some(lsm) = &manifest.manifest_lsm else {
             return Ok(ids
                 .iter()
                 .copied()
-                .map(|id| (id, manifest.fragments.iter().find(|f| f.id == id).cloned()))
+                .map(|id| {
+                    let mut frag = manifest.fragments.iter().find(|f| f.id == id).cloned();
+                    if let Some(f) = frag.as_mut() {
+                        filter_fragment_files(f, projected_field_ids);
+                    }
+                    (id, frag)
+                })
                 .collect());
         };
 
@@ -1192,9 +1605,6 @@ impl LsmManifestReader {
             .cloned()
             .unwrap_or_default();
 
-        // 1. Collect chronological delta actions matching any requested ID across L1 and L0,
-        //    opening each overlapping SST at most once. Pre-filter inline actions synchronously
-        //    so async tasks never borrow local slices across `buffered`.
         enum BatchDeltaSource<'a> {
             PreFiltered(Vec<pb::LsmFragDeltaAction>),
             Sst {
@@ -1214,6 +1624,9 @@ impl LsmManifestReader {
         let mut sources = Vec::new();
         for run in &frag_root.l1_runs {
             for part in &run.partitions {
+                if !sst_delta_is_relevant(part, projected_field_ids) {
+                    continue;
+                }
                 let matched_ids = if part.num_entries > 0 {
                     let slice = ids_in_range(part.min_frag_id, part.max_frag_id);
                     if slice.is_empty() {
@@ -1232,6 +1645,9 @@ impl LsmManifestReader {
             }
         }
         for entry in &lsm.frag_l0_tail {
+            if !l0_entry_is_relevant(entry, projected_field_ids) {
+                continue;
+            }
             match &entry.payload {
                 Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
                     let matched = delta
@@ -1380,7 +1796,7 @@ impl LsmManifestReader {
             if let Some(ref act) = coalesced {
                 match &act.action {
                     Some(pb::lsm_frag_delta_action::Action::UpsertFragment(pb_frag)) => {
-                        let frag = Fragment::try_from(pb_frag.clone())?;
+                        let mut frag = Fragment::try_from(pb_frag.clone())?;
                         let actual_new_vis = fragment_visible_rows(&frag)?;
                         let actual_new_del =
                             super::codec::deletion_file_digest(frag.deletion_file.as_ref())
@@ -1397,6 +1813,7 @@ impl LsmManifestReader {
                                 ),
                             ));
                         }
+                        filter_fragment_files(&mut frag, projected_field_ids);
                         resolved_map.insert(id, Some(frag));
                         continue;
                     }
@@ -1413,12 +1830,16 @@ impl LsmManifestReader {
             need_base.push(id);
         }
 
-        // 3. Resolve remaining base records in one grouped pass over inline_fragments or L2 packs.
+        // 3. Resolve remaining base records (projected) + supplemental field-group packs.
         if !need_base.is_empty() {
+            let coalesce_gap = LsmConfig::from_manifest_config(&manifest.config)
+                .two_dim
+                .coalesce_gap_bytes;
             let mut base_by_id: HashMap<u64, Fragment> = HashMap::new();
             if !loaded_sb.inline_fragments.is_empty() {
-                for frag in loaded_sb.inline_fragments {
+                for mut frag in loaded_sb.inline_fragments {
                     if need_base.binary_search(&frag.id).is_ok() {
+                        filter_fragment_files(&mut frag, projected_field_ids);
                         base_by_id.insert(frag.id, frag);
                     }
                 }
@@ -1442,8 +1863,8 @@ impl LsmManifestReader {
                     }
                 }
                 let mut requests = Vec::with_capacity(packs.len());
-                for (idx, group) in packs {
-                    let pack = frag_root.l2_packs.get(idx as usize).ok_or_else(|| {
+                for (pidx, group) in packs {
+                    let pack = frag_root.l2_packs.get(pidx as usize).ok_or_else(|| {
                         Error::corrupt_file_named("manifest_lsm", "Invalid pack index")
                     })?;
                     let obj = pack.object.as_ref().ok_or_else(|| {
@@ -1458,13 +1879,38 @@ impl LsmManifestReader {
                         &self.base_stores,
                         &resolved,
                     )?;
+                    let pack_leaf_start = frag_root
+                        .l2_leaves
+                        .partition_point(|l| l.pack_idx < pidx);
+                    let pack_leaf_end = frag_root
+                        .l2_leaves
+                        .partition_point(|l| l.pack_idx <= pidx);
+                    let all_pack_leaves: Vec<&pb::LsmFlatLeafPtr> = frag_root.l2_leaves
+                        [pack_leaf_start..pack_leaf_end]
+                        .iter()
+                        .collect();
                     let groups = group
                         .into_iter()
-                        .map(|(index, ids)| (&frag_root.l2_leaves[index], ids))
+                        .map(|(index, ids)| {
+                            (
+                                index.saturating_sub(pack_leaf_start),
+                                &frag_root.l2_leaves[index],
+                                ids,
+                            )
+                        })
                         .collect::<Vec<_>>();
                     requests.push(async move {
-                        let mut rows =
-                            lookup_pack_ids(&store, &path, pack, &groups, &self.sst_cache).await?;
+                        let mut rows = lookup_pack_ids_projected(
+                            &store,
+                            &path,
+                            pack,
+                            &all_pack_leaves,
+                            &groups,
+                            projected_field_ids,
+                            coalesce_gap,
+                            &self.sst_cache,
+                        )
+                        .await?;
                         for (_, fragment) in &mut rows {
                             if let Some(fragment) = fragment {
                                 inherit_fragment_base_id(fragment, resolved.effective_base_id);
@@ -1481,14 +1927,27 @@ impl LsmManifestReader {
                         }
                     }
                 }
+                self.join_supplemental_fg_packs_for_ids(
+                    manifest,
+                    loaded_sb.effective_base_id,
+                    &frag_root.l2_field_group_packs,
+                    &frag_root.l2_leaves,
+                    &need_base,
+                    projected_field_ids,
+                    &mut base_by_id,
+                )
+                .await?;
             }
 
             for id in need_base {
                 let base_record = base_by_id.remove(&id);
-                let final_record = match pending_deltas.remove(&id) {
+                let mut final_record = match pending_deltas.remove(&id) {
                     Some(act) => apply_frag_action_to_state(base_record, act)?,
                     None => base_record,
                 };
+                if let Some(f) = final_record.as_mut() {
+                    filter_fragment_files(f, projected_field_ids);
+                }
                 resolved_map.insert(id, final_record);
             }
         }
@@ -1500,18 +1959,29 @@ impl LsmManifestReader {
             .collect())
     }
 
-    /// Point lookup for one fragment by `frag_id`:
-    /// - Skips non-overlapping L1/L0 delta SSTs by `[min_frag_id, max_frag_id]` in 0 GETs;
-    /// - Skips overlapping delta SSTs whose `RoaringBitmap` filter excludes `frag_id`;
-    /// - Routes directly through Superblock `l2_leaves` with 1 parallel RTT (`dict + leaf`) on cold miss
-    ///   and 0–1 Range GET on warm cache.
     pub async fn lookup_fragment(
         &self,
         manifest: &Manifest,
         frag_id: u64,
     ) -> Result<Option<Fragment>> {
+        self.lookup_fragment_projected(manifest, frag_id, None)
+            .await
+    }
+
+    /// Projected point lookup for one fragment by `frag_id`, skipping disjoint deltas &
+    /// unrelated field groups (1 coalesced RTT cold, 0 GETs warm).
+    pub async fn lookup_fragment_projected(
+        &self,
+        manifest: &Manifest,
+        frag_id: u64,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Option<Fragment>> {
         let Some(lsm) = &manifest.manifest_lsm else {
-            return Ok(manifest.fragments.iter().find(|f| f.id == frag_id).cloned());
+            let mut frag = manifest.fragments.iter().find(|f| f.id == frag_id).cloned();
+            if let Some(f) = frag.as_mut() {
+                filter_fragment_files(f, projected_field_ids);
+            }
+            return Ok(frag);
         };
         let loaded_sb = self.load_superblock(manifest).await?;
         let frag_root = loaded_sb
@@ -1521,8 +1991,6 @@ impl LsmManifestReader {
             .cloned()
             .unwrap_or_default();
 
-        // 1. Collect chronological delta actions matching `frag_id` from L1 and L0 concurrently,
-        //    pruning by `[min_frag_id, max_frag_id]` first and RoaringBitmap filter second.
         let fid32 = u32::try_from(frag_id).ok();
 
         enum LookupDeltaSource<'a> {
@@ -1537,6 +2005,9 @@ impl LsmManifestReader {
         let mut sources = Vec::new();
         for run in &frag_root.l1_runs {
             for part in &run.partitions {
+                if !sst_delta_is_relevant(part, projected_field_ids) {
+                    continue;
+                }
                 if part.num_entries > 0
                     && (frag_id < part.min_frag_id || frag_id > part.max_frag_id)
                 {
@@ -1550,6 +2021,9 @@ impl LsmManifestReader {
             }
         }
         for entry in &lsm.frag_l0_tail {
+            if !l0_entry_is_relevant(entry, projected_field_ids) {
+                continue;
+            }
             match &entry.payload {
                 Some(pb::l0_entry::Payload::InlineDelta(delta)) => {
                     sources.push(LookupDeltaSource::Inline(&delta.frag_actions));
@@ -1667,12 +2141,10 @@ impl LsmManifestReader {
             Some(acc)
         };
 
-        // Fast path: complete post-image UpsertFragment or RemoveFragment needs 0 L2 base GETs!
-        // (Previous-state chain verification against L2 base still runs on full scan & compaction.)
         if let Some(ref act) = coalesced {
             match &act.action {
                 Some(pb::lsm_frag_delta_action::Action::UpsertFragment(pb_frag)) => {
-                    let frag = Fragment::try_from(pb_frag.clone())?;
+                    let mut frag = Fragment::try_from(pb_frag.clone())?;
                     let actual_new_vis = fragment_visible_rows(&frag)?;
                     let actual_new_del =
                         super::codec::deletion_file_digest(frag.deletion_file.as_ref())
@@ -1689,6 +2161,7 @@ impl LsmManifestReader {
                             ),
                         ));
                     }
+                    filter_fragment_files(&mut frag, projected_field_ids);
                     return Ok(Some(frag));
                 }
                 Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_)) => {
@@ -1698,7 +2171,6 @@ impl LsmManifestReader {
             }
         }
 
-        // 2. Locate base record directly in inline_fragments or Superblock flat `l2_leaves`.
         let mut base_record: Option<Fragment> = None;
         if !loaded_sb.inline_fragments.is_empty() {
             base_record = loaded_sb
@@ -1734,20 +2206,58 @@ impl LsmManifestReader {
                     &self.base_stores,
                     &resolved,
                 )?;
-                let (dict, batch) =
-                    fetch_verified_pack_leaf(&store, &full_path, pack, leaf, &self.sst_cache)
-                        .await?;
-                if let Some(mut frag) = lookup_frag_base_batch_by_id(&batch, frag_id, &dict)? {
+                let pack_leaf_start = frag_root
+                    .l2_leaves
+                    .partition_point(|l| l.pack_idx < leaf.pack_idx);
+                let pack_leaf_end = frag_root
+                    .l2_leaves
+                    .partition_point(|l| l.pack_idx <= leaf.pack_idx);
+                let all_pack_leaves: Vec<&pb::LsmFlatLeafPtr> = frag_root.l2_leaves
+                    [pack_leaf_start..pack_leaf_end]
+                    .iter()
+                    .collect();
+                let local_tile_idx = leaf_idx.saturating_sub(pack_leaf_start);
+                let coalesce_gap = LsmConfig::from_manifest_config(&manifest.config)
+                    .two_dim
+                    .coalesce_gap_bytes;
+                let mut rows = lookup_pack_ids_projected(
+                    &store,
+                    &full_path,
+                    pack,
+                    &all_pack_leaves,
+                    &[(local_tile_idx, leaf, vec![frag_id])],
+                    projected_field_ids,
+                    coalesce_gap,
+                    &self.sst_cache,
+                )
+                .await?;
+                if let Some((_, Some(mut frag))) = rows.pop() {
                     inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
-                    base_record = Some(frag);
+                    let mut map = HashMap::with_capacity(1);
+                    map.insert(frag.id, frag);
+                    self.join_supplemental_fg_packs_for_ids(
+                        manifest,
+                        loaded_sb.effective_base_id,
+                        &frag_root.l2_field_group_packs,
+                        &frag_root.l2_leaves,
+                        &[frag_id],
+                        projected_field_ids,
+                        &mut map,
+                    )
+                    .await?;
+                    base_record = map.remove(&frag_id);
                 }
             }
         }
 
-        match coalesced {
-            Some(act) => apply_frag_action_to_state(base_record, act),
-            None => Ok(base_record),
+        let mut res = match coalesced {
+            Some(act) => apply_frag_action_to_state(base_record, act)?,
+            None => base_record,
+        };
+        if let Some(f) = res.as_mut() {
+            filter_fragment_files(f, projected_field_ids);
         }
+        Ok(res)
     }
 
     /// Straddle-free `O(log N)` lookup of the fragment containing `visible_row_offset`.
@@ -1766,6 +2276,21 @@ impl LsmManifestReader {
         manifest: &Manifest,
         target_offset: u64,
     ) -> Result<Option<(Fragment, u64)>> {
+        self.lookup_fragment_by_row_offset_projected(manifest, target_offset, None)
+            .await
+    }
+
+    /// Projected `O(log N)` lookup of the fragment containing `target_offset`.
+    ///
+    /// Pure column-scoped deltas (`touches_row_spine == false`) preserve exact `l2_leaves`
+    /// prefix sums, so narrow `take` / `limit` / `offset` stays `O(log N)` with 0 delta scans
+    /// even when hundreds of unrelated embedding groups sit uncompacted in L0/L1!
+    pub async fn lookup_fragment_by_row_offset_projected(
+        &self,
+        manifest: &Manifest,
+        target_offset: u64,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Option<(Fragment, u64)>> {
         let Some(lsm) = &manifest.manifest_lsm else {
             let mut cursor = 0u64;
             for frag in manifest.fragments.iter() {
@@ -1775,7 +2300,9 @@ impl LsmManifestReader {
                     ));
                 };
                 if target_offset < cursor + vis {
-                    return Ok(Some((frag.clone(), target_offset - cursor)));
+                    let mut f = frag.clone();
+                    filter_fragment_files(&mut f, projected_field_ids);
+                    return Ok(Some((f, target_offset - cursor)));
                 }
                 cursor += vis;
             }
@@ -1800,7 +2327,9 @@ impl LsmManifestReader {
 
         // Micro-table inline fast path (0 SST GETs).
         if !loaded_sb.inline_fragments.is_empty() && frag_root.l2_packs.is_empty() {
-            let all = self.resolve_all_fragments(manifest).await?;
+            let all = self
+                .resolve_all_fragments_projected(manifest, projected_field_ids)
+                .await?;
             let mut cursor = 0u64;
             for frag in all {
                 let vis = fragment_visible_rows(&frag)?.ok_or_else(|| {
@@ -1814,11 +2343,26 @@ impl LsmManifestReader {
             return Ok(None);
         }
 
-        // Clean L2 super-fast path: 0 L1/L0 deltas -> binary-search Superblock `l2_leaves` directly!
-        if frag_root.l1_runs.is_empty()
-            && lsm.frag_l0_tail.is_empty()
-            && !frag_root.l2_leaves.is_empty()
-        {
+        // Check if any L1/L0 delta mutates RowSpine (row counts / deletions / fragment existence).
+        let any_spine_delta = frag_root.l1_runs.iter().any(|run| {
+            run.partitions
+                .iter()
+                .any(|p| p.touches_row_spine || p.touched_field_ids.is_empty())
+        }) || lsm.frag_l0_tail.iter().any(|e| {
+            e.touches_row_spine || e.touched_field_ids.is_empty()
+        });
+        let any_relevant_delta = frag_root.l1_runs.iter().any(|run| {
+            run.partitions
+                .iter()
+                .any(|p| sst_delta_is_relevant(p, projected_field_ids))
+        }) || lsm
+            .frag_l0_tail
+            .iter()
+            .any(|e| l0_entry_is_relevant(e, projected_field_ids));
+
+        // Clean RowSpine O(log N) super-fast path:
+        // Zero row-spine deltas -> `l2_leaves` prefix sums are 100% authoritative!
+        if !any_spine_delta && !frag_root.l2_leaves.is_empty() {
             if frag_root
                 .l2_leaves
                 .iter()
@@ -1858,13 +2402,70 @@ impl LsmManifestReader {
                 &self.base_stores,
                 &resolved,
             )?;
-            let (dict, batch) =
-                fetch_verified_pack_leaf(&store, &full_path, pack, leaf, &self.sst_cache).await?;
+            let pack_leaf_start = frag_root
+                .l2_leaves
+                .partition_point(|l| l.pack_idx < leaf.pack_idx);
+            let local_tile_idx = leaf_pos.saturating_sub(pack_leaf_start);
             let local_in_leaf = target_offset.saturating_sub(leaf.visible_rows_prefix_sum);
-            if let Some((mut frag, local_off)) =
-                lookup_frag_base_batch_by_offset(&batch, local_in_leaf, &dict)?
+            let coalesce_gap = LsmConfig::from_manifest_config(&manifest.config)
+                .two_dim
+                .coalesce_gap_bytes;
+
+            // If there are relevant column-scoped deltas for this projection, resolve the frag_id
+            // from RowSpine first and delegate to `lookup_fragment_projected` for exact delta merge.
+            if any_relevant_delta {
+                let Some((spine_frag, local_off)) = lookup_pack_leaf_by_offset_projected(
+                    &store,
+                    &full_path,
+                    pack,
+                    local_tile_idx,
+                    leaf,
+                    local_in_leaf,
+                    Some(&[]),
+                    coalesce_gap,
+                    &self.sst_cache,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                let full_proj = self
+                    .lookup_fragment_projected(manifest, spine_frag.id, projected_field_ids)
+                    .await?;
+                return Ok(full_proj.map(|f| (f, local_off)));
+            }
+
+            if let Some((mut frag, local_off)) = lookup_pack_leaf_by_offset_projected(
+                &store,
+                &full_path,
+                pack,
+                local_tile_idx,
+                leaf,
+                local_in_leaf,
+                projected_field_ids,
+                coalesce_gap,
+                &self.sst_cache,
+            )
+            .await?
             {
                 inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                if !frag_root.l2_field_group_packs.is_empty() {
+                    let fid = frag.id;
+                    let mut map = HashMap::with_capacity(1);
+                    map.insert(fid, frag);
+                    self.join_supplemental_fg_packs_for_ids(
+                        manifest,
+                        loaded_sb.effective_base_id,
+                        &frag_root.l2_field_group_packs,
+                        &frag_root.l2_leaves,
+                        &[fid],
+                        projected_field_ids,
+                        &mut map,
+                    )
+                    .await?;
+                    frag = map.remove(&fid).expect("inserted");
+                }
+                filter_fragment_files(&mut frag, projected_field_ids);
                 return Ok(Some((frag, local_off)));
             }
             return Ok(None);
@@ -1945,7 +2546,9 @@ impl LsmManifestReader {
                     }
                 }
                 if matched.len() != 1 {
-                    let all = self.resolve_all_fragments(manifest).await?;
+                    let all = self
+                        .resolve_all_fragments_projected(manifest, projected_field_ids)
+                        .await?;
                     let mut cursor = 0u64;
                     for frag in all {
                         let vis = fragment_visible_rows(&frag)?.ok_or_else(|| {
@@ -2224,9 +2827,10 @@ impl LsmManifestReader {
                     let mut ordered: Vec<Fragment> = by_id.into_values().collect();
                     ordered.sort_by_key(|f| f.id);
                     let mut c = 0u64;
-                    for frag in ordered {
+                    for mut frag in ordered {
                         let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
                         if local_in_region < c + vis {
+                            filter_fragment_files(&mut frag, projected_field_ids);
                             return Ok(Some((frag, local_in_region - c)));
                         }
                         c += vis;
@@ -2271,19 +2875,45 @@ impl LsmManifestReader {
                         let Some((leaf, leaf_start_vis)) = target_leaf else {
                             return Ok(None);
                         };
-                        let (dict, batch) = fetch_verified_pack_leaf(
+                        let local_tile_idx = pack_leaves
+                            .iter()
+                            .position(|l| l.offset == leaf.offset)
+                            .unwrap_or(0);
+                        let local_in_leaf = local_in_region.saturating_sub(leaf_start_vis);
+                        let coalesce_gap = LsmConfig::from_manifest_config(&manifest.config)
+                            .two_dim
+                            .coalesce_gap_bytes;
+                        if let Some((mut frag, local_off)) = lookup_pack_leaf_by_offset_projected(
                             &store,
                             &full_path,
                             pack,
+                            local_tile_idx,
                             leaf,
+                            local_in_leaf,
+                            projected_field_ids,
+                            coalesce_gap,
                             &self.sst_cache,
                         )
-                        .await?;
-                        let local_in_leaf = local_in_region.saturating_sub(leaf_start_vis);
-                        if let Some((mut frag, local_off)) =
-                            lookup_frag_base_batch_by_offset(&batch, local_in_leaf, &dict)?
+                        .await?
                         {
                             inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                            if !frag_root.l2_field_group_packs.is_empty() {
+                                let fid = frag.id;
+                                let mut map = HashMap::with_capacity(1);
+                                map.insert(fid, frag);
+                                self.join_supplemental_fg_packs_for_ids(
+                                    manifest,
+                                    loaded_sb.effective_base_id,
+                                    &frag_root.l2_field_group_packs,
+                                    &frag_root.l2_leaves,
+                                    &[fid],
+                                    projected_field_ids,
+                                    &mut map,
+                                )
+                                .await?;
+                                frag = map.remove(&fid).expect("inserted");
+                            }
+                            filter_fragment_files(&mut frag, projected_field_ids);
                             return Ok(Some((frag, local_off)));
                         }
                         return Ok(None);
@@ -2507,18 +3137,28 @@ impl LsmManifestReader {
                         let mut by_id: HashMap<u64, Fragment> = HashMap::new();
                         let delta_batches = if sid % 2 == 1 {
                             let target_leaf = pack_leaves[sid / 2];
-                            let ((dict, batch), batches) = tokio::try_join!(
-                                fetch_verified_pack_leaf(
-                                    &store,
-                                    &full_path,
+                            let leaf_slice = [target_leaf];
+                            let (mut base_frags, batches) = tokio::try_join!(
+                                self.read_frag_base_pack_projected_inner(
+                                    manifest,
+                                    loaded_sb.effective_base_id,
                                     pack,
-                                    target_leaf,
-                                    &self.sst_cache
+                                    &leaf_slice,
+                                    projected_field_ids,
                                 ),
                                 delta_fetch_fut
                             )?;
-                            for mut frag in materialize_frag_base_batch(&batch, &dict)? {
-                                inherit_fragment_base_id(&mut frag, resolved.effective_base_id);
+                            self.join_supplemental_fg_packs_into_slice(
+                                manifest,
+                                loaded_sb.effective_base_id,
+                                &frag_root.l2_field_group_packs,
+                                target_leaf.min_frag_id,
+                                target_leaf.max_frag_id,
+                                projected_field_ids,
+                                &mut base_frags,
+                            )
+                            .await?;
+                            for frag in base_frags {
                                 by_id.insert(frag.id, frag);
                             }
                             batches
@@ -2545,9 +3185,10 @@ impl LsmManifestReader {
 
                         let mut ordered: Vec<Fragment> = by_id.into_values().collect();
                         ordered.sort_by_key(|f| f.id);
-                        for frag in ordered {
+                        for mut frag in ordered {
                             let vis = fragment_visible_rows(&frag)?.unwrap_or(0);
                             if local_in_region < c + vis {
+                                filter_fragment_files(&mut frag, projected_field_ids);
                                 return Ok(Some((frag, local_in_region - c)));
                             }
                             c += vis;
@@ -2904,6 +3545,9 @@ impl LsmManifestReader {
             for pack in &frag_root.l2_packs {
                 record_obj(&mut out.meta_objects, sb_base, pack.object.as_ref())?;
             }
+            for fg_pack in &frag_root.l2_field_group_packs {
+                record_obj(&mut out.meta_objects, sb_base, fg_pack.object.as_ref())?;
+            }
             for run in &frag_root.l1_runs {
                 for sst in &run.partitions {
                     record_obj(&mut out.meta_objects, sb_base, sst.object.as_ref())?;
@@ -2980,7 +3624,70 @@ fn stamp_action_base_id(action: &mut pb::LsmFragDeltaAction, base_id: Option<u32
                 del.base_id = Some(base_id);
             }
         }
+        Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(patch)) => {
+            for file in &mut patch.added_files {
+                if file.base_id.is_none() {
+                    file.base_id = Some(base_id);
+                }
+            }
+            if let Some(del) = &mut patch.deletion_file
+                && del.base_id.is_none()
+            {
+                del.base_id = Some(base_id);
+            }
+        }
         _ => {}
+    }
+}
+
+pub(crate) fn delta_is_relevant(
+    touched_field_ids: &[i32],
+    touches_row_spine: bool,
+    projected_field_ids: Option<&[i32]>,
+) -> bool {
+    let Some(proj) = projected_field_ids else {
+        return true;
+    };
+    if touches_row_spine {
+        return true;
+    }
+    if touched_field_ids.is_empty() {
+        return true;
+    }
+    if proj.is_empty() {
+        return false;
+    }
+    touched_field_ids.iter().any(|f| proj.contains(f))
+}
+
+fn sst_delta_is_relevant(sst: &pb::SstRef, projected_field_ids: Option<&[i32]>) -> bool {
+    delta_is_relevant(
+        &sst.touched_field_ids,
+        sst.touches_row_spine,
+        projected_field_ids,
+    )
+}
+
+fn l0_entry_is_relevant(entry: &pb::L0Entry, projected_field_ids: Option<&[i32]>) -> bool {
+    delta_is_relevant(
+        &entry.touched_field_ids,
+        entry.touches_row_spine,
+        projected_field_ids,
+    )
+}
+
+fn merge_supplemental_file_into_fragment(frag: &mut Fragment, df: crate::format::DataFile) {
+    if frag.files.iter().any(|existing| existing.path == df.path) {
+        return;
+    }
+    if let Some(pos) = frag
+        .files
+        .iter()
+        .position(|existing| existing.fields == df.fields)
+    {
+        frag.files[pos] = df;
+    } else {
+        frag.files.push(df);
     }
 }
 

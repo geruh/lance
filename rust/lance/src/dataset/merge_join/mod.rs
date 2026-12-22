@@ -367,7 +367,62 @@ async fn merge_dataset_with_options_and_properties(
     options: MergeJoinOptions,
     transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
-    let original_fragments = dataset.get_fragments();
+    let original_fragments = if dataset.is_manifest_lsm() {
+        let lsm_cfg = lance_table::io::manifest_lsm::LsmConfig::from_manifest_config(
+            &dataset.manifest.config,
+        );
+        if lsm_cfg.two_dim.use_column_scoped_deltas {
+            fn collect_desc(field: &lance_core::datatypes::Field, out: &mut Vec<i32>) {
+                out.push(field.id);
+                for child in &field.children {
+                    collect_desc(child, out);
+                }
+            }
+            fn collect_required(
+                fields: &[lance_core::datatypes::Field],
+                required_path: bool,
+                out: &mut Vec<i32>,
+            ) {
+                for field in fields {
+                    let required = required_path && !field.nullable;
+                    if required {
+                        if field.children.is_empty() {
+                            if field.id >= 0 {
+                                out.push(field.id);
+                            }
+                        } else {
+                            collect_desc(field, out);
+                        }
+                    }
+                    collect_required(&field.children, required, out);
+                }
+            }
+            let mut needed_field_ids: Option<Vec<i32>> = match left_on {
+                lance_core::ROW_ID => Some(vec![lance_core::ROW_ID_FIELD_ID]),
+                lance_core::ROW_ADDR => Some(Vec::new()),
+                other => dataset.schema().field(other).map(|field| {
+                    let mut fids = Vec::new();
+                    collect_desc(field, &mut fids);
+                    if dataset.manifest.uses_stable_row_ids() {
+                        fids.push(lance_core::ROW_ID_FIELD_ID);
+                    }
+                    fids
+                }),
+            };
+            if let Some(fids) = needed_field_ids.as_mut() {
+                collect_required(&dataset.schema().fields, true, fids);
+                fids.sort_unstable();
+                fids.dedup();
+            }
+            dataset
+                .resolve_file_fragments_projected(needed_field_ids.as_deref())
+                .await?
+        } else {
+            dataset.resolve_file_fragments().await?
+        }
+    } else {
+        dataset.get_fragments()
+    };
     let (updated_fragments, new_schema) = merge_fragments_with_options(
         MergeTarget::Dataset(dataset),
         &original_fragments,

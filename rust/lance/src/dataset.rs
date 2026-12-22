@@ -1129,6 +1129,43 @@ impl Dataset {
         self.table_view().resolve_fragments().await
     }
 
+    /// Resolve all live fragments in scan order with optional 2D field projection.
+    pub async fn resolve_fragments_projected(
+        &self,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Vec<Fragment>> {
+        self.table_view()
+            .resolve_fragments_projected(projected_field_ids)
+            .await
+    }
+
+    /// Resolve a single fragment by persisted `id` with optional 2D field projection.
+    pub async fn resolve_fragment_projected(
+        &self,
+        id: u64,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Option<Fragment>> {
+        self.table_view()
+            .resolve_fragment_projected(id, projected_field_ids)
+            .await
+    }
+
+    /// Resolve readable [`FileFragment`] handles in scan order with optional 2D field projection.
+    pub async fn resolve_file_fragments_projected(
+        &self,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Vec<FileFragment>> {
+        let fragments = self
+            .resolve_fragments_projected(projected_field_ids)
+            .await?;
+        let dataset = Arc::new(self.clone());
+        let table = Arc::new(self.table_view().to_table());
+        Ok(fragments
+            .into_iter()
+            .map(|fragment| FileFragment::from_table(dataset.clone(), table.clone(), fragment))
+            .collect())
+    }
+
     /// Resolve readable [`FileFragment`] handles in scan order, supporting both Flat and LSM tables.
     pub async fn resolve_file_fragments(&self) -> Result<Vec<FileFragment>> {
         let fragments = self.resolve_fragments().await?;

@@ -100,6 +100,7 @@ fn external_lsm_config() -> LsmConfig {
         leaf_entries: 8,
         sst_leaves: 2, // 16 fragments per SST -> multiple SSTs on small fast tests!
         recent_tx_window: 100,
+        two_dim: TwoDimLayoutConfig::default(),
     }
 }
 

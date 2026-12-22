@@ -17,8 +17,8 @@ use lance_table::io::commit::CommitHandler;
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::io::manifest_lsm::{
     LsmCommitDelta, LsmConfig, build_lsm_commit_manifest, build_lsm_overwrite_manifest,
-    build_lsm_restore_manifest, encode_index_metadata, index_sort_key, make_remove_frag_action,
-    make_upsert_frag_action,
+    build_lsm_restore_manifest, encode_index_metadata, index_sort_key,
+    make_patch_data_files_action, make_remove_frag_action, make_upsert_frag_action,
 };
 use lance_table::rowids::version::build_version_meta;
 use lance_table::rowids::{RowIdSequence, read_row_ids, write_row_ids};
@@ -73,13 +73,14 @@ pub(super) async fn encode_changes(
     }
     idx_actions.sort_unstable_by(|a, b| a.index_key.cmp(&b.index_key));
 
+    let config = LsmConfig::from_manifest_config(&table.manifest.config);
     let mut result = build_lsm_commit_manifest(
         &table.state.object_store,
         &table.state.base,
         &table.lsm_reader(),
         &table.manifest,
         delta,
-        &LsmConfig::default(),
+        &config,
     )
     .await?;
     result.tag = tag;
@@ -109,7 +110,7 @@ pub(super) async fn build_other_lsm_transaction_manifest(
         ));
     }
     let reader = dataset.lsm_reader();
-    let config = LsmConfig::default();
+    let config = LsmConfig::from_manifest_config(&prev.config);
     let tx_file_opt = (!transaction_file.is_empty()).then(|| transaction_file.to_string());
     let mut next_frag_id = prev.max_fragment_id.map_or(0u64, |m| u64::from(m) + 1);
     let mut next_row_id = prev.next_row_id;
@@ -338,39 +339,116 @@ pub(super) async fn build_other_lsm_transaction_manifest(
         Operation::Merge {
             fragments, schema, ..
         } => {
-            let existing = reader.resolve_all_fragments(prev).await?;
-            let existing_by_id: HashMap<u64, Fragment> =
-                existing.into_iter().map(|f| (f.id, f)).collect();
-
             let mut frag_actions = Vec::with_capacity(fragments.len());
             let mut max_fid = prev.max_fragment_id;
             let mut extra_reader_flags = 0u64;
             let mut extra_writer_flags = 0u64;
 
-            for frag in fragments {
-                if let Some(old_frag) = existing_by_id.get(&frag.id) {
-                    let (rf, wf) = fragment_feature_flags(std::slice::from_ref(frag));
-                    extra_reader_flags |= rf;
-                    extra_writer_flags |= wf;
-                    frag_actions.push(make_upsert_frag_action(Some(old_frag), frag)?);
-                } else {
-                    let mut new_frag = frag.clone();
-                    if new_frag.id == 0 {
-                        new_frag.id = next_frag_id;
-                        next_frag_id += 1;
+            if config.two_dim.use_column_scoped_deltas {
+                // Column-scoped Merge / add_columns fast path:
+                // Fetch ONLY the authoritative RowSpine (0 field-group blocks read!) and emit
+                // lightweight `PatchDataFiles` deltas carrying ONLY the newly added DataFiles!
+                let prev_field_ids: HashSet<i32> = prev.schema.field_ids().into_iter().collect();
+                let added_field_ids: HashSet<i32> = schema
+                    .field_ids()
+                    .into_iter()
+                    .filter(|fid| !prev_field_ids.contains(fid))
+                    .collect();
+
+                let existing_spines = reader
+                    .resolve_all_fragments_projected(prev, Some(&[]))
+                    .await?;
+                let spine_by_id: HashMap<u64, Fragment> =
+                    existing_spines.into_iter().map(|f| (f.id, f)).collect();
+
+                for frag in fragments {
+                    if let Some(old_spine) = spine_by_id.get(&frag.id) {
+                        let (rf, wf) = fragment_feature_flags(std::slice::from_ref(frag));
+                        extra_reader_flags |= rf;
+                        extra_writer_flags |= wf;
+
+                        let spine_unchanged = old_spine.physical_rows == frag.physical_rows
+                            && old_spine.deletion_file == frag.deletion_file
+                            && old_spine.overlays == frag.overlays
+                            && old_spine.row_id_meta == frag.row_id_meta
+                            && old_spine.created_at_version_meta == frag.created_at_version_meta
+                            && old_spine.last_updated_at_version_meta
+                                == frag.last_updated_at_version_meta
+                            && old_spine.clustering_id == frag.clustering_id
+                            && old_spine.metadata == frag.metadata;
+
+                        if spine_unchanged && !added_field_ids.is_empty() {
+                            let added_files: Vec<lance_table::format::DataFile> = frag
+                                .files
+                                .iter()
+                                .filter(|df| {
+                                    df.fields.iter().any(|fid| added_field_ids.contains(fid))
+                                })
+                                .cloned()
+                                .collect();
+                            if !added_files.is_empty() {
+                                frag_actions.push(make_patch_data_files_action(
+                                    old_spine,
+                                    &added_files,
+                                    &[],
+                                    &[],
+                                )?);
+                            }
+                        } else if let Some(full_old) =
+                            reader.lookup_fragment(prev, frag.id).await?
+                        {
+                            frag_actions.push(make_upsert_frag_action(Some(&full_old), frag)?);
+                        }
+                    } else {
+                        let mut new_frag = frag.clone();
+                        if new_frag.id == 0 {
+                            new_frag.id = next_frag_id;
+                            next_frag_id += 1;
+                        }
+                        if uses_stable_row_ids {
+                            assign_stable_row_ids(
+                                &mut next_row_id,
+                                target_version,
+                                std::slice::from_mut(&mut new_frag),
+                            )?;
+                        }
+                        max_fid = max_fid.max(Some(new_frag.id as u32));
+                        let (rf, wf) = fragment_feature_flags(std::slice::from_ref(&new_frag));
+                        extra_reader_flags |= rf;
+                        extra_writer_flags |= wf;
+                        frag_actions.push(make_upsert_frag_action(None, &new_frag)?);
                     }
-                    if uses_stable_row_ids {
-                        assign_stable_row_ids(
-                            &mut next_row_id,
-                            target_version,
-                            std::slice::from_mut(&mut new_frag),
-                        )?;
+                }
+            } else {
+                let existing = reader.resolve_all_fragments(prev).await?;
+                let existing_by_id: HashMap<u64, Fragment> =
+                    existing.into_iter().map(|f| (f.id, f)).collect();
+
+                for frag in fragments {
+                    if let Some(old_frag) = existing_by_id.get(&frag.id) {
+                        let (rf, wf) = fragment_feature_flags(std::slice::from_ref(frag));
+                        extra_reader_flags |= rf;
+                        extra_writer_flags |= wf;
+                        frag_actions.push(make_upsert_frag_action(Some(old_frag), frag)?);
+                    } else {
+                        let mut new_frag = frag.clone();
+                        if new_frag.id == 0 {
+                            new_frag.id = next_frag_id;
+                            next_frag_id += 1;
+                        }
+                        if uses_stable_row_ids {
+                            assign_stable_row_ids(
+                                &mut next_row_id,
+                                target_version,
+                                std::slice::from_mut(&mut new_frag),
+                            )?;
+                        }
+                        max_fid = max_fid.max(Some(new_frag.id as u32));
+                        let (rf, wf) = fragment_feature_flags(std::slice::from_ref(&new_frag));
+                        extra_reader_flags |= rf;
+                        extra_writer_flags |= wf;
+                        frag_actions.push(make_upsert_frag_action(None, &new_frag)?);
                     }
-                    max_fid = max_fid.max(Some(new_frag.id as u32));
-                    let (rf, wf) = fragment_feature_flags(std::slice::from_ref(&new_frag));
-                    extra_reader_flags |= rf;
-                    extra_writer_flags |= wf;
-                    frag_actions.push(make_upsert_frag_action(None, &new_frag)?);
                 }
             }
 

@@ -104,7 +104,19 @@ pub async fn diff_lsm_snapshots(
 
     let sb1 = reader.load_superblock(v1).await?;
     let sb2 = reader.load_superblock(v2).await?;
-    if !sb1.inline_fragments.is_empty() || !sb2.inline_fragments.is_empty() {
+    if !sb1.inline_fragments.is_empty()
+        || !sb2.inline_fragments.is_empty()
+        || sb1
+            .superblock
+            .frag_root
+            .as_ref()
+            .is_some_and(|r| !r.l2_field_group_packs.is_empty())
+        || sb2
+            .superblock
+            .frag_root
+            .as_ref()
+            .is_some_and(|r| !r.l2_field_group_packs.is_empty())
+    {
         let f1 = reader.resolve_all_fragments(v1).await?;
         let f2 = reader.resolve_all_fragments(v2).await?;
         return Ok(logical_diff_maps(

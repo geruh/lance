@@ -672,12 +672,101 @@ pub(super) async fn add_columns(
     batch_size: Option<u32>,
     transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
+    let existing_fragments = if dataset.is_manifest_lsm() {
+        let lsm_cfg = lance_table::io::manifest_lsm::LsmConfig::from_manifest_config(
+            &dataset.manifest.config,
+        );
+        if lsm_cfg.two_dim.use_column_scoped_deltas {
+            fn collect_desc(field: &lance_core::datatypes::Field, out: &mut Vec<i32>) {
+                out.push(field.id);
+                for child in &field.children {
+                    collect_desc(child, out);
+                }
+            }
+            fn collect_required(
+                fields: &[lance_core::datatypes::Field],
+                required_path: bool,
+                out: &mut Vec<i32>,
+            ) {
+                for field in fields {
+                    let required = required_path && !field.nullable;
+                    if required {
+                        if field.children.is_empty() {
+                            if field.id >= 0 {
+                                out.push(field.id);
+                            }
+                        } else {
+                            // Required container needs at least one physically stored subtree leaf
+                            // to satisfy `schema_fragments_modern_valid`.
+                            collect_desc(field, out);
+                        }
+                    }
+                    collect_required(&field.children, required, out);
+                }
+            }
+            let mut needed_field_ids: Option<Vec<i32>> = match &transforms {
+                NewColumnTransform::AllNulls(_)
+                | NewColumnTransform::Stream(_)
+                | NewColumnTransform::Reader(_) => Some(Vec::new()),
+                NewColumnTransform::SqlExpressions(expressions) => {
+                    let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+                    let planner = Planner::new(arrow_schema);
+                    let mut fids = Vec::new();
+                    let mut ok = true;
+                    for (_, expr_str) in expressions {
+                        match planner.parse_expr(expr_str) {
+                            Ok(expr) => {
+                                for col in Planner::column_names_in_expr(&expr) {
+                                    if let Some(field) = dataset.schema().field(&col) {
+                                        collect_desc(field, &mut fids);
+                                    } else {
+                                        ok = false;
+                                    }
+                                }
+                            }
+                            Err(_) => ok = false,
+                        }
+                    }
+                    if ok { Some(fids) } else { None }
+                }
+                NewColumnTransform::BatchUDF(_) => read_columns.as_ref().and_then(|cols| {
+                    let mut fids = Vec::new();
+                    for col in cols {
+                        match col.as_str() {
+                            lance_core::ROW_ID => fids.push(lance_core::ROW_ID_FIELD_ID),
+                            lance_core::ROW_ADDR => {}
+                            other => {
+                                let field = dataset.schema().field(other)?;
+                                collect_desc(field, &mut fids);
+                            }
+                        }
+                    }
+                    Some(fids)
+                }),
+            };
+            if let Some(fids) = needed_field_ids.as_mut() {
+                // Always include required (non-nullable) field IDs so `schema_fragments_modern_valid`
+                // verifies non-nullable coverage without hydrating unrelated nullable embedding groups.
+                collect_required(&dataset.schema().fields, true, fids);
+                fids.sort_unstable();
+                fids.dedup();
+            }
+            dataset
+                .resolve_file_fragments_projected(needed_field_ids.as_deref())
+                .await?
+        } else {
+            dataset.resolve_file_fragments().await?
+        }
+    } else {
+        dataset.get_fragments()
+    };
+
     let (fragments, schema, _fragments_to_cleanup, preserves_nullability) =
         add_columns_to_fragments(
             dataset,
             transforms,
             read_columns,
-            &dataset.get_fragments(),
+            &existing_fragments,
             batch_size,
         )
         .await?;

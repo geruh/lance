@@ -2665,12 +2665,16 @@ fn test_window_manifest_lsm_external_fragments_conflict_detection() {
                 domain: pb::LsmDomain::Frag as i32,
                 tx_uuid: format!("tx-f-{frag_l0_seq}"),
                 payload: None,
+                touched_field_ids: Vec::new(),
+                touches_row_spine: false,
             }],
             idx_l0_tail: vec![pb::L0Entry {
                 seq: idx_l0_seq,
                 domain: pb::LsmDomain::Idx as i32,
                 tx_uuid: format!("tx-i-{idx_l0_seq}"),
                 payload: None,
+                touched_field_ids: Vec::new(),
+                touches_row_spine: false,
             }],
         }));
         m

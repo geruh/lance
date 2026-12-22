@@ -359,6 +359,80 @@ impl Scanner {
         LexOrdering::new(sort_exprs)
     }
 
+    /// Compute the sorted set of Lance field IDs needed by this scan on a Manifest LSM table,
+    /// or `None` when a full fragment resolution is required (`SELECT *`, vector/FTS/MinHash
+    /// search, ordering, aggregation, or an unresolvable filter expression).
+    fn lsm_projected_field_ids(&self) -> Option<Vec<i32>> {
+        if self.filter.query_filter.is_some()
+            || self.nearest.is_some()
+            || self.minhash_query.is_some()
+            || self.full_text_query.is_some()
+            || self.ordering.is_some()
+            || self.aggregate.is_some()
+        {
+            return None;
+        }
+        fn collect_desc(field: &lance_core::datatypes::Field, out: &mut Vec<i32>) {
+            out.push(field.id);
+            for child in &field.children {
+                collect_desc(child, out);
+            }
+        }
+        let physical = &self.projection_plan.physical_projection;
+        let bare = physical.to_bare_schema();
+        let mut fids: Vec<i32> = bare
+            .field_ids()
+            .into_iter()
+            .chain(physical.field_ids.iter().copied())
+            .collect();
+        for parent in bare.fields_pre_order().filter(|f| !f.children.is_empty()) {
+            if let Some(full) = self.dataset.schema().field_by_id(parent.id) {
+                collect_desc(full, &mut fids);
+            }
+        }
+        if self.filter.expr_filter.is_some() {
+            let expr = self.get_expr_filter().ok().flatten()?;
+            for col in Planner::column_names_in_expr(&expr) {
+                match col.as_str() {
+                    lance_core::ROW_ID => fids.push(lance_core::ROW_ID_FIELD_ID),
+                    lance_core::ROW_CREATED_AT_VERSION => {
+                        fids.push(lance_core::ROW_CREATED_AT_VERSION_FIELD_ID)
+                    }
+                    lance_core::ROW_LAST_UPDATED_AT_VERSION => {
+                        fids.push(lance_core::ROW_LAST_UPDATED_AT_VERSION_FIELD_ID)
+                    }
+                    lance_core::ROW_ADDR | lance_core::ROW_OFFSET => {}
+                    other => {
+                        let field = self.dataset.schema().field(other)?;
+                        collect_desc(field, &mut fids);
+                    }
+                }
+            }
+        }
+        if physical.with_row_id || self.include_deleted_rows {
+            fids.push(lance_core::ROW_ID_FIELD_ID);
+        }
+        if physical.with_row_created_at_version {
+            fids.push(lance_core::ROW_CREATED_AT_VERSION_FIELD_ID);
+        }
+        if physical.with_row_last_updated_at_version {
+            fids.push(lance_core::ROW_LAST_UPDATED_AT_VERSION_FIELD_ID);
+        }
+        fids.sort_unstable();
+        fids.dedup();
+        let mut all_schema_fids = self.dataset.schema().field_ids();
+        all_schema_fids.sort_unstable();
+        all_schema_fids.dedup();
+        if !all_schema_fids.is_empty()
+            && all_schema_fids
+                .iter()
+                .all(|fid| fids.binary_search(fid).is_ok())
+        {
+            return None;
+        }
+        Some(fids)
+    }
+
     // Stream plain projections across both clean and dirty LSM snapshots without
     // per-pack DataFusion planning or full-table fragment hydration. Keep operators
     // with table-wide semantics (including row offsets and strict batch sizing) on
@@ -419,10 +493,11 @@ impl Scanner {
         let projection = Arc::new(physical.to_bare_schema());
         let exec_options = self.execution_options();
 
+        let projected_ids = self.lsm_projected_field_ids().map(Arc::<[i32]>::from);
         let mut fragment_stream = self
             .dataset
             .lsm_reader()
-            .stream_fragment_batches(Arc::clone(&self.dataset.manifest))
+            .stream_fragment_batches_projected(Arc::clone(&self.dataset.manifest), projected_ids)
             .await?;
 
         let Some(first_fragments) = fragment_stream.try_next().await? else {
@@ -1432,6 +1507,7 @@ impl Scanner {
                 }
                 const MAX_RANGE_FAST_PATH_FRAGMENTS: usize = 64;
                 let reader = self.dataset.lsm_reader();
+                let projected_ids = self.lsm_projected_field_ids();
                 let mut selected = Vec::new();
                 let mut cursor = start;
                 let mut first_local_offset: Option<i64> = None;
@@ -1442,7 +1518,11 @@ impl Scanner {
                         break;
                     }
                     let Some((frag, local_vis)) = reader
-                        .lookup_fragment_by_row_offset(&self.dataset.manifest, cursor)
+                        .lookup_fragment_by_row_offset_projected(
+                            &self.dataset.manifest,
+                            cursor,
+                            projected_ids.as_deref(),
+                        )
                         .await?
                     else {
                         return Err(Error::corrupt_file_named(
@@ -1475,8 +1555,12 @@ impl Scanner {
                     return Box::pin(hydrated.create_plan_impl(session, target)).await;
                 }
             }
-            let resolved = self.dataset.resolve_fragments().await?;
-            hydrated.fragments = Some(resolved.as_ref().clone());
+            let projected_ids = self.lsm_projected_field_ids();
+            let resolved = self
+                .dataset
+                .resolve_fragments_projected(projected_ids.as_deref())
+                .await?;
+            hydrated.fragments = Some(resolved);
             return Box::pin(hydrated.create_plan_impl(session, target)).await;
         }
         let native_execution = !matches!(target, PlanTarget::External);

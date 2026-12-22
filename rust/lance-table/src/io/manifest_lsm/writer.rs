@@ -35,10 +35,15 @@ use crate::transaction::Operation;
 use super::codec::{
     action_visible_rows_delta, apply_frag_action_to_state, compute_domain_root_hash,
     compute_l0_prefix_digest, encode_index_metadata, fragment_visible_rows, index_sort_key,
+    summarize_actions_touched_fields,
 };
 use super::sst::{
     DEFAULT_LEAF_ENTRIES, DEFAULT_SST_LEAVES, recompute_global_leaf_prefix_sums,
-    write_frag_base_packs, write_frag_delta_sst_cached, write_idx_base_ssts, write_idx_delta_sst,
+    write_frag_delta_sst_with_auth, write_idx_base_ssts, write_idx_delta_sst,
+};
+use super::sst_2d::{
+    FieldProjectionMode, TwoDimLayoutConfig, write_frag_base_packs_with_config,
+    write_supplemental_field_group_pack,
 };
 use super::store::{
     LSM_READ_CONCURRENCY, LoadedSuperblock, LsmManifestReader, coalesce_action_list,
@@ -53,11 +58,17 @@ pub enum CompactionPolicy {
     Default,
     /// Consolidate only the oldest contiguous L1 prefix when at least `max_runs` runs exist.
     PrefixConsolidation { max_runs: usize },
-    /// Fully drain pending L1 runs and short gap inserts into clean L2 packs.
+    /// Incrementally consolidate pending pure column-scoped deltas into supplemental
+    /// `_meta/sst/fg-*.sst` packs without rewriting unchanged `RowSpine` / `l2_packs`.
+    PartialFieldGroup,
+    /// Fully drain pending L1 runs and short gap inserts into clean L2 packs
+    /// (preserving clean `l2_packs` via supplemental `fg-*.sst` when `incremental_field_group_consolidation` is enabled).
     FullDrain,
+    /// Force full rewrite of all L2 packs, merging all supplemental `fg-*.sst` packs back into unified L2 packs.
+    FullRewrite,
 }
 
-/// Tuning parameters for Metadata LSM materialization, L0 spilling, and compaction.
+/// Tuning parameters for Metadata LSM materialization, L0 spilling, compaction, and 2D projection.
 #[derive(Debug, Clone)]
 pub struct LsmConfig {
     /// Max serialized bytes to embed directly in `InlineLsmSuperblock` (0 `_meta/` SSTs).
@@ -81,6 +92,8 @@ pub struct LsmConfig {
     pub sst_leaves: usize,
     /// Maximum recent `(tx_uuid -> version)` entries retained in `_meta/txidx/`.
     pub recent_tx_window: usize,
+    /// Experimental Two-Dimensional Metadata Projection configuration (Candidates A–E).
+    pub two_dim: TwoDimLayoutConfig,
 }
 
 impl Default for LsmConfig {
@@ -96,19 +109,155 @@ impl Default for LsmConfig {
             leaf_entries: DEFAULT_LEAF_ENTRIES,
             sst_leaves: DEFAULT_SST_LEAVES,
             recent_tx_window: 512,
+            two_dim: TwoDimLayoutConfig::default(),
         }
     }
 }
 
+const EXP_CFG_PREFIX: &str = "lance.exp.manifest_lsm.";
+
 impl LsmConfig {
+    /// Construct an `LsmConfig` configured for a specific Candidate A–E projection mode.
+    pub fn with_projection_mode(mode: FieldProjectionMode) -> Self {
+        Self {
+            two_dim: TwoDimLayoutConfig::for_mode(mode),
+            ..Self::default()
+        }
+    }
+
+    /// Construct an `LsmConfig` with Candidate E (`Adaptive2D`) defaults.
+    pub fn adaptive_2d() -> Self {
+        Self::with_projection_mode(FieldProjectionMode::Adaptive2D)
+    }
+
+    /// Parse experimental LSM configuration persisted in `Manifest.config`.
+    pub fn from_manifest_config(config: &HashMap<String, String>) -> Self {
+        let mut cfg = Self::default();
+        if let Some(mode_str) = config.get(&format!("{EXP_CFG_PREFIX}mode"))
+            && let Some(mode) = FieldProjectionMode::parse(mode_str)
+        {
+            cfg.two_dim = TwoDimLayoutConfig::for_mode(mode);
+        }
+        let parse_usize = |k: &str| -> Option<usize> {
+            config.get(&format!("{EXP_CFG_PREFIX}{k}"))?.parse().ok()
+        };
+        let parse_u64 = |k: &str| -> Option<u64> {
+            config.get(&format!("{EXP_CFG_PREFIX}{k}"))?.parse().ok()
+        };
+        let parse_bool = |k: &str| -> Option<bool> {
+            config.get(&format!("{EXP_CFG_PREFIX}{k}"))?.parse().ok()
+        };
+        if let Some(v) = parse_usize("leaf_entries") {
+            cfg.leaf_entries = v;
+        }
+        if let Some(v) = parse_usize("sst_leaves") {
+            cfg.sst_leaves = v;
+        }
+        if let Some(v) = parse_usize("inline_micro_table_bytes") {
+            cfg.inline_micro_table_bytes = v;
+        }
+        if let Some(v) = parse_usize("inline_l0_bytes") {
+            cfg.inline_l0_bytes = v;
+        }
+        if let Some(v) = parse_usize("max_l0_entries") {
+            cfg.max_l0_entries = v;
+        }
+        if let Some(v) = parse_usize("max_l1_runs") {
+            cfg.max_l1_runs = v;
+        }
+        if let Some(v) = parse_usize("adaptive_inline_file_threshold") {
+            cfg.two_dim.adaptive_inline_file_threshold = v;
+        }
+        if let Some(v) = parse_usize("target_group_block_bytes") {
+            cfg.two_dim.target_group_block_bytes = v;
+        }
+        if let Some(v) = parse_usize("fixed_groups_per_block") {
+            cfg.two_dim.fixed_groups_per_block = v;
+        }
+        if let Some(v) = parse_bool("use_column_scoped_deltas") {
+            cfg.two_dim.use_column_scoped_deltas = v;
+        }
+        if let Some(v) = parse_bool("authenticate_dict_independently") {
+            cfg.two_dim.authenticate_dict_independently = v;
+        }
+        if let Some(v) = parse_u64("coalesce_gap_bytes") {
+            cfg.two_dim.coalesce_gap_bytes = v;
+        }
+        if let Some(v) = parse_bool("incremental_field_group_consolidation") {
+            cfg.two_dim.incremental_field_group_consolidation = v;
+        }
+        cfg
+    }
+
+    /// Persist experimental 2D configuration knobs into `Manifest.config` so subsequent commits
+    /// and cold-cache workers automatically inherit the table's layout settings.
+    pub fn write_to_manifest_config(&self, config: &mut HashMap<String, String>) {
+        if self.two_dim == TwoDimLayoutConfig::default()
+            && self.leaf_entries == DEFAULT_LEAF_ENTRIES
+            && self.sst_leaves == DEFAULT_SST_LEAVES
+            && self.inline_micro_table_bytes == 32 * 1024
+        {
+            return;
+        }
+        let mut put = |k: &str, v: String| {
+            config.insert(format!("{EXP_CFG_PREFIX}{k}"), v);
+        };
+        put("mode", self.two_dim.mode.as_str().to_string());
+        put("leaf_entries", self.leaf_entries.to_string());
+        put("sst_leaves", self.sst_leaves.to_string());
+        put(
+            "inline_micro_table_bytes",
+            self.inline_micro_table_bytes.to_string(),
+        );
+        put("inline_l0_bytes", self.inline_l0_bytes.to_string());
+        put("max_l0_entries", self.max_l0_entries.to_string());
+        put("max_l1_runs", self.max_l1_runs.to_string());
+        put(
+            "adaptive_inline_file_threshold",
+            self.two_dim.adaptive_inline_file_threshold.to_string(),
+        );
+        put(
+            "target_group_block_bytes",
+            self.two_dim.target_group_block_bytes.to_string(),
+        );
+        put(
+            "fixed_groups_per_block",
+            self.two_dim.fixed_groups_per_block.to_string(),
+        );
+        put(
+            "use_column_scoped_deltas",
+            self.two_dim.use_column_scoped_deltas.to_string(),
+        );
+        put(
+            "authenticate_dict_independently",
+            self.two_dim.authenticate_dict_independently.to_string(),
+        );
+        put(
+            "coalesce_gap_bytes",
+            self.two_dim.coalesce_gap_bytes.to_string(),
+        );
+        put(
+            "incremental_field_group_consolidation",
+            self.two_dim
+                .incremental_field_group_consolidation
+                .to_string(),
+        );
+    }
+
     fn is_full_drain(&self) -> bool {
-        self.compaction_policy == CompactionPolicy::FullDrain || self.l2_rewrite_ratio == 0.0
+        matches!(
+            self.compaction_policy,
+            CompactionPolicy::FullDrain | CompactionPolicy::FullRewrite
+        ) || self.l2_rewrite_ratio == 0.0
     }
 
     fn prefix_consolidation_max_runs(&self) -> Option<usize> {
         match self.compaction_policy {
             CompactionPolicy::PrefixConsolidation { max_runs } => Some(max_runs.max(2)),
-            CompactionPolicy::Default | CompactionPolicy::FullDrain => None,
+            CompactionPolicy::Default
+            | CompactionPolicy::PartialFieldGroup
+            | CompactionPolicy::FullDrain
+            | CompactionPolicy::FullRewrite => None,
         }
     }
 }
@@ -266,6 +415,7 @@ async fn materialize_clean_lsm_manifest(
                 l1_runs: vec![],
                 l2_packs: vec![],
                 l2_leaves: vec![],
+                l2_field_group_packs: vec![],
             }),
             idx_root: Some(pb::IdxDomainRoot {
                 materialized_seq: version,
@@ -280,13 +430,14 @@ async fn materialize_clean_lsm_manifest(
             inline_indices_pb: ordered_indices.into_iter().map(|(_, v)| v).collect(),
         }))
     } else {
-        let (l2_packs, l2_leaves) = write_frag_base_packs(
+        let (l2_packs, l2_leaves) = write_frag_base_packs_with_config(
             object_store,
             base_path,
             version,
             sorted_fragments,
             config.leaf_entries,
             config.sst_leaves,
+            &config.two_dim,
         )
         .await?;
         let idx_l2_base = write_idx_base_ssts(
@@ -304,6 +455,7 @@ async fn materialize_clean_lsm_manifest(
                 l1_runs: vec![],
                 l2_packs,
                 l2_leaves,
+                l2_field_group_packs: vec![],
             }),
             idx_root: Some(pb::IdxDomainRoot {
                 materialized_seq: version,
@@ -316,6 +468,7 @@ async fn materialize_clean_lsm_manifest(
         LsmSuperblockLocation::External(sb_ref)
     };
 
+    config.write_to_manifest_config(&mut shell.config);
     let (frag_r_flags, frag_w_flags) = fragment_derived_feature_flags(sorted_fragments);
     shell.reader_feature_flags |= FLAG_MANIFEST_LSM | frag_r_flags;
     shell.writer_feature_flags |= FLAG_MANIFEST_LSM | frag_w_flags;
@@ -431,6 +584,11 @@ fn rebind_obj_ref(obj: &mut pb::RelativeObjectRef, base_id: u32) {
 
 fn rebind_frag_root(root: &mut pb::FragDomainRoot, base_id: u32) {
     for pack in &mut root.l2_packs {
+        if let Some(obj) = pack.object.as_mut() {
+            rebind_obj_ref(obj, base_id);
+        }
+    }
+    for pack in &mut root.l2_field_group_packs {
         if let Some(obj) = pack.object.as_mut() {
             rebind_obj_ref(obj, base_id);
         }
@@ -564,6 +722,8 @@ pub async fn build_lsm_commit_manifest(
     let mut next_idx_l0 = parent_lsm.idx_l0_tail.clone();
 
     if !delta.frag_actions.is_empty() {
+        let (touched_field_ids, touches_row_spine) =
+            summarize_actions_touched_fields(&delta.frag_actions);
         let inline_delta = pb::L0InlineDelta {
             frag_actions: delta.frag_actions.clone(),
             idx_actions: vec![],
@@ -573,7 +733,7 @@ pub async fn build_lsm_commit_manifest(
         } else {
             let mut sorted_actions = delta.frag_actions.clone();
             sorted_actions.sort_by_key(|a| a.frag_id);
-            let sst = write_frag_delta_sst_cached(
+            let sst = write_frag_delta_sst_with_auth(
                 object_store,
                 base_path,
                 delta.version,
@@ -581,6 +741,7 @@ pub async fn build_lsm_commit_manifest(
                 &sorted_actions,
                 config.leaf_entries,
                 Some(reader.cache()),
+                config.two_dim.authenticate_dict_independently,
             )
             .await?;
             pb::l0_entry::Payload::SpilledSst(sst)
@@ -590,6 +751,8 @@ pub async fn build_lsm_commit_manifest(
             domain: LsmDomain::Frag.into(),
             tx_uuid: delta.tx_uuid.clone(),
             payload: Some(payload),
+            touched_field_ids,
+            touches_row_spine,
         });
     }
 
@@ -619,6 +782,8 @@ pub async fn build_lsm_commit_manifest(
             domain: LsmDomain::Idx.into(),
             tx_uuid: delta.tx_uuid.clone(),
             payload: Some(payload),
+            touched_field_ids: Vec::new(),
+            touches_row_spine: false,
         });
     }
 
@@ -1184,7 +1349,7 @@ async fn plan_domain_compaction_impl(
     let loaded_sb = reader.load_superblock(snapshot_manifest).await?;
     let sb = &loaded_sb.superblock;
 
-    if l0_flush_only {
+    if l0_flush_only && !config.two_dim.incremental_field_group_consolidation {
         let runs = match domain {
             LsmDomain::Frag => sb.frag_root.as_ref().map(|r| r.l1_runs.as_slice()),
             LsmDomain::Idx => sb.idx_root.as_ref().map(|r| r.l1_runs.as_slice()),
@@ -1205,14 +1370,18 @@ async fn plan_domain_compaction_impl(
                 rebind_frag_root(&mut root, base_id);
             }
             let has_l0 = !lsm.frag_l0_tail.is_empty();
-            let trigger_runs = if config.compaction_policy == CompactionPolicy::FullDrain {
-                1
-            } else {
-                config
+            let trigger_runs = match config.compaction_policy {
+                CompactionPolicy::FullDrain
+                | CompactionPolicy::FullRewrite
+                | CompactionPolicy::PartialFieldGroup => 1,
+                _ => config
                     .prefix_consolidation_max_runs()
-                    .unwrap_or(config.max_l1_runs)
+                    .unwrap_or(config.max_l1_runs),
             };
-            let need_l1_merge = !l0_flush_only && root.l1_runs.len() >= trigger_runs;
+            let need_l1_merge = !l0_flush_only
+                && (root.l1_runs.len() >= trigger_runs
+                    || (config.compaction_policy == CompactionPolicy::FullRewrite
+                        && !root.l2_field_group_packs.is_empty()));
             if !has_l0 && !need_l1_merge {
                 return Ok(None);
             }
@@ -1262,16 +1431,18 @@ async fn plan_domain_compaction_impl(
             // Materialize inline_fragments if micro-table outgrew inline threshold.
             let mut l2_packs = root.l2_packs.clone();
             let mut l2_leaves = root.l2_leaves.clone();
+            let l2_field_group_packs = root.l2_field_group_packs.clone();
             if !loaded_sb.inline_fragments.is_empty() && l2_packs.is_empty() {
                 let mut sorted_inline = loaded_sb.inline_fragments.clone();
                 sorted_inline.sort_by_key(|f| f.id);
-                let (new_packs, new_leaves) = write_frag_base_packs(
+                let (new_packs, new_leaves) = write_frag_base_packs_with_config(
                     object_store,
                     base_path,
                     to_seq,
                     &sorted_inline,
                     config.leaf_entries,
                     config.sst_leaves,
+                    &config.two_dim,
                 )
                 .await?;
                 for p in &new_packs {
@@ -1297,6 +1468,7 @@ async fn plan_domain_compaction_impl(
                     &coalesced,
                     &l2_packs,
                     config.leaf_entries,
+                    config.two_dim.authenticate_dict_independently,
                     &mut staged_paths,
                     Some(reader.cache()),
                 )
@@ -1310,8 +1482,95 @@ async fn plan_domain_compaction_impl(
                 }
             }
 
-            let (new_l2_packs, new_l2_leaves, new_l1_runs) = if l0_flush_only {
-                (l2_packs, l2_leaves, l1_runs)
+            // When 2D incremental consolidation is enabled and foreground L0->L1 flush reaches
+            // MAX_PENDING_RUNS (e.g. adding 1,000 embedding groups before explicit compaction),
+            // coalesce oldest L1 runs into 1 run so writes never stall while preserving L1 for compaction.
+            if l0_flush_only
+                && config.two_dim.incremental_field_group_consolidation
+                && l1_runs.len() >= MAX_PENDING_RUNS
+            {
+                let mut min_seq = u64::MAX;
+                let mut max_seq = 0u64;
+                let mut all_parts = Vec::new();
+                for run in &l1_runs {
+                    min_seq = min_seq.min(run.min_seq);
+                    max_seq = max_seq.max(run.max_seq);
+                    for part in &run.partitions {
+                        all_parts.push(part);
+                    }
+                }
+                let part_futs: Vec<_> = all_parts
+                    .into_iter()
+                    .map(|part| {
+                        // `root` has already been rebound with `rebind_frag_root`, so inherited
+                        // objects carry explicit `Some(base_id)` while newly flushed local SSTs
+                        // carry `None` (primary store).
+                        reader.read_all_frag_delta_sst(snapshot_manifest, None, part)
+                    })
+                    .collect();
+                let batches: Vec<Vec<pb::LsmFragDeltaAction>> = stream::iter(part_futs)
+                    .buffered(LSM_READ_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+                let mut merged = Vec::new();
+                for b in batches {
+                    merged.extend(b);
+                }
+                let coalesced = coalesce_action_list(merged)?;
+                let partitions = write_partitioned_frag_l1(
+                    object_store,
+                    base_path,
+                    min_seq,
+                    max_seq,
+                    &coalesced,
+                    &l2_packs,
+                    config.leaf_entries,
+                    config.two_dim.authenticate_dict_independently,
+                    &mut staged_paths,
+                    Some(reader.cache()),
+                )
+                .await?;
+                l1_runs = if partitions.is_empty() {
+                    vec![]
+                } else {
+                    vec![pb::L1Run {
+                        min_seq,
+                        max_seq,
+                        partitions,
+                    }]
+                };
+            }
+
+            let (new_l2_packs, new_l2_leaves, new_l2_fg_packs, new_l1_runs) = if l0_flush_only {
+                (l2_packs, l2_leaves, l2_field_group_packs, l1_runs)
+            } else if config.compaction_policy == CompactionPolicy::PartialFieldGroup {
+                // Partial field-group consolidation: consolidate the oldest half of pending L1 runs
+                // (or all if <= 1) into supplemental `_meta/sst/fg-*.sst` packs WITHOUT touching
+                // `l2_packs` (`RowSpine` + earlier groups)!
+                let take_runs = if l1_runs.len() > 1 {
+                    (l1_runs.len() / 2).max(1)
+                } else {
+                    l1_runs.len()
+                };
+                let trailing_runs = l1_runs.split_off(take_runs);
+                let (p, l, fg, mut rem) = selective_l2_frag_compaction(
+                    object_store,
+                    base_path,
+                    reader,
+                    snapshot_manifest,
+                    None,
+                    to_seq,
+                    l2_packs,
+                    l2_leaves,
+                    l2_field_group_packs,
+                    l1_runs,
+                    config,
+                    &mut staged_paths,
+                    true, // partial_fg_only
+                )
+                .await?;
+                rem.extend(trailing_runs);
+                (p, l, fg, rem)
             } else {
                 // Pure L1 maintenance can merge a contiguous prefix without changing
                 // precedence. A forced drain always processes the complete suffix.
@@ -1323,7 +1582,7 @@ async fn plan_domain_compaction_impl(
                 } else {
                     vec![]
                 };
-                let merge_threshold = if config.compaction_policy == CompactionPolicy::FullDrain {
+                let merge_threshold = if config.is_full_drain() {
                     1
                 } else {
                     config
@@ -1347,7 +1606,7 @@ async fn plan_domain_compaction_impl(
                         .map(|part| {
                             reader.read_all_frag_delta_sst_with_budget(
                                 snapshot_manifest,
-                                loaded_sb.effective_base_id,
+                                None,
                                 part,
                                 prefix_budget.as_ref(),
                             )
@@ -1372,6 +1631,7 @@ async fn plan_domain_compaction_impl(
                         &coalesced,
                         &l2_packs,
                         config.leaf_entries,
+                        config.two_dim.authenticate_dict_independently,
                         &mut staged_paths,
                         Some(reader.cache()),
                     )
@@ -1389,20 +1649,22 @@ async fn plan_domain_compaction_impl(
 
                 if prefix_only {
                     l1_runs.extend(newer);
-                    (l2_packs, l2_leaves, l1_runs)
+                    (l2_packs, l2_leaves, l2_field_group_packs, l1_runs)
                 } else {
                     selective_l2_frag_compaction(
                         object_store,
                         base_path,
                         reader,
                         snapshot_manifest,
-                        loaded_sb.effective_base_id,
+                        None,
                         to_seq,
                         l2_packs,
                         l2_leaves,
+                        l2_field_group_packs,
                         l1_runs,
                         config,
                         &mut staged_paths,
+                        false,
                     )
                     .await?
                 }
@@ -1428,6 +1690,7 @@ async fn plan_domain_compaction_impl(
                 l1_runs: new_l1_runs,
                 l2_packs: new_l2_packs,
                 l2_leaves: new_l2_leaves,
+                l2_field_group_packs: new_l2_fg_packs,
             };
 
             Ok(Some(PlannedCompaction {
@@ -1612,6 +1875,7 @@ async fn write_partitioned_frag_l1(
     coalesced: &[pb::LsmFragDeltaAction],
     l2_packs: &[pb::LsmSstPackRef],
     leaf_entries: usize,
+    include_suffix_hash: bool,
     staged_paths: &mut Vec<String>,
     cache: Option<&super::sst::SstCache>,
 ) -> Result<Vec<pb::SstRef>> {
@@ -1641,7 +1905,7 @@ async fn write_partitioned_frag_l1(
     let part_futs: Vec<_> = bucket_list
         .into_iter()
         .map(|acts| async move {
-            write_frag_delta_sst_cached(
+            write_frag_delta_sst_with_auth(
                 object_store,
                 base_path,
                 min_seq,
@@ -1649,6 +1913,7 @@ async fn write_partitioned_frag_l1(
                 &acts,
                 leaf_entries,
                 cache,
+                include_suffix_hash,
             )
             .await
         })
@@ -1662,7 +1927,7 @@ async fn write_partitioned_frag_l1(
     Ok(partitions)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 async fn selective_l2_frag_compaction(
     object_store: &ObjectStore,
     base_path: &Path,
@@ -1672,22 +1937,24 @@ async fn selective_l2_frag_compaction(
     seq: u64,
     l2_packs: Vec<pb::LsmSstPackRef>,
     l2_leaves: Vec<pb::LsmFlatLeafPtr>,
+    mut l2_field_group_packs: Vec<pb::LsmSstPackRef>,
     l1_runs: Vec<pb::L1Run>,
     config: &LsmConfig,
     staged_paths: &mut Vec<String>,
+    partial_fg_only: bool,
 ) -> Result<(
     Vec<pb::LsmSstPackRef>,
     Vec<pb::LsmFlatLeafPtr>,
+    Vec<pb::LsmSstPackRef>,
     Vec<pb::L1Run>,
 )> {
-    if l1_runs.is_empty() {
-        return Ok((l2_packs, l2_leaves, l1_runs));
+    let force_full_rewrite = config.compaction_policy == CompactionPolicy::FullRewrite;
+    if l1_runs.is_empty() && !(force_full_rewrite && !l2_field_group_packs.is_empty()) {
+        return Ok((l2_packs, l2_leaves, l2_field_group_packs, l1_runs));
     }
 
-    // Each delta partition belongs to one pack or to one gap. Never fold
-    // two gaps together across a live pack. A zero ratio requests a full
-    // drain, including short append tails and reserved IDs between packs.
     let mut overlap_bytes = vec![0u64; l2_packs.len()];
+    let mut overlap_parts: Vec<Vec<&pb::SstRef>> = vec![Vec::new(); l2_packs.len()];
     let mut gaps = BTreeMap::<usize, (u64, Vec<&pb::SstRef>)>::new();
     for part in l1_runs.iter().flat_map(|run| &run.partitions) {
         let pos = l2_packs.partition_point(|p| p.max_frag_id < part.min_frag_id);
@@ -1709,6 +1976,7 @@ async fn selective_l2_frag_compaction(
                 .ok_or_else(|| {
                     Error::corrupt_file_named("manifest_lsm", "L1 overlap size overflow")
                 })?;
+            overlap_parts[pos].push(part);
         } else {
             let (entries, parts) = gaps.entry(pos).or_default();
             *entries = entries
@@ -1717,19 +1985,6 @@ async fn selective_l2_frag_compaction(
             parts.push(part);
         }
     }
-    let mut rewrite_mask = vec![false; l2_packs.len()];
-    for (i, pack) in l2_packs.iter().enumerate() {
-        let base_bytes = pack.object.as_ref().map_or(1, |o| o.file_size_bytes).max(1);
-        rewrite_mask[i] = overlap_bytes[i] != 0
-            && (config.is_full_drain()
-                || (overlap_bytes[i] as f64) / (base_bytes as f64) >= config.l2_rewrite_ratio);
-    }
-    gaps.retain(|_, (entries, _)| {
-        l2_packs.is_empty() || config.is_full_drain() || *entries >= config.leaf_entries as u64
-    });
-    if gaps.is_empty() && !rewrite_mask.iter().any(|&v| v) {
-        return Ok((l2_packs, l2_leaves, l1_runs));
-    }
 
     let mut leaves_by_pack: Vec<Vec<pb::LsmFlatLeafPtr>> = vec![Vec::new(); l2_packs.len()];
     for leaf in l2_leaves {
@@ -1737,10 +1992,139 @@ async fn selective_l2_frag_compaction(
     }
 
     let mut consumed_part_paths: HashMap<String, bool> = HashMap::new();
+    let mut rewrite_mask = vec![false; l2_packs.len()];
+
+    // Step A: Incremental Field-Group Consolidation!
+    // When all overlapping L1 partitions for `l2_packs[i]` are pure additive column-scoped patches
+    // (`touches_row_spine == false`, `removed_paths` empty, `replaced_field_ids` empty), pack ONLY
+    // those new field groups into a supplemental `_meta/sst/fg-*.sst` pack WITHOUT rewriting `l2_packs[i]`!
+    let allow_incremental_fg =
+        config.two_dim.incremental_field_group_consolidation && !force_full_rewrite;
+    for (i, pack) in l2_packs.iter().enumerate() {
+        if overlap_parts[i].is_empty() {
+            if force_full_rewrite
+                && l2_field_group_packs
+                    .iter()
+                    .any(|fg| fg.min_frag_id <= pack.max_frag_id && fg.max_frag_id >= pack.min_frag_id)
+            {
+                rewrite_mask[i] = true;
+            }
+            continue;
+        }
+        let all_pure_col_parts = allow_incremental_fg
+            && overlap_parts[i]
+                .iter()
+                .all(|p| !p.touches_row_spine && !p.touched_field_ids.is_empty());
+
+        if all_pure_col_parts {
+            let delta_futs: Vec<_> = overlap_parts[i]
+                .iter()
+                .map(|part| reader.read_all_frag_delta_sst(snapshot_manifest, sb_base_id, part))
+                .collect();
+            let delta_batches: Vec<Vec<pb::LsmFragDeltaAction>> = stream::iter(delta_futs)
+                .buffered(LSM_READ_CONCURRENCY)
+                .try_collect()
+                .await?;
+            let mut all_acts = Vec::new();
+            for b in delta_batches {
+                all_acts.extend(b);
+            }
+            let coalesced = coalesce_action_list(all_acts)?;
+            let is_pure_additive = coalesced.iter().all(|act| {
+                matches!(
+                    &act.action,
+                    Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(p))
+                        if !p.has_deletion_update
+                            && p.removed_paths.is_empty()
+                            && p.replaced_field_ids.is_empty()
+                )
+            });
+            if is_pure_additive {
+                let mut entries_by_frag: Vec<(u64, Vec<crate::format::DataFile>)> =
+                    Vec::with_capacity(coalesced.len());
+                for act in coalesced {
+                    if let Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(p)) = act.action {
+                        let dfs = p
+                            .added_files
+                            .into_iter()
+                            .map(crate::format::DataFile::try_from)
+                            .collect::<Result<Vec<_>>>()?;
+                        if !dfs.is_empty() {
+                            entries_by_frag.push((act.frag_id, dfs));
+                        }
+                    }
+                }
+                let tile_bounds: Vec<(u64, u64)> = leaves_by_pack[i]
+                    .iter()
+                    .map(|l| (l.min_frag_id, l.max_frag_id))
+                    .collect();
+                if let Some(fg_pack) = write_supplemental_field_group_pack(
+                    object_store,
+                    base_path,
+                    seq,
+                    pack.min_frag_id,
+                    pack.max_frag_id,
+                    &tile_bounds,
+                    &entries_by_frag,
+                    &config.two_dim,
+                )
+                .await?
+                {
+                    if let Some(o) = &fg_pack.object {
+                        staged_paths.push(o.relative_path.clone());
+                    }
+                    l2_field_group_packs.push(fg_pack);
+                }
+                for part in &overlap_parts[i] {
+                    if let Some(o) = &part.object {
+                        consumed_part_paths.insert(o.relative_path.clone(), true);
+                    }
+                }
+                continue;
+            }
+        }
+
+        if !partial_fg_only {
+            let base_bytes = pack.object.as_ref().map_or(1, |o| o.file_size_bytes).max(1);
+            rewrite_mask[i] = force_full_rewrite
+                || config.is_full_drain()
+                || (overlap_bytes[i] as f64) / (base_bytes as f64) >= config.l2_rewrite_ratio;
+        }
+    }
+
+    if partial_fg_only {
+        gaps.clear();
+    } else {
+        gaps.retain(|_, (entries, _)| {
+            l2_packs.is_empty() || config.is_full_drain() || *entries >= config.leaf_entries as u64
+        });
+    }
+
+    if gaps.is_empty() && !rewrite_mask.iter().any(|&v| v) {
+        let mut flat_leaves = Vec::new();
+        for ls in leaves_by_pack {
+            flat_leaves.extend(ls);
+        }
+        let mut remaining_l1 = Vec::new();
+        for mut run in l1_runs {
+            run.partitions.retain(|p| {
+                p.object
+                    .as_ref()
+                    .is_none_or(|o| !consumed_part_paths.contains_key(&o.relative_path))
+            });
+            if !run.partitions.is_empty() {
+                remaining_l1.push(run);
+            }
+        }
+        return Ok((l2_packs, flat_leaves, l2_field_group_packs, remaining_l1));
+    }
+
+    let mut folded_fg_pack_indices: HashSet<usize> = HashSet::new();
     let mut rewrite_jobs: Vec<(
         usize,
         &pb::LsmSstPackRef,
         &[pb::LsmFlatLeafPtr],
+        Vec<&pb::LsmSstPackRef>,
         Vec<&pb::SstRef>,
     )> = Vec::new();
     for (i, pack) in l2_packs.iter().enumerate() {
@@ -1748,22 +2132,25 @@ async fn selective_l2_frag_compaction(
             continue;
         }
         let mut parts = Vec::new();
-        for run in &l1_runs {
-            for part in &run.partitions {
-                if part.min_frag_id <= pack.max_frag_id && part.max_frag_id >= pack.min_frag_id {
-                    if let Some(o) = &part.object {
-                        consumed_part_paths.insert(o.relative_path.clone(), true);
-                    }
-                    parts.push(part);
-                }
+        for part in &overlap_parts[i] {
+            if let Some(o) = &part.object {
+                consumed_part_paths.insert(o.relative_path.clone(), true);
+            }
+            parts.push(*part);
+        }
+        let mut fg_for_pack = Vec::new();
+        for (fg_idx, fg_pack) in l2_field_group_packs.iter().enumerate() {
+            if fg_pack.min_frag_id <= pack.max_frag_id && fg_pack.max_frag_id >= pack.min_frag_id {
+                folded_fg_pack_indices.insert(fg_idx);
+                fg_for_pack.push(fg_pack);
             }
         }
-        rewrite_jobs.push((i, pack, leaves_by_pack[i].as_slice(), parts));
+        rewrite_jobs.push((i, pack, leaves_by_pack[i].as_slice(), fg_for_pack, parts));
     }
 
     let job_futs: Vec<_> = rewrite_jobs
         .into_iter()
-        .map(|(i, pack, pack_leaves, parts)| async move {
+        .map(|(i, pack, pack_leaves, fg_packs_for_i, parts)| async move {
             let leaf_refs: Vec<&pb::LsmFlatLeafPtr> = pack_leaves.iter().collect();
             let base_fut =
                 reader.read_all_frag_base_pack(snapshot_manifest, sb_base_id, pack, &leaf_refs);
@@ -1774,7 +2161,33 @@ async fn selective_l2_frag_compaction(
             let deltas_fut = stream::iter(delta_futs)
                 .buffered(LSM_READ_CONCURRENCY)
                 .try_collect::<Vec<_>>();
-            let (base_frags, delta_batches) = tokio::try_join!(base_fut, deltas_fut)?;
+            let (mut base_frags, delta_batches) = tokio::try_join!(base_fut, deltas_fut)?;
+
+            // Fold any supplemental field-group packs belonging to this base pack before applying deltas.
+            if !fg_packs_for_i.is_empty() {
+                let owned_fg: Vec<pb::LsmSstPackRef> =
+                    fg_packs_for_i.into_iter().cloned().collect();
+                let mut by_id_tmp: HashMap<u64, Fragment> =
+                    base_frags.into_iter().map(|f| (f.id, f)).collect();
+                for fg_pack in &owned_fg {
+                    let rows = reader
+                        .read_all_supplemental_fg_pack(snapshot_manifest, sb_base_id, fg_pack)
+                        .await?;
+                    for (fid, df) in rows {
+                        if let Some(frag) = by_id_tmp.get_mut(&fid)
+                            && !frag.files.iter().any(|e| e.path == df.path)
+                        {
+                            if let Some(pos) = frag.files.iter().position(|e| e.fields == df.fields)
+                            {
+                                frag.files[pos] = df;
+                            } else {
+                                frag.files.push(df);
+                            }
+                        }
+                    }
+                }
+                base_frags = by_id_tmp.into_values().collect();
+            }
 
             let mut by_id: HashMap<u64, Fragment> =
                 base_frags.into_iter().map(|f| (f.id, f)).collect();
@@ -1789,13 +2202,14 @@ async fn selective_l2_frag_compaction(
             }
             let mut sorted: Vec<Fragment> = by_id.into_values().collect();
             sorted.sort_by_key(|f| f.id);
-            let (rebuilt_packs, rebuilt_leaves) = write_frag_base_packs(
+            let (rebuilt_packs, rebuilt_leaves) = write_frag_base_packs_with_config(
                 object_store,
                 base_path,
                 seq,
                 &sorted,
                 config.leaf_entries,
                 config.sst_leaves,
+                &config.two_dim,
             )
             .await?;
             drop(sorted);
@@ -1815,7 +2229,6 @@ async fn selective_l2_frag_compaction(
             .map(|(i, ps, ls)| (i, (ps, ls)))
             .collect();
 
-    // Assemble (pack, pack_leaves) pairs, then sort by pack.min_frag_id and re-index `pack_idx`.
     let mut assembled: Vec<(pb::LsmSstPackRef, Vec<pb::LsmFlatLeafPtr>)> =
         Vec::with_capacity(l2_packs.len() + 2);
     for (i, pack) in l2_packs.into_iter().enumerate() {
@@ -1862,13 +2275,14 @@ async fn selective_l2_frag_compaction(
         }
         let mut sorted: Vec<Fragment> = by_id.into_values().collect();
         sorted.sort_by_key(|f| f.id);
-        let (tail_packs, tail_leaves) = write_frag_base_packs(
+        let (tail_packs, tail_leaves) = write_frag_base_packs_with_config(
             object_store,
             base_path,
             seq,
             &sorted,
             config.leaf_entries,
             config.sst_leaves,
+            &config.two_dim,
         )
         .await?;
         let mut by_sub: Vec<Vec<pb::LsmFlatLeafPtr>> = vec![Vec::new(); tail_packs.len()];
@@ -1897,6 +2311,13 @@ async fn selective_l2_frag_compaction(
     }
     recompute_global_leaf_prefix_sums(&mut new_leaves)?;
 
+    let remaining_fg_packs: Vec<pb::LsmSstPackRef> = l2_field_group_packs
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| !folded_fg_pack_indices.contains(idx))
+        .map(|(_, p)| p)
+        .collect();
+
     let mut remaining_l1 = Vec::new();
     for mut run in l1_runs {
         run.partitions.retain(|p| {
@@ -1909,7 +2330,7 @@ async fn selective_l2_frag_compaction(
         }
     }
 
-    Ok((new_packs, new_leaves, remaining_l1))
+    Ok((new_packs, new_leaves, remaining_fg_packs, remaining_l1))
 }
 
 /// Apply a [`PlannedCompaction`] to the latest Commit Pointer after re-validating ALL THREE

@@ -591,6 +591,8 @@ async fn test_manifest_lsm_row_visibility_cache_no_collision_without_etag() {
             domain: pb::LsmDomain::Frag as i32,
             tx_uuid: "tx-frag-99".to_string(),
             payload: None,
+            touched_field_ids: Vec::new(),
+            touches_row_spine: false,
         });
 
     // An index-only L0 mutation should preserve the row_visibility_cache key.
@@ -605,6 +607,8 @@ async fn test_manifest_lsm_row_visibility_cache_no_collision_without_etag() {
             domain: pb::LsmDomain::Idx as i32,
             tx_uuid: "tx-idx-100".to_string(),
             payload: None,
+            touched_field_ids: Vec::new(),
+            touches_row_spine: false,
         });
 
     let base_cache = LanceCache::with_capacity(1024 * 1024);

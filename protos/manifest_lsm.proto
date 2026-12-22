@@ -115,6 +115,34 @@ message SstRef {
    * Absent for materialized L1/L2 SSTs or when not applicable.
    */
   optional uint64 row_id_base = 18;
+
+  // === EXPERIMENTAL 2D PROJECTION METADATA (tags 100+) ===
+  // Sorted unique field IDs touched by column-scoped deltas in this SST (empty if full/unknown).
+  repeated int32 touched_field_ids = 100;
+  // True if any delta action in this SST mutates RowSpine (upsert/remove/deletion); false for pure column patches.
+  bool touches_row_spine = 101;
+  // Optional 32-byte BLAKE3 digest of contiguous `[dict][dir][filter]` suffix for 1-rGET cold open.
+  bytes suffix_hash = 102;
+}
+
+// EXPERIMENTAL 2D PROJECTION: Byte-range pointer for one tile inside a field-group block stream.
+message LsmBlockPtr {
+  uint64 offset = 1;
+  uint32 length = 2;
+  uint32 num_rows = 3;
+  bytes content_hash = 4;
+}
+
+// EXPERIMENTAL 2D PROJECTION: Promoted descriptor for one field-group stream inside a 2D SST pack.
+message LsmFieldGroupDesc {
+  uint32 group_id = 1;
+  // Exact sorted union of all `DataFile.fields` stored in this field-group block.
+  repeated int32 covered_field_ids = 2;
+  // Contiguous byte range of all tiles of this group inside the pack (`[tile_0..tile_{T-1}]`).
+  uint64 group_offset = 3;
+  uint32 group_length = 4;
+  // Per-fragment-tile pointers (length 1 for Candidate C pack-wide; length T for Candidates D/E 2D tiled).
+  repeated LsmBlockPtr tiles = 5;
 }
 
 /* One immutable L2 fragment SST pack file (`_meta/sst/fb-{uuid}.sst`) referenced from
@@ -152,6 +180,21 @@ message LsmSstPackRef {
   // Exact byte range of the self-describing `LsmLeafDirectory` block inside this pack.
   uint64 dir_offset = 10;
   uint32 dir_len = 11;
+
+  // === EXPERIMENTAL 2D PROJECTION METADATA (tags 100+) ===
+  // Independent 32-byte BLAKE3 digest of compressed `LsmLayoutDict` bytes.
+  bytes dict_hash = 100;
+  // Independent 32-byte BLAKE3 digest of compressed `LsmLeafDirectory` bytes.
+  bytes dir_hash = 101;
+  // SST format version: 0 or 2 = baseline 1D monolithic; 3 = 2D RowSpine+FieldGroups; 4 = Candidate B columnar IPC.
+  uint32 sst_format_version = 102;
+  // Promoted field-group descriptors (zero footer-discovery RTT on narrow reads).
+  repeated LsmFieldGroupDesc field_groups = 103;
+  // Contiguous byte range of RowSpine tiles `[spine_0..spine_{T-1}]` (0 len in supplemental fg packs).
+  uint64 spine_offset = 104;
+  uint32 spine_length = 105;
+  // True when this pack is a supplemental consolidated field-group-only pack (`_meta/sst/fg-*.sst`).
+  bool is_supplemental_group_pack = 106;
 }
 
 /* Flat leaf byte-range pointer promoted directly into `FragDomainRoot.l2_leaves`.
@@ -218,6 +261,10 @@ message FragDomainRoot {
 
   // Flat sorted L2 leaf directory referencing `l2_packs[pack_idx]`, sorted ascending by `min_frag_id`.
   repeated LsmFlatLeafPtr l2_leaves = 4;
+
+  // EXPERIMENTAL 2D PROJECTION: Immutable supplemental consolidated field-group packs (`_meta/sst/fg-*.sst`),
+  // ordered oldest -> newest by `seq` so +1 / +64 column consolidations never rewrite unchanged `l2_packs`.
+  repeated LsmSstPackRef l2_field_group_packs = 100;
 }
 
 // Independent compaction root for the index metadata domain (`LSM_DOMAIN_IDX`).
@@ -389,6 +436,24 @@ message LsmFragDeltaAction {
   // Remove the fragment entirely.
   message RemoveFragment {}
 
+  // EXPERIMENTAL 2D PROJECTION: Column-scoped DataFile patch (add/replace/remove files without copying untouched columns).
+  message PatchDataFiles {
+    repeated int32 replaced_field_ids = 1;
+    repeated string removed_paths = 2;
+    repeated DataFile added_files = 3;
+    bool has_deletion_update = 4;
+    DeletionFile deletion_file = 5;
+  }
+
+  // EXPERIMENTAL 2D PROJECTION: Compact column-scoped DataFile patch inside delta SSTs.
+  message PatchCompactDataFiles {
+    repeated int32 replaced_field_ids = 1;
+    repeated string removed_paths = 2;
+    repeated LsmCompactDataFile added_files = 3;
+    bool has_deletion_update = 4;
+    DeletionFile deletion_file = 5;
+  }
+
   oneof action {
     // Complete post-image fragment record (self-contained; uses `DataFragment`).
     DataFragment upsert_fragment = 8;
@@ -398,6 +463,10 @@ message LsmFragDeltaAction {
     RemoveFragment remove_fragment = 10;
     // Compact fragment record (used inside delta SSTs referencing the SST's `LsmLayoutDict`).
     LsmCompactFragment upsert_compact_fragment = 11;
+    // EXPERIMENTAL 2D PROJECTION: Column-scoped DataFile patch (self-contained).
+    PatchDataFiles patch_data_files = 100;
+    // EXPERIMENTAL 2D PROJECTION: Compact column-scoped DataFile patch (in delta SSTs).
+    PatchCompactDataFiles patch_compact_data_files = 101;
   }
 }
 
@@ -436,6 +505,10 @@ message L0Entry {
     L0InlineDelta inline_delta = 4;
     SstRef spilled_sst = 5;
   }
+
+  // EXPERIMENTAL 2D PROJECTION: Exact sorted field IDs touched by this L0 commit & whether RowSpine is touched.
+  repeated int32 touched_field_ids = 100;
+  bool touches_row_spine = 101;
 }
 
 // Immutable external schema snapshot stored at `_meta/schema/{uuid}.pb` when schema > 4 KiB.

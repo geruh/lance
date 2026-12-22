@@ -59,6 +59,10 @@ use super::codec::{
 pub const SST_MAGIC: [u8; 4] = *b"LSST";
 /// Current SST framing format version (2 = Arrow IPC Zstd leaves).
 pub const SST_FORMAT_VERSION: u32 = 2;
+/// Experimental 2D RowSpine + FieldGroup packed SST format version.
+pub const SST_FORMAT_VERSION_2D: u32 = 3;
+/// Experimental Candidate B single-IPC multi-column projection SST format version.
+pub const SST_FORMAT_VERSION_COLUMNAR_IPC: u32 = 4;
 /// Fixed trailer byte length.
 pub const SST_TRAILER_LEN: usize = 48;
 /// Zstd compression level for leaf pages, layout dicts, and directories (fast + strong ratio).
@@ -528,7 +532,7 @@ pub fn verify_content_hash(bytes: &[u8], expected: &[u8], path: &Path) -> Result
     Ok(())
 }
 
-fn zstd_compress(raw: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn zstd_compress(raw: &[u8]) -> Result<Vec<u8>> {
     if raw.len() > DEFAULT_SST_CACHE_BYTES {
         return Err(Error::invalid_input(
             "Metadata dictionary or directory exceeds 64 MiB",
@@ -538,7 +542,7 @@ fn zstd_compress(raw: &[u8]) -> Result<Vec<u8>> {
         .map_err(|e| Error::internal(format!("Failed to Zstd-compress LSM SST block: {e}")))
 }
 
-fn zstd_decompress(compressed: &[u8], path: &Path, label: &str) -> Result<Vec<u8>> {
+pub(super) fn zstd_decompress(compressed: &[u8], path: &Path, label: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut raw = Vec::new();
     zstd::stream::read::Decoder::new(compressed)
@@ -572,6 +576,7 @@ struct WrittenSstLayout {
     dir_len: u32,
     filter_offset: u64,
     filter_len: u32,
+    suffix_hash: Vec<u8>,
     cached_meta: Option<(
         String,
         pb::LsmLayoutDict,
@@ -684,6 +689,10 @@ async fn write_packed_sst_cached(
         0u32
     };
 
+    let suffix_hash = blake3::hash(&buf[dict_offset as usize..buf.len()])
+        .as_bytes()
+        .to_vec();
+
     // Append fixed 48-byte self-describing trailer.
     let num_leaves = u32::try_from(ipc_leaf_pages.len())
         .map_err(|_| Error::internal("SST leaf count exceeded u32::MAX".to_string()))?;
@@ -741,6 +750,7 @@ async fn write_packed_sst_cached(
         dir_len,
         filter_offset,
         filter_len,
+        suffix_hash,
         cached_meta,
     })
 }
@@ -866,6 +876,13 @@ pub async fn write_frag_base_packs(
                 dict_len: layout.dict_len,
                 dir_offset: layout.dir_offset,
                 dir_len: layout.dir_len,
+                dict_hash: Vec::new(),
+                dir_hash: Vec::new(),
+                sst_format_version: SST_FORMAT_VERSION,
+                field_groups: Vec::new(),
+                spine_offset: 0,
+                spine_length: 0,
+                is_supplemental_group_pack: false,
             };
 
             let pack_idx_u32 = u32::try_from(pack_idx)
@@ -956,6 +973,30 @@ pub(crate) async fn write_frag_delta_sst_cached(
     leaf_entries: usize,
     cache: Option<&SstCache>,
 ) -> Result<pb::SstRef> {
+    write_frag_delta_sst_with_auth(
+        object_store,
+        base_path,
+        min_seq,
+        max_seq,
+        actions,
+        leaf_entries,
+        cache,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_frag_delta_sst_with_auth(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    min_seq: u64,
+    max_seq: u64,
+    actions: &[pb::LsmFragDeltaAction],
+    leaf_entries: usize,
+    cache: Option<&SstCache>,
+    include_suffix_hash: bool,
+) -> Result<pb::SstRef> {
     if actions.is_empty() {
         return Err(Error::invalid_input(
             "Cannot write empty fragment delta SST".to_string(),
@@ -995,17 +1036,35 @@ pub(crate) async fn write_frag_delta_sst_cached(
                 })?;
             }
             let mut compact_action = action.clone();
-            if matches!(
-                compact_action.action,
-                Some(pb::lsm_frag_delta_action::Action::UpsertFragment(_))
-            ) && let Some(pb::lsm_frag_delta_action::Action::UpsertFragment(pb_frag)) =
-                compact_action.action.take()
-            {
-                let frag = Fragment::try_from(pb_frag)?;
-                let compact = dict_builder.encode_fragment(&frag)?;
-                compact_action.action = Some(
-                    pb::lsm_frag_delta_action::Action::UpsertCompactFragment(compact),
-                );
+            match compact_action.action.take() {
+                Some(pb::lsm_frag_delta_action::Action::UpsertFragment(pb_frag)) => {
+                    let frag = Fragment::try_from(pb_frag)?;
+                    let compact = dict_builder.encode_fragment(&frag)?;
+                    compact_action.action = Some(
+                        pb::lsm_frag_delta_action::Action::UpsertCompactFragment(compact),
+                    );
+                }
+                Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(patch)) => {
+                    let mut compact_files = Vec::with_capacity(patch.added_files.len());
+                    for pb_df in patch.added_files {
+                        let df = crate::format::DataFile::try_from(pb_df)?;
+                        compact_files.push(dict_builder.encode_compact_data_file(&df)?);
+                    }
+                    compact_action.action = Some(
+                        pb::lsm_frag_delta_action::Action::PatchCompactDataFiles(
+                            pb::lsm_frag_delta_action::PatchCompactDataFiles {
+                                replaced_field_ids: patch.replaced_field_ids,
+                                removed_paths: patch.removed_paths,
+                                added_files: compact_files,
+                                has_deletion_update: patch.has_deletion_update,
+                                deletion_file: patch.deletion_file,
+                            },
+                        ),
+                    );
+                }
+                other => {
+                    compact_action.action = other;
+                }
             }
             encoded_actions.push(compact_action);
         }
@@ -1052,6 +1111,8 @@ pub(crate) async fn write_frag_delta_sst_cached(
     .await?;
     let cached_meta = layout.cached_meta.take();
 
+    let (touched_field_ids, touches_row_spine) =
+        super::codec::summarize_actions_touched_fields(actions);
     let min_frag_id = actions.first().map_or(0, |a| a.frag_id);
     let max_frag_id = actions.last().map_or(0, |a| a.frag_id);
     let sst_ref = pb::SstRef {
@@ -1073,6 +1134,13 @@ pub(crate) async fn write_frag_delta_sst_cached(
         filter_offset: layout.filter_offset,
         filter_len: layout.filter_len,
         row_id_base: None,
+        touched_field_ids,
+        touches_row_spine,
+        suffix_hash: if include_suffix_hash {
+            layout.suffix_hash
+        } else {
+            Vec::new()
+        },
     };
     if let (Some(sc), Some((obj_key, dict_pb, entries, filter_opt))) = (cache, cached_meta)
         && let Some(obj) = &sst_ref.object
@@ -1177,6 +1245,9 @@ pub async fn write_idx_base_ssts(
                 filter_offset: layout.filter_offset,
                 filter_len: layout.filter_len,
                 row_id_base: None,
+                touched_field_ids: Vec::new(),
+                touches_row_spine: false,
+                suffix_hash: Vec::new(),
             })
         })
         .collect();
@@ -1269,10 +1340,13 @@ pub async fn write_idx_delta_sst(
         filter_offset: layout.filter_offset,
         filter_len: layout.filter_len,
         row_id_base: None,
+        touched_field_ids: Vec::new(),
+        touches_row_spine: false,
+        suffix_hash: Vec::new(),
     })
 }
 
-fn decode_layout_dict_block(compressed: &[u8], path: &Path) -> Result<LayoutDictResolver> {
+pub(super) fn decode_layout_dict_block(compressed: &[u8], path: &Path) -> Result<LayoutDictResolver> {
     if compressed.is_empty() {
         return Ok(LayoutDictResolver::default());
     }
@@ -1303,11 +1377,11 @@ fn decode_filter_block(raw: &[u8], path: &Path) -> Result<RoaringBitmap> {
     })
 }
 
-fn leaf_key(key: &str, length: u32, hash: &[u8]) -> String {
+pub(super) fn leaf_key(key: &str, length: u32, hash: &[u8]) -> String {
     format!("{key}/ipc/{length}/{hash:02x?}")
 }
 
-fn dict_key(key: &str, pack: &pb::LsmSstPackRef, hash: &[u8]) -> String {
+pub(super) fn dict_key(key: &str, pack: &pb::LsmSstPackRef, hash: &[u8]) -> String {
     format!(
         "{key}/dict/{}/{}/{hash:02x?}",
         pack.dict_offset, pack.dict_len
@@ -1321,7 +1395,7 @@ fn sst_key(key: &str, sst: &pb::SstRef, hash: &[u8]) -> String {
     )
 }
 
-fn checked_span(
+pub(super) fn checked_span(
     offset: u64,
     length: u32,
     size: usize,
@@ -1360,9 +1434,10 @@ fn checked_directory(
     {
         return Err(malformed());
     }
-    if trailer[40..44] != SST_FORMAT_VERSION.to_le_bytes() {
+    let ver = u32::from_le_bytes(trailer[40..44].try_into().unwrap());
+    if ver != SST_FORMAT_VERSION {
         return Err(Error::not_supported(format!(
-            "Unsupported SST version at {path}"
+            "Unsupported SST version {ver} at {path}"
         )));
     }
     for ((offset, length), section) in [dict, dir, filter]
@@ -1740,6 +1815,59 @@ pub async fn open_sst_meta(
         && let Some(cached) = sc.get(&cache_key)
     {
         return Ok(cached);
+    }
+
+    // Independent suffix authentication: for large delta SSTs carrying a 32-byte `suffix_hash`,
+    // fetch ONLY `[dict_offset..filter_end]` in 1 small Range GET instead of reading the whole SST.
+    if file_size_bytes > SMALL_SST_WHOLE_FETCH_BYTES
+        && sst_ref.suffix_hash.len() == 32
+        && sst_ref.dict_offset <= sst_ref.dir_offset
+        && sst_ref.dir_offset <= sst_ref.filter_offset
+    {
+        let suffix_start = sst_ref.dict_offset;
+        let suffix_end = sst_ref
+            .filter_offset
+            .checked_add(u64::from(sst_ref.filter_len))
+            .ok_or_else(|| Error::corrupt_file(full_path.clone(), "SST suffix range overflow"))?;
+        let suffix_bytes = object_store
+            .read_range(full_path, suffix_start..suffix_end)
+            .await?;
+        verify_content_hash(&suffix_bytes, &sst_ref.suffix_hash, full_path)?;
+        let dict_rel = 0usize;
+        let dict_end = sst_ref.dict_len as usize;
+        let dir_rel = (sst_ref.dir_offset - suffix_start) as usize;
+        let dir_end = dir_rel + sst_ref.dir_len as usize;
+        let filter_rel = (sst_ref.filter_offset - suffix_start) as usize;
+        let filter_end = filter_rel + sst_ref.filter_len as usize;
+        if dict_end > suffix_bytes.len()
+            || dir_end > suffix_bytes.len()
+            || filter_end > suffix_bytes.len()
+        {
+            return Err(Error::corrupt_file(
+                full_path.clone(),
+                "SST suffix bounds out of range",
+            ));
+        }
+        let dict = decode_layout_dict_block(&suffix_bytes[dict_rel..dict_end], full_path)?;
+        let dir = decode_leaf_dir_block(&suffix_bytes[dir_rel..dir_end], full_path)?;
+        let filter = if sst_ref.filter_len > 0 {
+            Some(decode_filter_block(
+                &suffix_bytes[filter_rel..filter_end],
+                full_path,
+            )?)
+        } else {
+            None
+        };
+        let meta = CachedSstMeta {
+            cache_key: cache_key.clone(),
+            layout_dict: Arc::new(dict),
+            leaf_dir: Arc::new(dir),
+            frag_filter: filter.map(Arc::new),
+        };
+        if let Some(sc) = cache {
+            sc.insert(cache_key, meta.clone());
+        }
+        return Ok(meta);
     }
 
     let raw = object_store.read_object(full_path).await?.bytes().await?;

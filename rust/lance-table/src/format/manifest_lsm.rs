@@ -279,6 +279,68 @@ pub fn validate_pack_ref(pack: &pb::LsmSstPackRef, label: &str) -> Result<()> {
             format!("{label} has inconsistent dictionary, directory or trailer bounds"),
         ));
     }
+    if !pack.dict_hash.is_empty() && pack.dict_hash.len() != 32 {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!("{label} has invalid dict_hash length"),
+        ));
+    }
+    if !pack.dir_hash.is_empty() && pack.dir_hash.len() != 32 {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!("{label} has invalid dir_hash length"),
+        ));
+    }
+    if pack.sst_format_version == 3 {
+        let mut cursor = pack.spine_offset.checked_add(u64::from(pack.spine_length)).ok_or_else(|| {
+            Error::corrupt_file_named("manifest_lsm", format!("{label} spine range overflow"))
+        })?;
+        if pack.is_supplemental_group_pack && pack.spine_length != 0 {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!("{label} supplemental field-group pack must not carry a spine"),
+            ));
+        }
+        for (g_idx, grp) in pack.field_groups.iter().enumerate() {
+            if grp.group_offset != cursor {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("{label} field_groups[{g_idx}] has non-contiguous group_offset"),
+                ));
+            }
+            let mut tile_end = grp.group_offset;
+            for tile in &grp.tiles {
+                if tile.offset != tile_end {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!("{label} field_groups[{g_idx}] has non-contiguous tile offset"),
+                    ));
+                }
+                if tile.length > 0 && tile.content_hash.len() != 32 {
+                    return Err(Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!("{label} field_groups[{g_idx}] tile has invalid content_hash length"),
+                    ));
+                }
+                tile_end = tile_end.checked_add(u64::from(tile.length)).ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", format!("{label} tile range overflow"))
+                })?;
+            }
+            if grp.group_offset.checked_add(u64::from(grp.group_length)) != Some(tile_end) {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("{label} field_groups[{g_idx}] group_length disagrees with tiles"),
+                ));
+            }
+            cursor = tile_end;
+        }
+        if cursor != pack.dict_offset {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!("{label} 2D field_groups do not end at dict_offset"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -350,15 +412,36 @@ fn validate_frag_directory(root: &pb::FragDomainRoot) -> Result<()> {
             }
             next += 1;
         }
+        let expected_leaves_end = if pack.sst_format_version == 3 {
+            pack.spine_offset
+                .checked_add(u64::from(pack.spine_length))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "manifest_lsm",
+                        format!("frag_root.l2_packs[{idx}] spine range overflow"),
+                    )
+                })?
+        } else {
+            pack.dict_offset
+        };
         if previous_max != Some(pack.max_frag_id)
             || count != pack.num_entries
-            || end != pack.dict_offset
+            || end != expected_leaves_end
             || pack.has_unknown_visible_rows != unknown
             || pack.visible_rows != (!unknown).then_some(rows)
         {
             return Err(Error::corrupt_file_named(
                 "manifest_lsm",
                 format!("frag_root.l2_packs[{idx}] disagrees with its leaf coverage or counts"),
+            ));
+        }
+    }
+    for (idx, fg_pack) in root.l2_field_group_packs.iter().enumerate() {
+        validate_pack_ref(fg_pack, &format!("frag_root.l2_field_group_packs[{idx}]"))?;
+        if !fg_pack.is_supplemental_group_pack || fg_pack.sst_format_version != 3 {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!("frag_root.l2_field_group_packs[{idx}] must be a v3 supplemental pack"),
             ));
         }
     }

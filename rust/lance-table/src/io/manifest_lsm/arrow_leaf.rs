@@ -89,6 +89,40 @@ pub fn frag_base_leaf_schema() -> Arc<Schema> {
                 DataType::List(Arc::new(Field::new("item", DataType::Utf8, false))),
                 true,
             ),
+    Field::new("meta_vals", DataType::List(Arc::new(Field::new("item", DataType::Utf8, false))), true),
+        ]))
+    }))
+}
+
+/// Canonical 14-column Arrow schema for 2D Authoritative Row Spine leaves (NO `files` column).
+///
+/// Sole owner of fragment existence, visible/physical row counts, deletion files, overlays,
+/// row lineage metadata, clustering ID, and custom metadata.
+pub fn frag_spine_leaf_schema() -> Arc<Schema> {
+    static SCHEMA: OnceLock<Arc<Schema>> = OnceLock::new();
+    Arc::clone(SCHEMA.get_or_init(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("frag_id", DataType::UInt64, false),
+            Field::new("visible_rows", DataType::UInt64, true),
+            Field::new("physical_rows", DataType::UInt64, true),
+            Field::new("deletion_file_pb", DataType::Binary, true),
+            Field::new(
+                "overlays_pb",
+                DataType::List(Arc::new(Field::new("item", DataType::Binary, false))),
+                true,
+            ),
+            Field::new("row_id_kind", DataType::UInt8, true),
+            Field::new("row_id_inline", DataType::Binary, true),
+            Field::new("created_at_kind", DataType::UInt8, true),
+            Field::new("created_at_inline", DataType::Binary, true),
+            Field::new("updated_at_kind", DataType::UInt8, true),
+            Field::new("updated_at_inline", DataType::Binary, true),
+            Field::new("clustering_id", DataType::UInt32, true),
+            Field::new(
+                "meta_keys",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, false))),
+                true,
+            ),
             Field::new(
                 "meta_vals",
                 DataType::List(Arc::new(Field::new("item", DataType::Utf8, false))),
@@ -96,6 +130,42 @@ pub fn frag_base_leaf_schema() -> Arc<Schema> {
             ),
         ]))
     }))
+}
+
+/// Slim 6-column flat Arrow schema for 2D Field-Group blocks (DataFile placement ONLY).
+///
+/// Rows are sorted ascending by `frag_id` (repeating `frag_id` when a fragment has multiple
+/// files in the same bucketed group, and omitting fragments with no file in this group).
+pub fn frag_field_group_block_schema() -> Arc<Schema> {
+    static SCHEMA: OnceLock<Arc<Schema>> = OnceLock::new();
+    Arc::clone(SCHEMA.get_or_init(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("frag_id", DataType::UInt64, false),
+            Field::new("path", DataType::Utf8, false),
+            Field::new("layout_shape_id", DataType::UInt32, false),
+            Field::new("file_size_bytes", DataType::UInt64, false),
+            Field::new("file_metadata_size_bytes", DataType::UInt64, true),
+            Field::new("base_id", DataType::UInt32, true),
+        ]))
+    }))
+}
+
+/// Candidate B Arrow schema: 14 Row Spine columns + `num_groups` top-level `fg_{k}: List<Struct>` columns.
+pub fn frag_columnar_leaf_schema(num_groups: usize) -> Arc<Schema> {
+    let mut fields: Vec<Field> = frag_spine_leaf_schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    let df_struct = DataType::Struct(data_file_fields());
+    for g in 0..num_groups {
+        fields.push(Field::new(
+            format!("fg_{g}"),
+            DataType::List(Arc::new(Field::new("item", df_struct.clone(), false))),
+            false,
+        ));
+    }
+    Arc::new(Schema::new(fields))
 }
 
 /// Canonical Arrow schema for L0/L1 fragment delta leaves (`LSM_DOMAIN_FRAG`).
@@ -166,6 +236,16 @@ pub fn decode_ipc_leaf_stream(data: Bytes, label: &str) -> Result<Arc<RecordBatc
     decode_ipc_leaf_stream_with_budget(data, label, None)
 }
 
+/// Candidate B helper: zero-copy projected decode of a single-batch Arrow IPC Stream,
+/// decompressing and materializing ONLY the requested top-level column indices.
+pub fn decode_ipc_leaf_stream_projected(
+    data: Bytes,
+    label: &str,
+    col_indices: &[usize],
+) -> Result<Arc<RecordBatch>> {
+    decode_ipc_leaf_stream_inner(data, label, None, Some(col_indices))
+}
+
 // Prefix SSTs may decode leaves in parallel. Reserve each page's declared
 // buffer bytes before allocation, sharing the same balance across all SSTs.
 fn charge_prefix_bytes(remaining: &AtomicUsize, bytes: usize) -> Result<()> {
@@ -186,6 +266,15 @@ pub(super) fn decode_ipc_leaf_stream_with_budget(
     data: Bytes,
     label: &str,
     prefix_budget: Option<&AtomicUsize>,
+) -> Result<Arc<RecordBatch>> {
+    decode_ipc_leaf_stream_inner(data, label, prefix_budget, None)
+}
+
+fn decode_ipc_leaf_stream_inner(
+    data: Bytes,
+    label: &str,
+    prefix_budget: Option<&AtomicUsize>,
+    projection: Option<&[usize]>,
 ) -> Result<Arc<RecordBatch>> {
     let bytes = data.as_ref();
     if bytes.len() < 8 || bytes[..4] != IPC_CONTINUATION {
@@ -336,7 +425,10 @@ pub(super) fn decode_ipc_leaf_stream_with_budget(
     let slice = data.slice(batch_off..batch_end);
     let buffer = Buffer::from(slice);
     let block = Block::new(0, (8 + batch_meta_len) as i32, batch_body_len as i64);
-    let decoder = FileDecoder::new(schema, batch_msg.version());
+    let mut decoder = FileDecoder::new(schema, batch_msg.version());
+    if let Some(proj) = projection {
+        decoder = decoder.with_projection(proj.to_vec());
+    }
     let batch = decoder
         .read_record_batch(&block, &buffer)
         .map_err(|e| {
@@ -921,6 +1013,853 @@ pub fn lookup_frag_base_batch_by_offset(
             }
             acc = acc.saturating_add(rows);
         }
+    }
+    Ok(None)
+}
+
+// ============================================================================
+// 1B. 2D Row Spine & Slim Field-Group Block Codecs (Candidates C / D / E)
+// ============================================================================
+
+/// Encode `frag.id`-sorted [`Fragment`] row-spine metadata (excluding `files`) into Arrow IPC Zstd.
+pub fn encode_frag_spine_leaf_ipc(frags: &[Fragment]) -> Result<Vec<u8>> {
+    let n = frags.len();
+    let mut frag_ids = UInt64Builder::with_capacity(n);
+    let mut visible_rows = UInt64Builder::with_capacity(n);
+    let mut physical_rows = UInt64Builder::with_capacity(n);
+    let mut deletion_pb = BinaryBuilder::with_capacity(n, 0);
+    let mut overlays_list = ListBuilder::new(BinaryBuilder::with_capacity(0, 0))
+        .with_field(Field::new("item", DataType::Binary, false));
+    let mut row_id_kind = UInt8Builder::with_capacity(n);
+    let mut row_id_inline = BinaryBuilder::with_capacity(n, 0);
+    let mut created_at_kind = UInt8Builder::with_capacity(n);
+    let mut created_at_inline = BinaryBuilder::with_capacity(n, 0);
+    let mut updated_at_kind = UInt8Builder::with_capacity(n);
+    let mut updated_at_inline = BinaryBuilder::with_capacity(n, 0);
+    let mut clustering_id = UInt32Builder::with_capacity(n);
+    let mut meta_keys = ListBuilder::new(StringBuilder::with_capacity(0, 0))
+        .with_field(Field::new("item", DataType::Utf8, false));
+    let mut meta_vals = ListBuilder::new(StringBuilder::with_capacity(0, 0))
+        .with_field(Field::new("item", DataType::Utf8, false));
+    let mut tmp_pb = Vec::with_capacity(128);
+
+    for f in frags {
+        frag_ids.append_value(f.id);
+        visible_rows.append_option(fragment_visible_rows(f)?);
+        physical_rows.append_option(f.physical_rows.map(|v| v as u64));
+
+        if let Some(del) = &f.deletion_file {
+            tmp_pb.clear();
+            pb::DeletionFile::from(del)
+                .encode(&mut tmp_pb)
+                .map_err(|e| {
+                    Error::internal(format!("Failed to encode DeletionFile protobuf: {e}"))
+                })?;
+            deletion_pb.append_value(&tmp_pb);
+        } else {
+            deletion_pb.append_null();
+        }
+
+        if f.overlays.is_empty() {
+            overlays_list.append(false);
+        } else {
+            for ov in &f.overlays {
+                tmp_pb.clear();
+                pb::DataOverlayFile::from(ov)
+                    .encode(&mut tmp_pb)
+                    .map_err(|e| {
+                        Error::internal(format!("Failed to encode DataOverlayFile protobuf: {e}"))
+                    })?;
+                overlays_list.values().append_value(&tmp_pb);
+            }
+            overlays_list.append(true);
+        }
+
+        match &f.row_id_meta {
+            None => {
+                row_id_kind.append_null();
+                row_id_inline.append_null();
+            }
+            Some(RowIdMeta::Column) => {
+                row_id_kind.append_value(0);
+                row_id_inline.append_null();
+            }
+            Some(RowIdMeta::Inline(b)) => {
+                row_id_kind.append_value(1);
+                row_id_inline.append_value(&b[..]);
+            }
+        }
+
+        match created_at_version_meta_to_pb(&f.created_at_version_meta) {
+            None => {
+                created_at_kind.append_null();
+                created_at_inline.append_null();
+            }
+            Some(pb::data_fragment::CreatedAtVersionSequence::ColumnCreatedAtVersions(_)) => {
+                created_at_kind.append_value(0);
+                created_at_inline.append_null();
+            }
+            Some(pb::data_fragment::CreatedAtVersionSequence::InlineCreatedAtVersions(b)) => {
+                created_at_kind.append_value(1);
+                created_at_inline.append_value(&b);
+            }
+        }
+
+        match last_updated_at_version_meta_to_pb(&f.last_updated_at_version_meta) {
+            None => {
+                updated_at_kind.append_null();
+                updated_at_inline.append_null();
+            }
+            Some(pb::data_fragment::LastUpdatedAtVersionSequence::ColumnLastUpdatedAtVersions(
+                _,
+            )) => {
+                updated_at_kind.append_value(0);
+                updated_at_inline.append_null();
+            }
+            Some(pb::data_fragment::LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(
+                b,
+            )) => {
+                updated_at_kind.append_value(1);
+                updated_at_inline.append_value(&b);
+            }
+        }
+
+        clustering_id.append_option(f.clustering_id);
+
+        if f.metadata.is_empty() {
+            meta_keys.append(false);
+            meta_vals.append(false);
+        } else {
+            for (k, v) in &f.metadata {
+                meta_keys.values().append_value(k);
+                meta_vals.values().append_value(v);
+            }
+            meta_keys.append(true);
+            meta_vals.append(true);
+        }
+    }
+
+    let batch = RecordBatch::try_new(
+        frag_spine_leaf_schema(),
+        vec![
+            Arc::new(frag_ids.finish()),
+            Arc::new(visible_rows.finish()),
+            Arc::new(physical_rows.finish()),
+            Arc::new(deletion_pb.finish()),
+            Arc::new(overlays_list.finish()),
+            Arc::new(row_id_kind.finish()),
+            Arc::new(row_id_inline.finish()),
+            Arc::new(created_at_kind.finish()),
+            Arc::new(created_at_inline.finish()),
+            Arc::new(updated_at_kind.finish()),
+            Arc::new(updated_at_inline.finish()),
+            Arc::new(clustering_id.finish()),
+            Arc::new(meta_keys.finish()),
+            Arc::new(meta_vals.finish()),
+        ],
+    )
+    .map_err(|e| Error::internal(format!("Failed to build frag spine RecordBatch: {e}")))?;
+    write_batch_to_ipc_stream(&batch)
+}
+
+struct FragSpineCols<'a> {
+    frag_id: &'a UInt64Array,
+    physical_rows: &'a UInt64Array,
+    deletion_pb: &'a BinaryArray,
+    overlays_list: &'a ListArray,
+    overlays_vals: &'a BinaryArray,
+    row_id_kind: &'a UInt8Array,
+    row_id_inline: &'a BinaryArray,
+    created_at_kind: &'a UInt8Array,
+    created_at_inline: &'a BinaryArray,
+    updated_at_kind: &'a UInt8Array,
+    updated_at_inline: &'a BinaryArray,
+    clustering_id: &'a UInt32Array,
+    meta_keys_list: &'a ListArray,
+    meta_keys_vals: &'a StringArray,
+    meta_vals_list: &'a ListArray,
+    meta_vals_vals: &'a StringArray,
+}
+
+impl<'a> FragSpineCols<'a> {
+    fn from_batch(batch: &'a RecordBatch) -> Result<Self> {
+        let overlays_list = downcast_col::<ListArray>(batch, 4, "overlays_pb")?;
+        let overlays_vals = overlays_list
+            .values()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| {
+                Error::corrupt_file_named("manifest_lsm", "overlays_pb values not Binary")
+            })?;
+        let meta_keys_list = downcast_col::<ListArray>(batch, 12, "meta_keys")?;
+        let meta_keys_vals = meta_keys_list
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                Error::corrupt_file_named("manifest_lsm", "meta_keys values not Utf8")
+            })?;
+        let meta_vals_list = downcast_col::<ListArray>(batch, 13, "meta_vals")?;
+        let meta_vals_vals = meta_vals_list
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                Error::corrupt_file_named("manifest_lsm", "meta_vals values not Utf8")
+            })?;
+        Ok(Self {
+            frag_id: downcast_col(batch, 0, "frag_id")?,
+            physical_rows: downcast_col(batch, 2, "physical_rows")?,
+            deletion_pb: downcast_col(batch, 3, "deletion_file_pb")?,
+            overlays_list,
+            overlays_vals,
+            row_id_kind: downcast_col(batch, 5, "row_id_kind")?,
+            row_id_inline: downcast_col(batch, 6, "row_id_inline")?,
+            created_at_kind: downcast_col(batch, 7, "created_at_kind")?,
+            created_at_inline: downcast_col(batch, 8, "created_at_inline")?,
+            updated_at_kind: downcast_col(batch, 9, "updated_at_kind")?,
+            updated_at_inline: downcast_col(batch, 10, "updated_at_inline")?,
+            clustering_id: downcast_col(batch, 11, "clustering_id")?,
+            meta_keys_list,
+            meta_keys_vals,
+            meta_vals_list,
+            meta_vals_vals,
+        })
+    }
+
+    fn materialize_row(&self, i: usize) -> Result<Fragment> {
+        let id = self.frag_id.value(i);
+        let physical_rows = if self.physical_rows.is_null(i) {
+            None
+        } else {
+            let v = self.physical_rows.value(i);
+            Some(usize::try_from(v).map_err(|_| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("Fragment {id} physical_rows {v} overflows usize"),
+                )
+            })?)
+        };
+        let deletion_file = if self.deletion_pb.is_null(i) {
+            None
+        } else {
+            let pb_del = pb::DeletionFile::decode(self.deletion_pb.value(i)).map_err(|e| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("Failed to decode DeletionFile for fragment {id}: {e}"),
+                )
+            })?;
+            Some(DeletionFile::try_from(pb_del)?)
+        };
+        let overlays = if self.overlays_list.is_null(i) {
+            Vec::new()
+        } else {
+            let ov_off = self.overlays_list.value_offsets();
+            let s = ov_off[i] as usize;
+            let e = ov_off[i + 1] as usize;
+            let mut ovs = Vec::with_capacity(e - s);
+            for oi in s..e {
+                let pb_ov =
+                    pb::DataOverlayFile::decode(self.overlays_vals.value(oi)).map_err(|err| {
+                        Error::corrupt_file_named(
+                            "manifest_lsm",
+                            format!("Failed to decode DataOverlayFile for fragment {id}: {err}"),
+                        )
+                    })?;
+                ovs.push(DataOverlayFile::try_from(pb_ov)?);
+            }
+            ovs
+        };
+        let row_id_meta = if self.row_id_kind.is_null(i) {
+            None
+        } else if self.row_id_kind.value(i) == 0 {
+            Some(RowIdMeta::Column)
+        } else {
+            Some(RowIdMeta::Inline(
+                self.row_id_inline.value(i).to_vec().into(),
+            ))
+        };
+        let created_at_version_meta = if self.created_at_kind.is_null(i) {
+            None
+        } else if self.created_at_kind.value(i) == 0 {
+            Some(RowDatasetVersionMeta::Column)
+        } else {
+            Some(RowDatasetVersionMeta::Inline(Arc::from(
+                self.created_at_inline.value(i),
+            )))
+        };
+        let last_updated_at_version_meta = if self.updated_at_kind.is_null(i) {
+            None
+        } else if self.updated_at_kind.value(i) == 0 {
+            Some(RowDatasetVersionMeta::Column)
+        } else {
+            Some(RowDatasetVersionMeta::Inline(Arc::from(
+                self.updated_at_inline.value(i),
+            )))
+        };
+        let clustering_id = if self.clustering_id.is_null(i) {
+            None
+        } else {
+            Some(self.clustering_id.value(i))
+        };
+        let mut metadata = HashMap::new();
+        if !self.meta_keys_list.is_null(i) {
+            let ko = self.meta_keys_list.value_offsets();
+            let vo = self.meta_vals_list.value_offsets();
+            let ks = ko[i] as usize;
+            let ke = ko[i + 1] as usize;
+            let vs = vo[i] as usize;
+            let ve = vo[i + 1] as usize;
+            if ke - ks != ve - vs {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("Fragment {id} meta_keys/meta_vals length mismatch"),
+                ));
+            }
+            metadata.reserve(ke - ks);
+            for off in 0..(ke - ks) {
+                metadata.insert(
+                    self.meta_keys_vals.value(ks + off).to_string(),
+                    self.meta_vals_vals.value(vs + off).to_string(),
+                );
+            }
+        }
+        Ok(Fragment {
+            id,
+            files: Vec::new(),
+            deletion_file,
+            physical_rows,
+            row_id_meta,
+            created_at_version_meta,
+            last_updated_at_version_meta,
+            overlays,
+            clustering_id,
+            metadata,
+        })
+    }
+}
+
+/// Materialize all authoritative Row Spine [`Fragment`]s (with empty `files`) from a spine leaf.
+pub fn materialize_frag_spine_batch(batch: &RecordBatch) -> Result<Vec<Fragment>> {
+    let cols = FragSpineCols::from_batch(batch)?;
+    let n = batch.num_rows();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(cols.materialize_row(i)?);
+    }
+    Ok(out)
+}
+
+/// `O(log N)` binary search on `frag_id` inside a Row Spine leaf.
+pub fn lookup_frag_spine_batch_by_id(
+    batch: &RecordBatch,
+    target_id: u64,
+) -> Result<Option<Fragment>> {
+    let frag_ids = downcast_col::<UInt64Array>(batch, 0, "frag_id")?;
+    let Ok(idx) = frag_ids.values().binary_search(&target_id) else {
+        return Ok(None);
+    };
+    let cols = FragSpineCols::from_batch(batch)?;
+    Ok(Some(cols.materialize_row(idx)?))
+}
+
+/// Scan `visible_rows` inside a Row Spine leaf and lazily materialize the single matching fragment.
+pub fn lookup_frag_spine_batch_by_offset(
+    batch: &RecordBatch,
+    local_offset: u64,
+) -> Result<Option<(Fragment, u64)>> {
+    let vis = downcast_col::<UInt64Array>(batch, 1, "visible_rows")?;
+    let mut acc = 0u64;
+    if vis.null_count() == 0 {
+        for (i, &rows) in vis.values().iter().enumerate() {
+            if local_offset < acc.saturating_add(rows) {
+                let cols = FragSpineCols::from_batch(batch)?;
+                return Ok(Some((cols.materialize_row(i)?, local_offset - acc)));
+            }
+            acc = acc.saturating_add(rows);
+        }
+    } else {
+        for i in 0..vis.len() {
+            let rows = if vis.is_null(i) { 0 } else { vis.value(i) };
+            if local_offset < acc.saturating_add(rows) {
+                let cols = FragSpineCols::from_batch(batch)?;
+                return Ok(Some((cols.materialize_row(i)?, local_offset - acc)));
+            }
+            acc = acc.saturating_add(rows);
+        }
+    }
+    Ok(None)
+}
+
+/// Encode `(frag_id, &DataFile)` pairs (sorted ascending by `frag_id`) into a slim 6-column
+/// Arrow IPC Zstd field-group block. Returns empty `Vec` if `entries` is empty.
+pub fn encode_frag_field_group_block_ipc(
+    entries: &[(u64, &DataFile)],
+    dict: &LayoutDictBuilder,
+) -> Result<Vec<u8>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = entries.len();
+    let mut frag_ids = UInt64Builder::with_capacity(n);
+    let mut paths = StringBuilder::with_capacity(n, n * 48);
+    let mut shape_ids = UInt32Builder::with_capacity(n);
+    let mut sizes = UInt64Builder::with_capacity(n);
+    let mut meta_sizes = UInt64Builder::with_capacity(n);
+    let mut base_ids = UInt32Builder::with_capacity(n);
+
+    for &(fid, df) in entries {
+        let shape_id = dict.lookup_data_file(df)?;
+        frag_ids.append_value(fid);
+        paths.append_value(&df.path);
+        shape_ids.append_value(shape_id);
+        sizes.append_value(df.file_size_bytes.get().map_or(0, NonZero::get));
+        meta_sizes.append_option(df.file_metadata_size_bytes.map(NonZero::get));
+        base_ids.append_option(df.base_id);
+    }
+
+    let batch = RecordBatch::try_new(
+        frag_field_group_block_schema(),
+        vec![
+            Arc::new(frag_ids.finish()),
+            Arc::new(paths.finish()),
+            Arc::new(shape_ids.finish()),
+            Arc::new(sizes.finish()),
+            Arc::new(meta_sizes.finish()),
+            Arc::new(base_ids.finish()),
+        ],
+    )
+    .map_err(|e| Error::internal(format!("Failed to build field-group RecordBatch: {e}")))?;
+    write_batch_to_ipc_stream(&batch)
+}
+
+/// Decode all `(frag_id, DataFile)` rows from a slim field-group block, optionally filtering
+/// to files whose `fields` intersect `projected_field_ids`.
+pub fn materialize_frag_field_group_batch(
+    batch: &RecordBatch,
+    dict: &LayoutDictResolver,
+    projected_field_ids: Option<&[i32]>,
+) -> Result<Vec<(u64, DataFile)>> {
+    let frag_ids = downcast_col::<UInt64Array>(batch, 0, "frag_id")?;
+    let paths = downcast_col::<StringArray>(batch, 1, "path")?;
+    let shape_ids = downcast_col::<UInt32Array>(batch, 2, "layout_shape_id")?;
+    let sizes = downcast_col::<UInt64Array>(batch, 3, "file_size_bytes")?;
+    let meta_sizes = downcast_col::<UInt64Array>(batch, 4, "file_metadata_size_bytes")?;
+    let base_ids = downcast_col::<UInt32Array>(batch, 5, "base_id")?;
+
+    let n = batch.num_rows();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let fid = frag_ids.value(i);
+        let shape = dict.resolve_shape(shape_ids.value(i), fid)?;
+        if let Some(proj) = projected_field_ids
+            && !shape.fields.iter().any(|f| proj.contains(f))
+        {
+            continue;
+        }
+        out.push((
+            fid,
+            DataFile {
+                path: paths.value(i).to_string(),
+                fields: Arc::clone(&shape.fields),
+                column_indices: Arc::clone(&shape.column_indices),
+                file_major_version: shape.file_major_version,
+                file_minor_version: shape.file_minor_version,
+                file_size_bytes: CachedFileSize::new(sizes.value(i)),
+                file_metadata_size_bytes: if meta_sizes.is_null(i) {
+                    None
+                } else {
+                    NonZero::new(meta_sizes.value(i))
+                },
+                base_id: if base_ids.is_null(i) {
+                    None
+                } else {
+                    Some(base_ids.value(i))
+                },
+            },
+        ));
+    }
+    Ok(out)
+}
+
+/// `O(log N)` binary search on `frag_id` inside a sorted slim field-group block, returning
+/// all `DataFile`s belonging to `target_id` (optionally filtered by `projected_field_ids`).
+pub fn lookup_field_group_batch_by_id(
+    batch: &RecordBatch,
+    target_id: u64,
+    dict: &LayoutDictResolver,
+    projected_field_ids: Option<&[i32]>,
+) -> Result<Vec<DataFile>> {
+    let frag_ids = downcast_col::<UInt64Array>(batch, 0, "frag_id")?;
+    let vals = frag_ids.values();
+    let start = vals.partition_point(|&id| id < target_id);
+    if start >= vals.len() || vals[start] != target_id {
+        return Ok(Vec::new());
+    }
+    let paths = downcast_col::<StringArray>(batch, 1, "path")?;
+    let shape_ids = downcast_col::<UInt32Array>(batch, 2, "layout_shape_id")?;
+    let sizes = downcast_col::<UInt64Array>(batch, 3, "file_size_bytes")?;
+    let meta_sizes = downcast_col::<UInt64Array>(batch, 4, "file_metadata_size_bytes")?;
+    let base_ids = downcast_col::<UInt32Array>(batch, 5, "base_id")?;
+
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < vals.len() && vals[i] == target_id {
+        let shape = dict.resolve_shape(shape_ids.value(i), target_id)?;
+        if projected_field_ids.is_none_or(|proj| shape.fields.iter().any(|f| proj.contains(f))) {
+            out.push(DataFile {
+                path: paths.value(i).to_string(),
+                fields: Arc::clone(&shape.fields),
+                column_indices: Arc::clone(&shape.column_indices),
+                file_major_version: shape.file_major_version,
+                file_minor_version: shape.file_minor_version,
+                file_size_bytes: CachedFileSize::new(sizes.value(i)),
+                file_metadata_size_bytes: if meta_sizes.is_null(i) {
+                    None
+                } else {
+                    NonZero::new(meta_sizes.value(i))
+                },
+                base_id: if base_ids.is_null(i) {
+                    None
+                } else {
+                    Some(base_ids.value(i))
+                },
+            });
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// 1C. Candidate B: Single-IPC Multi-Column Projection Codec (`LSST` v4)
+// ============================================================================
+
+/// Encode `frag.id`-sorted [`Fragment`]s into a Candidate B single Arrow IPC Stream
+/// with 14 Row Spine columns + `num_groups` top-level `fg_{k}: List<Struct>` columns.
+pub fn encode_frag_columnar_leaf_ipc(
+    frags: &[Fragment],
+    num_groups: usize,
+    file_group_assign: impl Fn(&DataFile) -> usize,
+    dict: &LayoutDictBuilder,
+) -> Result<Vec<u8>> {
+    let n = frags.len();
+    let mut frag_ids = UInt64Builder::with_capacity(n);
+    let mut visible_rows = UInt64Builder::with_capacity(n);
+    let mut physical_rows = UInt64Builder::with_capacity(n);
+    let mut deletion_pb = BinaryBuilder::with_capacity(n, 0);
+    let mut overlays_list = ListBuilder::new(BinaryBuilder::with_capacity(0, 0))
+        .with_field(Field::new("item", DataType::Binary, false));
+    let mut row_id_kind = UInt8Builder::with_capacity(n);
+    let mut row_id_inline = BinaryBuilder::with_capacity(n, 0);
+    let mut created_at_kind = UInt8Builder::with_capacity(n);
+    let mut created_at_inline = BinaryBuilder::with_capacity(n, 0);
+    let mut updated_at_kind = UInt8Builder::with_capacity(n);
+    let mut updated_at_inline = BinaryBuilder::with_capacity(n, 0);
+    let mut clustering_id = UInt32Builder::with_capacity(n);
+    let mut meta_keys = ListBuilder::new(StringBuilder::with_capacity(0, 0))
+        .with_field(Field::new("item", DataType::Utf8, false));
+    let mut meta_vals = ListBuilder::new(StringBuilder::with_capacity(0, 0))
+        .with_field(Field::new("item", DataType::Utf8, false));
+
+    let mut group_builders: Vec<ListBuilder<StructBuilder>> = (0..num_groups)
+        .map(|_| {
+            let sb = StructBuilder::new(
+                data_file_fields(),
+                vec![
+                    Box::new(StringBuilder::with_capacity(n, n * 48)),
+                    Box::new(UInt32Builder::with_capacity(n)),
+                    Box::new(UInt64Builder::with_capacity(n)),
+                    Box::new(UInt64Builder::with_capacity(n)),
+                    Box::new(UInt32Builder::with_capacity(n)),
+                ],
+            );
+            ListBuilder::new(sb).with_field(Field::new(
+                "item",
+                DataType::Struct(data_file_fields()),
+                false,
+            ))
+        })
+        .collect();
+
+    let mut tmp_pb = Vec::with_capacity(128);
+    let mut grouped_files: Vec<Vec<&DataFile>> = vec![Vec::new(); num_groups];
+
+    for f in frags {
+        frag_ids.append_value(f.id);
+        visible_rows.append_option(fragment_visible_rows(f)?);
+        physical_rows.append_option(f.physical_rows.map(|v| v as u64));
+
+        if let Some(del) = &f.deletion_file {
+            tmp_pb.clear();
+            pb::DeletionFile::from(del)
+                .encode(&mut tmp_pb)
+                .map_err(|e| {
+                    Error::internal(format!("Failed to encode DeletionFile protobuf: {e}"))
+                })?;
+            deletion_pb.append_value(&tmp_pb);
+        } else {
+            deletion_pb.append_null();
+        }
+        if f.overlays.is_empty() {
+            overlays_list.append(false);
+        } else {
+            for ov in &f.overlays {
+                tmp_pb.clear();
+                pb::DataOverlayFile::from(ov)
+                    .encode(&mut tmp_pb)
+                    .map_err(|e| {
+                        Error::internal(format!("Failed to encode DataOverlayFile protobuf: {e}"))
+                    })?;
+                overlays_list.values().append_value(&tmp_pb);
+            }
+            overlays_list.append(true);
+        }
+        match &f.row_id_meta {
+            None => {
+                row_id_kind.append_null();
+                row_id_inline.append_null();
+            }
+            Some(RowIdMeta::Column) => {
+                row_id_kind.append_value(0);
+                row_id_inline.append_null();
+            }
+            Some(RowIdMeta::Inline(b)) => {
+                row_id_kind.append_value(1);
+                row_id_inline.append_value(&b[..]);
+            }
+        }
+        match created_at_version_meta_to_pb(&f.created_at_version_meta) {
+            None => {
+                created_at_kind.append_null();
+                created_at_inline.append_null();
+            }
+            Some(pb::data_fragment::CreatedAtVersionSequence::ColumnCreatedAtVersions(_)) => {
+                created_at_kind.append_value(0);
+                created_at_inline.append_null();
+            }
+            Some(pb::data_fragment::CreatedAtVersionSequence::InlineCreatedAtVersions(b)) => {
+                created_at_kind.append_value(1);
+                created_at_inline.append_value(&b);
+            }
+        }
+        match last_updated_at_version_meta_to_pb(&f.last_updated_at_version_meta) {
+            None => {
+                updated_at_kind.append_null();
+                updated_at_inline.append_null();
+            }
+            Some(pb::data_fragment::LastUpdatedAtVersionSequence::ColumnLastUpdatedAtVersions(
+                _,
+            )) => {
+                updated_at_kind.append_value(0);
+                updated_at_inline.append_null();
+            }
+            Some(pb::data_fragment::LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(
+                b,
+            )) => {
+                updated_at_kind.append_value(1);
+                updated_at_inline.append_value(&b);
+            }
+        }
+        clustering_id.append_option(f.clustering_id);
+        if f.metadata.is_empty() {
+            meta_keys.append(false);
+            meta_vals.append(false);
+        } else {
+            for (k, v) in &f.metadata {
+                meta_keys.values().append_value(k);
+                meta_vals.values().append_value(v);
+            }
+            meta_keys.append(true);
+            meta_vals.append(true);
+        }
+
+        for slot in &mut grouped_files {
+            slot.clear();
+        }
+        for df in &f.files {
+            let g = file_group_assign(df).min(num_groups.saturating_sub(1));
+            if let Some(slot) = grouped_files.get_mut(g) {
+                slot.push(df);
+            }
+        }
+        for (g, files_in_g) in grouped_files.iter().enumerate() {
+            let sb = group_builders[g].values();
+            for df in files_in_g {
+                let shape_id = dict.lookup_data_file(df)?;
+                sb.field_builder::<StringBuilder>(0)
+                    .expect("path")
+                    .append_value(&df.path);
+                sb.field_builder::<UInt32Builder>(1)
+                    .expect("layout_shape_id")
+                    .append_value(shape_id);
+                sb.field_builder::<UInt64Builder>(2)
+                    .expect("file_size_bytes")
+                    .append_value(df.file_size_bytes.get().map_or(0, NonZero::get));
+                sb.field_builder::<UInt64Builder>(3)
+                    .expect("file_metadata_size_bytes")
+                    .append_option(df.file_metadata_size_bytes.map(NonZero::get));
+                sb.field_builder::<UInt32Builder>(4)
+                    .expect("base_id")
+                    .append_option(df.base_id);
+                sb.append(true);
+            }
+            group_builders[g].append(true);
+        }
+    }
+
+    let mut cols: Vec<Arc<dyn Array>> = vec![
+        Arc::new(frag_ids.finish()),
+        Arc::new(visible_rows.finish()),
+        Arc::new(physical_rows.finish()),
+        Arc::new(deletion_pb.finish()),
+        Arc::new(overlays_list.finish()),
+        Arc::new(row_id_kind.finish()),
+        Arc::new(row_id_inline.finish()),
+        Arc::new(created_at_kind.finish()),
+        Arc::new(created_at_inline.finish()),
+        Arc::new(updated_at_kind.finish()),
+        Arc::new(updated_at_inline.finish()),
+        Arc::new(clustering_id.finish()),
+        Arc::new(meta_keys.finish()),
+        Arc::new(meta_vals.finish()),
+    ];
+    for mut gb in group_builders {
+        cols.push(Arc::new(gb.finish()));
+    }
+    let batch = RecordBatch::try_new(frag_columnar_leaf_schema(num_groups), cols)
+        .map_err(|e| Error::internal(format!("Failed to build columnar leaf RecordBatch: {e}")))?;
+    write_batch_to_ipc_stream(&batch)
+}
+
+fn append_list_struct_files_for_row(
+    list: &ListArray,
+    row_idx: usize,
+    frag_id: u64,
+    dict: &LayoutDictResolver,
+    projected_field_ids: Option<&[i32]>,
+    out: &mut Vec<DataFile>,
+) -> Result<()> {
+    let df_struct = list
+        .values()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or_else(|| Error::corrupt_file_named("manifest_lsm", "fg column values not Struct"))?;
+    let df_path = df_struct.column(0).as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+        Error::corrupt_file_named("manifest_lsm", "fg.path not Utf8")
+    })?;
+    let df_shape_id = df_struct.column(1).as_any().downcast_ref::<UInt32Array>().ok_or_else(|| {
+        Error::corrupt_file_named("manifest_lsm", "fg.layout_shape_id not UInt32")
+    })?;
+    let df_size = df_struct.column(2).as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
+        Error::corrupt_file_named("manifest_lsm", "fg.file_size_bytes not UInt64")
+    })?;
+    let df_meta_size = df_struct.column(3).as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
+        Error::corrupt_file_named("manifest_lsm", "fg.file_metadata_size_bytes not UInt64")
+    })?;
+    let df_base_id = df_struct.column(4).as_any().downcast_ref::<UInt32Array>().ok_or_else(|| {
+        Error::corrupt_file_named("manifest_lsm", "fg.base_id not UInt32")
+    })?;
+    let offsets = list.value_offsets();
+    let s = offsets[row_idx] as usize;
+    let e = offsets[row_idx + 1] as usize;
+    for fi in s..e {
+        let shape = dict.resolve_shape(df_shape_id.value(fi), frag_id)?;
+        if projected_field_ids.is_none_or(|proj| shape.fields.iter().any(|f| proj.contains(f))) {
+            out.push(DataFile {
+                path: df_path.value(fi).to_string(),
+                fields: Arc::clone(&shape.fields),
+                column_indices: Arc::clone(&shape.column_indices),
+                file_major_version: shape.file_major_version,
+                file_minor_version: shape.file_minor_version,
+                file_size_bytes: CachedFileSize::new(df_size.value(fi)),
+                file_metadata_size_bytes: if df_meta_size.is_null(fi) {
+                    None
+                } else {
+                    NonZero::new(df_meta_size.value(fi))
+                },
+                base_id: if df_base_id.is_null(fi) {
+                    None
+                } else {
+                    Some(df_base_id.value(fi))
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Materialize [`Fragment`]s from a Candidate B (projected or full) `RecordBatch`,
+/// where columns `0..14` are Row Spine and columns `14..` are the selected `fg_*` columns.
+pub fn materialize_frag_columnar_batch(
+    batch: &RecordBatch,
+    dict: &LayoutDictResolver,
+    projected_field_ids: Option<&[i32]>,
+) -> Result<Vec<Fragment>> {
+    let spine_cols = FragSpineCols::from_batch(batch)?;
+    let fg_lists: Vec<&ListArray> = (14..batch.num_columns())
+        .map(|c| downcast_col::<ListArray>(batch, c, "fg"))
+        .collect::<Result<Vec<_>>>()?;
+    let n = batch.num_rows();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut frag = spine_cols.materialize_row(i)?;
+        for list in &fg_lists {
+            append_list_struct_files_for_row(list, i, frag.id, dict, projected_field_ids, &mut frag.files)?;
+        }
+        out.push(frag);
+    }
+    Ok(out)
+}
+
+/// `O(log N)` binary search on `frag_id` inside a Candidate B `RecordBatch`.
+pub fn lookup_frag_columnar_batch_by_id(
+    batch: &RecordBatch,
+    target_id: u64,
+    dict: &LayoutDictResolver,
+    projected_field_ids: Option<&[i32]>,
+) -> Result<Option<Fragment>> {
+    let frag_ids = downcast_col::<UInt64Array>(batch, 0, "frag_id")?;
+    let Ok(idx) = frag_ids.values().binary_search(&target_id) else {
+        return Ok(None);
+    };
+    let spine_cols = FragSpineCols::from_batch(batch)?;
+    let mut frag = spine_cols.materialize_row(idx)?;
+    for c in 14..batch.num_columns() {
+        let list = downcast_col::<ListArray>(batch, c, "fg")?;
+        append_list_struct_files_for_row(list, idx, frag.id, dict, projected_field_ids, &mut frag.files)?;
+    }
+    Ok(Some(frag))
+}
+
+/// Offset lookup inside a Candidate B `RecordBatch`.
+pub fn lookup_frag_columnar_batch_by_offset(
+    batch: &RecordBatch,
+    local_offset: u64,
+    dict: &LayoutDictResolver,
+    projected_field_ids: Option<&[i32]>,
+) -> Result<Option<(Fragment, u64)>> {
+    let vis = downcast_col::<UInt64Array>(batch, 1, "visible_rows")?;
+    let mut acc = 0u64;
+    for i in 0..vis.len() {
+        let rows = if vis.is_null(i) { 0 } else { vis.value(i) };
+        if local_offset < acc.saturating_add(rows) {
+            let spine_cols = FragSpineCols::from_batch(batch)?;
+            let mut frag = spine_cols.materialize_row(i)?;
+            for c in 14..batch.num_columns() {
+                let list = downcast_col::<ListArray>(batch, c, "fg")?;
+                append_list_struct_files_for_row(
+                    list,
+                    i,
+                    frag.id,
+                    dict,
+                    projected_field_ids,
+                    &mut frag.files,
+                )?;
+            }
+            return Ok(Some((frag, local_offset - acc)));
+        }
+        acc = acc.saturating_add(rows);
     }
     Ok(None)
 }

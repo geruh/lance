@@ -139,18 +139,23 @@ impl LayoutDictBuilder {
         })
     }
 
+    /// Encode one [`DataFile`] into a lossless [`pb::LsmCompactDataFile`].
+    pub fn encode_compact_data_file(&mut self, file: &DataFile) -> Result<pb::LsmCompactDataFile> {
+        let layout_shape_id = self.intern_data_file(file)?;
+        Ok(pb::LsmCompactDataFile {
+            path: file.path.clone(),
+            layout_shape_id,
+            file_size_bytes: file.file_size_bytes.get().map_or(0, NonZero::get),
+            file_metadata_size_bytes: file.file_metadata_size_bytes.map_or(0, NonZero::get),
+            base_id: file.base_id,
+        })
+    }
+
     /// Convert a [`Fragment`] into a lossless [`pb::LsmCompactFragment`].
     pub fn encode_fragment(&mut self, fragment: &Fragment) -> Result<pb::LsmCompactFragment> {
         let mut files = Vec::with_capacity(fragment.files.len());
         for file in &fragment.files {
-            let layout_shape_id = self.intern_data_file(file)?;
-            files.push(pb::LsmCompactDataFile {
-                path: file.path.clone(),
-                layout_shape_id,
-                file_size_bytes: file.file_size_bytes.get().map_or(0, NonZero::get),
-                file_metadata_size_bytes: file.file_metadata_size_bytes.map_or(0, NonZero::get),
-                base_id: file.base_id,
-            });
+            files.push(self.encode_compact_data_file(file)?);
         }
         let overlays = fragment
             .overlays
@@ -275,31 +280,30 @@ impl LayoutDictResolver {
         })
     }
 
+    /// Decode a single [`pb::LsmCompactDataFile`] into a full [`DataFile`].
+    pub fn decode_compact_data_file(
+        &self,
+        f: pb::LsmCompactDataFile,
+        frag_id: u64,
+    ) -> Result<DataFile> {
+        let shape = self.resolve_shape(f.layout_shape_id, frag_id)?;
+        Ok(DataFile {
+            path: f.path,
+            fields: Arc::clone(&shape.fields),
+            column_indices: Arc::clone(&shape.column_indices),
+            file_major_version: shape.file_major_version,
+            file_minor_version: shape.file_minor_version,
+            file_size_bytes: NonZero::new(f.file_size_bytes).into(),
+            file_metadata_size_bytes: NonZero::new(f.file_metadata_size_bytes),
+            base_id: f.base_id,
+        })
+    }
+
     /// Reconstruct a full [`Fragment`] from [`pb::LsmCompactFragment`], preserving all fields losslessly.
     pub fn decode_fragment(&self, compact: pb::LsmCompactFragment) -> Result<Fragment> {
         let mut files = Vec::with_capacity(compact.files.len());
         for f in compact.files {
-            let shape = self.shapes.get(f.layout_shape_id as usize).ok_or_else(|| {
-                Error::corrupt_file_named(
-                    "manifest_lsm",
-                    format!(
-                        "Fragment {} references unknown layout_shape_id {} (dict len {})",
-                        compact.id,
-                        f.layout_shape_id,
-                        self.shapes.len()
-                    ),
-                )
-            })?;
-            files.push(DataFile {
-                path: f.path,
-                fields: Arc::clone(&shape.fields),
-                column_indices: Arc::clone(&shape.column_indices),
-                file_major_version: shape.file_major_version,
-                file_minor_version: shape.file_minor_version,
-                file_size_bytes: NonZero::new(f.file_size_bytes).into(),
-                file_metadata_size_bytes: NonZero::new(f.file_metadata_size_bytes),
-                base_id: f.base_id,
-            });
+            files.push(self.decode_compact_data_file(f, compact.id)?);
         }
         let overlays = compact
             .overlays
@@ -464,6 +468,123 @@ pub fn make_remove_frag_action(prev: &Fragment) -> Result<pb::LsmFragDeltaAction
     })
 }
 
+/// Build a column-scoped [`pb::LsmFragDeltaAction`] that adds/replaces/removes only the touched
+/// [`DataFile`]s on an existing fragment WITHOUT copying untouched columns or modifying RowSpine.
+pub fn make_patch_data_files_action(
+    prev: &Fragment,
+    added_files: &[DataFile],
+    replaced_field_ids: &[i32],
+    removed_paths: &[String],
+) -> Result<pb::LsmFragDeltaAction> {
+    let prev_vis = fragment_visible_rows(prev)?;
+    let prev_del = deletion_file_digest(prev.deletion_file.as_ref()).map(|d| d.to_vec());
+    let mut rep_fields = replaced_field_ids.to_vec();
+    rep_fields.sort_unstable();
+    rep_fields.dedup();
+    Ok(pb::LsmFragDeltaAction {
+        frag_id: prev.id,
+        prev_visible_rows: prev_vis,
+        new_visible_rows: prev_vis,
+        prev_had_unknown_rows: prev_vis.is_none(),
+        new_has_unknown_rows: prev_vis.is_none(),
+        prev_deletion_digest: prev_del.clone(),
+        new_deletion_digest: prev_del,
+        action: Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(
+            pb::lsm_frag_delta_action::PatchDataFiles {
+                replaced_field_ids: rep_fields,
+                removed_paths: removed_paths.to_vec(),
+                added_files: added_files.iter().map(pb::DataFile::from).collect(),
+                has_deletion_update: false,
+                deletion_file: None,
+            },
+        )),
+    })
+}
+
+/// Compute `(touched_field_ids, touches_row_spine)` across a slice of fragment delta actions.
+///
+/// Pure column-scoped `PatchDataFiles` without deletion updates return `touches_row_spine == false`
+/// and the sorted unique union of all added/replaced field IDs, allowing narrow readers projecting
+/// disjoint columns to skip the entire L0 entry or L1 delta SST in 0 GETs!
+pub fn summarize_actions_touched_fields(actions: &[pb::LsmFragDeltaAction]) -> (Vec<i32>, bool) {
+    let mut fields = Vec::new();
+    let mut touches_spine = false;
+    for act in actions {
+        match &act.action {
+            Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(p)) => {
+                if p.has_deletion_update {
+                    touches_spine = true;
+                }
+                fields.extend_from_slice(&p.replaced_field_ids);
+                for f in &p.added_files {
+                    fields.extend_from_slice(&f.fields);
+                }
+            }
+            Some(pb::lsm_frag_delta_action::Action::PatchCompactDataFiles(p)) => {
+                if p.has_deletion_update {
+                    touches_spine = true;
+                }
+                fields.extend_from_slice(&p.replaced_field_ids);
+            }
+            _ => {
+                touches_spine = true;
+            }
+        }
+    }
+    fields.sort_unstable();
+    fields.dedup();
+    (fields, touches_spine)
+}
+
+/// Apply a column-scoped `PatchDataFiles` onto a fragment's `files` list losslessly.
+pub fn apply_patch_to_files(
+    files: &mut Vec<DataFile>,
+    replaced_field_ids: &[i32],
+    removed_paths: &[String],
+    added_files: Vec<DataFile>,
+) {
+    if !removed_paths.is_empty() {
+        files.retain(|f| !removed_paths.iter().any(|rp| rp == &f.path));
+    }
+    if !replaced_field_ids.is_empty() {
+        // Only drop a file by field-id when ALL of its fields are replaced, never
+        // wiping a multi-field DataFile that still owns unreplaced columns.
+        files.retain(|f| {
+            f.fields.is_empty() || !f.fields.iter().all(|fid| replaced_field_ids.contains(fid))
+        });
+    }
+    for af in added_files {
+        if let Some(pos) = files.iter().position(|existing| existing.path == af.path) {
+            files[pos] = af;
+        } else {
+            files.push(af);
+        }
+    }
+}
+
+fn apply_patch_to_pb_files(
+    files: &mut Vec<pb::DataFile>,
+    replaced_field_ids: &[i32],
+    removed_paths: &[String],
+    added_files: &[pb::DataFile],
+) {
+    if !removed_paths.is_empty() {
+        files.retain(|f| !removed_paths.iter().any(|rp| rp == &f.path));
+    }
+    if !replaced_field_ids.is_empty() {
+        files.retain(|f| {
+            f.fields.is_empty() || !f.fields.iter().all(|fid| replaced_field_ids.contains(fid))
+        });
+    }
+    for af in added_files {
+        if let Some(pos) = files.iter().position(|existing| existing.path == af.path) {
+            files[pos] = af.clone();
+        } else {
+            files.push(af.clone());
+        }
+    }
+}
+
 /// Compute signed `visible_rows_delta` for a single fragment delta action.
 ///
 /// Returns `(delta, has_unknown)` where `has_unknown` is true if either before or after
@@ -484,27 +605,50 @@ pub fn action_visible_rows_delta(action: &pb::LsmFragDeltaAction) -> Result<(i64
     Ok((delta, false))
 }
 
-/// Resolve any `UpsertCompactFragment` action into a self-contained `UpsertFragment` using `dict`.
+/// Resolve any compact delta action (`UpsertCompactFragment` / `PatchCompactDataFiles`) into
+/// its self-contained form using `dict`.
 pub fn materialize_delta_action(
     mut action: pb::LsmFragDeltaAction,
     dict: Option<&LayoutDictResolver>,
 ) -> Result<pb::LsmFragDeltaAction> {
-    if matches!(
-        action.action,
-        Some(pb::lsm_frag_delta_action::Action::UpsertCompactFragment(_))
-    ) && let Some(pb::lsm_frag_delta_action::Action::UpsertCompactFragment(compact)) =
-        action.action.take()
-    {
-        let resolver = dict.ok_or_else(|| {
-            Error::corrupt_file_named(
-                "manifest_lsm",
-                "UpsertCompactFragment encountered without an SST LayoutDict",
-            )
-        })?;
-        let fragment = resolver.decode_fragment(compact)?;
-        action.action = Some(pb::lsm_frag_delta_action::Action::UpsertFragment(
-            pb::DataFragment::from(&fragment),
-        ));
+    match action.action.take() {
+        Some(pb::lsm_frag_delta_action::Action::UpsertCompactFragment(compact)) => {
+            let resolver = dict.ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    "UpsertCompactFragment encountered without an SST LayoutDict",
+                )
+            })?;
+            let fragment = resolver.decode_fragment(compact)?;
+            action.action = Some(pb::lsm_frag_delta_action::Action::UpsertFragment(
+                pb::DataFragment::from(&fragment),
+            ));
+        }
+        Some(pb::lsm_frag_delta_action::Action::PatchCompactDataFiles(compact)) => {
+            let resolver = dict.ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    "PatchCompactDataFiles encountered without an SST LayoutDict",
+                )
+            })?;
+            let mut added_files = Vec::with_capacity(compact.added_files.len());
+            for cf in compact.added_files {
+                let df = resolver.decode_compact_data_file(cf, action.frag_id)?;
+                added_files.push(pb::DataFile::from(&df));
+            }
+            action.action = Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(
+                pb::lsm_frag_delta_action::PatchDataFiles {
+                    replaced_field_ids: compact.replaced_field_ids,
+                    removed_paths: compact.removed_paths,
+                    added_files,
+                    has_deletion_update: compact.has_deletion_update,
+                    deletion_file: compact.deletion_file,
+                },
+            ));
+        }
+        other => {
+            action.action = other;
+        }
     }
     Ok(action)
 }
@@ -555,6 +699,21 @@ pub fn coalesce_frag_actions(
             frag.deletion_file = rep.deletion_file;
             pb::lsm_frag_delta_action::Action::UpsertFragment(frag)
         }
+        (
+            Some(pb::lsm_frag_delta_action::Action::UpsertFragment(mut frag)),
+            Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(patch)),
+        ) => {
+            apply_patch_to_pb_files(
+                &mut frag.files,
+                &patch.replaced_field_ids,
+                &patch.removed_paths,
+                &patch.added_files,
+            );
+            if patch.has_deletion_update {
+                frag.deletion_file = patch.deletion_file;
+            }
+            pb::lsm_frag_delta_action::Action::UpsertFragment(frag)
+        }
         (_, Some(pb::lsm_frag_delta_action::Action::UpsertFragment(frag))) => {
             pb::lsm_frag_delta_action::Action::UpsertFragment(frag)
         }
@@ -566,13 +725,58 @@ pub fn coalesce_frag_actions(
             Some(pb::lsm_frag_delta_action::Action::ReplaceDeletionFile(rep)),
         ) => pb::lsm_frag_delta_action::Action::ReplaceDeletionFile(rep),
         (
+            Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(mut old_patch)),
+            Some(pb::lsm_frag_delta_action::Action::ReplaceDeletionFile(rep)),
+        ) => {
+            old_patch.has_deletion_update = true;
+            old_patch.deletion_file = rep.deletion_file;
+            pb::lsm_frag_delta_action::Action::PatchDataFiles(old_patch)
+        }
+        (
+            Some(pb::lsm_frag_delta_action::Action::ReplaceDeletionFile(old_rep)),
+            Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(mut new_patch)),
+        ) => {
+            if !new_patch.has_deletion_update {
+                new_patch.has_deletion_update = true;
+                new_patch.deletion_file = old_rep.deletion_file;
+            }
+            pb::lsm_frag_delta_action::Action::PatchDataFiles(new_patch)
+        }
+        (
+            Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(mut old_patch)),
+            Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(new_patch)),
+        ) => {
+            apply_patch_to_pb_files(
+                &mut old_patch.added_files,
+                &new_patch.replaced_field_ids,
+                &new_patch.removed_paths,
+                &new_patch.added_files,
+            );
+            old_patch
+                .replaced_field_ids
+                .extend_from_slice(&new_patch.replaced_field_ids);
+            old_patch.replaced_field_ids.sort_unstable();
+            old_patch.replaced_field_ids.dedup();
+            for rp in new_patch.removed_paths {
+                if !old_patch.removed_paths.contains(&rp) {
+                    old_patch.removed_paths.push(rp);
+                }
+            }
+            if new_patch.has_deletion_update {
+                old_patch.has_deletion_update = true;
+                old_patch.deletion_file = new_patch.deletion_file;
+            }
+            pb::lsm_frag_delta_action::Action::PatchDataFiles(old_patch)
+        }
+        (
             Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_)),
-            Some(pb::lsm_frag_delta_action::Action::ReplaceDeletionFile(_)),
+            Some(pb::lsm_frag_delta_action::Action::ReplaceDeletionFile(_))
+            | Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(_)),
         ) => {
             return Err(Error::corrupt_file_named(
                 "manifest_lsm",
                 format!(
-                    "Cannot apply ReplaceDeletionFile after RemoveFragment for fragment {}",
+                    "Cannot apply ReplaceDeletionFile or PatchDataFiles after RemoveFragment for fragment {}",
                     older.frag_id
                 ),
             ));
@@ -682,8 +886,51 @@ pub fn apply_frag_action_to_state(
             }
             Ok(Some(frag))
         }
+        Some(pb::lsm_frag_delta_action::Action::PatchDataFiles(patch)) => {
+            let mut frag = existing.ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "PatchDataFiles targets non-existent fragment {}",
+                        action.frag_id
+                    ),
+                )
+            })?;
+            let added = patch
+                .added_files
+                .into_iter()
+                .map(DataFile::try_from)
+                .collect::<Result<Vec<_>>>()?;
+            apply_patch_to_files(
+                &mut frag.files,
+                &patch.replaced_field_ids,
+                &patch.removed_paths,
+                added,
+            );
+            if patch.has_deletion_update {
+                frag.deletion_file = patch.deletion_file.map(DeletionFile::try_from).transpose()?;
+            }
+            let actual_new_vis = fragment_visible_rows(&frag)?;
+            let actual_new_del =
+                deletion_file_digest(frag.deletion_file.as_ref()).map(|d| d.to_vec());
+            if actual_new_vis != action.new_visible_rows
+                || actual_new_vis.is_none() != action.new_has_unknown_rows
+                || actual_new_del != action.new_deletion_digest
+            {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "PatchDataFiles post-image mismatch for fragment {}",
+                        action.frag_id
+                    ),
+                ));
+            }
+            Ok(Some(frag))
+        }
         Some(pb::lsm_frag_delta_action::Action::RemoveFragment(_)) => Ok(None),
-        Some(pb::lsm_frag_delta_action::Action::UpsertCompactFragment(_)) | None => {
+        Some(pb::lsm_frag_delta_action::Action::UpsertCompactFragment(_))
+        | Some(pb::lsm_frag_delta_action::Action::PatchCompactDataFiles(_))
+        | None => {
             Err(Error::corrupt_file_named(
                 "manifest_lsm",
                 format!(

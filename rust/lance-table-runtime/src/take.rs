@@ -295,6 +295,53 @@ impl<'a> TableView<'a> {
             .map_or(store_io_parallelism, |limit| {
                 store_io_parallelism.min(limit.get() as usize)
             });
+        let projected_fields: Vec<i32> = {
+            fn collect_desc(field: &lance_core::datatypes::Field, out: &mut Vec<i32>) {
+                out.push(field.id);
+                for child in &field.children {
+                    collect_desc(child, out);
+                }
+            }
+            let bare = projection.to_bare_schema();
+            let mut fids: Vec<i32> = bare
+                .field_ids()
+                .into_iter()
+                .chain(projection.field_ids.iter().copied())
+                .collect();
+            for parent in bare.fields_pre_order().filter(|f| !f.children.is_empty()) {
+                if let Some(full) = self.manifest.schema.field_by_id(parent.id) {
+                    collect_desc(full, &mut fids);
+                }
+            }
+            if projection.with_row_id {
+                fids.push(lance_core::ROW_ID_FIELD_ID);
+            }
+            if projection.with_row_created_at_version {
+                fids.push(lance_core::ROW_CREATED_AT_VERSION_FIELD_ID);
+            }
+            if projection.with_row_last_updated_at_version {
+                fids.push(lance_core::ROW_LAST_UPDATED_AT_VERSION_FIELD_ID);
+            }
+            fids.sort_unstable();
+            fids.dedup();
+            fids
+        };
+        let all_schema_fids: Vec<i32> = {
+            let mut v = self.manifest.schema.field_ids();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let lsm_proj: Option<&[i32]> = if !all_schema_fids.is_empty()
+            && all_schema_fids
+                .iter()
+                .all(|fid| projected_fields.binary_search(fid).is_ok())
+        {
+            None
+        } else {
+            Some(projected_fields.as_slice())
+        };
+
         let mut lsm_resolved_fragments: Option<HashMap<u32, Fragment>> = None;
         let row_addrs = match selection {
             TakeSelection::Indices(indices) => {
@@ -306,11 +353,11 @@ impl<'a> TableView<'a> {
                         .is_some_and(|l| l.visible_rows.is_some())
                 {
                     let (addrs, frags) = self
-                        .lsm_row_offsets_to_row_addresses(indices, fragment_concurrency)
+                        .lsm_row_offsets_to_row_addresses(indices, fragment_concurrency, lsm_proj)
                         .await?;
                     (addrs, Some(frags))
                 } else if self.manifest.is_lsm() {
-                    let all_frags = self.resolve_fragments().await?;
+                    let all_frags = self.resolve_fragments_projected(lsm_proj).await?;
                     let addrs = self
                         .row_offsets_to_row_addresses(indices, fragment_concurrency)
                         .await?;
@@ -343,24 +390,21 @@ impl<'a> TableView<'a> {
             return Ok(None);
         }
         if self.manifest.is_lsm() && lsm_resolved_fragments.is_none() {
-            let distinct_ids: Vec<u32> = row_addrs
+            let distinct_ids: Vec<u64> = row_addrs
                 .iter()
                 .map(|&addr| RowAddress::from(addr).fragment_id())
                 .collect::<RoaringBitmap>()
                 .into_iter()
+                .map(u64::from)
                 .collect();
-            let resolved: Vec<(u32, Option<Fragment>)> = futures::stream::iter(distinct_ids)
-                .map(|fid| async move {
-                    let frag = self.resolve_fragment(u64::from(fid)).await?;
-                    Ok::<_, Error>((fid, frag))
-                })
-                .buffer_unordered(fragment_concurrency)
-                .try_collect()
+            let resolved = self
+                .lsm_reader()
+                .lookup_fragments_projected(self.manifest, &distinct_ids, lsm_proj)
                 .await?;
             let mut map = HashMap::with_capacity(resolved.len());
             for (fid, frag) in resolved {
                 if let Some(f) = frag {
-                    map.insert(fid, f);
+                    map.insert(fid as u32, f);
                 }
             }
             lsm_resolved_fragments = Some(map);
@@ -509,20 +553,25 @@ impl<'a> TableView<'a> {
         &self,
         indices: &[u64],
         concurrency: usize,
+        projected_field_ids: Option<&[i32]>,
     ) -> Result<(Vec<u64>, HashMap<u32, Fragment>)> {
         if indices.is_empty() {
             return Ok((Vec::new(), HashMap::new()));
         }
         let reader = self.lsm_reader();
         let manifest = self.manifest;
-        // 1. Resolve each requested logical row offset via O(log N) leaf lookup concurrently.
+        // 1. Resolve each requested logical row offset via O(log N) projected leaf lookup concurrently.
         let lookups: Vec<(usize, Option<(Fragment, u64)>)> =
             futures::stream::iter(indices.iter().copied().enumerate())
                 .map(|(pos, row_offset)| {
                     let reader = &reader;
                     async move {
                         let found = reader
-                            .lookup_fragment_by_row_offset(manifest, row_offset)
+                            .lookup_fragment_by_row_offset_projected(
+                                manifest,
+                                row_offset,
+                                projected_field_ids,
+                            )
                             .await?;
                         Ok::<_, Error>((pos, found))
                     }

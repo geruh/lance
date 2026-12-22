@@ -587,6 +587,41 @@ pub struct SstRef {
     /// Absent for materialized L1/L2 SSTs or when not applicable.
     #[prost(uint64, optional, tag = "18")]
     pub row_id_base: ::core::option::Option<u64>,
+    /// EXPERIMENTAL 2D PROJECTION: Sorted unique field IDs touched by column-scoped deltas.
+    #[prost(int32, repeated, tag = "100")]
+    pub touched_field_ids: ::prost::alloc::vec::Vec<i32>,
+    /// EXPERIMENTAL 2D PROJECTION: True if any delta action mutates RowSpine.
+    #[prost(bool, tag = "101")]
+    pub touches_row_spine: bool,
+    /// EXPERIMENTAL 2D PROJECTION: Optional 32-byte BLAKE3 digest of `[dict][dir][filter]`.
+    #[prost(bytes = "vec", tag = "102")]
+    pub suffix_hash: ::prost::alloc::vec::Vec<u8>,
+}
+/// EXPERIMENTAL 2D PROJECTION: Byte-range pointer for one tile inside a field-group block stream.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmBlockPtr {
+    #[prost(uint64, tag = "1")]
+    pub offset: u64,
+    #[prost(uint32, tag = "2")]
+    pub length: u32,
+    #[prost(uint32, tag = "3")]
+    pub num_rows: u32,
+    #[prost(bytes = "vec", tag = "4")]
+    pub content_hash: ::prost::alloc::vec::Vec<u8>,
+}
+/// EXPERIMENTAL 2D PROJECTION: Promoted descriptor for one field-group stream inside a 2D SST pack.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LsmFieldGroupDesc {
+    #[prost(uint32, tag = "1")]
+    pub group_id: u32,
+    #[prost(int32, repeated, tag = "2")]
+    pub covered_field_ids: ::prost::alloc::vec::Vec<i32>,
+    #[prost(uint64, tag = "3")]
+    pub group_offset: u64,
+    #[prost(uint32, tag = "4")]
+    pub group_length: u32,
+    #[prost(message, repeated, tag = "5")]
+    pub tiles: ::prost::alloc::vec::Vec<LsmBlockPtr>,
 }
 impl ::prost::Name for SstRef {
     const NAME: &'static str = "SstRef";
@@ -635,6 +670,26 @@ pub struct LsmSstPackRef {
     pub dir_offset: u64,
     #[prost(uint32, tag = "11")]
     pub dir_len: u32,
+    /// EXPERIMENTAL 2D PROJECTION: Independent 32-byte BLAKE3 digest of compressed `LsmLayoutDict`.
+    #[prost(bytes = "vec", tag = "100")]
+    pub dict_hash: ::prost::alloc::vec::Vec<u8>,
+    /// EXPERIMENTAL 2D PROJECTION: Independent 32-byte BLAKE3 digest of compressed `LsmLeafDirectory`.
+    #[prost(bytes = "vec", tag = "101")]
+    pub dir_hash: ::prost::alloc::vec::Vec<u8>,
+    /// EXPERIMENTAL 2D PROJECTION: SST format version (0/2=v2 monolithic, 3=2D, 4=columnar IPC).
+    #[prost(uint32, tag = "102")]
+    pub sst_format_version: u32,
+    /// EXPERIMENTAL 2D PROJECTION: Promoted field-group block descriptors.
+    #[prost(message, repeated, tag = "103")]
+    pub field_groups: ::prost::alloc::vec::Vec<LsmFieldGroupDesc>,
+    /// EXPERIMENTAL 2D PROJECTION: Contiguous byte range of RowSpine tiles.
+    #[prost(uint64, tag = "104")]
+    pub spine_offset: u64,
+    #[prost(uint32, tag = "105")]
+    pub spine_length: u32,
+    /// EXPERIMENTAL 2D PROJECTION: True for supplemental consolidated field-group-only packs.
+    #[prost(bool, tag = "106")]
+    pub is_supplemental_group_pack: bool,
 }
 impl ::prost::Name for LsmSstPackRef {
     const NAME: &'static str = "LsmSstPackRef";
@@ -732,6 +787,9 @@ pub struct FragDomainRoot {
     /// Flat sorted L2 leaf directory referencing `l2_packs\[pack_idx\]`, sorted ascending by `min_frag_id`.
     #[prost(message, repeated, tag = "4")]
     pub l2_leaves: ::prost::alloc::vec::Vec<LsmFlatLeafPtr>,
+    /// EXPERIMENTAL 2D PROJECTION: Immutable supplemental consolidated field-group packs.
+    #[prost(message, repeated, tag = "100")]
+    pub l2_field_group_packs: ::prost::alloc::vec::Vec<LsmSstPackRef>,
 }
 impl ::prost::Name for FragDomainRoot {
     const NAME: &'static str = "FragDomainRoot";
@@ -1096,7 +1154,7 @@ pub struct LsmFragDeltaAction {
     /// Absent when the fragment is removed or has no deletion file after this action.
     #[prost(bytes = "vec", optional, tag = "7")]
     pub new_deletion_digest: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof = "lsm_frag_delta_action::Action", tags = "8, 9, 10, 11")]
+    #[prost(oneof = "lsm_frag_delta_action::Action", tags = "8, 9, 10, 11, 100, 101")]
     pub action: ::core::option::Option<lsm_frag_delta_action::Action>,
 }
 /// Nested message and enum types in `LsmFragDeltaAction`.
@@ -1131,6 +1189,34 @@ pub mod lsm_frag_delta_action {
             "/lance.table.LsmFragDeltaAction.RemoveFragment".into()
         }
     }
+    /// EXPERIMENTAL 2D PROJECTION: Column-scoped DataFile patch.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PatchDataFiles {
+        #[prost(int32, repeated, tag = "1")]
+        pub replaced_field_ids: ::prost::alloc::vec::Vec<i32>,
+        #[prost(string, repeated, tag = "2")]
+        pub removed_paths: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+        #[prost(message, repeated, tag = "3")]
+        pub added_files: ::prost::alloc::vec::Vec<super::DataFile>,
+        #[prost(bool, tag = "4")]
+        pub has_deletion_update: bool,
+        #[prost(message, optional, tag = "5")]
+        pub deletion_file: ::core::option::Option<super::DeletionFile>,
+    }
+    /// EXPERIMENTAL 2D PROJECTION: Compact column-scoped DataFile patch inside delta SSTs.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct PatchCompactDataFiles {
+        #[prost(int32, repeated, tag = "1")]
+        pub replaced_field_ids: ::prost::alloc::vec::Vec<i32>,
+        #[prost(string, repeated, tag = "2")]
+        pub removed_paths: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+        #[prost(message, repeated, tag = "3")]
+        pub added_files: ::prost::alloc::vec::Vec<super::LsmCompactDataFile>,
+        #[prost(bool, tag = "4")]
+        pub has_deletion_update: bool,
+        #[prost(message, optional, tag = "5")]
+        pub deletion_file: ::core::option::Option<super::DeletionFile>,
+    }
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Action {
         /// Complete post-image fragment record (self-contained; uses `DataFragment`).
@@ -1145,6 +1231,12 @@ pub mod lsm_frag_delta_action {
         /// Compact fragment record (used inside delta SSTs referencing the SST's `LsmLayoutDict`).
         #[prost(message, tag = "11")]
         UpsertCompactFragment(super::LsmCompactFragment),
+        /// EXPERIMENTAL 2D PROJECTION: Column-scoped DataFile patch.
+        #[prost(message, tag = "100")]
+        PatchDataFiles(PatchDataFiles),
+        /// EXPERIMENTAL 2D PROJECTION: Compact column-scoped DataFile patch.
+        #[prost(message, tag = "101")]
+        PatchCompactDataFiles(PatchCompactDataFiles),
     }
 }
 impl ::prost::Name for LsmFragDeltaAction {
@@ -1225,6 +1317,12 @@ pub struct L0Entry {
     pub tx_uuid: ::prost::alloc::string::String,
     #[prost(oneof = "l0_entry::Payload", tags = "4, 5")]
     pub payload: ::core::option::Option<l0_entry::Payload>,
+    /// EXPERIMENTAL 2D PROJECTION: Sorted unique field IDs touched by this L0 entry.
+    #[prost(int32, repeated, tag = "100")]
+    pub touched_field_ids: ::prost::alloc::vec::Vec<i32>,
+    /// EXPERIMENTAL 2D PROJECTION: True if this L0 entry mutates RowSpine.
+    #[prost(bool, tag = "101")]
+    pub touches_row_spine: bool,
 }
 /// Nested message and enum types in `L0Entry`.
 pub mod l0_entry {

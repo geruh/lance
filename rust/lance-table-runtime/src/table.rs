@@ -819,9 +819,64 @@ impl<'a> TableView<'a> {
         self.lsm_reader().lookup_fragment(self.manifest, id).await
     }
 
+    /// Resolve all live fragments in scan order, optionally projecting `DataFile` metadata
+    /// to only files covering `projected_field_ids` (2D metadata projection on Manifest LSM).
+    pub async fn resolve_fragments_projected(
+        &self,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Vec<Fragment>> {
+        let Some(field_ids) = projected_field_ids else {
+            return Ok(self.resolve_fragments().await?.as_ref().clone());
+        };
+        if !self.manifest.is_lsm() {
+            return Ok(self.manifest.fragments.as_ref().clone());
+        }
+        if let Some(cached) = self.state.lsm_fragments.get() {
+            return Ok(cached.as_ref().clone());
+        }
+        self.lsm_reader()
+            .resolve_all_fragments_projected(self.manifest, Some(field_ids))
+            .await
+    }
+
+    /// Resolve a single fragment by persisted `id`, optionally projecting `DataFile` metadata.
+    pub async fn resolve_fragment_projected(
+        &self,
+        id: u64,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Option<Fragment>> {
+        let Some(field_ids) = projected_field_ids else {
+            return self.resolve_fragment(id).await;
+        };
+        if !self.manifest.is_lsm() {
+            return Ok(self.find_fragment(id).cloned());
+        }
+        if let Some(cached) = self.state.lsm_fragments.get() {
+            return Ok(cached.iter().find(|f| f.id == id).cloned());
+        }
+        self.lsm_reader()
+            .lookup_fragment_projected(self.manifest, id, Some(field_ids))
+            .await
+    }
+
     /// Resolve readable [`FileFragment`] handles in scan order, supporting both Flat and LSM tables.
     pub async fn resolve_file_fragments(&self) -> Result<Vec<FileFragment>> {
         let fragments = self.resolve_fragments().await?;
+        let table = Arc::new(self.to_table());
+        Ok(fragments
+            .iter()
+            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
+            .collect())
+    }
+
+    /// Resolve readable [`FileFragment`] handles with optional 2D metadata projection.
+    pub async fn resolve_file_fragments_projected(
+        &self,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Vec<FileFragment>> {
+        let fragments = self
+            .resolve_fragments_projected(projected_field_ids)
+            .await?;
         let table = Arc::new(self.to_table());
         Ok(fragments
             .iter()
@@ -1917,9 +1972,40 @@ impl Table {
         self.view().resolve_fragment(id).await
     }
 
+    /// Resolve all live fragments in scan order, optionally projecting `DataFile` metadata.
+    pub async fn resolve_fragments_projected(
+        &self,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Vec<Fragment>> {
+        self.view()
+            .resolve_fragments_projected(projected_field_ids)
+            .await
+    }
+
+    /// Resolve a single fragment by persisted `id`, optionally projecting `DataFile` metadata.
+    pub async fn resolve_fragment_projected(
+        &self,
+        id: u64,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Option<Fragment>> {
+        self.view()
+            .resolve_fragment_projected(id, projected_field_ids)
+            .await
+    }
+
     /// Resolve readable [`FileFragment`] handles in scan order, supporting both Flat and LSM tables.
     pub async fn resolve_file_fragments(&self) -> Result<Vec<FileFragment>> {
         self.view().resolve_file_fragments().await
+    }
+
+    /// Resolve readable [`FileFragment`] handles with optional 2D metadata projection.
+    pub async fn resolve_file_fragments_projected(
+        &self,
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Vec<FileFragment>> {
+        self.view()
+            .resolve_file_fragments_projected(projected_field_ids)
+            .await
     }
 
     /// Upgrade a Flat manifest snapshot in place to Manifest LSM (`v -> v + 1`),
@@ -1934,7 +2020,9 @@ impl Table {
         if self.manifest.is_lsm() {
             return Ok(());
         }
-        let cfg = config.unwrap_or_default();
+        let cfg = config.unwrap_or_else(|| {
+            lance_table::io::manifest_lsm::LsmConfig::from_manifest_config(&self.manifest.config)
+        });
         let indices = self.load_index_metadata().await?;
         let tx_uuid = uuid::Uuid::new_v4().to_string();
         let now_nanos = chrono::Utc::now()
@@ -1998,7 +2086,9 @@ impl Table {
                 "compact_metadata requires a Manifest LSM table (FLAG_MANIFEST_LSM)",
             ));
         }
-        let cfg = config.unwrap_or_default();
+        let cfg = config.unwrap_or_else(|| {
+            lance_table::io::manifest_lsm::LsmConfig::from_manifest_config(&self.manifest.config)
+        });
         let reader = self.lsm_reader();
         let Some(plan) = lance_table::io::manifest_lsm::plan_domain_compaction(
             &self.state.object_store,

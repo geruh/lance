@@ -28,8 +28,8 @@ use crate::format::storage_contract::{
     check_manifest_storage_version_for_commit, finalize_manifest_storage_version,
 };
 use crate::io::manifest_lsm::{
-    LsmCommitDelta, LsmManifestReader, make_remove_frag_action, make_replace_deletion_action,
-    make_upsert_frag_action,
+    LsmCommitDelta, LsmConfig, LsmManifestReader, make_patch_data_files_action,
+    make_remove_frag_action, make_replace_deletion_action, make_upsert_frag_action,
 };
 use crate::transaction::action::Footprint;
 use crate::transaction::validate_non_reusable_field_id_transition;
@@ -103,6 +103,18 @@ impl<'a> ResolvedFragments<'a> {
         ids: &[u64],
     ) -> Result<Self> {
         let entries = reader.lookup_fragments(parent, ids).await?;
+        Ok(Self { parent, entries })
+    }
+
+    async fn resolve_projected(
+        reader: &LsmManifestReader,
+        parent: &'a Manifest,
+        ids: &[u64],
+        projected_field_ids: Option<&[i32]>,
+    ) -> Result<Self> {
+        let entries = reader
+            .lookup_fragments_projected(parent, ids, projected_field_ids)
+            .await?;
         Ok(Self { parent, entries })
     }
 
@@ -1118,9 +1130,37 @@ impl Transaction {
             }
         };
 
-        let before = ResolvedFragments::resolve(reader, parent, &ids)
-            .await?
-            .into_preimages(parent, &ids, operation)?;
+        let lsm_cfg = LsmConfig::from_manifest_config(&parent.config);
+        let col_scoped_replacement = if let Operation::DataReplacement {
+            replacements,
+            data_change,
+        } = operation
+            && lsm_cfg.two_dim.use_column_scoped_deltas
+            && (!parent.uses_stable_row_ids() || !*data_change)
+        {
+            let mut fields: Vec<i32> = replacements
+                .iter()
+                .flat_map(|g| g.1.fields.iter().copied())
+                .collect();
+            fields.push(lance_core::ROW_ID_FIELD_ID);
+            fields.push(lance_core::ROW_CREATED_AT_VERSION_FIELD_ID);
+            fields.push(lance_core::ROW_LAST_UPDATED_AT_VERSION_FIELD_ID);
+            fields.sort_unstable();
+            fields.dedup();
+            Some(fields)
+        } else {
+            None
+        };
+
+        let before = if let Some(ref proj_fields) = col_scoped_replacement {
+            ResolvedFragments::resolve_projected(reader, parent, &ids, Some(proj_fields))
+                .await?
+                .into_preimages(parent, &ids, operation)?
+        } else {
+            ResolvedFragments::resolve(reader, parent, &ids)
+                .await?
+                .into_preimages(parent, &ids, operation)?
+        };
         let (mut checked, indices) = self
             .apply_to_fragments(
                 Some(parent),
@@ -1209,6 +1249,66 @@ impl Transaction {
                         )?);
                         continue;
                     }
+                }
+                if col_scoped_replacement.is_some()
+                    && previous.physical_rows == fragment.physical_rows
+                    && previous.deletion_file == fragment.deletion_file
+                    && previous.overlays == fragment.overlays
+                    && previous.row_id_meta == fragment.row_id_meta
+                    && previous.created_at_version_meta == fragment.created_at_version_meta
+                    && previous.last_updated_at_version_meta == fragment.last_updated_at_version_meta
+                    && previous.clustering_id == fragment.clustering_id
+                    && previous.metadata == fragment.metadata
+                {
+                    let prev_by_path: HashMap<&str, &DataFile> = previous
+                        .files
+                        .iter()
+                        .map(|f| (f.path.as_str(), f))
+                        .collect();
+                    let next_by_path: HashMap<&str, &DataFile> = fragment
+                        .files
+                        .iter()
+                        .map(|f| (f.path.as_str(), f))
+                        .collect();
+                    // Treat both deleted AND modified-in-place DataFiles (same path, updated
+                    // fields/column_indices) as removed_paths + added_files so multi-field
+                    // DataFiles keep their unreplaced columns intact.
+                    let removed_paths: Vec<String> = previous
+                        .files
+                        .iter()
+                        .filter(|f| next_by_path.get(f.path.as_str()) != Some(f))
+                        .map(|f| f.path.clone())
+                        .collect();
+                    let added_files: Vec<DataFile> = fragment
+                        .files
+                        .iter()
+                        .filter(|f| prev_by_path.get(f.path.as_str()) != Some(f))
+                        .cloned()
+                        .collect();
+                    let added_field_set: HashSet<i32> = added_files
+                        .iter()
+                        .flat_map(|f| f.fields.iter().copied())
+                        .collect();
+                    // `removed_paths` is exact for removing/replacing old files. Only put
+                    // purely-dropped fields (removed and absent from `added_files`) into
+                    // `replaced_field_ids` so `touched_field_ids` advertises every touched field
+                    // without ever dropping an untouched multi-field file.
+                    let mut rep_fields: Vec<i32> = previous
+                        .files
+                        .iter()
+                        .filter(|f| next_by_path.get(f.path.as_str()) != Some(f))
+                        .flat_map(|f| f.fields.iter().copied())
+                        .filter(|fid| !added_field_set.contains(fid))
+                        .collect();
+                    rep_fields.sort_unstable();
+                    rep_fields.dedup();
+                    frag_actions.push(make_patch_data_files_action(
+                        previous,
+                        &added_files,
+                        &rep_fields,
+                        &removed_paths,
+                    )?);
+                    continue;
                 }
             }
             frag_actions.push(make_upsert_frag_action(prior, fragment)?);
