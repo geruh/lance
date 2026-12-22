@@ -1320,6 +1320,23 @@ async fn commit_transaction_inner(
             Some(read_version_dataset.schema()),
         )?;
         validate_operation(Some(&dataset.manifest), &attempt_transaction.operation)?;
+        // Drop fragments promoted to removal only from the persisted attempt copy so
+        // retry state retains their post-image if recheck_fragment_removals demotes them.
+        if let Operation::Update {
+            updated_fragments,
+            removed_fragment_ids,
+            ..
+        }
+        | Operation::Delete {
+            updated_fragments,
+            deleted_fragment_ids: removed_fragment_ids,
+            ..
+        } = &mut attempt_transaction.operation
+            && !removed_fragment_ids.is_empty()
+        {
+            let removed_set: HashSet<u64> = removed_fragment_ids.iter().copied().collect();
+            updated_fragments.retain(|f| !removed_set.contains(&f.id));
+        }
 
         // Recomputed every attempt: the rebase above may have rewritten the
         // transaction.
