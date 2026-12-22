@@ -2262,8 +2262,17 @@ impl Transaction {
             }
         }
 
-        if let Operation::ReserveFragments { num_fragments } = self.operation {
-            manifest.max_fragment_id = Some(manifest.max_fragment_id.unwrap_or(0) + num_fragments);
+        if let Operation::ReserveFragments { num_fragments } = self.operation
+            && num_fragments > 0
+        {
+            manifest.max_fragment_id = Some(match manifest.max_fragment_id {
+                Some(current) => current.checked_add(num_fragments).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Cannot reserve {num_fragments} fragment IDs beyond max_fragment_id {current}: exceeds u32::MAX"
+                    ))
+                })?,
+                None => num_fragments - 1,
+            });
         }
 
         manifest.transaction_file =
@@ -3030,6 +3039,50 @@ mod tests {
         assert_eq!(
             next.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS,
             expected
+        );
+    }
+
+    #[test]
+    fn reserve_fragments_empty_table_and_overflow() {
+        let config = default_build_config();
+        let mut empty = sample_manifest();
+        empty.fragments = Arc::new(vec![]);
+        empty.max_fragment_id = None;
+        assert_eq!(empty.max_fragment_id, None);
+
+        // Reserving 0 fragments on an empty table must not consume fragment ID 0.
+        let (after_zero, _) = Transaction::new(
+            empty.version,
+            Operation::ReserveFragments { num_fragments: 0 },
+            None,
+        )
+        .build_manifest(Some(&empty), Vec::new(), "reserve-0", &config)
+        .unwrap();
+        assert_eq!(after_zero.max_fragment_id, None);
+
+        // Reserving 2 fragments on an empty table must match V2 ReserveFragmentIds (0..2 => max 1).
+        let (after_two, _) = Transaction::new(
+            empty.version,
+            Operation::ReserveFragments { num_fragments: 2 },
+            None,
+        )
+        .build_manifest(Some(&empty), Vec::new(), "reserve-2", &config)
+        .unwrap();
+        assert_eq!(after_two.max_fragment_id, Some(1));
+
+        // Overflowing u32::MAX must return InvalidInput rather than panic/wrap.
+        let err = Transaction::new(
+            after_two.version,
+            Operation::ReserveFragments {
+                num_fragments: u32::MAX,
+            },
+            None,
+        )
+        .build_manifest(Some(&after_two), Vec::new(), "reserve-overflow", &config)
+        .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::InvalidInput { .. }),
+            "{err:?}"
         );
     }
 
