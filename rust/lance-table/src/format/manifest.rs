@@ -742,17 +742,19 @@ impl Manifest {
             self.fragments
                 .iter()
                 .fold(ManifestSummary::default(), |mut summary, f| {
-                    // Count data files in the current fragment
-                    summary.total_data_files += f.files.len() as u64;
+                    // Count data and overlay files in the current fragment
+                    for data_file in f.referenced_lance_files() {
+                        summary.total_data_files += 1;
+                        if let Some(size_bytes) = data_file.file_size_bytes.get() {
+                            summary.total_files_size += size_bytes.get();
+                        }
+                    }
                     // Sum the number of rows for the current fragment (if available)
                     if let Some(num_rows) = f.num_rows() {
                         summary.total_rows += num_rows as u64;
                     }
-                    // Sum file sizes for all data files in the current fragment (if available)
-                    for data_file in &f.files {
-                        if let Some(size_bytes) = data_file.file_size_bytes.get() {
-                            summary.total_files_size += size_bytes.get();
-                        }
+                    if let Some(physical_rows) = f.physical_rows {
+                        summary.total_data_file_rows += physical_rows as u64;
                     }
                     // Inline vectors are part of the manifest, not deletion files.
                     if f.deletion_file
@@ -770,7 +772,6 @@ impl Manifest {
                     summary
                 });
         summary.total_fragments = self.fragments.len() as u64;
-        summary.total_data_file_rows = summary.total_rows + summary.total_deletion_file_rows;
 
         summary
     }
@@ -2648,6 +2649,58 @@ mod tests {
         //Just verify the transformation is OK
         let stats_map: BTreeMap<String, String> = deletion_summary.into();
         assert_eq!(stats_map.len(), 7)
+    }
+
+    #[test]
+    fn test_manifest_summary_includes_overlays_and_uncounted_deletions() {
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            arrow_schema::DataType::Int64,
+            false,
+        )]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let mut frag = Fragment::new(0)
+            .with_file(
+                "data.lance",
+                vec![0],
+                vec![0],
+                stable_file_version(),
+                NonZero::new(1000),
+            )
+            .with_physical_rows(100);
+        frag.deletion_file = Some(DeletionFile {
+            read_version: 1,
+            id: 1,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: None,
+            base_id: None,
+            path: None,
+            inline: None,
+        });
+        frag.overlays.push(crate::format::overlay::DataOverlayFile {
+            data_file: DataFile::new(
+                "overlay.lance",
+                vec![0],
+                vec![0],
+                stable_file_version(),
+                NonZero::new(250),
+                None,
+            ),
+            coverage: crate::format::overlay::OverlayCoverage::Shared(Arc::new(
+                RoaringBitmap::from_iter([0]),
+            )),
+            committed_version: 1,
+        });
+        let manifest = Manifest::new(
+            schema,
+            Arc::new(vec![frag]),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        let summary = manifest.summary();
+        assert_eq!(summary.total_data_files, 2);
+        assert_eq!(summary.total_files_size, 1250);
+        assert_eq!(summary.total_data_file_rows, 100);
     }
 
     #[test]
