@@ -22,9 +22,11 @@ use crate::transaction::{
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
+
+type FragmentFilePaths<'a> = Vec<(Option<u32>, &'a str)>;
 
 /// What invalidated the coverage a withdrawal is computed for, and which
 /// segments it applies to.
@@ -1124,6 +1126,24 @@ impl Transaction {
         )
     }
 
+    fn incomplete_shared_rewrite_error(fragment_id: u64, expected: usize, listed: usize) -> Error {
+        Error::invalid_input(format!(
+            "Cannot rewrite shared fragment id {fragment_id}: the manifest \
+             contains {expected} fragments with that id, and a rewrite touching a shared \
+             fragment id must list every copy with matching data file paths (listed {listed})"
+        ))
+    }
+
+    fn fragment_data_file_paths(fragment: &Fragment) -> FragmentFilePaths<'_> {
+        let mut paths: FragmentFilePaths<'_> = fragment
+            .files
+            .iter()
+            .map(|file| (file.base_id, file.path.as_str()))
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
+
     pub(super) fn handle_rewrite_fragments(
         final_fragments: &mut Vec<Fragment>,
         groups: &[RewriteGroup],
@@ -1136,11 +1156,20 @@ impl Transaction {
         // O(1). Scanning and splicing/retaining the fragment list per group is
         // O(groups * fragments) and dominates commit time on manifests with
         // millions of fragments.
-        let positions: HashMap<u64, usize> = final_fragments
-            .iter()
-            .enumerate()
-            .map(|(position, fragment)| (fragment.id, position))
-            .collect();
+        //
+        // Legacy manifests (Lance <= 0.16) may contain repeated fragment IDs.
+        // Track repeated positions only when a shared ID is actually present so
+        // normal unique-ID manifests incur zero extra allocation.
+        let mut positions: HashMap<u64, usize> = HashMap::with_capacity(final_fragments.len());
+        let mut shared_positions: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (position, fragment) in final_fragments.iter().enumerate() {
+            if let Some(prev_position) = positions.insert(fragment.id, position) {
+                shared_positions
+                    .entry(fragment.id)
+                    .or_insert_with(|| vec![prev_position])
+                    .push(position);
+            }
+        }
 
         // Contiguous groups have their new fragments spliced in at the position
         // of their first old fragment; non-contiguous groups have their new
@@ -1148,8 +1177,53 @@ impl Transaction {
         let mut removed = vec![false; final_fragments.len()];
         let mut replacements: HashMap<usize, Vec<Fragment>> = HashMap::new();
         let mut appended: Vec<Fragment> = Vec::new();
+        let mut listed_shared: BTreeMap<u64, Vec<FragmentFilePaths<'_>>> = BTreeMap::new();
 
         for group in groups {
+            if group.old_fragments.is_empty() {
+                return Err(Error::invalid_input(
+                    "Rewrite groups must contain at least one old fragment",
+                ));
+            }
+            let touches_shared_id = !shared_positions.is_empty()
+                && group
+                    .old_fragments
+                    .iter()
+                    .any(|old| shared_positions.contains_key(&old.id));
+            if touches_shared_id {
+                for old_fragment in &group.old_fragments {
+                    if shared_positions.contains_key(&old_fragment.id) {
+                        listed_shared
+                            .entry(old_fragment.id)
+                            .or_default()
+                            .push(Self::fragment_data_file_paths(old_fragment));
+                    } else {
+                        let position = positions.get(&old_fragment.id).ok_or_else(|| {
+                            Error::commit_conflict_source(
+                                version,
+                                format!(
+                                    "dataset does not contain a fragment a rewrite operation wants to replace: id={}",
+                                    old_fragment.id
+                                )
+                                .into(),
+                            )
+                        })?;
+                        if removed[*position] {
+                            return Err(Self::duplicate_rewrite_error(version, old_fragment.id));
+                        }
+                        removed[*position] = true;
+                    }
+                }
+                let new_fragments =
+                    Self::fragments_with_ids(group.new_fragments.clone(), fragment_id)
+                        .collect::<Result<Vec<_>>>()?;
+                for fragment in &new_fragments {
+                    changed_clustering_references.fragment(fragment);
+                }
+                appended.extend(new_fragments);
+                continue;
+            }
+
             let start = *positions.get(&group.old_fragments[0].id).ok_or_else(|| {
                 Error::commit_conflict_source(
                     version,
@@ -1206,6 +1280,29 @@ impl Transaction {
                     removed[*position] = true;
                 }
                 appended.extend(new_fragments);
+            }
+        }
+
+        // A rewrite touching a shared fragment ID must list every copy of that
+        // ID in the table (verified by exact multiset comparison of data file
+        // paths across all groups).
+        for (shared_id, mut listed_paths) in listed_shared {
+            let dup_positions = &shared_positions[&shared_id];
+            let mut expected_paths: Vec<FragmentFilePaths<'_>> = dup_positions
+                .iter()
+                .map(|&pos| Self::fragment_data_file_paths(&final_fragments[pos]))
+                .collect();
+            listed_paths.sort_unstable();
+            expected_paths.sort_unstable();
+            if listed_paths != expected_paths {
+                return Err(Self::incomplete_shared_rewrite_error(
+                    shared_id,
+                    expected_paths.len(),
+                    listed_paths.len(),
+                ));
+            }
+            for &pos in dup_positions {
+                removed[pos] = true;
             }
         }
 

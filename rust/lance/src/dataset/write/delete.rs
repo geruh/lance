@@ -1649,4 +1649,103 @@ mod tests {
             "reclaimed deletion file should not exist on disk"
         );
     }
+
+    async fn create_duplicate_fragment_id_dataset(dir: &str, f4b_ids: Range<i32>) -> Dataset {
+        let make_batch = |range: Range<i32>| {
+            let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "id",
+                DataType::Int32,
+                false,
+            )]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(arrow_array::Int32Array::from_iter_values(range))],
+            )
+            .unwrap()
+        };
+
+        let mut ds = InsertBuilder::new(dir)
+            .execute(vec![make_batch(100..105)])
+            .await
+            .unwrap();
+        for range in [400..405, f4b_ids, 700..705] {
+            ds = InsertBuilder::new(Arc::new(ds))
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    ..Default::default()
+                })
+                .execute(vec![make_batch(range)])
+                .await
+                .unwrap();
+        }
+        assert_eq!(ds.manifest.fragments.len(), 4);
+
+        let mut dup_manifest = (*ds.manifest).clone();
+        dup_manifest.version += 1;
+        let frags = Arc::make_mut(&mut dup_manifest.fragments);
+        frags[0].id = 1;
+        frags[1].id = 4;
+        frags[2].id = 4;
+        frags[3].id = 7;
+        dup_manifest.max_fragment_id = Some(7);
+
+        ds.commit_handler()
+            .commit(
+                &mut dup_manifest,
+                None,
+                &ds.table_state.base,
+                &ds.table_state.storage,
+                lance_table::io::commit::write_manifest_file_to_path,
+                ds.manifest_location().naming_scheme,
+                None,
+            )
+            .await
+            .unwrap();
+
+        Dataset::open(dir).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_delete_true_succeeds_on_duplicate_fragment_ids() {
+        let dir = TempStrDir::default();
+        let mut ds = create_duplicate_fragment_id_dataset(dir.as_str(), 450..455).await;
+        assert_eq!(ds.count_rows(None).await.unwrap(), 20);
+
+        let result = ds.delete("true").await.unwrap();
+        assert_eq!(result.num_deleted_rows, 20);
+
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert!(reopened.manifest.fragments.is_empty());
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[rstest]
+    #[case::equal_sized_copies(450..455, "id >= 400 AND id < 405")]
+    #[case::shorter_second_copy(450..453, "id >= 450 AND id < 453")]
+    #[tokio::test]
+    async fn test_delete_predicate_rejects_shared_fragment_id_without_data_loss(
+        #[case] f4b_ids: Range<i32>,
+        #[case] predicate: &str,
+    ) {
+        let dir = TempStrDir::default();
+        let mut ds = create_duplicate_fragment_id_dataset(dir.as_str(), f4b_ids.clone()).await;
+        let before_version = ds.manifest.version;
+        let before_fragments = ds.manifest.fragments.clone();
+        let expected_rows = 5 + 5 + f4b_ids.len() + 5;
+        assert_eq!(ds.count_rows(None).await.unwrap(), expected_rows);
+
+        let err = ds.delete(predicate).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains(
+                "Cannot remove fragment id 4: the manifest contains multiple fragments with that id"
+            ),
+            "{err}"
+        );
+
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.manifest.version, before_version);
+        assert_eq!(reopened.manifest.fragments, before_fragments);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), expected_rows);
+    }
 }

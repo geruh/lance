@@ -234,6 +234,14 @@ pub(super) fn apply_range_segments(
     Ok(())
 }
 
+fn duplicate_removed_fragment_error(id: u64) -> Error {
+    Error::invalid_input(format!(
+        "Cannot remove fragment id {id}: the manifest contains multiple \
+         fragments with that id. Rewrite the dataset to assign unique \
+         fragment ids first"
+    ))
+}
+
 impl Transaction {
     fn set_fragment_id(fragment: &mut Fragment, new_id: u64) -> Result<()> {
         if new_id != fragment.id
@@ -1194,21 +1202,48 @@ impl Transaction {
                 deleted_fragment_ids,
                 ..
             } => {
-                // Remove the deleted fragments
+                // Remove the deleted fragments. Legacy Lance <= 0.16 manifests
+                // can carry multiple fragments sharing an ID: reject removing a
+                // shared ID unless the Delete removes every fragment copy in
+                // the table with no partial updates (e.g. `dataset.delete("true")`).
                 // Hash lookups keep this linear on tables with many fragments.
-                let deleted_ids: HashSet<u64> = deleted_fragment_ids.iter().copied().collect();
+                let mut removed_counts: HashMap<u64, (usize, usize)> =
+                    HashMap::with_capacity(deleted_fragment_ids.len());
+                for &id in deleted_fragment_ids {
+                    removed_counts.entry(id).or_default().0 += 1;
+                }
                 let updated_by_id: HashMap<u64, &Fragment> =
                     updated_fragments.iter().map(|f| (f.id, f)).collect();
-                final_fragments.extend(maybe_existing_fragments?.clone());
-                final_fragments.retain(|f| !deleted_ids.contains(&f.id));
-                final_fragments.iter_mut().for_each(|f| {
-                    if let Some(updated) = updated_by_id.get(&f.id) {
+                let existing_fragments = maybe_existing_fragments?;
+                final_fragments.reserve(existing_fragments.len());
+                let mut first_duplicate_removed_id = None;
+                for fragment in existing_fragments {
+                    if let Some((_, matched)) = removed_counts.get_mut(&fragment.id) {
+                        *matched += 1;
+                        if *matched > 1 {
+                            first_duplicate_removed_id.get_or_insert(fragment.id);
+                        }
+                        continue;
+                    }
+                    let mut fragment = fragment.clone();
+                    if let Some(updated) = updated_by_id.get(&fragment.id) {
                         // The post-image was built at the transaction's read
                         // version. Only its deletion file is new; retain all
                         // other state from the current fragment when rebasing.
-                        f.deletion_file = updated.deletion_file.clone();
+                        fragment.deletion_file = updated.deletion_file.clone();
                     }
-                });
+                    final_fragments.push(fragment);
+                }
+                if let Some(id) = first_duplicate_removed_id {
+                    let deletes_every_fragment_copy = updated_fragments.is_empty()
+                        && final_fragments.is_empty()
+                        && removed_counts
+                            .values()
+                            .all(|&(listed, matched)| matched > 0 && listed == matched);
+                    if !deletes_every_fragment_copy {
+                        return Err(duplicate_removed_fragment_error(id));
+                    }
+                }
                 Self::retain_relevant_indices(&mut final_indices, &schema, &final_fragments)
             }
             Operation::Update {
@@ -1226,9 +1261,12 @@ impl Transaction {
                 // Extract existing fragments once for reuse
                 let existing_fragments = maybe_existing_fragments?;
 
-                // Apply updates to existing fragments
+                // Apply updates to existing fragments, failing if any removed
+                // ID matches more than one parent fragment.
                 // Hash lookups keep this linear on tables with many fragments.
-                let removed_ids: HashSet<u64> = removed_fragment_ids.iter().copied().collect();
+                let mut removed_seen: HashMap<u64, bool> =
+                    removed_fragment_ids.iter().map(|&id| (id, false)).collect();
+                let mut duplicate_removed_id = None;
                 let mut updated_by_id: HashMap<u64, &Fragment> =
                     HashMap::with_capacity(updated_fragments.len());
                 for fragment in updated_fragments {
@@ -1251,7 +1289,12 @@ impl Transaction {
                 let updated_frags: Vec<Fragment> = existing_fragments
                     .iter()
                     .filter_map(|f| {
-                        if removed_ids.contains(&f.id) {
+                        if let Some(seen) = removed_seen.get_mut(&f.id) {
+                            if *seen {
+                                duplicate_removed_id.get_or_insert(f.id);
+                            } else {
+                                *seen = true;
+                            }
                             return None;
                         }
                         if let Some(&updated) = updated_by_id.get(&f.id) {
@@ -1292,6 +1335,9 @@ impl Transaction {
                         }
                     })
                     .collect();
+                if let Some(id) = duplicate_removed_id {
+                    return Err(duplicate_removed_fragment_error(id));
+                }
 
                 final_fragments.extend(updated_frags);
 
@@ -1393,7 +1439,7 @@ impl Transaction {
                     let original_overlaid_frags: HashMap<u32, &Fragment> = existing_fragments
                         .iter()
                         .filter(|f| {
-                            (removed_ids.contains(&f.id) || updated_by_id.contains_key(&f.id))
+                            (removed_seen.contains_key(&f.id) || updated_by_id.contains_key(&f.id))
                                 && !f.overlays.is_empty()
                         })
                         .map(|f| (f.id as u32, f))
@@ -9261,5 +9307,449 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn make_dup_id_test_manifest(fragments: Vec<Fragment>) -> Manifest {
+        let mut base = sample_manifest();
+        base.fragments = Arc::new(fragments);
+        base.max_fragment_id = Some(7);
+        base
+    }
+
+    fn make_named_fragment(id: u64, file: &str) -> Fragment {
+        let mut frag = Fragment::new(id).with_physical_rows(5);
+        frag.add_file(file, vec![0], vec![0], ConcreteFileVersion::V2_0, None);
+        frag
+    }
+
+    #[test]
+    fn test_rewrite_shared_fragment_id_allows_all_copies_across_single_and_multi_groups() {
+        let f1 = make_named_fragment(1, "f1.lance");
+        let f4a = make_named_fragment(4, "f4a.lance");
+        let f4b = make_named_fragment(4, "f4b.lance");
+        let f7 = make_named_fragment(7, "f7.lance");
+        let f10 = make_named_fragment(10, "f10.lance");
+        let f11 = make_named_fragment(11, "f11.lance");
+
+        let base =
+            make_dup_id_test_manifest(vec![f1.clone(), f4a.clone(), f4b.clone(), f7.clone()]);
+
+        // 1. Single group covering every copy of shared ID 4: [1, 4a, 4b] -> [10].
+        let op_single = Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: vec![f1.clone(), f4a.clone(), f4b.clone()],
+                new_fragments: vec![f10.clone()],
+            }],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        };
+        let (mut next, _) = Transaction::new(base.version, op_single.clone(), None)
+            .build_manifest(Some(&base), vec![], "rw_all.txn", &default_build_config())
+            .unwrap();
+        assert_eq!(
+            next.fragments.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![7, 10]
+        );
+        crate::transaction::seal_manifest_after_migration(&base, &mut next, &op_single).unwrap();
+
+        // 2. Multi-group covering every copy of shared ID 4: [1, 4a] -> [10] and [4b, 7] -> [11].
+        let op_multi = Operation::Rewrite {
+            groups: vec![
+                RewriteGroup {
+                    old_fragments: vec![f1.clone(), f4a.clone()],
+                    new_fragments: vec![f10.clone()],
+                },
+                RewriteGroup {
+                    old_fragments: vec![f4b.clone(), f7.clone()],
+                    new_fragments: vec![f11.clone()],
+                },
+            ],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        };
+        let (mut next_multi, _) = Transaction::new(base.version, op_multi.clone(), None)
+            .build_manifest(Some(&base), vec![], "rw_multi.txn", &default_build_config())
+            .unwrap();
+        assert_eq!(
+            next_multi
+                .fragments
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        crate::transaction::seal_manifest_after_migration(&base, &mut next_multi, &op_multi)
+            .unwrap();
+
+        // 3. Multi-group where [4a, 4b] are in one group and [1, 7] in another.
+        let op_grouped = Operation::Rewrite {
+            groups: vec![
+                RewriteGroup {
+                    old_fragments: vec![f4a.clone(), f4b.clone()],
+                    new_fragments: vec![f10],
+                },
+                RewriteGroup {
+                    old_fragments: vec![f1.clone(), f7.clone()],
+                    new_fragments: vec![f11],
+                },
+            ],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        };
+        let (mut next_grouped, _) = Transaction::new(base.version, op_grouped.clone(), None)
+            .build_manifest(
+                Some(&base),
+                vec![],
+                "rw_grouped.txn",
+                &default_build_config(),
+            )
+            .unwrap();
+        assert_eq!(
+            next_grouped
+                .fragments
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        crate::transaction::seal_manifest_after_migration(&base, &mut next_grouped, &op_grouped)
+            .unwrap();
+
+        // 4. Unsorted legacy manifest [4b, 7, 1, 4a] rewriting [1, 4a, 4b] -> [10].
+        let unsorted_base = make_dup_id_test_manifest(vec![f4b, f7, f1, f4a]);
+        let (mut next_unsorted, _) =
+            Transaction::new(unsorted_base.version, op_single.clone(), None)
+                .build_manifest(
+                    Some(&unsorted_base),
+                    vec![],
+                    "rw_unsorted.txn",
+                    &default_build_config(),
+                )
+                .unwrap();
+        assert_eq!(
+            next_unsorted
+                .fragments
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            vec![7, 10]
+        );
+        crate::transaction::seal_manifest_after_migration(
+            &unsorted_base,
+            &mut next_unsorted,
+            &op_single,
+        )
+        .unwrap();
+    }
+
+    #[rstest]
+    #[case::partial_with_unique("partial_1_4a")]
+    #[case::only_first_copy("only_4a")]
+    #[case::only_second_copy("only_4b")]
+    #[case::first_copy_listed_twice_single_group("dup_4a_single")]
+    #[case::first_copy_listed_twice_multi_group("dup_4a_multi")]
+    #[case::empty_files_stub("empty_files_4")]
+    #[case::too_many_copies("three_copies")]
+    fn test_rewrite_shared_fragment_id_rejects_partial_or_mismatched_copies(#[case] case: &str) {
+        let f1 = make_named_fragment(1, "f1.lance");
+        let f4a = make_named_fragment(4, "f4a.lance");
+        let f4b = make_named_fragment(4, "f4b.lance");
+        let f7 = make_named_fragment(7, "f7.lance");
+        let f10 = make_named_fragment(10, "f10.lance");
+        let f11 = make_named_fragment(11, "f11.lance");
+        let base =
+            make_dup_id_test_manifest(vec![f1.clone(), f4a.clone(), f4b.clone(), f7.clone()]);
+
+        let groups = match case {
+            "partial_1_4a" => vec![RewriteGroup {
+                old_fragments: vec![f1, f4a],
+                new_fragments: vec![f10],
+            }],
+            "only_4a" => vec![RewriteGroup {
+                old_fragments: vec![f4a],
+                new_fragments: vec![f10],
+            }],
+            "only_4b" => vec![RewriteGroup {
+                old_fragments: vec![f4b],
+                new_fragments: vec![f10],
+            }],
+            "dup_4a_single" => vec![RewriteGroup {
+                old_fragments: vec![f4a.clone(), f4a],
+                new_fragments: vec![f10],
+            }],
+            "dup_4a_multi" => vec![
+                RewriteGroup {
+                    old_fragments: vec![f1, f4a.clone()],
+                    new_fragments: vec![f10],
+                },
+                RewriteGroup {
+                    old_fragments: vec![f4a, f7],
+                    new_fragments: vec![f11],
+                },
+            ],
+            "empty_files_4" => vec![RewriteGroup {
+                old_fragments: vec![Fragment::new(4), Fragment::new(4)],
+                new_fragments: vec![f10],
+            }],
+            "three_copies" => vec![RewriteGroup {
+                old_fragments: vec![f4a.clone(), f4b, f4a],
+                new_fragments: vec![f10],
+            }],
+            _ => unreachable!(),
+        };
+
+        let err = Transaction::new(
+            base.version,
+            Operation::Rewrite {
+                groups,
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+            None,
+        )
+        .build_manifest(Some(&base), vec![], "rw_err.txn", &default_build_config())
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{case}: {err:?}");
+        assert!(
+            err.to_string()
+                .contains("Cannot rewrite shared fragment id 4"),
+            "{case}: {err}"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_shared_manifest_keeps_missing_duplicate_unique_and_empty_group_errors() {
+        let f1 = make_named_fragment(1, "f1.lance");
+        let f4a = make_named_fragment(4, "f4a.lance");
+        let f4b = make_named_fragment(4, "f4b.lance");
+        let f7 = make_named_fragment(7, "f7.lance");
+        let f10 = make_named_fragment(10, "f10.lance");
+        let f11 = make_named_fragment(11, "f11.lance");
+        let base = make_dup_id_test_manifest(vec![f1.clone(), f4a.clone(), f4b.clone(), f7]);
+
+        // Missing source ID alongside shared ID -> CommitConflict.
+        let missing_err = Transaction::new(
+            base.version,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: vec![f1.clone(), f4a.clone(), Fragment::new(99)],
+                    new_fragments: vec![f10.clone()],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+            None,
+        )
+        .build_manifest(Some(&base), vec![], "rw_miss.txn", &default_build_config())
+        .unwrap_err();
+        assert!(
+            matches!(missing_err, Error::CommitConflict { .. }),
+            "{missing_err:?}"
+        );
+        assert!(missing_err.to_string().contains("id=99"), "{missing_err}");
+
+        // Unique ID 1 claimed twice across groups touching shared ID 4 -> CommitConflict.
+        let dup_unique_err = Transaction::new(
+            base.version,
+            Operation::Rewrite {
+                groups: vec![
+                    RewriteGroup {
+                        old_fragments: vec![f1.clone(), f4a],
+                        new_fragments: vec![f10.clone()],
+                    },
+                    RewriteGroup {
+                        old_fragments: vec![f1, f4b],
+                        new_fragments: vec![f11],
+                    },
+                ],
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+            None,
+        )
+        .build_manifest(
+            Some(&base),
+            vec![],
+            "rw_dup_unique.txn",
+            &default_build_config(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(dup_unique_err, Error::CommitConflict { .. }),
+            "{dup_unique_err:?}"
+        );
+        assert!(
+            dup_unique_err
+                .to_string()
+                .contains("replace fragment id=1 more than once"),
+            "{dup_unique_err}"
+        );
+
+        // Empty old_fragments -> InvalidInput (must not panic).
+        let empty_err = Transaction::new(
+            base.version,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: vec![],
+                    new_fragments: vec![f10],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+            None,
+        )
+        .build_manifest(Some(&base), vec![], "rw_empty.txn", &default_build_config())
+        .unwrap_err();
+        assert!(
+            matches!(empty_err, Error::InvalidInput { .. }),
+            "{empty_err:?}"
+        );
+        assert!(
+            empty_err
+                .to_string()
+                .contains("Rewrite groups must contain at least one old fragment"),
+            "{empty_err}"
+        );
+    }
+
+    #[test]
+    fn test_delete_allows_full_table_delete_on_duplicate_fragment_ids() {
+        let base = make_dup_id_test_manifest(vec![
+            make_named_fragment(1, "f1.lance"),
+            make_named_fragment(4, "f4a.lance"),
+            make_named_fragment(4, "f4b.lance"),
+            make_named_fragment(7, "f7.lance"),
+        ]);
+        let op = Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![1, 4, 4, 7],
+            predicate: "true".into(),
+        };
+        let (mut next, _) = Transaction::new(base.version, op.clone(), None)
+            .build_manifest(Some(&base), vec![], "del_all.txn", &default_build_config())
+            .unwrap();
+        assert!(next.fragments.is_empty());
+        crate::transaction::seal_manifest_after_migration(&base, &mut next, &op).unwrap();
+    }
+
+    #[rstest]
+    #[case::single_duplicate_id(vec![4], false)]
+    #[case::both_copies_but_not_full_table(vec![4, 4], false)]
+    #[case::duplicate_and_absent_id(vec![4, 99], false)]
+    #[case::duplicate_removed_and_updated(vec![4], true)]
+    #[case::full_table_ids_missing_second_copy(vec![1, 4, 7], false)]
+    #[case::full_table_ids_with_updated_fragment(vec![1, 4, 4, 7], true)]
+    #[case::full_table_ids_with_extra_absent_id(vec![1, 4, 4, 7, 99], false)]
+    fn test_delete_and_update_reject_removing_duplicate_fragment_ids(
+        #[case] removed_ids: Vec<u64>,
+        #[case] also_update_4b: bool,
+    ) {
+        let mut f4b_updated = make_named_fragment(4, "f4b.lance");
+        f4b_updated.deletion_file = Some(DeletionFile {
+            read_version: 1,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: None,
+        });
+        let updated_fragments = if also_update_4b {
+            vec![f4b_updated]
+        } else {
+            vec![]
+        };
+        let base = make_dup_id_test_manifest(vec![
+            make_named_fragment(1, "f1.lance"),
+            make_named_fragment(4, "f4a.lance"),
+            make_named_fragment(4, "f4b.lance"),
+            make_named_fragment(7, "f7.lance"),
+        ]);
+
+        let delete_err = Transaction::new(
+            base.version,
+            Operation::Delete {
+                updated_fragments: updated_fragments.clone(),
+                deleted_fragment_ids: removed_ids.clone(),
+                predicate: "id >= 400 AND id < 405".into(),
+            },
+            None,
+        )
+        .build_manifest(Some(&base), vec![], "del_dup.txn", &default_build_config())
+        .unwrap_err();
+        assert!(
+            matches!(delete_err, Error::InvalidInput { .. }),
+            "{delete_err:?}"
+        );
+        assert!(
+            delete_err.to_string().contains(
+                "Cannot remove fragment id 4: the manifest contains multiple fragments with that id"
+            ),
+            "{delete_err}"
+        );
+
+        let update_err = Transaction::new(
+            base.version,
+            Operation::Update {
+                removed_fragment_ids: removed_ids,
+                updated_fragments,
+                new_fragments: vec![],
+                fields_modified: vec![],
+                fields_for_preserving_frag_bitmap: vec![],
+                update_mode: None,
+                inserted_rows_filter: None,
+                updated_fragment_offsets: None,
+                compacted_sstables: vec![],
+                mem_wal_dir_id: None,
+            },
+            None,
+        )
+        .build_manifest(Some(&base), vec![], "upd_dup.txn", &default_build_config())
+        .unwrap_err();
+        assert!(
+            matches!(update_err, Error::InvalidInput { .. }),
+            "{update_err:?}"
+        );
+        assert!(
+            update_err.to_string().contains(
+                "Cannot remove fragment id 4: the manifest contains multiple fragments with that id"
+            ),
+            "{update_err}"
+        );
+    }
+
+    #[test]
+    fn test_update_rejects_full_table_removal_with_duplicate_fragment_ids() {
+        let base = make_dup_id_test_manifest(vec![
+            make_named_fragment(1, "f1.lance"),
+            make_named_fragment(4, "f4a.lance"),
+            make_named_fragment(4, "f4b.lance"),
+            make_named_fragment(7, "f7.lance"),
+        ]);
+        let err = Transaction::new(
+            base.version,
+            Operation::Update {
+                removed_fragment_ids: vec![1, 4, 4, 7],
+                updated_fragments: vec![],
+                new_fragments: vec![],
+                fields_modified: vec![],
+                fields_for_preserving_frag_bitmap: vec![],
+                update_mode: None,
+                inserted_rows_filter: None,
+                updated_fragment_offsets: None,
+                compacted_sstables: vec![],
+                mem_wal_dir_id: None,
+            },
+            None,
+        )
+        .build_manifest(Some(&base), vec![], "upd_all.txn", &default_build_config())
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains(
+                "Cannot remove fragment id 4: the manifest contains multiple fragments with that id"
+            ),
+            "{err}"
+        );
     }
 }
