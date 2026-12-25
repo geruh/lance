@@ -12,7 +12,9 @@ use crate::format::{
     DataFile, Fragment, Manifest, RowDatasetVersionMeta, RowDatasetVersionSequence, RowIdMeta,
 };
 use crate::rowids::{RowIdSequence, write_row_ids};
-use crate::transaction::test_support::{default_build_config, make_stable_row_id_manifest};
+use crate::transaction::test_support::{
+    default_build_config, make_stable_row_id_manifest, sample_index_metadata, sample_manifest,
+};
 use crate::transaction::{
     DataReplacementGroup as Group, Operation, Transaction, UpdateMode, UpdatedFragmentOffsets,
 };
@@ -136,4 +138,113 @@ fn test_update_rewrite_columns_distinct_committed_lineage() {
         })
         .collect();
     assert_eq!(stamps, [[99; 3], [2; 3], [3, v, 3], [4; 3], [v, 5, v]]);
+}
+
+#[rstest]
+#[case::without_index(false)]
+#[case::with_btree_index(true)]
+fn test_delete_all_then_append_keeps_max_fragment_id_zero(#[case] with_index: bool) {
+    let mut base = sample_manifest();
+    base.fragments = std::sync::Arc::new(vec![Fragment::new(0)]);
+    // Tables written before 0.31.0 omit max_fragment_id when it is 0.
+    base.max_fragment_id = None;
+
+    let indices = if with_index {
+        let mut idx = sample_index_metadata("id_btree");
+        idx.fragment_bitmap = Some(RoaringBitmap::from_iter([0]));
+        vec![idx]
+    } else {
+        vec![]
+    };
+
+    let (after_delete, after_delete_indices) = Transaction::new(
+        base.version,
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![0],
+            predicate: "id >= 0".to_string(),
+        },
+        None,
+    )
+    .build_manifest(Some(&base), indices, "del.txn", &default_build_config())
+    .unwrap();
+    assert!(after_delete.fragments.is_empty());
+
+    let (after_append, _) = Transaction::new(
+        after_delete.version,
+        Operation::Append {
+            fragments: vec![Fragment::new(0)],
+        },
+        None,
+    )
+    .build_manifest(
+        Some(&after_delete),
+        after_delete_indices,
+        "app.txn",
+        &default_build_config(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_append
+            .fragments
+            .iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(after_delete.max_fragment_id, Some(0));
+    assert_eq!(after_append.max_fragment_id, Some(1));
+}
+
+#[test]
+fn test_delete_highest_fragment_keeps_inferred_max_fragment_id_on_next_append() {
+    let mut base = sample_manifest();
+    base.fragments =
+        std::sync::Arc::new(vec![Fragment::new(0), Fragment::new(1), Fragment::new(2)]);
+    base.max_fragment_id = None;
+
+    let (after_delete, _) = Transaction::new(
+        base.version,
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![2],
+            predicate: "id >= 2".to_string(),
+        },
+        None,
+    )
+    .build_manifest(Some(&base), vec![], "del2.txn", &default_build_config())
+    .unwrap();
+    assert_eq!(
+        after_delete
+            .fragments
+            .iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+
+    let (after_append, _) = Transaction::new(
+        after_delete.version,
+        Operation::Append {
+            fragments: vec![Fragment::new(0)],
+        },
+        None,
+    )
+    .build_manifest(
+        Some(&after_delete),
+        vec![],
+        "app3.txn",
+        &default_build_config(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_append
+            .fragments
+            .iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 3]
+    );
+    assert_eq!(after_delete.max_fragment_id, Some(2));
+    assert_eq!(after_append.max_fragment_id, Some(3));
 }

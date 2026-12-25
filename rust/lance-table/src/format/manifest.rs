@@ -294,7 +294,12 @@ impl Manifest {
             tag: None,
             reader_feature_flags: previous.reader_feature_flags & STICKY_READER_FLAGS,
             writer_feature_flags: previous.writer_feature_flags & STICKY_WRITER_FLAGS,
-            max_fragment_id: previous.max_fragment_id,
+            // Legacy manifests written before 0.31.0 omit `max_fragment_id`
+            // when it is 0. Infer it from `previous` so deleting fragments
+            // cannot reset the high-water mark and reuse an already-allocated ID.
+            max_fragment_id: previous
+                .max_fragment_id()
+                .and_then(|id| u32::try_from(id).ok()),
             max_allocated_field_id: previous.max_allocated_field_id,
             transaction_file: None,
             transaction_section: None,
@@ -2752,5 +2757,58 @@ mod tests {
 
         manifest.reader_feature_flags = FLAG_FRAGMENT_TREE;
         assert!(manifest.uses_fragment_tree());
+    }
+
+    #[test]
+    fn new_from_previous_preserves_inferred_and_stored_max_fragment_id() {
+        // 1. Legacy manifest with single fragment 0 and unset max_fragment_id:
+        //    removing every fragment must retain Some(0) rather than reverting to None.
+        let mut single_frag_zero = manifest_with_fragments(vec![Fragment::new(0)]);
+        single_frag_zero.max_fragment_id = None;
+        let emptied = Manifest::new_from_previous(
+            &single_frag_zero,
+            single_frag_zero.schema.clone(),
+            Arc::new(vec![]),
+        );
+        assert_eq!(emptied.max_fragment_id, Some(0));
+        assert_eq!(emptied.max_fragment_id(), Some(0));
+
+        // 2. Legacy manifest with [0, 1, 2] and unset max_fragment_id:
+        //    dropping fragment 2 must retain Some(2).
+        let mut three_frags =
+            manifest_with_fragments(vec![Fragment::new(0), Fragment::new(1), Fragment::new(2)]);
+        three_frags.max_fragment_id = None;
+        let dropped_two = Manifest::new_from_previous(
+            &three_frags,
+            three_frags.schema.clone(),
+            Arc::new(vec![Fragment::new(0), Fragment::new(1)]),
+        );
+        assert_eq!(dropped_two.max_fragment_id, Some(2));
+        assert_eq!(dropped_two.max_fragment_id(), Some(2));
+
+        // 3. Empty table that never had fragments keeps max_fragment_id = None.
+        let mut never_had_fragments = manifest_with_fragments(vec![]);
+        never_had_fragments.max_fragment_id = None;
+        let still_empty = Manifest::new_from_previous(
+            &never_had_fragments,
+            never_had_fragments.schema.clone(),
+            Arc::new(vec![]),
+        );
+        assert_eq!(still_empty.max_fragment_id, None);
+        assert_eq!(still_empty.max_fragment_id(), None);
+
+        // 4. Stored maximum Some(k) is preserved unchanged (whether fragments remain or not).
+        let mut with_stored = manifest_with_fragments(vec![Fragment::new(0), Fragment::new(1)]);
+        with_stored.max_fragment_id = Some(5);
+        let next_non_empty = Manifest::new_from_previous(
+            &with_stored,
+            with_stored.schema.clone(),
+            Arc::new(vec![Fragment::new(0)]),
+        );
+        assert_eq!(next_non_empty.max_fragment_id, Some(5));
+
+        let next_empty =
+            Manifest::new_from_previous(&with_stored, with_stored.schema.clone(), Arc::new(vec![]));
+        assert_eq!(next_empty.max_fragment_id, Some(5));
     }
 }

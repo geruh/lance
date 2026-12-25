@@ -1649,4 +1649,83 @@ mod tests {
             "reclaimed deletion file should not exist on disk"
         );
     }
+
+    #[rstest]
+    #[case::without_index(false)]
+    #[case::with_btree_index(true)]
+    #[tokio::test]
+    async fn test_delete_all_then_append_preserves_unset_max_fragment_id_zero(
+        #[case] with_index: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [0, 1, 2])).unwrap();
+        let mut ds = InsertBuilder::new(dir.as_str())
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        if with_index {
+            ds.create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_btree".to_string()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            ds.manifest
+                .fragments
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+
+        // Simulate a manifest written before 0.31.0 where max_fragment_id was
+        // omitted when it was 0.
+        let mut legacy_manifest = (*ds.manifest).clone();
+        legacy_manifest.version += 1;
+        legacy_manifest.max_fragment_id = None;
+        let current_indices = ds.load_indices().await.unwrap().as_ref().clone();
+        ds.commit_handler()
+            .commit(
+                &mut legacy_manifest,
+                (!current_indices.is_empty()).then_some(current_indices),
+                &ds.table_state.base,
+                &ds.table_state.storage,
+                lance_table::io::commit::write_manifest_file_to_path,
+                ds.manifest_location().naming_scheme,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut ds = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(ds.manifest.max_fragment_id, None);
+        assert_eq!(ds.delete("id >= 0").await.unwrap().num_deleted_rows, 3);
+        assert!(ds.manifest.fragments.is_empty());
+        assert_eq!(ds.manifest.max_fragment_id, Some(0));
+
+        let appended = InsertBuilder::new(Arc::new(ds))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        assert_eq!(
+            appended
+                .manifest
+                .fragments
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(appended.manifest.max_fragment_id, Some(1));
+        assert_eq!(appended.count_rows(None).await.unwrap(), 3);
+    }
 }
