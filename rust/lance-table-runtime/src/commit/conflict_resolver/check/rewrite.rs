@@ -29,7 +29,8 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Clone { .. }
                 | Operation::UpdateConfig { .. }
                 | Operation::UpdateMemWalState { .. }
-                | Operation::UpdateBases { .. } => Ok(()),
+                | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. } => Ok(()),
                 Operation::Delete {
                     updated_fragments,
                     deleted_fragment_ids,

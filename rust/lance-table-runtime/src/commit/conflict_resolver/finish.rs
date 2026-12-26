@@ -73,7 +73,8 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Clone { .. }
             | Operation::UpdateConfig { .. }
             | Operation::UpdateMemWalState { .. }
-            | Operation::UpdateBases { .. } => Ok((self.transaction, None)),
+            | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. } => Ok((self.transaction, None)),
             // The check already left out the fields dropped since it read.
             // Otherwise an action set needs no rewriting to move to a newer
             // version: its minted ids are allocated when the actions are

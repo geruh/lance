@@ -10,12 +10,17 @@ pub mod cdc;
 pub mod codec;
 pub mod sst;
 pub mod store;
+pub mod writer;
 
 pub use cdc::{LsmCdcDiff, diff_lsm_snapshots, is_data_unchanged_operation};
 pub use sst::{
     LsmReadDiagnostics, LsmReadDiagnosticsSnapshot, SstCache, SstCachePoolStats, SstCacheStats,
 };
 pub use store::{LoadedSuperblock, LsmManifestReader, LsmReachableFiles, META_DIR};
+pub use writer::{
+    CompactionPolicy, DomainMaintenanceStatus, LsmConfig, PlannedCompaction,
+    validate_compaction_preconditions,
+};
 
 /// Error prefix returned when Manifest LSM backpressure requires maintenance.
 pub const MAINTENANCE_REQUIRED_PREFIX: &str = "Metadata maintenance required";

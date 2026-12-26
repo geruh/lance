@@ -11,7 +11,9 @@
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::pb;
 use crate::format::pb_actions;
-use crate::format::{BasePath, Fragment, IndexFile, IndexMetadata, overlay::DataOverlayFile};
+use crate::format::{
+    BasePath, Fragment, IndexFile, IndexMetadata, LsmDomain, overlay::DataOverlayFile,
+};
 use crate::system_index::mem_wal::CompactedSsTable;
 use crate::transaction::action::{Action, CompositeOperation};
 use crate::transaction::{
@@ -422,9 +424,18 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // than being silently treated as a no-op. Do NOT make this lenient.
                 Operation::CompositeOperation(CompositeOperation::try_from(composite_operation)?)
             }
+            Some(pb::transaction::Operation::CompactMetadata(pb::CompactMetadata {
+                domain,
+                from_seq,
+                to_seq,
+            })) => Operation::CompactMetadata {
+                domain: LsmDomain::try_from(domain)?,
+                from_seq,
+                to_seq,
+            },
             // prost drops unrecognized oneof fields, so an operation from a
             // newer writer is indistinguishable from a missing one.
-            Some(pb::transaction::Operation::CompactMetadata(_)) | None => Operation::Unknown {},
+            None => Operation::Unknown {},
         };
         Ok(Self {
             read_version: message.read_version,
@@ -772,6 +783,15 @@ impl TryFrom<&Transaction> for pb::Transaction {
                     composite_operation,
                 )?)
             }
+            Operation::CompactMetadata {
+                domain,
+                from_seq,
+                to_seq,
+            } => pb::transaction::Operation::CompactMetadata(pb::CompactMetadata {
+                domain: (*domain).into(),
+                from_seq: *from_seq,
+                to_seq: *to_seq,
+            }),
         };
 
         let transaction_properties = value

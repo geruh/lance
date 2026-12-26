@@ -32,7 +32,8 @@ pub struct LsmCdcDiff {
 /// Returns true when a transaction operation guarantees logical row data did not change.
 pub fn is_data_unchanged_operation(operation: &Operation) -> bool {
     match operation {
-        Operation::Rewrite { .. }
+        Operation::CompactMetadata { .. }
+        | Operation::Rewrite { .. }
         | Operation::ReserveFragments { .. }
         | Operation::CreateIndex { .. }
         | Operation::UpdateConfig { .. }

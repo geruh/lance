@@ -92,6 +92,9 @@ impl<'a> TransactionRebase<'a> {
             Operation::UpdateBases { .. } => {
                 self.check_add_bases_txn(other_transaction, other_version)
             }
+            Operation::CompactMetadata { .. } => {
+                self.check_compact_metadata_txn(other_transaction, other_version)
+            }
             // An unrecognized operation cannot be checked: assume it conflicts.
             Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
@@ -243,7 +246,8 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Project { .. }
                 | Operation::Append { .. }
                 | Operation::UpdateConfig { .. }
-                | Operation::UpdateBases { .. } => Ok(()),
+                | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. } => Ok(()),
                 Operation::DataOverlay { groups } => {
                     // An overlay preserves physical offsets and is inert on a
                     // deleted row, so the two commute structurally. But we
@@ -480,7 +484,8 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::ReserveFragments { .. }
                 | Operation::Clone { .. }
                 | Operation::UpdateConfig { .. }
-                | Operation::UpdateBases { .. } => Ok(()),
+                | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. } => Ok(()),
                 Operation::Project { schema, .. } => {
                     // A project can drop fields, and this update writes
                     // replacement files for the fields it names. Committing
@@ -717,7 +722,8 @@ impl<'a> TransactionRebase<'a> {
             | Operation::ReserveFragments { .. }
             | Operation::Update { .. }
             | Operation::Project { .. }
-            | Operation::UpdateBases { .. } => Ok(()),
+            | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. } => Ok(()),
             // An unrecognized operation may touch anything: assume it conflicts.
             Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
@@ -768,6 +774,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::ReserveFragments { .. }
             | Operation::Project { .. }
             | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. }
             | Operation::UpdateConfig { .. }
             | Operation::Clone { .. }
             | Operation::DataReplacement { .. }
@@ -797,7 +804,8 @@ impl<'a> TransactionRebase<'a> {
                 // Both a column replacement and an overlay preserve physical row
                 // addresses; the overlay is newer and wins its covered cells.
                 | Operation::DataOverlay { .. }
-                | Operation::UpdateBases { .. } => Ok(()),
+                | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. } => Ok(()),
                 Operation::Project { schema, .. } => {
                     // A project operation can drop fields.  If the project
                     // dropped a field this operation was replacing then
@@ -988,6 +996,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::ReserveFragments { .. }
             | Operation::UpdateConfig { .. }
             | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. }
             | Operation::Clone { .. }
             | Operation::DataReplacement { .. }
             | Operation::DataOverlay { .. } => Ok(()),
@@ -1152,7 +1161,8 @@ impl<'a> TransactionRebase<'a> {
             Operation::ReserveFragments { .. }
             | Operation::Clone { .. }
             | Operation::UpdateConfig { .. }
-            | Operation::UpdateBases { .. } => Ok(()),
+            | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. } => Ok(()),
 
             Operation::Update { .. }
             | Operation::Append { .. }
@@ -1197,6 +1207,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Restore { .. }
             | Operation::ReserveFragments { .. }
             | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. }
             | Operation::Update { .. }
             | Operation::Project { .. }
             | Operation::Clone { .. }
@@ -1237,7 +1248,8 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Clone { .. }
             | Operation::UpdateConfig { .. }
             | Operation::UpdateMemWalState { .. }
-            | Operation::UpdateBases { .. } => Ok(()),
+            | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. } => Ok(()),
             // An unrecognized operation may touch anything: assume it conflicts.
             Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
@@ -1266,7 +1278,8 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Rewrite { .. }
             | Operation::Clone { .. }
             | Operation::ReserveFragments { .. }
-            | Operation::UpdateBases { .. } => Ok(()),
+            | Operation::UpdateBases { .. }
+            | Operation::CompactMetadata { .. } => Ok(()),
             Operation::Merge { .. } | Operation::Project { .. } => {
                 // Need to recompute the schema
                 Err(self.retryable_conflict_err(other_transaction, other_version))
@@ -1342,7 +1355,8 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Update { .. }
                 | Operation::Project { .. }
                 | Operation::UpdateMemWalState { .. }
-                | Operation::UpdateBases { .. } => Ok(()),
+                | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. } => Ok(()),
                 // An unrecognized operation may touch anything: assume it conflicts.
                 Operation::Unknown { .. } => {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
@@ -1415,7 +1429,8 @@ impl<'a> TransactionRebase<'a> {
                 Operation::UpdateConfig { .. }
                 | Operation::Rewrite { .. }
                 | Operation::ReserveFragments { .. }
-                | Operation::UpdateBases { .. } => Ok(()),
+                | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. } => Ok(()),
                 Operation::Append { .. }
                 | Operation::Overwrite { .. }
                 | Operation::Delete { .. }
@@ -1492,10 +1507,39 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Clone { .. }
                 | Operation::UpdateConfig { .. }
                 | Operation::UpdateMemWalState { .. }
+                | Operation::CompactMetadata { .. }
                 | Operation::Unknown { .. } => Ok(()),
             }
         } else {
             Err(wrong_operation_err(&self.transaction.operation))
+        }
+    }
+
+    fn check_compact_metadata_txn(
+        &self,
+        other_transaction: &Transaction,
+        other_version: u64,
+    ) -> Result<()> {
+        let Operation::CompactMetadata {
+            domain: our_domain, ..
+        } = &self.transaction.operation
+        else {
+            return Err(wrong_operation_err(&self.transaction.operation));
+        };
+        match &other_transaction.operation {
+            Operation::CompactMetadata {
+                domain: their_domain,
+                ..
+            } if their_domain == our_domain => {
+                Err(self.retryable_conflict_err(other_transaction, other_version))
+            }
+            Operation::Overwrite { .. } | Operation::Restore { .. } => {
+                Err(self.retryable_conflict_err(other_transaction, other_version))
+            }
+            Operation::Unknown { .. } => {
+                Err(self.incompatible_conflict_err(other_transaction, other_version))
+            }
+            _ => Ok(()),
         }
     }
 

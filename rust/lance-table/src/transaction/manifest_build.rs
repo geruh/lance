@@ -1509,9 +1509,8 @@ impl Transaction {
                     compacted_sstables.clone(),
                 )?;
             }
-            Operation::UpdateBases { .. } => {
-                // UpdateBases operation doesn't modify fragments or indices
-                // Base paths are handled in the manifest creation section below
+            Operation::UpdateBases { .. } | Operation::CompactMetadata { .. } => {
+                // UpdateBases and CompactMetadata do not modify logical fragments or indices.
                 final_fragments.extend(maybe_existing_fragments?.clone());
             }
             Operation::CompositeOperation(_) => {
@@ -2588,6 +2587,7 @@ impl Transaction {
                 | Operation::ReserveFragments { .. }
                 | Operation::UpdateConfig { .. }
                 | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. }
                 | Operation::UpdateMemWalState { .. }
         )
         .then(Vec::new)

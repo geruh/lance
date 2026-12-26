@@ -15,6 +15,7 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::storage::{Path, Storage};
 use roaring::RoaringBitmap;
+use uuid::Uuid;
 
 use crate::format::manifest_lsm::{
     LsmSuperblockLocation, stamp_action_base_id, validate_fragment_l0_tail, validate_index_l0_tail,
@@ -24,13 +25,13 @@ use crate::format::{Fragment, Manifest, pb};
 
 use super::super::arrow_leaf::{
     LeafSchemaKind, PrefixBudget, batch_decoded_bytes, materialize_frag_base_batch,
-    materialize_frag_delta_batch, materialize_idx_delta_batch,
+    materialize_frag_delta_batch, materialize_idx_base_batch, materialize_idx_delta_batch,
 };
 use super::super::codec::{LayoutDictResolver, decode_roaring_bitmap_strict};
 use super::super::sst::{
     SstCache, SstPackRole, SstReadCaches, fetch_frag_base_pack_dict_cached,
-    fetch_frag_delta_meta_cached, fetch_leaf_batch_cached, read_whole_frag_base_pack,
-    read_whole_frag_delta_pack, read_whole_idx_pack,
+    fetch_frag_delta_meta_cached, fetch_idx_meta_cached, fetch_leaf_batch_cached,
+    read_whole_frag_base_pack, read_whole_frag_delta_pack, read_whole_idx_pack,
 };
 use super::objects::{
     LoadedSuperblock, ResolvedMetaObject, inherit_fragment_base_id, read_superblock_bytes,
@@ -519,6 +520,49 @@ impl LsmManifestReader {
             .collect())
     }
 
+    /// Read all delta actions from one `fragment_delta` pack with nested `base_id` inheritance,
+    /// charging decoded bytes against an optional compaction [`PrefixBudget`].
+    pub async fn read_all_frag_delta_sst_with_budget(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        pack: &pb::FragmentDeltaPackRef,
+        require_filter: bool,
+        budget: Option<&PrefixBudget>,
+    ) -> Result<Vec<pb::FragmentDeltaAction>> {
+        let actions = self
+            .read_all_frag_delta_sst(manifest, parent_base_id, pack, require_filter)
+            .await?;
+        if let Some(budget) = budget {
+            use prost::Message;
+            for act in &actions {
+                budget.charge(std::mem::size_of_val(act) + act.encoded_len())?;
+            }
+        }
+        Ok(actions)
+    }
+
+    /// Read all delta actions from one `index_delta` pack, charging decoded bytes against an
+    /// optional compaction [`PrefixBudget`].
+    pub async fn read_all_idx_delta_sst_with_budget(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        pack: &pb::IndexPackRef,
+        budget: Option<&PrefixBudget>,
+    ) -> Result<Vec<(Option<u32>, pb::IndexDeltaAction)>> {
+        let actions = self
+            .read_all_idx_delta_sst(manifest, parent_base_id, pack)
+            .await?;
+        if let Some(budget) = budget {
+            use prost::Message;
+            for (_, act) in &actions {
+                budget.charge(std::mem::size_of_val(act) + act.encoded_len())?;
+            }
+        }
+        Ok(actions)
+    }
+
     /// Open a leaf-by-leaf reader for an L2 `fragment_base` pack (fetches the pack's
     /// `LayoutDictionary` once via 1-RTT footer suffix read or cache).
     pub async fn open_frag_base_pack_leaf_reader(
@@ -552,6 +596,114 @@ impl LsmManifestReader {
             },
             resolved.effective_base_id,
         ))
+    }
+
+    /// Check whether an index key exists in the pre-L0 layers (L2 base + L1 runs) of `idx_root`.
+    pub async fn index_key_exists_in_root(
+        &self,
+        manifest: &Manifest,
+        sb_base_id: Option<u32>,
+        idx_root: &pb::IndexDomainRoot,
+        key: &[u8],
+    ) -> Result<bool> {
+        let mut present = false;
+        if !idx_root.inline_index_metadata.is_empty() {
+            for proto in &idx_root.inline_index_metadata {
+                let uuid = proto
+                    .uuid
+                    .as_ref()
+                    .and_then(|u| Uuid::from_slice(&u.uuid).ok());
+                if let Some(u) = uuid {
+                    let k = super::super::codec::index_sort_key(&proto.name, &u);
+                    if k.as_slice() == key {
+                        present = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for pack in &idx_root.l2_packs {
+                if pack.min_key.as_slice() <= key && key <= pack.max_key.as_slice() {
+                    let obj = pack.object.as_ref().ok_or_else(|| {
+                        Error::corrupt_file_named("manifest_lsm", "IndexPackRef missing object")
+                    })?;
+                    let (resolved, store, path) =
+                        self.resolve_meta_store_and_path(manifest, sb_base_id, obj)?;
+                    let meta = fetch_idx_meta_cached(
+                        &store,
+                        &path,
+                        pack,
+                        SstPackRole::IndexBase,
+                        self.read_caches(),
+                    )
+                    .await?;
+                    for entry in &meta.entries {
+                        if entry.min_key.as_slice() <= key && key <= entry.max_key.as_slice() {
+                            let batch = fetch_leaf_batch_cached(
+                                &store,
+                                &path,
+                                entry.offset,
+                                entry.length,
+                                Some(resolved.file_size_bytes),
+                                LeafSchemaKind::IndexBase,
+                                self.read_caches(),
+                            )
+                            .await?;
+                            for (k, _) in materialize_idx_base_batch(&batch)? {
+                                if k.as_slice() == key {
+                                    present = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for run in &idx_root.l1_runs {
+            for part in &run.partitions {
+                if part.min_key.as_slice() <= key && key <= part.max_key.as_slice() {
+                    let obj = part.object.as_ref().ok_or_else(|| {
+                        Error::corrupt_file_named("manifest_lsm", "IndexPackRef missing object")
+                    })?;
+                    let (resolved, store, path) =
+                        self.resolve_meta_store_and_path(manifest, sb_base_id, obj)?;
+                    let meta = fetch_idx_meta_cached(
+                        &store,
+                        &path,
+                        part,
+                        SstPackRole::IndexDelta,
+                        self.read_caches(),
+                    )
+                    .await?;
+                    for entry in &meta.entries {
+                        if entry.min_key.as_slice() <= key && key <= entry.max_key.as_slice() {
+                            let batch = fetch_leaf_batch_cached(
+                                &store,
+                                &path,
+                                entry.offset,
+                                entry.length,
+                                Some(resolved.file_size_bytes),
+                                LeafSchemaKind::IndexDelta,
+                                self.read_caches(),
+                            )
+                            .await?;
+                            for act in materialize_idx_delta_batch(&batch)? {
+                                if act.index_key.as_slice() == key {
+                                    present = matches!(
+                                        act.action,
+                                        Some(pb::index_delta_action::Action::UpsertIndexMetadata(
+                                            _
+                                        ))
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(present)
     }
 }
 
