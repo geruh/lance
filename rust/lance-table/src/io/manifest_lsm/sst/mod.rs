@@ -5,10 +5,18 @@
 //! constants, single-frame Zstd helpers, and bounded cache for Manifest LSM.
 
 mod cache;
+mod read;
 
 pub use cache::{
     CachedFragmentDeltaMeta, CachedIndexMeta, LsmReadDiagnostics, LsmReadDiagnosticsSnapshot,
     SstCache, SstCachePoolStats, SstCacheStats, SstReadCaches, StoreScopeKey,
+};
+pub use read::{
+    ParsedTrailer, SstPackRole, fetch_frag_base_leaf_cached, fetch_frag_base_leaves_in_pack,
+    fetch_frag_base_pack_dict_cached, fetch_frag_delta_meta_cached, fetch_idx_meta_cached,
+    fetch_leaf_batch_cached, lookup_frag_base_pack_ids, parse_frag_base_footer,
+    parse_frag_delta_footer, parse_idx_footer, parse_trailer, read_whole_frag_base_pack,
+    read_whole_frag_delta_pack, read_whole_idx_pack,
 };
 
 use lance_core::{Error, Result};
