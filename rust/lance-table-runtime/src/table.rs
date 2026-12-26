@@ -119,13 +119,9 @@ impl SnapshotIdentity {
     }
 }
 
-/// Per-manifest cache for borrowed [`TableView::fragment_bitmap`] calls when a
-/// caller replaces `Table.manifest` or `Dataset.manifest` directly without
-/// updating `TableState`.
-///
-/// Stored as an append-only node chain so references tied to `&TableState` stay
-/// valid without `unsafe`, keyed by `Weak<Manifest>` so `Arc::make_mut` detaches
-/// to a new allocation and dropped manifests cannot suffer ABA reuse.
+/// Per-manifest bitmap cache used when a handle's `manifest` is replaced
+/// directly without updating `TableState`.
+#[derive(Clone)]
 struct DetachedManifestBitmap {
     manifest: Weak<Manifest>,
     fragment_bitmap: Arc<RoaringBitmap>,
@@ -149,7 +145,7 @@ impl DetachedManifestBitmap {
     }
 
     fn matches(&self, manifest: &Manifest) -> bool {
-        std::ptr::eq(self.manifest.as_ptr(), manifest) && self.manifest.strong_count() > 0
+        std::ptr::eq(self.manifest.as_ptr(), manifest)
     }
 }
 
@@ -175,7 +171,7 @@ pub struct TableState {
     // Keep the incarnation opened by this handle; the name may later be reused.
     pub branch_identifier: Arc<BranchIdentifier>,
     pub fragment_bitmap: Arc<RoaringBitmap>,
-    detached_fragment_bitmaps: Arc<OnceLock<Box<DetachedManifestBitmap>>>,
+    detached_fragment_bitmaps: OnceLock<Box<DetachedManifestBitmap>>,
     pub metadata_cache: Arc<DSMetadataCache>,
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<StorageParams>>,
@@ -301,13 +297,13 @@ impl TableState {
     }
 
     pub(crate) fn is_same_manifest(&self, manifest: &Manifest) -> bool {
-        self.snapshot_manifest.as_ref().is_some_and(|snapshot| {
-            std::ptr::eq(snapshot.as_ptr(), manifest) && snapshot.strong_count() > 0
-        })
+        self.snapshot_manifest
+            .as_ref()
+            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
     }
 
     fn detached_fragment_bitmap(&self, manifest: &Arc<Manifest>) -> &Arc<RoaringBitmap> {
-        let mut slot = self.detached_fragment_bitmaps.as_ref();
+        let mut slot = &self.detached_fragment_bitmaps;
         loop {
             let entry = slot.get_or_init(|| Box::new(DetachedManifestBitmap::new(manifest)));
             if entry.matches(manifest) {
@@ -315,6 +311,17 @@ impl TableState {
             }
             slot = &entry.next;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached_fragment_bitmap_len(&self) -> usize {
+        let mut count = 0;
+        let mut slot = &self.detached_fragment_bitmaps;
+        while let Some(entry) = slot.get() {
+            count += 1;
+            slot = &entry.next;
+        }
+        count
     }
 
     pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {

@@ -621,4 +621,28 @@ async fn test_fragment_bitmap_cached_and_detached_manifest_replacement() {
     let view_bm2 = detached_view.fragment_bitmap();
     assert_eq!(**view_bm1, RoaringBitmap::from_iter([0_u32, 1, 2]));
     assert!(Arc::ptr_eq(view_bm1, view_bm2));
+
+    // 6. Cloned handles own independent detached caches: replacing manifest on a clone
+    //    adds nothing to the original handle's cache.
+    let (_clone_dir, original) = number_table(None, &[&[], &[]]).await;
+    assert_eq!(original.state.detached_fragment_bitmap_len(), 0);
+    let mut cloned = original.clone();
+    cloned.manifest = v2.manifest.clone();
+    assert_eq!(
+        **cloned.fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 2])
+    );
+    assert_eq!(cloned.state.detached_fragment_bitmap_len(), 1);
+    assert_eq!(original.state.detached_fragment_bitmap_len(), 0);
+
+    // Even when cloned after a first replacement, a further replacement on the clone
+    // leaves the parent's chain untouched.
+    let mut cloned_again = cloned.clone();
+    cloned_again.manifest = v3.manifest.clone();
+    assert_eq!(
+        **cloned_again.fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 2, 3])
+    );
+    assert_eq!(cloned_again.state.detached_fragment_bitmap_len(), 2);
+    assert_eq!(cloned.state.detached_fragment_bitmap_len(), 1);
 }
