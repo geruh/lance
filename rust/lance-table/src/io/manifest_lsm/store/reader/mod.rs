@@ -5,6 +5,7 @@
 //! conservative `RowIdBounds` candidate lookup, O(log N) visible-row offset routing,
 //! pack-streamed scans, prefix-pruned index lookups, and GC reachability tracing.
 
+mod lookup;
 mod resolve;
 
 use std::collections::HashMap;
@@ -99,6 +100,14 @@ impl LsmManifestReader {
 
     fn read_caches(&self) -> SstReadCaches<'_> {
         SstReadCaches::new(Some(self.cache.as_ref()), self.snapshot_cache.as_deref())
+    }
+
+    fn with_op_local_cache(&self, local: Arc<SstCache>) -> Self {
+        let mut cloned = self.clone();
+        if cloned.snapshot_cache.is_none() {
+            cloned.snapshot_cache = Some(local);
+        }
+        cloned
     }
 
     pub fn register_base_store(&mut self, base_id: u32, store: Arc<Storage>, root: Path) {

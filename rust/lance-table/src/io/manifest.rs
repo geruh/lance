@@ -345,12 +345,30 @@ pub struct ManifestIndex {
     pub metadata: Option<IndexMetadata>,
 }
 
+fn dataset_base_from_manifest_path(manifest_path: &Path) -> Path {
+    let parts: Vec<_> = manifest_path.parts().collect();
+    if parts.len() >= 2 && parts[parts.len() - 2].as_ref() == super::commit::VERSIONS_DIR {
+        let mut base = Path::default();
+        for part in &parts[..parts.len() - 2] {
+            base = base.join(part.as_ref());
+        }
+        base
+    } else {
+        Path::default()
+    }
+}
+
 #[instrument(level = "debug", skip(storage, manifest))]
 pub async fn read_manifest_indexes(
     storage: &Storage,
     location: &ManifestLocation,
     manifest: &Manifest,
 ) -> Result<Vec<IndexMetadata>> {
+    if manifest.is_lsm() {
+        let base = dataset_base_from_manifest_path(&location.path);
+        let reader = super::manifest_lsm::LsmManifestReader::new(Arc::new(storage.clone()), base);
+        return reader.resolve_all_indices(manifest).await;
+    }
     let Some(section) = read_manifest_index_section(storage, location, manifest).await? else {
         return Ok(vec![]);
     };
@@ -375,6 +393,21 @@ pub async fn read_manifest_indexes_selective(
     manifest: &Manifest,
     full: impl Fn(&IndexSummary) -> bool,
 ) -> Result<Vec<ManifestIndex>> {
+    if manifest.is_lsm() {
+        let indices = read_manifest_indexes(storage, location, manifest).await?;
+        let mut entries = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let summary = IndexSummary {
+                uuid: idx.uuid,
+                name: idx.name.clone(),
+                index_version: idx.index_version,
+                base_id: idx.base_id,
+            };
+            let metadata = full(&summary).then_some(idx);
+            entries.push(ManifestIndex { summary, metadata });
+        }
+        return Ok(entries);
+    }
     let Some(section) = read_manifest_index_section(storage, location, manifest).await? else {
         return Ok(vec![]);
     };
@@ -402,6 +435,130 @@ pub async fn read_manifest_indexes_selective(
         entries.push(ManifestIndex { summary, metadata });
     }
     Ok(entries)
+}
+
+/// Top-level table directory containing externalized manifest metadata objects.
+pub const EXTERNAL_METADATA_DIR: &str = super::manifest_lsm::META_DIR;
+
+/// Returns `true` if `relative_path` names a valid externalized metadata object
+/// under [`EXTERNAL_METADATA_DIR`].
+pub fn is_external_metadata_object(relative_path: &Path) -> bool {
+    let mut parts = relative_path.parts();
+    let Some(top_dir) = parts.next() else {
+        return false;
+    };
+    if top_dir.as_ref() != EXTERNAL_METADATA_DIR {
+        return false;
+    }
+    let Some(subdir) = parts.next() else {
+        return false;
+    };
+    matches!(
+        (subdir.as_ref(), relative_path.extension()),
+        ("sb", Some("sb")) | ("sst", Some("sst"))
+    )
+}
+
+/// Shared bounded cache for externalized manifest metadata reads during cleanup
+/// and multi-version inspection.
+#[derive(Clone, Default)]
+pub struct ManifestInspectionCache(Arc<super::manifest_lsm::SstCache>);
+
+impl ManifestInspectionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for ManifestInspectionCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ManifestInspectionCache")
+            .field(&self.0.stats())
+            .finish()
+    }
+}
+
+/// Resolved fragment inventory and externalized metadata objects reachable from
+/// a single manifest snapshot.
+pub struct ManifestCleanupReferences {
+    pub fragments: Arc<Vec<Fragment>>,
+    pub meta_objects: std::collections::HashSet<(Option<u32>, String)>,
+}
+
+/// Collect all fragments and externalized metadata objects reachable from `manifest`.
+///
+/// For flat manifests this performs zero I/O and clones the inline `Arc<Vec<Fragment>>`.
+/// For externalized manifests this walks the snapshot's metadata objects via `cache`.
+pub async fn collect_manifest_cleanup_references(
+    storage: &Arc<Storage>,
+    base: &Path,
+    manifest: &Manifest,
+    cache: &ManifestInspectionCache,
+) -> Result<ManifestCleanupReferences> {
+    if manifest.is_lsm() {
+        let reader = super::manifest_lsm::LsmManifestReader::with_cache(
+            Arc::clone(storage),
+            base.clone(),
+            Arc::clone(&cache.0),
+        );
+        let reachable = reader.collect_reachable_files(manifest).await?;
+        Ok(ManifestCleanupReferences {
+            fragments: Arc::new(reachable.fragments),
+            meta_objects: reachable.meta_objects,
+        })
+    } else {
+        Ok(ManifestCleanupReferences {
+            fragments: Arc::clone(&manifest.fragments),
+            meta_objects: std::collections::HashSet::new(),
+        })
+    }
+}
+
+/// Resolve all live fragments for `manifest`, using `cache` if metadata is externalized.
+pub async fn resolve_manifest_fragments_with_cache(
+    storage: &Arc<Storage>,
+    base: &Path,
+    manifest: &Manifest,
+    cache: &ManifestInspectionCache,
+) -> Result<Arc<Vec<Fragment>>> {
+    if manifest.is_lsm() {
+        let reader = super::manifest_lsm::LsmManifestReader::with_cache(
+            Arc::clone(storage),
+            base.clone(),
+            Arc::clone(&cache.0),
+        );
+        Ok(Arc::new(reader.resolve_all_fragments(manifest).await?))
+    } else {
+        Ok(Arc::clone(&manifest.fragments))
+    }
+}
+
+/// Variant of [`read_manifest_indexes_selective`] for cleanup inspection: once a
+/// manifest with externalized index metadata has been decoded, a missing external
+/// metadata object is treated as corruption rather than a concurrently removed
+/// manifest so cleanup cannot skip it and delete live data.
+#[instrument(level = "debug", skip(storage, manifest, full))]
+pub async fn read_manifest_indexes_selective_for_cleanup(
+    storage: &Storage,
+    location: &ManifestLocation,
+    manifest: &Manifest,
+    full: impl Fn(&IndexSummary) -> bool,
+) -> Result<Vec<ManifestIndex>> {
+    read_manifest_indexes_selective(storage, location, manifest, full)
+        .await
+        .map_err(|err| {
+            if manifest.is_lsm() && err.is_not_found() {
+                Error::corrupt_file(
+                    location.path.clone(),
+                    format!(
+                        "Incomplete metadata reachability for version {}: {err}",
+                        manifest.version
+                    ),
+                )
+            } else {
+                err
+            }
+        })
 }
 
 /// Reads the index section message, retrying once without the listed size when
