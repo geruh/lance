@@ -6,9 +6,16 @@
 use lance_core::Error;
 
 pub mod arrow_leaf;
+pub mod cdc;
 pub mod codec;
 pub mod sst;
 pub mod store;
+
+pub use cdc::{LsmCdcDiff, diff_lsm_snapshots, is_data_unchanged_operation};
+pub use sst::{
+    LsmReadDiagnostics, LsmReadDiagnosticsSnapshot, SstCache, SstCachePoolStats, SstCacheStats,
+};
+pub use store::{LoadedSuperblock, LsmManifestReader, LsmReachableFiles};
 
 /// Error prefix returned when Manifest LSM backpressure requires maintenance.
 pub const MAINTENANCE_REQUIRED_PREFIX: &str = "Metadata maintenance required";
