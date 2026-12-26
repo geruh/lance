@@ -825,6 +825,10 @@ mod tests {
     use bytes::Bytes;
     use lance_file::version::ConcreteFileVersion;
 
+    use super::super::arrow_leaf::{
+        LeafSchemaKind, decode_leaf_ipc_batch, encode_frag_base_leaf_ipc,
+        materialize_frag_base_batch,
+    };
     use super::*;
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::format::{DeletionFileType, RowDatasetVersionMeta};
@@ -932,5 +936,27 @@ mod tests {
         assert!(RowIdBounds::Unknown.overlaps_sorted_ids(&[999]));
         assert_eq!(a.merge(RowIdBounds::Empty), a);
         assert_eq!(a.merge(RowIdBounds::Unknown), RowIdBounds::Unknown);
+    }
+
+    #[test]
+    fn test_layout_dict_lossless_round_trip() {
+        let f0 = rich_fragment(0);
+        let f1 = rich_fragment(1);
+        let mut builder = LayoutDictBuilder::default();
+        let (ipc, visible_rows, _bounds) =
+            encode_frag_base_leaf_ipc(&[f0.clone(), f1.clone()], &mut builder, true).unwrap();
+        assert_eq!(visible_rows, 196);
+
+        let dict = builder.build();
+        assert_eq!(
+            dict.shapes.len(),
+            2,
+            "identical data-file and overlay column shapes across f0 and f1 must deduplicate (4 files -> 2 shapes)"
+        );
+
+        let resolver = LayoutDictResolver::from_proto(&dict);
+        let batch = decode_leaf_ipc_batch(&ipc, LeafSchemaKind::FragmentBase).unwrap();
+        let decoded = materialize_frag_base_batch(&batch, &resolver).unwrap();
+        assert_eq!(decoded, vec![f0, f1]);
     }
 }
