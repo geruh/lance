@@ -90,10 +90,12 @@ pub const FLAG_SPILLED_ROW_LINEAGE: u64 = 1 << 11;
 /// Deprecated name for [`FLAG_SPILLED_ROW_LINEAGE`].
 #[deprecated(since = "14.0.0", note = "use FLAG_SPILLED_ROW_LINEAGE instead")]
 pub const FLAG_UNSTABLE_SPILLED_ROW_LINEAGE: u64 = FLAG_SPILLED_ROW_LINEAGE;
-/// Reserved for fragment trees. Readers and writers reject it until implemented.
+/// Disaggregated Metadata LSM (`Manifest.manifest_lsm`, field 22).
 ///
-/// Bit 11 is spilled row lineage, so this takes the next free bit.
-pub const FLAG_FRAGMENT_TREE: u64 = 1 << 12;
+/// Bit 11 is spilled row lineage, so this takes bit 12 (matching PR #13706).
+/// When set, `Manifest.fragments` must be empty and `Manifest.index_section`
+/// must be absent. Both reader and writer feature words must carry this bit.
+pub const FLAG_MANIFEST_LSM: u64 = 1 << 12;
 /// Index key fields and covering fields are declared independently.
 ///
 /// When this flag is set, `IndexMetadata.fields` contains only the columns the
@@ -215,7 +217,7 @@ const _: () = assert!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS >= 1 << 9);
 const _: () = assert!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_FRAGMENT_REUSE_INDEX < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_SPILLED_ROW_LINEAGE < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_FRAGMENT_TREE < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_MANIFEST_LSM < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_INDEPENDENT_COVERING_FIELDS < FLAG_UNKNOWN);
 
 const _: () = assert!(FLAG_MANAGED_BLOBS < FLAG_UNKNOWN);
@@ -624,6 +626,32 @@ pub fn apply_feature_flags(
     let index_minor_versions = manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS;
     let sticky_paired_flags = validated_sticky_paired_flags(manifest)?;
     let local_fragment_aliases = manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES;
+    let is_lsm = manifest.manifest_lsm.is_some();
+    // For LSM manifests, `manifest.fragments` is intentionally empty because
+    // fragment records live under `_meta/`. Preserve fragment-derived feature
+    // bits already established by the LSM commit builder.
+    let lsm_preserved_reader_flags = if is_lsm {
+        manifest.reader_feature_flags
+            & (FLAG_DELETION_FILES
+                | FLAG_INLINE_DELETIONS
+                | FLAG_DELETION_FILE_PATHS
+                | FLAG_STABLE_ROW_IDS
+                | FLAG_UNSTABLE_DATA_OVERLAY_FILES
+                | FLAG_SPILLED_ROW_LINEAGE)
+    } else {
+        0
+    };
+    let lsm_preserved_writer_flags = if is_lsm {
+        manifest.writer_feature_flags
+            & (FLAG_DELETION_FILES
+                | FLAG_INLINE_DELETIONS
+                | FLAG_DELETION_FILE_PATHS
+                | FLAG_STABLE_ROW_IDS
+                | FLAG_UNSTABLE_DATA_OVERLAY_FILES
+                | FLAG_SPILLED_ROW_LINEAGE)
+    } else {
+        0
+    };
     let non_reusable_field_ids = manifest.max_allocated_field_id.is_some();
     if non_reusable_field_ids {
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
@@ -632,6 +660,13 @@ pub fn apply_feature_flags(
     // Reset flags
     manifest.reader_feature_flags = 0;
     manifest.writer_feature_flags = 0;
+
+    manifest.reader_feature_flags |= lsm_preserved_reader_flags;
+    manifest.writer_feature_flags |= lsm_preserved_writer_flags;
+    if is_lsm {
+        manifest.reader_feature_flags |= FLAG_MANIFEST_LSM;
+        manifest.writer_feature_flags |= FLAG_MANIFEST_LSM;
+    }
 
     let has_deletion_files = manifest
         .fragments
@@ -988,8 +1023,7 @@ fn supported_flags_when(overlay_enabled: bool) -> u64 {
     mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, true);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
-    // Reserved, not implemented: see the flag's doc comment.
-    mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
+    mark_supported(&mut supported, FLAG_MANIFEST_LSM, false);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
     mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, true);
@@ -1023,7 +1057,7 @@ fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
         }
         let name = match flag {
             FLAG_UNSTABLE_DATA_OVERLAY_FILES => " (FLAG_UNSTABLE_DATA_OVERLAY_FILES)",
-            FLAG_FRAGMENT_TREE => " (FLAG_FRAGMENT_TREE)",
+            FLAG_MANIFEST_LSM => " (FLAG_MANIFEST_LSM)",
             FLAG_BTREE_KEY_LAYOUT => " (FLAG_BTREE_KEY_LAYOUT)",
             FLAG_INDEX_FEATURE_FLAGS => " (FLAG_INDEX_FEATURE_FLAGS)",
             _ => "",
@@ -1171,6 +1205,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
     }
 
     for (flag, name) in [
+        (FLAG_MANIFEST_LSM, "Manifest LSM"),
         (FLAG_MIXED_DATA_FILE_VERSIONS, "mixed data-file-version"),
         (FLAG_MANAGED_BLOBS, "Managed Blob"),
         (FLAG_ZONE_WRITE_SEEDS, "zone write seed"),
@@ -1196,6 +1231,27 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
             "manifest",
             "Manifest has the deletion file paths reader feature bit set without the writer feature bit",
         ));
+    }
+    let has_lsm_flag = manifest.reader_feature_flags & FLAG_MANIFEST_LSM != 0;
+    if has_lsm_flag != manifest.manifest_lsm.is_some() {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "Manifest FLAG_MANIFEST_LSM and manifest_lsm payload must occur together",
+        ));
+    }
+    if has_lsm_flag {
+        if !manifest.fragments.is_empty() {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "Manifest with FLAG_MANIFEST_LSM must have empty flat fragments list",
+            ));
+        }
+        if manifest.index_section.is_some() {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "Manifest with FLAG_MANIFEST_LSM must not have a flat index_section",
+            ));
+        }
     }
     Ok(())
 }
@@ -2089,14 +2145,65 @@ mod tests {
     }
 
     #[test]
-    fn test_fragment_tree_flag_is_reserved_not_supported() {
-        assert_eq!(FLAG_FRAGMENT_TREE, 4096);
+    fn test_manifest_lsm_flag_is_unsupported_and_paired() {
+        assert_eq!(FLAG_MANIFEST_LSM, 4096);
         assert_eq!(
-            FLAG_FRAGMENT_TREE & (FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX),
+            FLAG_MANIFEST_LSM & (FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX),
             0
         );
-        assert!(!can_read_dataset(FLAG_FRAGMENT_TREE));
-        assert!(!can_write_dataset(FLAG_FRAGMENT_TREE));
+        assert!(!can_read_dataset(FLAG_MANIFEST_LSM));
+        assert!(!can_write_dataset(FLAG_MANIFEST_LSM));
+
+        // Readers and writers before enablement must refuse FLAG_MANIFEST_LSM
+        // with a clear NotSupported error citing the flag name.
+        let write_err = ensure_supported_writer_flags(FLAG_MANIFEST_LSM).unwrap_err();
+        assert!(
+            matches!(write_err, Error::NotSupported { .. }),
+            "{write_err:?}"
+        );
+        assert!(
+            write_err.to_string().contains("FLAG_MANIFEST_LSM"),
+            "{write_err}"
+        );
+
+        let mut lsm_manifest = empty_manifest();
+        lsm_manifest.reader_feature_flags = FLAG_MANIFEST_LSM;
+        lsm_manifest.writer_feature_flags = FLAG_MANIFEST_LSM;
+        lsm_manifest.manifest_lsm =
+            Some(Box::new(crate::format::manifest_lsm::ManifestLsmMetadata {
+                format_version: 1,
+                total_fragments: 0,
+                total_rows: 0,
+                visible_rows: 0,
+                superblock: crate::format::manifest_lsm::LsmSuperblockLocation::Inline(
+                    Box::default(),
+                ),
+                fragment_l0_tail: Vec::new(),
+                index_l0_tail: Vec::new(),
+            }));
+        let err = ensure_can_read_manifest(&lsm_manifest).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+        assert!(err.to_string().contains("FLAG_MANIFEST_LSM"), "{err}");
+        let err = ensure_can_write_manifest(&lsm_manifest).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+        assert!(err.to_string().contains("FLAG_MANIFEST_LSM"), "{err}");
+
+        // Half-set LSM bit and missing payload must fail closed as corrupt.
+        let mut half_reader = empty_manifest();
+        half_reader.reader_feature_flags = FLAG_MANIFEST_LSM;
+        let err = validate_paired_feature_flags(&half_reader).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+        let mut half_writer = empty_manifest();
+        half_writer.writer_feature_flags = FLAG_MANIFEST_LSM;
+        let err = validate_paired_feature_flags(&half_writer).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+        let mut missing_payload = empty_manifest();
+        missing_payload.reader_feature_flags = FLAG_MANIFEST_LSM;
+        missing_payload.writer_feature_flags = FLAG_MANIFEST_LSM;
+        let err = validate_paired_feature_flags(&missing_payload).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
     }
 
     #[test]
@@ -2223,7 +2330,7 @@ mod tests {
         assert!(can_write_dataset(flags));
         for unsupported in [
             FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-            FLAG_FRAGMENT_TREE,
+            FLAG_BTREE_KEY_LAYOUT,
             FLAG_UNKNOWN,
         ] {
             assert_ne!(unsupported & !supported, 0);
