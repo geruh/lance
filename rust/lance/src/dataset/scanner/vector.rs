@@ -2190,12 +2190,13 @@ impl Scanner {
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() {
             let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
-                let all_fragments = self.dataset.fragments();
-                let selected: HashSet<_> = fragments.iter().map(|fragment| fragment.id).collect();
-                selected.len() == all_fragments.len()
-                    && all_fragments
-                        .iter()
-                        .all(|fragment| selected.contains(&fragment.id))
+                let all_fragments = self.dataset.fragment_bitmap();
+                let selected: HashSet<u32> = fragments
+                    .iter()
+                    .filter_map(|fragment| u32::try_from(fragment.id).ok())
+                    .collect();
+                selected.len() as u64 == all_fragments.len()
+                    && all_fragments.iter().all(|id| selected.contains(&id))
             });
             // A full-snapshot scope cannot reject any live row. Avoid materializing its row IDs,
             // but retain self.fragments for unindexed fallback and leave deletion/overlay masks

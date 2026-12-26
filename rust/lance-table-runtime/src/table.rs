@@ -119,6 +119,40 @@ impl SnapshotIdentity {
     }
 }
 
+/// Per-manifest cache for borrowed [`TableView::fragment_bitmap`] calls when a
+/// caller replaces `Table.manifest` or `Dataset.manifest` directly without
+/// updating `TableState`.
+///
+/// Stored as an append-only node chain so references tied to `&TableState` stay
+/// valid without `unsafe`, keyed by `Weak<Manifest>` so `Arc::make_mut` detaches
+/// to a new allocation and dropped manifests cannot suffer ABA reuse.
+struct DetachedManifestBitmap {
+    manifest: Weak<Manifest>,
+    fragment_bitmap: Arc<RoaringBitmap>,
+    next: OnceLock<Box<Self>>,
+}
+
+impl DetachedManifestBitmap {
+    fn new(manifest: &Arc<Manifest>) -> Self {
+        let fragment_bitmap = Arc::new(
+            manifest
+                .fragments
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .collect(),
+        );
+        Self {
+            manifest: Arc::downgrade(manifest),
+            fragment_bitmap,
+            next: OnceLock::new(),
+        }
+    }
+
+    fn matches(&self, manifest: &Manifest) -> bool {
+        std::ptr::eq(self.manifest.as_ptr(), manifest) && self.manifest.strong_count() > 0
+    }
+}
+
 /// Runtime state of a checked-out table snapshot, shared between embedders.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -141,6 +175,7 @@ pub struct TableState {
     // Keep the incarnation opened by this handle; the name may later be reused.
     pub branch_identifier: Arc<BranchIdentifier>,
     pub fragment_bitmap: Arc<RoaringBitmap>,
+    detached_fragment_bitmaps: Arc<OnceLock<Box<DetachedManifestBitmap>>>,
     pub metadata_cache: Arc<DSMetadataCache>,
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<StorageParams>>,
@@ -199,6 +234,7 @@ impl TableState {
             commit_handler,
             branch_identifier,
             fragment_bitmap: Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect()),
+            detached_fragment_bitmaps: Default::default(),
             metadata_cache,
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
@@ -265,9 +301,20 @@ impl TableState {
     }
 
     pub(crate) fn is_same_manifest(&self, manifest: &Manifest) -> bool {
-        self.snapshot_manifest
-            .as_ref()
-            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
+        self.snapshot_manifest.as_ref().is_some_and(|snapshot| {
+            std::ptr::eq(snapshot.as_ptr(), manifest) && snapshot.strong_count() > 0
+        })
+    }
+
+    fn detached_fragment_bitmap(&self, manifest: &Arc<Manifest>) -> &Arc<RoaringBitmap> {
+        let mut slot = self.detached_fragment_bitmaps.as_ref();
+        loop {
+            let entry = slot.get_or_init(|| Box::new(DetachedManifestBitmap::new(manifest)));
+            if entry.matches(manifest) {
+                return &entry.fragment_bitmap;
+            }
+            slot = &entry.next;
+        }
     }
 
     pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {
@@ -311,6 +358,7 @@ impl TableState {
             self.clear_base_stores();
         }
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
+        self.detached_fragment_bitmaps = Default::default();
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
@@ -1261,7 +1309,11 @@ impl<'a> TableView<'a> {
 
     /// Ids of the fragments in this version.
     pub fn fragment_bitmap(&self) -> &'a Arc<RoaringBitmap> {
-        &self.state.fragment_bitmap
+        if self.state.is_same_manifest(self.manifest) {
+            &self.state.fragment_bitmap
+        } else {
+            self.state.detached_fragment_bitmap(self.manifest)
+        }
     }
 
     pub fn tags(&self) -> Tags<'a> {

@@ -1765,4 +1765,37 @@ mod tests {
         assert_candidates(&dataset, "price > 100", &[current_id]).await;
         assert_candidates(&snapshot, "price = 0", &[0]).await;
     }
+
+    #[tokio::test]
+    async fn test_fragment_pruning_after_manifest_replacement() {
+        let mut old_ds = write_dataset(false).await;
+        build_segments(
+            &mut old_ds,
+            "price",
+            BuiltinIndexType::ZoneMap,
+            &[&[0, 1, 2]],
+        )
+        .await;
+        assert_candidates(&old_ds, "price = 20", &[2]).await;
+
+        let mut new_ds = old_ds.clone();
+        let extra = record_batch!(
+            ("price", Int32, [Some(20), Some(30)]),
+            ("user_id", Int32, [3, 3])
+        )
+        .unwrap();
+        new_ds
+            .append(
+                RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 4);
+
+        // Replacing the pub manifest field directly leaves table_state.fragment_bitmap stale.
+        old_ds.manifest = new_ds.manifest.clone();
+        // Fragment 2 matches via ZoneMap; fragment 3 is unindexed and must also be a candidate.
+        assert_candidates(&old_ds, "price = 20", &[2, 3]).await;
+    }
 }

@@ -539,3 +539,86 @@ async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_adva
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn test_fragment_bitmap_cached_and_detached_manifest_replacement() {
+    use roaring::RoaringBitmap;
+
+    let (_dir, v1) = number_table(None, &[&[], &[]]).await;
+    let store = &v1.state.storage;
+    let base = &v1.state.base;
+
+    // 1. Normal open returns the saved TableState.fragment_bitmap without rebuilding.
+    assert!(Arc::ptr_eq(v1.fragment_bitmap(), &v1.state.fragment_bitmap));
+    assert_eq!(**v1.fragment_bitmap(), RoaringBitmap::from_iter([0_u32, 1]));
+
+    // Append fragment 2 (v2) and fragment 3 (v3).
+    let v2_frag = write_fragment_batch(store, base, "bm_v2.lance", 0, &[10, 11]).await;
+    let v2 = CommitBuilder::new(v1.clone())
+        .execute(Transaction::new(
+            v1.version_id(),
+            Operation::Append {
+                fragments: vec![v2_frag],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let v3_frag = write_fragment_batch(store, base, "bm_v3.lance", 0, &[20, 21]).await;
+    let v3 = CommitBuilder::new(v2.clone())
+        .execute(Transaction::new(
+            v2.version_id(),
+            Operation::Append {
+                fragments: vec![v3_frag],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // 2. Replacing manifest on an existing handle builds and caches the new bitmap.
+    let mut handle = v1.clone();
+    handle.manifest = v2.manifest.clone();
+    let bm_v2_first = handle.fragment_bitmap().clone();
+    let bm_v2_second = handle.fragment_bitmap();
+    assert_eq!(*bm_v2_first, RoaringBitmap::from_iter([0_u32, 1, 2]));
+    assert!(Arc::ptr_eq(&bm_v2_first, bm_v2_second));
+    assert!(!Arc::ptr_eq(&bm_v2_first, &handle.state.fragment_bitmap));
+
+    // 3. A second manifest replacement on the same handle returns the newer bitmap and caches it.
+    handle.manifest = v3.manifest.clone();
+    let bm_v3_first = handle.fragment_bitmap().clone();
+    let bm_v3_second = handle.fragment_bitmap();
+    assert_eq!(*bm_v3_first, RoaringBitmap::from_iter([0_u32, 1, 2, 3]));
+    assert!(Arc::ptr_eq(&bm_v3_first, bm_v3_second));
+    assert!(!Arc::ptr_eq(&bm_v3_first, &bm_v2_first));
+
+    // 4. Arc::make_mut on a normally opened handle detaches and reflects the mutation,
+    //    and a second Arc::make_mut on the already-detached manifest also invalidates.
+    let (_mut_dir, mut mutated) = number_table(None, &[&[], &[]]).await;
+    assert!(Arc::ptr_eq(
+        mutated.fragment_bitmap(),
+        &mutated.state.fragment_bitmap
+    ));
+    let mut frag_a = mutated.manifest.fragments[0].clone();
+    frag_a.id = 10;
+    Arc::make_mut(&mut Arc::make_mut(&mut mutated.manifest).fragments).push(frag_a);
+    let bm_mut1 = mutated.fragment_bitmap().clone();
+    assert_eq!(*bm_mut1, RoaringBitmap::from_iter([0_u32, 1, 10]));
+    assert!(Arc::ptr_eq(&bm_mut1, mutated.fragment_bitmap()));
+
+    let mut frag_b = mutated.manifest.fragments[0].clone();
+    frag_b.id = 20;
+    Arc::make_mut(&mut Arc::make_mut(&mut mutated.manifest).fragments).push(frag_b);
+    let bm_mut2 = mutated.fragment_bitmap().clone();
+    assert_eq!(*bm_mut2, RoaringBitmap::from_iter([0_u32, 1, 10, 20]));
+    assert!(Arc::ptr_eq(&bm_mut2, mutated.fragment_bitmap()));
+    assert!(!Arc::ptr_eq(&bm_mut2, &bm_mut1));
+
+    // 5. Detached TableView::new caches its bitmap without touching state.fragment_bitmap.
+    let detached_view = TableView::new(&v1.state, &v2.manifest, &v1.refs);
+    let view_bm1 = detached_view.fragment_bitmap();
+    let view_bm2 = detached_view.fragment_bitmap();
+    assert_eq!(**view_bm1, RoaringBitmap::from_iter([0_u32, 1, 2]));
+    assert!(Arc::ptr_eq(view_bm1, view_bm2));
+}
