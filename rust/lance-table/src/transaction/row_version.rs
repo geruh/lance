@@ -448,6 +448,28 @@ pub(super) fn resolve_update_version_metadata(
 }
 
 impl Transaction {
+    /// Collect stable row IDs carried inline by update output fragments whose
+    /// source creation versions must be resolved before commit.
+    #[doc(hidden)]
+    pub fn carried_update_row_ids(new_fragments: &[Fragment]) -> Result<HashSet<u64>> {
+        collect_needed_row_ids(new_fragments)
+    }
+
+    /// Resolve per-row version metadata and assign any missing stable row IDs
+    /// for `Operation::Update` output fragments using the existing flat rules.
+    #[doc(hidden)]
+    pub fn resolve_update_version_metadata(
+        existing_fragments: &[Fragment],
+        new_fragments: &mut [Fragment],
+        new_version: u64,
+        spilled: &SpilledRowLineage,
+        next_row_id: &mut u64,
+    ) -> Result<()> {
+        resolve_update_version_metadata_with(new_fragments, new_version, next_row_id, |needed| {
+            resolve_created_at_versions_from_fragments(existing_fragments, needed, spilled)
+        })
+    }
+
     /// collect the pure(the num of row IDs are equal to the physical rows) "rewrite rows" updated fragment ids
     pub(super) fn collect_pure_rewrite_row_update_frags_ids(
         fragments: &[Fragment],

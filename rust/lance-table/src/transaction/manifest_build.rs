@@ -2622,5 +2622,7 @@ impl Transaction {
     }
 }
 
+mod lsm_helpers;
+
 #[cfg(test)]
 mod tests;
