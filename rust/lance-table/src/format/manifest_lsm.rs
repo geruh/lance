@@ -14,6 +14,14 @@ use roaring::RoaringBitmap;
 
 use crate::format::pb;
 
+mod validate;
+
+pub use validate::{
+    validate_fragment_base_pack_ref, validate_fragment_delta_pack_ref,
+    validate_fragment_domain_root, validate_fragment_l0_tail, validate_index_domain_root,
+    validate_index_l0_tail, validate_index_pack_ref, validate_superblock,
+};
+
 /// Current wire format version for [`ManifestLsmMetadata`].
 pub const MANIFEST_LSM_FORMAT_VERSION: u32 = 1;
 
@@ -180,6 +188,46 @@ pub fn validate_index_key<'a>(key: &'a [u8], label: &str) -> Result<(&'a str, [u
     Ok((name, uuid))
 }
 
+/// Validate an optional `pb::RowIdBounds` against `next_row_id`.
+pub fn validate_row_id_bounds_pb(
+    bounds: Option<pb::RowIdBounds>,
+    next_row_id: Option<u64>,
+    label: &str,
+) -> Result<()> {
+    let Some(b) = bounds else {
+        return Ok(());
+    };
+    match (b.min_row_id, b.max_row_id) {
+        (None, None) => Ok(()),
+        (Some(min), Some(max)) => {
+            if min > max {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("{label} has inverted row_id_bounds [{min}, {max}]"),
+                ));
+            }
+            if let Some(next) = next_row_id
+                && max >= next
+            {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "{label} row_id_bounds max_row_id ({max}) must be < Manifest.next_row_id ({next})"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!(
+                "{label} has half-set row_id_bounds (min={:?}, max={:?})",
+                b.min_row_id, b.max_row_id
+            ),
+        )),
+    }
+}
+
 /// Stamp `base_id` onto unset `UpsertIndexMetadata` actions (used by shallow clone).
 pub(crate) fn stamp_idx_action_base_id(action: &mut pb::IndexDeltaAction, base_id: u32) {
     if let Some(pb::index_delta_action::Action::UpsertIndexMetadata(proto)) = &mut action.action
@@ -335,9 +383,9 @@ impl ManifestLsmMetadata {
     /// Validate wire-level invariants against the enclosing `Manifest`.
     pub fn validate(
         &self,
-        _manifest_version: u64,
+        manifest_version: u64,
         max_fragment_id: Option<u32>,
-        _next_row_id: Option<u64>,
+        next_row_id: Option<u64>,
     ) -> Result<()> {
         if self.format_version != MANIFEST_LSM_FORMAT_VERSION {
             return Err(Error::not_supported(format!(
@@ -363,13 +411,31 @@ impl ManifestLsmMetadata {
                 ),
             ));
         }
-        if let LsmSuperblockLocation::External(obj_ref) = &self.superblock {
-            validate_relative_object_ref(
-                obj_ref,
-                Some(MetaObjectKind::Superblock),
-                "external_superblock",
-            )?;
-        }
+        let (frag_mat_seq, idx_mat_seq) = match &self.superblock {
+            LsmSuperblockLocation::Inline(sb) => {
+                validate_superblock(sb, manifest_version, max_fragment_id, next_row_id)?;
+                (
+                    Some(sb.fragment_root.as_ref().map_or(0, |r| r.materialized_seq)),
+                    Some(sb.index_root.as_ref().map_or(0, |r| r.materialized_seq)),
+                )
+            }
+            LsmSuperblockLocation::External(obj_ref) => {
+                validate_relative_object_ref(
+                    obj_ref,
+                    Some(MetaObjectKind::Superblock),
+                    "external_superblock",
+                )?;
+                (None, None)
+            }
+        };
+        validate_fragment_l0_tail(
+            &self.fragment_l0_tail,
+            manifest_version,
+            frag_mat_seq,
+            max_fragment_id,
+            next_row_id,
+        )?;
+        validate_index_l0_tail(&self.index_l0_tail, manifest_version, idx_mat_seq)?;
         Ok(())
     }
 }
