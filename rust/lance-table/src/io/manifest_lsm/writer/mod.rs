@@ -30,8 +30,8 @@ pub use commit::{
     build_lsm_restore_manifest_at_version, cutover_flat_to_lsm, rewrite_lsm_shallow_clone_indices,
 };
 pub use compaction::{
-    DomainMaintenanceStatus, PlannedCompaction, build_compacted_manifest, plan_l0_flush_to_l1,
-    validate_compaction_preconditions,
+    DomainMaintenanceStatus, PlannedCompaction, build_compacted_manifest, inspect_domain_status,
+    plan_domain_compaction, plan_l0_flush_to_l1, validate_compaction_preconditions,
 };
 
 /// Compaction strategy for L1/L2 maintenance on a Manifest LSM domain.

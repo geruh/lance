@@ -21,8 +21,8 @@ pub use writer::{
     CompactionPolicy, DomainMaintenanceStatus, LsmCommitDelta, LsmConfig, PlannedCompaction,
     build_compacted_manifest, build_lsm_commit_manifest, build_lsm_overwrite_manifest,
     build_lsm_overwrite_manifest_at_version, build_lsm_restore_manifest,
-    build_lsm_restore_manifest_at_version, cutover_flat_to_lsm, rewrite_lsm_shallow_clone_indices,
-    validate_compaction_preconditions,
+    build_lsm_restore_manifest_at_version, cutover_flat_to_lsm, inspect_domain_status,
+    plan_domain_compaction, rewrite_lsm_shallow_clone_indices, validate_compaction_preconditions,
 };
 
 /// Error prefix returned when Manifest LSM backpressure requires maintenance.
