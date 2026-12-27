@@ -18,7 +18,10 @@ pub use sst::{
 };
 pub use store::{LoadedSuperblock, LsmManifestReader, LsmReachableFiles, META_DIR};
 pub use writer::{
-    CompactionPolicy, DomainMaintenanceStatus, LsmConfig, PlannedCompaction,
+    CompactionPolicy, DomainMaintenanceStatus, LsmCommitDelta, LsmConfig, PlannedCompaction,
+    build_compacted_manifest, build_lsm_commit_manifest, build_lsm_overwrite_manifest,
+    build_lsm_overwrite_manifest_at_version, build_lsm_restore_manifest,
+    build_lsm_restore_manifest_at_version, cutover_flat_to_lsm, rewrite_lsm_shallow_clone_indices,
     validate_compaction_preconditions,
 };
 

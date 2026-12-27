@@ -4,6 +4,7 @@
 //! Write, cutover, commit, overwrite, restore, and per-domain watermark
 //! compaction for disaggregated Metadata LSM manifests.
 
+mod commit;
 mod compaction;
 
 use std::collections::{BTreeMap, HashMap};
@@ -23,8 +24,13 @@ use super::store::{LSM_READ_CONCURRENCY, LsmManifestReader};
 pub(super) use super::maintenance_required_error;
 pub use super::{MAINTENANCE_REQUIRED_PREFIX, is_maintenance_required_error};
 
+pub use commit::{
+    build_lsm_commit_manifest, build_lsm_overwrite_manifest,
+    build_lsm_overwrite_manifest_at_version, build_lsm_restore_manifest,
+    build_lsm_restore_manifest_at_version, cutover_flat_to_lsm, rewrite_lsm_shallow_clone_indices,
+};
 pub use compaction::{
-    DomainMaintenanceStatus, PlannedCompaction, plan_l0_flush_to_l1,
+    DomainMaintenanceStatus, PlannedCompaction, build_compacted_manifest, plan_l0_flush_to_l1,
     validate_compaction_preconditions,
 };
 
@@ -41,7 +47,11 @@ pub enum CompactionPolicy {
     FullDrain,
 }
 
-/// Default per-domain L0 byte cap before foreground `L0 -> L1` flush (512 KiB).
+/// Default maximum encoded manifest size (protobuf + 20-byte file framing) kept
+/// inline inside `LsmSuperblockLocation::Inline` so small tables fit in S3's
+/// initial 64 KiB manifest prefetch read with zero `_meta/` requests.
+pub const DEFAULT_INLINE_MICRO_TABLE_BYTES: usize = 64 * 1024;
+/// Default hard cap on pending L0 tail bytes per domain before foreground L0 -> L1 flush.
 pub const DEFAULT_MAX_L0_BYTES: usize = 512 * 1024;
 /// Default age threshold (committed versions) for retiring unresolved L1 deltas to L2.
 pub const DEFAULT_MAX_PENDING_AGE_VERSIONS: u64 = 64;
@@ -53,7 +63,8 @@ pub const DEFAULT_MAX_DECODED_COMPACTION_BYTES: usize = 64 * 1024 * 1024;
 /// Tuning parameters for Metadata LSM materialization, L0 spilling, and compaction.
 #[derive(Debug, Clone)]
 pub struct LsmConfig {
-    /// Max serialized bytes to embed directly in `inline_superblock` (0 `_meta/` SSTs).
+    /// Max encoded manifest bytes (protobuf + framing) kept inline in `inline_superblock`
+    /// (0 `_meta/` SSTs). Set to `0` to force external SSTs for any non-empty table.
     pub inline_micro_table_bytes: usize,
     /// Max serialized bytes for an inline L0 delta before spilling a delta pack.
     pub inline_l0_bytes: usize,
@@ -90,7 +101,7 @@ pub struct LsmConfig {
 impl Default for LsmConfig {
     fn default() -> Self {
         Self {
-            inline_micro_table_bytes: 32 * 1024,
+            inline_micro_table_bytes: DEFAULT_INLINE_MICRO_TABLE_BYTES,
             inline_l0_bytes: 16 * 1024,
             max_l0_entries: 16,
             max_l0_bytes: DEFAULT_MAX_L0_BYTES,

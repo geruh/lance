@@ -7,6 +7,7 @@
 mod l0_flush;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
@@ -17,9 +18,13 @@ use crate::format::manifest_lsm::{LsmDomain, LsmSuperblockLocation};
 use crate::format::{Manifest, pb};
 use crate::transaction::Operation;
 
-use super::{MAINTENANCE_REQUIRED_PREFIX, maintenance_required_error};
+use super::{
+    MAINTENANCE_REQUIRED_PREFIX, maintenance_required_error, rebind_frag_root, rebind_idx_root,
+    validate_superblock_base_id,
+};
 use crate::io::manifest_lsm::codec::decode_roaring_bitmap_strict;
 use crate::io::manifest_lsm::sst::{PreparedFragDeltaPack, SstCache, prepare_frag_delta_pack};
+use crate::io::manifest_lsm::store::{LoadedSuperblock, join_relative_path, write_superblock};
 
 pub use l0_flush::plan_l0_flush_to_l1;
 
@@ -290,6 +295,103 @@ pub(super) async fn put_prepared_frag_l1(
     Ok(partitions)
 }
 
+/// Apply a [`PlannedCompaction`] to the latest Commit Pointer after re-validating preconditions.
+pub async fn build_compacted_manifest(
+    object_store: &Storage,
+    base_path: &Path,
+    latest_manifest: &Manifest,
+    latest_sb: &LoadedSuperblock,
+    plan: &PlannedCompaction,
+    timestamp_nanos: u128,
+) -> Result<Option<Manifest>> {
+    let Some(mut updated) = apply_compaction_in_place(
+        object_store,
+        base_path,
+        latest_manifest,
+        latest_sb,
+        plan,
+        None,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    updated.version = latest_manifest.version + 1;
+    updated.timestamp_nanos = latest_manifest.timestamp_nanos.max(timestamp_nanos);
+    Ok(Some(updated))
+}
+
+pub async fn apply_compaction_in_place(
+    object_store: &Storage,
+    base_path: &Path,
+    latest_manifest: &Manifest,
+    latest_sb: &LoadedSuperblock,
+    plan: &PlannedCompaction,
+    cache: Option<&SstCache>,
+) -> Result<Option<Manifest>> {
+    if !validate_compaction_preconditions(latest_manifest, &latest_sb.superblock, plan) {
+        return Ok(None);
+    }
+    let latest_lsm = latest_manifest
+        .manifest_lsm
+        .as_ref()
+        .ok_or_else(|| Error::invalid_input("Latest manifest is not an LSM manifest"))?;
+    let inherited_base = validate_superblock_base_id(latest_lsm, &latest_manifest.base_paths)?;
+
+    let mut new_sb = latest_sb.superblock.clone();
+    match plan.domain {
+        LsmDomain::Frag => {
+            if let Some(frag_root) = &plan.new_frag_root {
+                new_sb.fragment_root = Some(frag_root.clone());
+            }
+            if let (Some(base_id), Some(idx_root)) = (inherited_base, new_sb.index_root.as_mut()) {
+                rebind_idx_root(idx_root, base_id);
+            }
+        }
+        LsmDomain::Idx => {
+            if let Some(idx_root) = &plan.new_idx_root {
+                new_sb.index_root = Some(idx_root.clone());
+            }
+            if let (Some(base_id), Some(frag_root)) =
+                (inherited_base, new_sb.fragment_root.as_mut())
+            {
+                rebind_frag_root(frag_root, base_id);
+            }
+        }
+    }
+
+    let sb_ref = write_superblock(
+        object_store,
+        base_path,
+        &new_sb,
+        latest_manifest.version.max(plan.to_seq),
+        latest_manifest.max_fragment_id,
+        Some(latest_manifest.next_row_id),
+    )
+    .await?;
+    if let Some(cache) = cache
+        && let Ok(full_path) = join_relative_path(base_path, &sb_ref.relative_path)
+    {
+        let key = cache.scope_key(object_store, &full_path);
+        cache.insert_superblock(key, Arc::new(new_sb));
+    }
+
+    let mut next_lsm = latest_lsm.clone();
+    next_lsm.superblock = LsmSuperblockLocation::External(sb_ref);
+    match plan.domain {
+        LsmDomain::Frag => {
+            next_lsm.fragment_l0_tail.retain(|e| e.seq > plan.to_seq);
+        }
+        LsmDomain::Idx => {
+            next_lsm.index_l0_tail.retain(|e| e.seq > plan.to_seq);
+        }
+    }
+
+    let mut next_manifest = latest_manifest.clone();
+    next_manifest.manifest_lsm = Some(next_lsm);
+    Ok(Some(next_manifest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +404,6 @@ mod tests {
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_file::version::ConcreteFileVersion;
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn l0_flush_to_l1_and_build_compacted_manifest_roundtrip() {
