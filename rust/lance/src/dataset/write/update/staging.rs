@@ -229,17 +229,21 @@ pub(super) async fn load_touched_fragment_lineage(
     touched_fragment_ids: &[u64],
     include_created_at: bool,
 ) -> Result<HashMap<u32, LoadedFragmentLineage>> {
+    if touched_fragment_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let resolved = dataset
+        .table_view()
+        .resolve_fragments_by_ids(touched_fragment_ids)
+        .await?;
     let mut fragments = Vec::with_capacity(touched_fragment_ids.len());
-    for &fragment_id in touched_fragment_ids {
-        let fragment = dataset
-            .manifest
-            .find_present_fragment(fragment_id)
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "Update scan matched fragment {fragment_id}, which is absent from dataset version {}",
-                    dataset.manifest.version
-                ))
-            })?;
+    for (&fragment_id, fragment) in touched_fragment_ids.iter().zip(resolved) {
+        let fragment = fragment.ok_or_else(|| {
+            Error::internal(format!(
+                "Update scan matched fragment {fragment_id}, which is absent from dataset version {}",
+                dataset.manifest.version
+            ))
+        })?;
         let fragment_id_u32 = u32::try_from(fragment_id).map_err(|_| {
             Error::internal(format!(
                 "Matched fragment id {fragment_id} does not fit in u32"
@@ -250,18 +254,18 @@ pub(super) async fn load_touched_fragment_lineage(
 
     let io_parallelism = dataset.table_state.storage.io_parallelism();
     // A `for` loop rather than `.map(...)`: a closure returning an async block
-    // that borrows `&Fragment` trips the higher-ranked lifetime check on the
+    // that borrows `dataset` trips the higher-ranked lifetime check on the
     // outer `Send` future.
     let mut loads = Vec::with_capacity(fragments.len());
     for (fragment_id, fragment) in fragments {
         loads.push(async move {
             let (row_ids, created_at) = if include_created_at {
                 tokio::try_join!(
-                    load_row_id_sequence(dataset, fragment),
-                    load_row_version_sequence(dataset, fragment, RowVersionKind::CreatedAt),
+                    load_row_id_sequence(dataset, &fragment),
+                    load_row_version_sequence(dataset, &fragment, RowVersionKind::CreatedAt),
                 )?
             } else {
-                (load_row_id_sequence(dataset, fragment).await?, None)
+                (load_row_id_sequence(dataset, &fragment).await?, None)
             };
             Ok::<_, Error>((
                 fragment_id,

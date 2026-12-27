@@ -631,11 +631,10 @@ impl FileFragment {
         // materialization while offsets still address immutable physical rows.
         let mut physical_metadata = self.metadata().clone();
         physical_metadata.deletion_file = None;
-        let mut physical_dataset = self.dataset.as_ref().clone();
-        let mut physical_manifest = self.dataset.manifest.as_ref().clone();
-        physical_manifest.fragments = Arc::new(vec![physical_metadata.clone()]);
-        physical_dataset.manifest = Arc::new(physical_manifest);
-        let physical_dataset = Arc::new(physical_dataset);
+        let physical_dataset = Arc::new(
+            self.dataset
+                .with_detached_fragments(vec![physical_metadata.clone()]),
+        );
         let fragment = Self::new(physical_dataset.clone(), physical_metadata);
         let mut scanner = fragment.scan();
         let columns = projection
@@ -1117,6 +1116,7 @@ impl FileFragment {
                 transforms,
                 read_columns,
                 std::slice::from_ref(self),
+                false,
                 batch_size,
             )
             .await?;

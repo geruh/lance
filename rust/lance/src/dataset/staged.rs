@@ -222,8 +222,9 @@ impl Dataset {
             )));
         }
         let indices = load_all_indices(self).await?;
+        let parent = staged_parent_manifest(self).await?;
         let changes = StagedChanges::new(
-            self.manifest.clone(),
+            parent,
             Arc::unwrap_or_clone(indices),
             &ManifestBuildConfig::default(),
         )?;
@@ -509,6 +510,10 @@ impl StagedTransaction {
     /// No objects are deleted. A scanner that already started can finish, and
     /// unpublished objects stay eligible for orphan cleanup.
     pub fn abort(self) {}
+}
+
+async fn staged_parent_manifest(dataset: &Dataset) -> Result<Arc<Manifest>> {
+    dataset.table_view().materialize_working_manifest().await
 }
 
 fn append_params() -> WriteParams {

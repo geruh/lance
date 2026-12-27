@@ -232,7 +232,7 @@ async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &
     }
 
     // An overlay only shadows a base value on read; the base file keeps it.
-    if let Some(base) = overlaid_fragments_without_overlays(dataset) {
+    if let Some(base) = overlaid_fragments_without_overlays(dataset).await? {
         scan_unmasked_nulls(&base, field, path, |_| {
             Err(Error::invalid_input(format!(
                 "Column \"{}\" cannot be made non-nullable: data overlays hide NULL values \
@@ -249,10 +249,13 @@ async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &
 
 /// A view of `dataset` holding only its fragments that carry overlays, with the
 /// overlays removed, or `None` when no fragment carries one.
-fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Option<Dataset> {
+async fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Result<Option<Dataset>> {
+    if !dataset.table_view().may_have_overlay_files() {
+        return Ok(None);
+    }
     let fragments: Vec<Fragment> = dataset
-        .manifest
-        .fragments
+        .resolve_fragments()
+        .await?
         .iter()
         .filter(|fragment| !fragment.overlays.is_empty())
         .map(|fragment| Fragment {
@@ -261,11 +264,9 @@ fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Option<Dataset> {
         })
         .collect();
     if fragments.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let mut manifest = dataset.manifest.as_ref().clone();
-    manifest.fragments = Arc::new(fragments);
-    Some(dataset.with_manifest_view(Arc::new(manifest)))
+    Ok(Some(dataset.with_detached_fragments(fragments)))
 }
 
 /// Visit NULLs in a field that are not masked by a NULL ancestor struct.
@@ -468,30 +469,29 @@ fn add_columns_input_schema(dataset: &Dataset) -> Arc<ArrowSchema> {
     plain_descriptor_schema(Arc::new(ArrowSchema::from(&schema)))
 }
 
+mod field_id_alloc;
+pub use field_id_alloc::max_field_id_for_allocation;
+use field_id_alloc::{check_new_column_names, precompute_add_columns_schemas};
+
 pub(super) async fn add_columns_to_fragments(
     dataset: &Dataset,
     transforms: NewColumnTransform,
     read_columns: Option<Vec<String>>,
     fragments: &[FileFragment],
+    has_full_inventory: bool,
     batch_size: Option<u32>,
 ) -> Result<(Vec<Fragment>, Schema, Vec<Fragment>, bool)> {
     let only_nulls = adds_only_nulls(dataset, &transforms)?;
     reject_partial_add_on_mem_wal(dataset, only_nulls).await?;
 
-    // Check names early (before calling add_columns_impl) to avoid extra work if
-    // the names are wrong.
     let version = dataset.manifest.data_storage_format.lance_file_format();
-    let check_names = |output_schema: &ArrowSchema| {
-        // Invalid output names can fail field-path resolution while staging
-        // columns, before the manifest write boundary validates the full schema.
-        Schema::try_from(output_schema)?.validate_writable()?;
-        for field in &dataset.schema().fields {
-            if let Ok(out_field) = output_schema.field_with_name(&field.name) {
-                let ds_field = ArrowField::from(field);
-                super::versions::check_field_conflict(version, &ds_field, out_field)?;
-            }
-        }
-        Ok::<(), Error>(())
+    let check_names =
+        |output_schema: &ArrowSchema| check_new_column_names(dataset, version, output_schema);
+
+    let max_field_id =
+        max_field_id_for_allocation(dataset, has_full_inventory.then_some(fragments)).await?;
+    let precompute_schemas = |output_schema: &ArrowSchema| {
+        precompute_add_columns_schemas(dataset, max_field_id, output_schema)
     };
 
     // Optimize the transforms
@@ -505,6 +505,7 @@ pub(super) async fn add_columns_to_fragments(
             // have the storage metadata. The file and the manifest must agree.
             let output_schema = plain_descriptor_schema(udf.output_schema);
             check_names(output_schema.as_ref())?;
+            let schemas = Some(precompute_schemas(output_schema.as_ref())?);
             let mapper = udf.mapper;
             let mapper = move |batch: &RecordBatch| {
                 plain_descriptor_batch(mapper(&convert_lance_json_to_arrow(batch)?)?)
@@ -516,7 +517,7 @@ pub(super) async fn add_columns_to_fragments(
                 batch_size,
                 udf.result_checkpoint
                     .map(|cache| (cache, output_schema.clone())),
-                None,
+                schemas,
                 Some(output_schema.as_ref()),
             )
             .await?;
@@ -607,13 +608,14 @@ pub(super) async fn add_columns_to_fragments(
                     .map(|name| format_field_path_minimal(&[name]))
                     .collect(),
             );
+            let schemas = Some(precompute_schemas(output_schema.as_ref())?);
             let result = add_columns_impl(
                 fragments,
                 read_columns,
                 mapper,
                 batch_size,
                 None,
-                None,
+                schemas,
                 Some(output_schema.as_ref()),
             )
             .await?;
@@ -622,14 +624,18 @@ pub(super) async fn add_columns_to_fragments(
         NewColumnTransform::Stream(stream) => {
             let output_schema = stream.schema();
             check_names(output_schema.as_ref())?;
-            let fragments = add_columns_from_stream(fragments, stream, None, batch_size).await?;
+            let schemas = precompute_schemas(output_schema.as_ref())?;
+            let fragments =
+                add_columns_from_stream(fragments, stream, Some(schemas), batch_size).await?;
             Ok((output_schema, fragments.clone(), fragments))
         }
         NewColumnTransform::Reader(reader) => {
             let output_schema = reader.schema();
             check_names(output_schema.as_ref())?;
+            let schemas = precompute_schemas(output_schema.as_ref())?;
             let stream = reader.into_stream();
-            let fragments = add_columns_from_stream(fragments, stream, None, batch_size).await?;
+            let fragments =
+                add_columns_from_stream(fragments, stream, Some(schemas), batch_size).await?;
             Ok((output_schema, fragments.clone(), fragments))
         }
         NewColumnTransform::AllNulls(output_schema) => {
@@ -669,7 +675,7 @@ pub(super) async fn add_columns_to_fragments(
             return Err(e);
         }
     };
-    schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
+    schema.try_set_field_id(Some(max_field_id))?;
 
     let preserves_nullability = !merge_introduces_required_field(dataset.schema(), &schema);
 
@@ -796,12 +802,14 @@ pub(super) async fn add_columns(
     batch_size: Option<u32>,
     transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
+    let fragments = dataset.resolve_file_fragments().await?;
     let (fragments, schema, _fragments_to_cleanup, preserves_nullability) =
         add_columns_to_fragments(
             dataset,
             transforms,
             read_columns,
-            &dataset.get_fragments(),
+            &fragments,
+            true,
             batch_size,
         )
         .await?;
@@ -1313,12 +1321,12 @@ async fn add_columns_impl(
     };
     let read_columns_ref = read_columns.as_deref();
     let mapper_ref = mapper.as_ref();
-    // Casts supply their own schemas. For SQL and UDFs, match add_columns_input_schema:
-    // only Blob v2 fields become descriptors, even when both versions coexist.
+    // `alter_columns` casts pass `output_schema = None`; `add_columns` supplies it.
+    let is_alter_cast = output_schema.is_none();
     let blob_handling = fragments
         .first()
         .map(FileFragment::schema)
-        .filter(|schema| schemas.is_none() && schema.fields_pre_order().any(Field::is_blob_v2))
+        .filter(|schema| !is_alter_cast && schema.fields_pre_order().any(Field::is_blob_v2))
         .map(|schema| {
             let legacy_blob_ids = schema
                 .fields_pre_order()
@@ -1333,7 +1341,7 @@ async fn add_columns_impl(
         });
 
     // Checkpoint ownership changes and alter_columns casts stay serial.
-    let plan = if result_cache.is_some() || schemas.is_some() {
+    let plan = if result_cache.is_some() || is_alter_cast {
         AddColumnsConcurrencyPlan::serial()
     } else {
         let io_limit = add_columns_parallelism(fragments, read_columns_ref).await?;
@@ -1777,7 +1785,7 @@ pub(super) async fn alter_columns(
         // Validate referenced columns exist and enforce NOT NULL when tightening
         // a column from nullable to non-nullable.
         let mut new_schema = dataset.schema().clone();
-        let mut next_field_id = i64::from(dataset.manifest.max_field_id()) + 1;
+        let mut next_field_id = i64::from(max_field_id_for_allocation(dataset, None).await?) + 1;
         let fallback_version = dataset.manifest.data_storage_format.lance_file_format();
 
         for alteration in alterations {
@@ -2004,7 +2012,7 @@ pub(super) async fn alter_columns(
         };
         let mapper = Box::new(mapper);
 
-        let source_fragments = dataset.get_fragments();
+        let source_fragments = dataset.resolve_file_fragments().await?;
         let original_file_counts = source_fragments
             .iter()
             .map(|fragment| (fragment.id() as u64, fragment.metadata().files.len()))

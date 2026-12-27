@@ -369,10 +369,11 @@ async fn merge_dataset_with_options_and_properties(
     options: MergeJoinOptions,
     transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
-    let original_fragments = dataset.get_fragments();
+    let original_fragments = dataset.resolve_file_fragments().await?;
     let (updated_fragments, new_schema) = merge_fragments_with_options(
         MergeTarget::Dataset(dataset),
         &original_fragments,
+        true,
         stream,
         left_on,
         right_on,
@@ -428,6 +429,7 @@ pub(super) async fn merge_fragment_with_options(
     let (mut updated_fragments, new_schema) = merge_fragments_with_options(
         MergeTarget::Fragment(fragment),
         &original,
+        false,
         stream,
         left_on,
         right_on,
@@ -443,6 +445,7 @@ pub(super) async fn merge_fragment_with_options(
 async fn merge_fragments_with_options(
     target: MergeTarget<'_>,
     fragments: &[FileFragment],
+    has_full_inventory: bool,
     stream: Box<dyn RecordBatchReader + Send>,
     left_on: &str,
     right_on: &str,
@@ -475,7 +478,12 @@ async fn merge_fragments_with_options(
 
     let out_schema = Arc::new(right_schema.project(&keep_indices)?);
     let mut new_schema: Schema = left_schema.merge(out_schema.as_ref())?;
-    new_schema.try_set_field_id(Some(target.dataset().manifest.max_field_id()))?;
+    let max_field_id = super::schema_evolution::max_field_id_for_allocation(
+        target.dataset(),
+        has_full_inventory.then_some(fragments),
+    )
+    .await?;
+    new_schema.try_set_field_id(Some(max_field_id))?;
     let write_schema = new_schema.project_by_schema(
         out_schema.as_ref(),
         OnMissing::Error,

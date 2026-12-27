@@ -544,6 +544,7 @@ async fn test_row_id_row_addr_and_reordered_fragments(
     let (updated_frags, _new_schema) = merge_fragments_with_options(
         MergeTarget::Dataset(&ds_reordered),
         &ds_reordered.get_fragments(),
+        true,
         make_reader(right_schema, vec![right_batch]),
         ROW_ID,
         ROW_ID,

@@ -264,6 +264,7 @@ impl MergeInsertJob {
             .iter()
             .map(|(column, _)| format_field_path(&[column.as_str()]))
             .collect::<Vec<_>>();
+        let fragments = self.dataset.resolve_fragments().await?;
         IndexVisibility::for_scalar_indices(
             self.dataset.clone(),
             &indexed_keys
@@ -271,7 +272,7 @@ impl MergeInsertJob {
                 .zip(&paths)
                 .map(|((_, index), path)| (path.as_str(), index.name.as_str()))
                 .collect::<Vec<_>>(),
-            self.dataset.fragments().as_slice(),
+            fragments.as_slice(),
             None,
         )
         .await
@@ -1523,12 +1524,16 @@ impl MergeInsertJob {
             .iter()
             .map(|field| fixed_width_bytes(field.data_type()))
             .sum::<Option<u64>>()?;
-        let rows = self
-            .dataset
-            .fragments()
-            .iter()
-            .map(|fragment| fragment.num_rows().map(|rows| rows as u64))
-            .sum::<Option<u64>>()?;
+        let rows = if let Some(visible) = self.dataset.table_view().known_visible_rows() {
+            visible
+        } else {
+            self.dataset
+                .table_view()
+                .cached_fragments()?
+                .iter()
+                .map(|fragment| fragment.num_rows().map(|rows| rows as u64))
+                .sum::<Option<u64>>()?
+        };
         Some(hash_join_build_bytes(rows, rows.saturating_mul(row_bytes)))
     }
 
@@ -1703,12 +1708,21 @@ impl MergeInsertJob {
             return Ok(plan);
         }
 
-        let target_rows: usize = self
-            .dataset
-            .fragments()
-            .iter()
-            .filter_map(Fragment::num_rows)
-            .sum();
+        let target_rows: usize =
+            if let Some(visible) = self.dataset.table_view().known_visible_rows() {
+                visible as usize
+            } else {
+                self.dataset
+                    .table_view()
+                    .cached_fragments()
+                    .map(|fragments| {
+                        fragments
+                            .iter()
+                            .filter_map(Fragment::num_rows)
+                            .sum::<usize>()
+                    })
+                    .unwrap_or(0)
+            };
         let mut source_scan = None;
         let mut target_projection = None;
         plan.apply(|node| {
@@ -3325,10 +3339,9 @@ fn is_hash_join_resource_exhausted(error: &Error) -> bool {
 /// Total rows and on-disk bytes of the target's data files, if every fragment
 /// records both.
 fn target_scan_size(dataset: &Dataset) -> Option<(u64, u64)> {
-    dataset
-        .fragments()
-        .iter()
-        .try_fold((0u64, 0u64), |(rows, bytes), fragment| {
+    dataset.table_view().cached_fragments()?.iter().try_fold(
+        (0u64, 0u64),
+        |(rows, bytes), fragment| {
             let file_bytes = fragment
                 .files
                 .iter()
@@ -3338,7 +3351,8 @@ fn target_scan_size(dataset: &Dataset) -> Option<(u64, u64)> {
                 rows.checked_add(fragment.physical_rows? as u64)?,
                 bytes.checked_add(file_bytes)?,
             ))
-        })
+        },
+    )
 }
 
 /// Rows per target batch so a decoded batch is about `batch_bytes`, from the
