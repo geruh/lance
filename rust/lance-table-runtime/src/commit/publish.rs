@@ -477,7 +477,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
 
 /// Outcome of a single maintenance-commit publication attempt (`upgrade_manifest_to_lsm`
 /// or `compact_metadata`).
-pub(crate) enum MaintenanceCommitOutcome {
+pub enum MaintenanceCommitOutcome {
     Committed(ManifestLocation),
     Conflict(CommitError),
 }
@@ -490,7 +490,7 @@ pub(crate) enum MaintenanceCommitOutcome {
 /// `commit_with_transaction_id`, lost-ack recovery via [`verify_commit_outcome`],
 /// branch existence checks, cache recording, and failed-attempt `.txn` cleanup stay
 /// aligned with normal transaction commits.
-pub(crate) async fn publish_maintenance_manifest(
+pub async fn publish_maintenance_manifest(
     table: &crate::Table,
     manifest: &mut Manifest,
     transaction: &Transaction,

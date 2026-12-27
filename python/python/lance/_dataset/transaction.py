@@ -774,3 +774,11 @@ class LanceOperation:
             default_factory=list
         )
         dir_id: str = ""
+
+    @dataclass
+    class CompactMetadata(BaseOperation):
+        """Compact Manifest LSM metadata or materialize a Flat-to-LSM upgrade."""
+
+        domain: str
+        from_seq: int
+        to_seq: int

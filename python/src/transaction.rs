@@ -1305,6 +1305,18 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     .expect("Failed to get UpdateMemWalState class");
                 cls.call1((compacted_sstables, dir_id))
             }
+            Operation::CompactMetadata {
+                domain,
+                from_seq,
+                to_seq,
+            } => {
+                if let Ok(cls) = namespace.getattr("CompactMetadata") {
+                    cls.call1((domain.to_string(), *from_seq, *to_seq))
+                } else {
+                    let base_op = namespace.getattr("BaseOperation")?;
+                    base_op.call0()
+                }
+            }
             unsupported => Err(PyValueError::new_err(format!(
                 "Unsupported operation: {}",
                 unsupported.name()

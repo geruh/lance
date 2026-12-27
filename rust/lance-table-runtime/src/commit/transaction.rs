@@ -849,7 +849,7 @@ fn clustering_identity_fence(
     }
 }
 
-pub(crate) fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
+pub fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
     let expected = dataset.manifest();
     ensure_same_table_uuid(
         dataset.uri(),
