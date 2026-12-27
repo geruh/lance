@@ -428,7 +428,7 @@ pub(super) async fn prepare_attempt(
     )
 }
 
-struct CachedCommit {
+pub(super) struct CachedCommit {
     transaction: Arc<Transaction>,
     manifest: Arc<Manifest>,
     indices: Option<Arc<Vec<IndexMetadata>>>,
@@ -460,7 +460,7 @@ pub(super) async fn ensure_branch_exists_after_publish(
 
 /// Cache the publication and run the auto-cleanup hook once the commit succeeds.
 #[allow(clippy::too_many_arguments)]
-async fn record_successful_commit(
+pub(super) async fn record_successful_commit(
     dataset: &Table,
     storage: &Storage,
     transaction: &Transaction,
@@ -849,7 +849,7 @@ fn clustering_identity_fence(
     }
 }
 
-fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
+pub(crate) fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
     let expected = dataset.manifest();
     ensure_same_table_uuid(
         dataset.uri(),

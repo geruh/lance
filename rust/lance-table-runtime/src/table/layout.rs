@@ -12,13 +12,21 @@ use lance_core::{Error, Result};
 use lance_io::storage::{BackendIdentity, Path, Storage};
 use lance_table::feature_flags::{
     FLAG_DELETION_FILES, FLAG_MANIFEST_LSM, FLAG_UNSTABLE_DATA_OVERLAY_FILES,
+    ensure_can_write_manifest,
 };
-use lance_table::format::{Fragment, IndexMetadata, LsmSuperblockLocation, Manifest, pb};
+use lance_table::format::{
+    Fragment, IndexMetadata, LsmDomain, LsmSuperblockLocation, Manifest, ManifestBuildConfig,
+    is_detached_version,
+};
 use lance_table::io::commit::{CommitError, ManifestLocation};
+use lance_table::transaction::{Operation, Transaction};
 use roaring::RoaringBitmap;
 
 use super::{Table, TableState, TableView};
-use crate::commit::{CommitOutcome, verify_commit_outcome};
+use crate::commit::{
+    CommitHooks, MaintenanceCommitOutcome, ensure_same_table, migrate_fragments,
+    publish_maintenance_manifest,
+};
 use crate::fragment::FileFragment;
 use lance_core::utils::deletion::OffsetMapper;
 
@@ -1249,49 +1257,104 @@ impl Table {
         &mut self,
         config: Option<lance_table::io::manifest_lsm::LsmConfig>,
     ) -> Result<()> {
+        self.upgrade_manifest_to_lsm_with_options(
+            config,
+            &ManifestBuildConfig::default(),
+            CommitHooks::default(),
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn upgrade_manifest_to_lsm_with_options(
+        &mut self,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+        build_config: &ManifestBuildConfig,
+        hooks: CommitHooks<'_>,
+    ) -> Result<()> {
         if self.manifest.is_lsm() {
             return Ok(());
         }
+        // Validate writer eligibility, version chain, and branch before writing any `_meta` object.
+        self.state.commit_handler.check_can_commit()?;
+        ensure_can_write_manifest(&self.manifest)?;
+        let prev_version = self.manifest.version;
+        if is_detached_version(prev_version) {
+            return Err(Error::invalid_input(format!(
+                "cannot upgrade detached version {prev_version} to Manifest LSM"
+            )));
+        }
+        let target_version = prev_version + 1;
+        if is_detached_version(target_version) {
+            return Err(Error::internal(
+                "more than 2^63 versions have been created and so regular version numbers are appearing as 'detached' versions.",
+            ));
+        }
+        self.view().ensure_branch_exists().await?;
+
         let cfg = config.unwrap_or_default();
         let indices = self.load_index_metadata().await?;
-        let now_nanos = chrono::Utc::now()
-            .timestamp_nanos_opt()
-            .and_then(|n| u128::try_from(n).ok())
-            .unwrap_or(0);
+
+        // Resolve legacy unknown `physical_rows` / `num_deleted_rows` counts before cutover
+        // so Manifest LSM receives exact counts per spec.
+        let needs_row_count_migration = self.manifest.fragments.iter().any(|f| {
+            f.physical_rows.is_none()
+                || f.deletion_file
+                    .as_ref()
+                    .is_some_and(|d| d.num_deleted_rows.is_none())
+        });
+        let resolved_parent: Cow<'_, Manifest> = if needs_row_count_migration {
+            let mut migrated = (*self.manifest).clone();
+            migrated.fragments =
+                Arc::new(migrate_fragments(self, &self.manifest.fragments, false).await?);
+            Cow::Owned(migrated)
+        } else {
+            Cow::Borrowed(self.manifest.as_ref())
+        };
+
+        let now_nanos = build_config
+            .timestamp_nanos()
+            .unwrap_or_else(|| hooks.timestamp_nanos());
         let mut next_manifest = lance_table::io::manifest_lsm::cutover_flat_to_lsm(
             &self.state.storage,
             &self.state.base,
-            &self.manifest,
+            resolved_parent.as_ref(),
             indices.as_ref(),
-            self.manifest.version + 1,
+            target_version,
             now_nanos,
             &cfg,
         )
         .await?;
-        let naming_scheme = self.state.manifest_location.naming_scheme;
-        let committed_loc = self
-            .state
-            .commit_handler
-            .commit(
-                &mut next_manifest,
-                None,
-                &self.state.base,
-                &self.state.storage,
-                lance_table::io::commit::write_manifest_file_to_path,
-                naming_scheme,
-                None,
-            )
-            .await
-            .map_err(|e| match e {
-                CommitError::CommitConflict => Error::commit_conflict_source(
+        next_manifest.writer_version = Some(Default::default());
+
+        // Record an explicit maintenance transaction so history readers, concurrent rebases
+        // (including keyed idempotent appends and deletes), and lost-ack verification observe
+        // a distinct version identity rather than inheriting the preceding commit's record.
+        let tx = Transaction::new(
+            prev_version,
+            Operation::CompactMetadata {
+                domain: LsmDomain::Frag,
+                from_seq: prev_version,
+                to_seq: prev_version,
+            },
+            None,
+        );
+        match publish_maintenance_manifest(self, &mut next_manifest, &tx, build_config, hooks)
+            .await?
+        {
+            MaintenanceCommitOutcome::Committed(committed_loc) => {
+                self.state
+                    .set_manifest(&mut self.manifest, Arc::new(next_manifest), committed_loc);
+                Ok(())
+            }
+            MaintenanceCommitOutcome::Conflict(CommitError::CommitConflict) => {
+                Err(Error::commit_conflict_source(
                     next_manifest.version,
                     "concurrent commit conflicted with flat-to-LSM cutover".into(),
-                ),
-                CommitError::OtherError(err) => err,
-            })?;
-        self.state
-            .set_manifest(&mut self.manifest, Arc::new(next_manifest), committed_loc);
-        Ok(())
+                ))
+            }
+            MaintenanceCommitOutcome::Conflict(CommitError::OtherError(err)) => Err(err),
+        }
     }
 
     /// Run single-domain Watermark Compaction (`Frag` or `Idx`) on a Manifest LSM table,
@@ -1302,8 +1365,25 @@ impl Table {
     /// nothing to compact or a concurrent compactor/reset invalidated preconditions.
     pub async fn compact_metadata(
         &mut self,
-        domain: lance_table::format::LsmDomain,
+        domain: LsmDomain,
         config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<bool> {
+        self.compact_metadata_with_options(
+            domain,
+            config,
+            &ManifestBuildConfig::default(),
+            CommitHooks::default(),
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn compact_metadata_with_options(
+        &mut self,
+        domain: LsmDomain,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+        build_config: &ManifestBuildConfig,
+        hooks: CommitHooks<'_>,
     ) -> Result<bool> {
         const MAX_COMPACT_CAS_RETRIES: usize = 16;
         if !self.manifest.is_lsm() {
@@ -1311,6 +1391,18 @@ impl Table {
                 "compact_metadata requires a Manifest LSM table (FLAG_MANIFEST_LSM)",
             ));
         }
+        // Validate writer eligibility, version chain, and branch before planning or writing `_meta`.
+        self.state.commit_handler.check_can_commit()?;
+        ensure_can_write_manifest(&self.manifest)?;
+        if is_detached_version(self.manifest.version) {
+            return Err(Error::invalid_input(format!(
+                "cannot compact metadata on detached version {}",
+                self.manifest.version
+            )));
+        }
+        self.view().ensure_branch_exists().await?;
+
+        let initial_table = self.clone();
         let cfg = config.unwrap_or_default();
         let reader = self.lsm_reader();
         let Some(plan) = lance_table::io::manifest_lsm::plan_domain_compaction(
@@ -1328,10 +1420,25 @@ impl Table {
 
         let tx_uuid = uuid::Uuid::new_v4().to_string();
         for attempt in 0..MAX_COMPACT_CAS_RETRIES {
-            let now_nanos = chrono::Utc::now()
-                .timestamp_nanos_opt()
-                .and_then(|n| u128::try_from(n).ok())
-                .unwrap_or(0);
+            if attempt > 0 {
+                ensure_same_table(&initial_table, &self.manifest)?;
+            }
+            ensure_can_write_manifest(&self.manifest)?;
+            if is_detached_version(self.manifest.version) {
+                return Err(Error::internal(format!(
+                    "compaction retry resolved detached version {} as latest version",
+                    self.manifest.version
+                )));
+            }
+            if is_detached_version(self.manifest.version + 1) {
+                return Err(Error::internal(
+                    "more than 2^63 versions have been created and so regular version numbers are appearing as 'detached' versions.",
+                ));
+            }
+
+            let now_nanos = build_config
+                .timestamp_nanos()
+                .unwrap_or_else(|| hooks.timestamp_nanos());
             let latest_sb = reader.load_superblock(&self.manifest).await?;
             let Some(mut compacted) = lance_table::io::manifest_lsm::build_compacted_manifest(
                 &self.state.storage,
@@ -1345,76 +1452,24 @@ impl Table {
             else {
                 return Ok(false);
             };
+            compacted.writer_version = Some(Default::default());
 
-            let mut tx = lance_table::transaction::Transaction::new(
-                plan.read_version,
-                plan.to_operation(),
-                None,
-            );
+            let mut tx = Transaction::new(plan.read_version, plan.to_operation(), None);
             tx.uuid.clone_from(&tx_uuid);
-            let pb_tx = pb::Transaction::try_from(&tx)?;
-            let naming_scheme = self.state.manifest_location.naming_scheme;
-            self.view().ensure_branch_exists().await?;
-            let error = match self
-                .state
-                .commit_handler
-                .commit(
-                    &mut compacted,
-                    None,
-                    &self.state.base,
-                    &self.state.storage,
-                    lance_table::io::commit::write_manifest_file_to_path,
-                    naming_scheme,
-                    Some(pb_tx.into()),
-                )
-                .await
+            match publish_maintenance_manifest(self, &mut compacted, &tx, build_config, hooks)
+                .await?
             {
-                Ok(committed_loc) => {
-                    self.view().ensure_branch_exists().await?;
+                MaintenanceCommitOutcome::Committed(committed_loc) => {
                     self.state
                         .set_manifest(&mut self.manifest, Arc::new(compacted), committed_loc);
                     return Ok(true);
                 }
-                Err(error) => error,
-            };
-            let outcome = verify_commit_outcome(
-                &self.state.storage,
-                self.state.commit_handler.as_ref(),
-                &self.state.base,
-                compacted.version,
-                Some(naming_scheme),
-                &tx,
-                None,
-            )
-            .await;
-            self.view().ensure_branch_exists().await?;
-            match outcome {
-                CommitOutcome::Ours { manifest, location } => {
-                    self.state
-                        .set_manifest(&mut self.manifest, Arc::from(manifest), location);
-                    if let CommitError::OtherError(err) = error
-                        && self
-                            .state
-                            .commit_handler
-                            .propagate_commit_error_after_success()
-                    {
-                        return Err(err);
-                    }
-                    return Ok(true);
-                }
-                CommitOutcome::Unknown | CommitOutcome::Absent => {
-                    return Err(Error::commit_status_unknown_source(
-                        compacted.version,
-                        Box::new(Error::from(error)),
-                    ));
-                }
-                CommitOutcome::Foreign { .. } => {}
-            }
-            match error {
-                CommitError::CommitConflict if attempt + 1 < MAX_COMPACT_CAS_RETRIES => {
+                MaintenanceCommitOutcome::Conflict(CommitError::CommitConflict)
+                    if attempt + 1 < MAX_COMPACT_CAS_RETRIES =>
+                {
                     self.checkout_latest().await?;
                 }
-                CommitError::CommitConflict => {
+                MaintenanceCommitOutcome::Conflict(CommitError::CommitConflict) => {
                     return Err(Error::commit_conflict_source(
                         compacted.version,
                         format!(
@@ -1423,7 +1478,9 @@ impl Table {
                         .into(),
                     ));
                 }
-                CommitError::OtherError(err) => return Err(err),
+                MaintenanceCommitOutcome::Conflict(CommitError::OtherError(err)) => {
+                    return Err(err);
+                }
             }
         }
         Ok(false)

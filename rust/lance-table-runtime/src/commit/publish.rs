@@ -475,6 +475,148 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
     .await
 }
 
+/// Outcome of a single maintenance-commit publication attempt (`upgrade_manifest_to_lsm`
+/// or `compact_metadata`).
+pub(crate) enum MaintenanceCommitOutcome {
+    Committed(ManifestLocation),
+    Conflict(CommitError),
+}
+
+/// Shared publication boundary for Manifest LSM maintenance commits (flat-to-LSM
+/// cutover and metadata compaction).
+///
+/// Funnels through [`write_manifest_file_for_transaction`] -> [`publish_manifest`] so
+/// transaction identity (inline and/or external sidecar), manifest finalization,
+/// `commit_with_transaction_id`, lost-ack recovery via [`verify_commit_outcome`],
+/// branch existence checks, cache recording, and failed-attempt `.txn` cleanup stay
+/// aligned with normal transaction commits.
+pub(crate) async fn publish_maintenance_manifest(
+    table: &crate::Table,
+    manifest: &mut Manifest,
+    transaction: &Transaction,
+    build_config: &ManifestBuildConfig,
+    hooks: CommitHooks<'_>,
+) -> Result<MaintenanceCommitOutcome> {
+    let storage = &table.state.storage;
+    let commit_handler = table.state.commit_handler.as_ref();
+    let base_path = &table.state.base;
+    let naming_scheme = table.state.manifest_location.naming_scheme;
+
+    table.view().ensure_branch_exists().await?;
+
+    let pb_transaction = pb::Transaction::try_from(transaction)?;
+    let inline_transaction = hooks.inlines_transaction(
+        pb_transaction.encoded_len(),
+        build_config.disable_transaction_file(),
+    )?;
+
+    // Never inherit transaction pointers from a cloned parent manifest.
+    manifest.transaction_section = None;
+    manifest.transaction_file = None;
+
+    let current_transaction_file = if !build_config.disable_transaction_file() {
+        let file_name = new_transaction_file_name(&pb_transaction);
+        put_transaction_file(storage, base_path, &file_name, &pb_transaction).await?;
+        manifest.transaction_file = Some(file_name.clone());
+        file_name
+    } else {
+        String::new()
+    };
+
+    let attempt_config = build_config
+        .clone()
+        .with_auto_set_feature_flags(false)
+        .with_timestamp_nanos(manifest.timestamp_nanos);
+
+    let mut submitted = false;
+    let result = write_manifest_file_for_transaction(
+        || table.state.to_storage(),
+        storage,
+        commit_handler,
+        base_path,
+        manifest,
+        Some(&table.manifest),
+        None,
+        &attempt_config,
+        naming_scheme,
+        inline_transaction.then(|| pb_transaction.into()),
+        transaction,
+        &mut submitted,
+        None,
+        false,
+        hooks,
+    )
+    .await;
+
+    let error = match result {
+        Ok(location) => {
+            super::transaction::ensure_branch_exists_after_publish(table, manifest.version).await?;
+            super::transaction::record_successful_commit(
+                table,
+                storage,
+                transaction,
+                manifest,
+                &location,
+                Vec::new(),
+                true,
+                hooks.lifecycle,
+            )
+            .await?;
+            return Ok(MaintenanceCommitOutcome::Committed(location));
+        }
+        Err(error) if !submitted => {
+            cleanup_transaction_file(storage, base_path, &current_transaction_file).await;
+            return Err(error.into());
+        }
+        Err(error) => error,
+    };
+
+    let outcome = verify_commit_outcome(
+        storage,
+        commit_handler,
+        base_path,
+        manifest.version,
+        Some(naming_scheme),
+        transaction,
+        None,
+    )
+    .await;
+    super::transaction::ensure_branch_exists_after_publish(table, manifest.version).await?;
+    match outcome {
+        CommitOutcome::Ours {
+            manifest: committed,
+            location,
+        } => {
+            *manifest = *committed;
+            super::transaction::record_successful_commit(
+                table,
+                storage,
+                transaction,
+                manifest,
+                &location,
+                Vec::new(),
+                true,
+                hooks.lifecycle,
+            )
+            .await?;
+            if let CommitError::OtherError(err) = error
+                && commit_handler.propagate_commit_error_after_success()
+            {
+                return Err(err);
+            }
+            Ok(MaintenanceCommitOutcome::Committed(location))
+        }
+        CommitOutcome::Foreign { .. } => {
+            cleanup_transaction_file(storage, base_path, &current_transaction_file).await;
+            Ok(MaintenanceCommitOutcome::Conflict(error))
+        }
+        CommitOutcome::Absent | CommitOutcome::Unknown => Err(Error::commit_status_unknown_source(
+            manifest.version,
+            Box::new(Error::from(error)),
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_manifest(
     storage: &Storage,
@@ -566,8 +708,12 @@ async fn publish_manifest(
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();
     // The final index section determines this compatibility fence even when
-    // the caller supplies the other manifest feature flags.
-    apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
+    // the caller supplies the other manifest feature flags. On Manifest LSM
+    // commits that did not load the index domain (`indices` is `None`), leave
+    // the parent's flag intact instead of clearing it against an empty slice.
+    if !manifest.is_lsm() || indices.is_some() {
+        apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
+    }
     if validate_stable_row_id_fri_shape(manifest, index_metadata)? {
         if let Some(hook) = hooks.index {
             hook.validate_stable_row_id_indices(manifest, index_metadata)?;

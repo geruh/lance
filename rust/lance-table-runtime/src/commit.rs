@@ -43,20 +43,20 @@ pub use migration::{
     BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_needs_migration,
     migrate_fragments,
 };
-pub(crate) use publish::{CommitOutcome, verify_commit_outcome};
 #[doc(hidden)]
 pub use publish::{
     MAX_INLINE_TRANSACTION_BYTES, read_transaction_file, write_manifest_file,
     write_transaction_file,
 };
+pub(crate) use publish::{MaintenanceCommitOutcome, publish_maintenance_manifest};
 pub use read_snapshot::ReadSnapshot;
-pub(crate) use transaction::ManifestPublication;
 #[doc(hidden)]
 pub use transaction::{
     CommitStats, CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss,
     check_versions_since_read, commit_attempt_budget, commit_transaction,
     commit_transaction_with_stats,
 };
+pub(crate) use transaction::{ManifestPublication, ensure_same_table};
 pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
 #[doc(hidden)]
 pub(crate) use transactions::{read_rebase_parent_manifest, same_read_snapshot};

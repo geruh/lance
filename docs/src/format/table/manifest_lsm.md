@@ -407,8 +407,9 @@ Rules for writers:
   `upsert_fragment` in a delta leaf or pack, including soft-deleted rows.
 - Leave `row_id_bounds` absent on tables without stable row IDs (including
   removal-only or deletion-only delta packs and leaves), and whenever any
-  covered fragment stores its row IDs outside the manifest and the writer does
-  not know their range.
+  covered fragment stores its row IDs outside the manifest (`ColumnRowIds`),
+  since leaf validation cannot verify claimed bounds without reading external
+  row-ID column files.
 - On tables with stable row IDs, when every action in a delta leaf or pack is
   `remove_fragment` or `replace_deletion_file`, write a present `RowIdBounds`
   with neither field set. Otherwise, on tables without stable row IDs,

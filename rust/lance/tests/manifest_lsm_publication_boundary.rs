@@ -347,3 +347,174 @@ async fn writer_from_before_the_upgrade_rebases_over_it() {
     assert!(head.manifest().is_lsm());
     assert_eq!(head.count_rows(None).await.unwrap(), 4);
 }
+
+#[derive(Debug)]
+struct ExternalOnlyTxHook;
+
+#[lance_derive::async_trait]
+impl lance_table_runtime::commit::CommitLifecycleHook for ExternalOnlyTxHook {
+    async fn copy_managed_blobs(
+        &self,
+        _source: lance_table_runtime::Table,
+        _destination_store: &Storage,
+        _destination_base: &Path,
+        _destination_uri: &str,
+        _manifest: &mut Manifest,
+    ) -> lance::Result<()> {
+        Ok(())
+    }
+
+    async fn after_commit(&self, _table: &lance_table_runtime::Table, _manifest: &Manifest) {}
+
+    fn inline_transaction_limit(&self) -> usize {
+        0
+    }
+}
+
+#[rstest]
+#[case::inline_only(true, false)]
+#[case::external_only(false, true)]
+#[case::both(false, false)]
+#[tokio::test]
+async fn upgrade_transaction_metadata_modes_never_inherit_previous_tx(
+    #[case] disable_tx_file: bool,
+    #[case] external_only: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut ds = create(uri).await;
+    append(&mut ds, 2, Some(("audit", "v2 append"))).await;
+    let append_version = ds.version().version;
+    let append_tx = ds
+        .read_transaction_by_version(append_version)
+        .await
+        .unwrap()
+        .unwrap();
+    let prev_tx_file = ds.manifest().transaction_file.clone();
+
+    let mut table = ds.table_view().to_table();
+    let build_cfg = ManifestBuildConfig::default().with_disable_transaction_file(disable_tx_file);
+    let hook = ExternalOnlyTxHook;
+    let hooks = CommitHooks {
+        index: None,
+        lifecycle: external_only
+            .then_some(&hook as &dyn lance_table_runtime::commit::CommitLifecycleHook),
+    };
+    table
+        .upgrade_manifest_to_lsm_with_options(Some(lsm_config(true)), &build_cfg, hooks)
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.version().version, append_version + 1);
+    assert!(reopened.manifest().is_lsm());
+    if disable_tx_file {
+        assert!(reopened.manifest().transaction_file.is_none());
+        assert!(reopened.manifest().transaction_section.is_some());
+    } else if external_only {
+        assert!(reopened.manifest().transaction_section.is_none());
+        assert!(reopened.manifest().transaction_file.is_some());
+        assert_ne!(reopened.manifest().transaction_file, prev_tx_file);
+    } else {
+        assert!(reopened.manifest().transaction_section.is_some());
+        assert!(reopened.manifest().transaction_file.is_some());
+        assert_ne!(reopened.manifest().transaction_file, prev_tx_file);
+    }
+
+    let upgrade_tx = reopened
+        .read_transaction_by_version(append_version + 1)
+        .await
+        .unwrap()
+        .expect("upgrade version must expose its own transaction");
+    assert_ne!(upgrade_tx.uuid, append_tx.uuid);
+    assert_eq!(upgrade_tx.read_version, append_version);
+    assert!(matches!(
+        upgrade_tx.operation,
+        Operation::CompactMetadata { .. }
+    ));
+    assert!(upgrade_tx.transaction_properties.is_none());
+}
+
+#[tokio::test]
+async fn delete_from_before_upgrade_rebases_over_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut ds = create(uri).await;
+    append(&mut ds, 2, None).await;
+    let mut stale = Dataset::open(uri).await.unwrap();
+
+    ds.upgrade_manifest_to_lsm(Some(lsm_config(true)))
+        .await
+        .unwrap();
+    stale.delete("id = 2").await.unwrap();
+
+    let head = Dataset::open(uri).await.unwrap();
+    assert!(head.manifest().is_lsm());
+    assert_eq!(head.count_rows(None).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn compaction_does_not_inherit_previous_transaction_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut ds = lsm_table_with_l0(uri, true).await;
+    let prev_tx_file = ds.manifest().transaction_file.clone();
+    assert!(prev_tx_file.is_some());
+
+    let compacted = ds
+        .compact_metadata(LsmDomain::Frag, Some(lsm_config(true)))
+        .await
+        .unwrap();
+    assert!(compacted);
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_ne!(reopened.manifest().transaction_file, prev_tx_file);
+    assert!(reopened.manifest().transaction_file.is_some());
+    let tx = reopened
+        .read_transaction_by_version(reopened.version().version)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(tx.operation, Operation::CompactMetadata { .. }));
+}
+
+#[tokio::test]
+async fn upgrade_resolves_legacy_unknown_physical_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let ds = create(uri).await;
+
+    // Synthesize a legacy Flat manifest whose fragment has unknown `physical_rows`.
+    let mut legacy = ds.manifest().clone();
+    legacy.version += 1;
+    legacy.transaction_file = None;
+    let mut frags = (*legacy.fragments).clone();
+    frags[0].physical_rows = None;
+    legacy.fragments = Arc::new(frags);
+    let storage = ds.storage(None).await.unwrap();
+    write_manifest_file(
+        storage.as_ref(),
+        ds.commit_handler().as_ref(),
+        &ds.branch_location().path,
+        &mut legacy,
+        None,
+        &ManifestBuildConfig::default().with_auto_set_feature_flags(false),
+        ds.manifest_location().naming_scheme,
+        None,
+        false,
+        CommitHooks::default(),
+    )
+    .await
+    .unwrap();
+
+    let mut reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.manifest().fragments[0].physical_rows.is_none());
+    reopened
+        .upgrade_manifest_to_lsm(Some(lsm_config(true)))
+        .await
+        .unwrap();
+
+    let after = Dataset::open(uri).await.unwrap();
+    assert!(after.manifest().is_lsm());
+    assert_eq!(after.count_rows(None).await.unwrap(), 2);
+}

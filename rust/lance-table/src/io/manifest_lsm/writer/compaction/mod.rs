@@ -391,6 +391,9 @@ pub async fn apply_compaction_in_place(
 
     let mut next_manifest = latest_manifest.clone();
     next_manifest.manifest_lsm = Some(next_lsm);
+    // Compaction produces a new manifest version; never inherit the parent's transaction references.
+    next_manifest.transaction_file = None;
+    next_manifest.transaction_section = None;
     Ok(Some(next_manifest))
 }
 

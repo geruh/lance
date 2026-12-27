@@ -334,6 +334,9 @@ pub async fn cutover_flat_to_lsm(
     }
 
     let mut shell = flat_manifest.clone();
+    // Cutover produces a new manifest version; never inherit the parent's transaction references.
+    shell.transaction_file = None;
+    shell.transaction_section = None;
     if let Some(last) = sorted_fragments.last() {
         let high = u32::try_from(last.id).map_err(|_| {
             Error::invalid_input(format!(
