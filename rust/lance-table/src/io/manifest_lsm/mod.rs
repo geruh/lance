@@ -7,6 +7,7 @@ use lance_core::Error;
 
 pub mod arrow_leaf;
 pub mod codec;
+pub mod sst;
 pub mod store;
 
 /// Error prefix returned when Manifest LSM backpressure requires maintenance.
