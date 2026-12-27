@@ -478,10 +478,11 @@ impl<'a> TableView<'a> {
     #[doc(hidden)]
     pub fn cached_fragment_bitmap(&self) -> Option<&'a Arc<RoaringBitmap>> {
         if !self.is_lsm() {
-            return self
-                .state
-                .is_same_manifest(self.manifest)
-                .then_some(&self.state.fragment_bitmap);
+            return Some(if self.state.is_same_manifest(self.manifest) {
+                &self.state.fragment_bitmap
+            } else {
+                self.manifest.detached_flat_fragment_bitmap()
+            });
         }
         let (fragments, bitmap) = self.peek_lsm_borrowed_slots()?;
         if let Some(bm) = bitmap.get() {
@@ -1183,7 +1184,11 @@ impl<'a> TableView<'a> {
     /// unhydrated Manifest LSM snapshots.
     pub fn fragment_bitmap(&self) -> &'a Arc<RoaringBitmap> {
         if !self.is_lsm() {
-            return &self.state.fragment_bitmap;
+            return if self.state.is_same_manifest(self.manifest) {
+                &self.state.fragment_bitmap
+            } else {
+                self.manifest.detached_flat_fragment_bitmap()
+            };
         }
         let (fragments_slot, bitmap_slot) = self.lsm_borrowed_slots();
         if let Some(cached) = bitmap_slot.get() {

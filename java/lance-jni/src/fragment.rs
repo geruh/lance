@@ -88,12 +88,19 @@ fn inner_count_rows_native(
     fragment_id: jlong,
 ) -> Result<usize> {
     let dataset = clone_dataset(env, &jdataset)?;
-    let Some(fragment) = dataset.inner.get_fragment(fragment_id as usize) else {
-        return Err(Error::input_error(format!(
-            "Fragment not found: {fragment_id}"
-        )));
-    };
-    let res = block_on(fragment.count_rows(None))?;
+    let res = block_on(async move {
+        let meta = dataset
+            .inner
+            .table_view()
+            .load_fragment(fragment_id as u64)
+            .await?
+            .ok_or_else(|| Error::input_error(format!("Fragment not found: {fragment_id}")))?;
+        let fragment = lance::dataset::fragment::FileFragment::new(
+            Arc::new(dataset.inner.clone()),
+            meta.into_owned(),
+        );
+        Ok::<_, Error>(fragment.count_rows(None).await?)
+    })?;
     Ok(res)
 }
 
@@ -427,15 +434,10 @@ fn inner_delete_rows<'local>(
     row_indexes: JObject, // List<Integer>
 ) -> Result<JObject<'local>> {
     let fragment_id = fragment_id as usize;
-    let fragment = {
+    let dataset = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        let Some(fragment) = dataset.inner.get_fragment(fragment_id) else {
-            return Err(Error::input_error(format!(
-                "Fragment not found: {fragment_id}"
-            )));
-        };
-        fragment
+        Arc::new(dataset.inner.clone())
     };
 
     let indexes: Vec<u32> = env
@@ -444,17 +446,35 @@ fn inner_delete_rows<'local>(
         .map(|x| x as u32)
         .collect();
 
-    let res = block_on(async move { fragment.extend_deletions(indexes).await });
-
-    let obj = match res {
-        Ok(Some(f)) => f.metadata().into_java(env)?,
-        Ok(None) => JObject::default(),
-        Err(e) => {
-            return Err(Error::runtime_error(format!(
+    let res = block_on(async move {
+        let Some(meta) = dataset
+            .table_view()
+            .load_fragment(fragment_id as u64)
+            .await
+            .map_err(|e| {
+                Error::runtime_error(format!(
+                    "Cannot load fragment {} for deletion: {:?}",
+                    fragment_id, e
+                ))
+            })?
+        else {
+            return Err(Error::input_error(format!(
+                "Fragment not found: {fragment_id}"
+            )));
+        };
+        let meta = meta.into_owned();
+        let fragment = lance::dataset::fragment::FileFragment::new(dataset, meta);
+        fragment.extend_deletions(indexes).await.map_err(|e| {
+            Error::runtime_error(format!(
                 "Cannot delete rows in fragment {}: {:?}",
                 fragment_id, e
-            )));
-        }
+            ))
+        })
+    })?;
+
+    let obj = match res {
+        Some(f) => f.metadata().into_java(env)?,
+        None => JObject::default(),
     };
 
     Ok(obj)
@@ -496,19 +516,15 @@ fn inner_merge_column<'local>(
     right_on: JString,
     target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
+    let dataset = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
+        Arc::new(dataset.inner.clone())
     };
-    let mut fragment = match fragment_opt {
-        Some(fragment) => fragment,
-        None => {
-            return Err(Error::input_error(format!(
-                "Fragment not found: {fragment_id}"
-            )));
-        }
-    };
+    let meta = block_on(dataset.table_view().load_fragment(fragment_id as u64))?
+        .ok_or_else(|| Error::input_error(format!("Fragment not found: {fragment_id}")))?;
+    let meta = meta.into_owned();
+    let mut fragment = lance::dataset::fragment::FileFragment::new(dataset, meta);
 
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
@@ -561,19 +577,15 @@ fn inner_update_column<'local>(
     right_on: JString,
     skip_null: bool,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
+    let dataset = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
+        Arc::new(dataset.inner.clone())
     };
-    let mut fragment = match fragment_opt {
-        Some(fragment) => fragment,
-        None => {
-            return Err(Error::input_error(format!(
-                "Fragment not found: {fragment_id}"
-            )));
-        }
-    };
+    let meta = block_on(dataset.table_view().load_fragment(fragment_id as u64))?
+        .ok_or_else(|| Error::input_error(format!("Fragment not found: {fragment_id}")))?;
+    let meta = meta.into_owned();
+    let mut fragment = lance::dataset::fragment::FileFragment::new(dataset, meta);
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
     let left_on_str: String = left_on.extract(env)?;
@@ -766,19 +778,15 @@ fn inner_add_columns_by_reader<'local>(
     batch_size: JObject,
     target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
+    let dataset = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
+        Arc::new(dataset.inner.clone())
     };
-    let fragment = match fragment_opt {
-        Some(fragment) => fragment,
-        None => {
-            return Err(Error::input_error(format!(
-                "Fragment not found: {fragment_id}"
-            )));
-        }
-    };
+    let meta = block_on(dataset.table_view().load_fragment(fragment_id as u64))?
+        .ok_or_else(|| Error::input_error(format!("Fragment not found: {fragment_id}")))?;
+    let meta = meta.into_owned();
+    let fragment = lance::dataset::fragment::FileFragment::new(dataset, meta);
 
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;

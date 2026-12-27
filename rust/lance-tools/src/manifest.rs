@@ -43,6 +43,7 @@ pub(crate) struct LanceToolManifest {
     has_timestamp: bool,
     has_data_format: bool,
     manifest: Manifest,
+    fragments: Vec<Fragment>,
     indices: OptionalSection<Vec<IndexView>>,
     transaction: OptionalSection<TransactionView>,
 }
@@ -82,6 +83,17 @@ impl LanceToolManifest {
         let has_timestamp = raw_manifest.timestamp.is_some();
         let has_data_format = raw_manifest.data_format.is_some();
         let manifest = Manifest::try_from(raw_manifest)?;
+        let fragments = if manifest.is_lsm()
+            && let Some(base) = source.dataset_base.as_ref()
+        {
+            let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                source.storage.clone(),
+                base.clone(),
+            );
+            reader.resolve_all_fragments(&manifest).await?
+        } else {
+            manifest.fragments.as_ref().clone()
+        };
         let indices = load_indices(
             &source.storage,
             &source.manifest_path,
@@ -102,6 +114,7 @@ impl LanceToolManifest {
             has_timestamp,
             has_data_format,
             manifest,
+            fragments,
             indices,
             transaction,
         })
@@ -343,7 +356,7 @@ impl fmt::Display for LanceToolManifest {
         write_string_map(f, 2, "schema_metadata", &self.manifest.schema.metadata)?;
         write_base_paths(f, &self.manifest.base_paths)?;
         write_schema(f, &self.manifest)?;
-        write_fragments(f, &self.manifest)?;
+        write_fragments(f, &self.fragments)?;
         write_indices(f, &self.indices)?;
         write_transaction(f, &self.transaction)?;
         Ok(())
@@ -418,9 +431,9 @@ fn write_schema(f: &mut Formatter<'_>, manifest: &Manifest) -> fmt::Result {
     write_indented_block(f, 4, &manifest.schema.to_string())
 }
 
-fn write_fragments(f: &mut Formatter<'_>, manifest: &Manifest) -> fmt::Result {
-    writeln!(f, "  fragments: {}", manifest.fragments.len())?;
-    for fragment in manifest.fragments.iter() {
+fn write_fragments(f: &mut Formatter<'_>, fragments: &[Fragment]) -> fmt::Result {
+    writeln!(f, "  fragments: {}", fragments.len())?;
+    for fragment in fragments {
         write_fragment(f, 4, fragment)?;
     }
     Ok(())

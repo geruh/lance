@@ -659,3 +659,34 @@ pub extern "system" fn Java_org_lance_test_JniTestHelper_parseIndexParams(
 ) {
     ok_or_throw_without_return!(env, get_vector_index_params(&mut env, index_params_obj));
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_test_JniTestHelper_upgradeManifestToLsm(
+    mut env: JNIEnv,
+    _obj: JObject,
+    uri: JString,
+    force_external: jni::sys::jboolean,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_upgrade_manifest_to_lsm(&mut env, uri, force_external == jni::sys::JNI_TRUE)
+    );
+}
+
+fn inner_upgrade_manifest_to_lsm(
+    env: &mut JNIEnv,
+    uri: JString,
+    force_external: bool,
+) -> Result<()> {
+    let uri_str: String = env.get_string(&uri)?.into();
+    let config = force_external.then(|| lance_table::io::manifest_lsm::LsmConfig {
+        inline_micro_table_bytes: 0,
+        ..Default::default()
+    });
+    crate::RT.block_on(async move {
+        let mut ds = lance::Dataset::open(&uri_str).await?;
+        ds.upgrade_manifest_to_lsm(config).await?;
+        Ok::<_, lance::Error>(())
+    })?;
+    Ok(())
+}

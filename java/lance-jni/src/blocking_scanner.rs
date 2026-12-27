@@ -426,17 +426,22 @@ pub(crate) fn build_scanner_with_options<'a>(
     // handle fragment_ids
     let fragment_ids_opt = env.get_ints_opt(&options.fragment_ids_obj)?;
     if let Some(fragment_ids) = fragment_ids_opt.as_ref() {
+        let ids_u64: Vec<u64> = fragment_ids
+            .iter()
+            .map(|&fragment_id| u64::from(fragment_id as u32))
+            .collect();
+        let loaded = block_on(dataset.table_view().load_fragments(&ids_u64))?;
         let mut fragments = Vec::with_capacity(fragment_ids.len());
-        for fragment_id in fragment_ids {
+        for (&fragment_id, loaded) in fragment_ids.iter().zip(loaded) {
             // Java ints carry u32 fragment IDs by bit pattern; IDs at or above
             // 2^31 arrive as negative values.
-            let fragment_id = *fragment_id as u32;
-            let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+            let fragment_id = fragment_id as u32;
+            let Some(fragment) = loaded else {
                 return Err(Error::input_error(format!(
                     "Fragment {fragment_id} not found"
                 )));
             };
-            fragments.push(fragment.metadata().clone());
+            fragments.push(fragment.into_owned());
         }
         scanner.with_fragments(fragments);
     }

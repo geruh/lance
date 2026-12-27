@@ -84,16 +84,13 @@ fn inner_get_fragments<'local>(
     env: &mut JNIEnv<'local>,
     jdataset: JObject,
 ) -> Result<JObject<'local>> {
-    let fragments = {
+    let dataset = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragments()
+        dataset.inner.clone()
     };
-    let fragments = fragments
-        .iter()
-        .map(|f| f.metadata().clone())
-        .collect::<Vec<Fragment>>();
-    export_vec(env, &fragments)
+    let fragments = block_on(dataset.resolve_fragments())?;
+    export_vec(env, fragments.as_slice())
 }
 
 #[unsafe(no_mangle)]
@@ -150,12 +147,14 @@ fn inner_get_fragment_statistics<'local>(
     jdataset: JObject,
     include_planning: bool,
 ) -> Result<JObject<'local>> {
-    let manifest = {
+    let dataset = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        Arc::clone(&dataset.inner.manifest)
+        dataset.inner.clone()
     };
-    let fragments = manifest.fragments.as_slice();
+    let manifest = &dataset.manifest;
+    let resolved_fragments = block_on(dataset.resolve_fragments())?;
+    let fragments = resolved_fragments.as_slice();
     let fragment_count = i32::try_from(fragments.len()).map_err(|_| {
         Error::runtime_error(format!(
             "Fragment statistics contain {} fragments, exceeding the Java array limit of {}",
@@ -352,13 +351,14 @@ fn inner_get_fragment<'local>(
     jdataset: JObject,
     fragment_id: jint,
 ) -> Result<JObject<'local>> {
-    let fragment = {
+    let dataset = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
+        dataset.inner.clone()
     };
+    let fragment = block_on(dataset.table_view().load_fragment(fragment_id as u64))?;
     let obj = match fragment {
-        Some(f) => f.metadata().into_java(env)?,
+        Some(f) => f.as_ref().into_java(env)?,
         None => JObject::default(),
     };
     Ok(obj)

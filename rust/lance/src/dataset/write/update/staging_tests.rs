@@ -2403,3 +2403,1189 @@ async fn test_update_staging_duplicate_live_row_ids_rejected_and_deleted_old_cop
         assert_eq!(reopened.version().version, version_before);
     }
 }
+
+fn external_lsm_config() -> lance_table::io::manifest_lsm::LsmConfig {
+    lance_table::io::manifest_lsm::LsmConfig {
+        leaf_entries: 4,
+        sst_leaves: 4,
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        ..Default::default()
+    }
+}
+
+async fn make_srid_multi_frag_dataset(
+    uri: &str,
+    num_frags: i32,
+    rows_per_frag: i32,
+    external_lsm: bool,
+) -> Dataset {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("i", DataType::Int32, false),
+        Field::new("j", DataType::Int32, false),
+    ]));
+    let total = num_frags * rows_per_frag;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..total)),
+            Arc::new(Int32Array::from_iter_values(0..total)),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut ds = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: rows_per_frag as usize,
+            mode: WriteMode::Create,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if external_lsm {
+        ds.upgrade_manifest_to_lsm(Some(external_lsm_config()))
+            .await
+            .unwrap();
+    }
+    ds
+}
+
+async fn frag_l2_pack_paths(dataset: &Dataset) -> Vec<String> {
+    let loaded = dataset
+        .lsm_reader()
+        .load_superblock(dataset.manifest())
+        .await
+        .unwrap();
+    loaded
+        .superblock
+        .fragment_root
+        .as_ref()
+        .unwrap()
+        .l2_packs
+        .iter()
+        .map(|p| p.object.as_ref().unwrap().relative_path.clone())
+        .collect()
+}
+
+fn meta_and_pack_read_stats(
+    requests: &[IoRequestRecord],
+    pack_paths: &[String],
+) -> (usize, BTreeSet<String>) {
+    let meta_reads = requests
+        .iter()
+        .filter(|r| is_read_method(r.method) && r.path.as_ref().contains("_meta/"))
+        .count();
+    let touched_packs: BTreeSet<String> = requests
+        .iter()
+        .filter(|r| is_read_method(r.method))
+        .filter_map(|r| {
+            pack_paths
+                .iter()
+                .find(|pack| r.path.as_ref().ends_with(pack.as_str()))
+                .cloned()
+        })
+        .collect();
+    (meta_reads, touched_packs)
+}
+
+#[tokio::test]
+async fn test_load_touched_fragment_lineage_external_lsm_pack_locality_and_errors() {
+    let dir = TempStrDir::default();
+    let ds = make_srid_multi_frag_dataset(dir.as_str(), 64, 4, true).await;
+    let pack_paths = frag_l2_pack_paths(&ds).await;
+    assert_eq!(pack_paths.len(), 4, "expected 4 external L2 SST packs");
+
+    let (cold_ds, tracker) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let _ = tracker.incremental_stats();
+
+    let empty = load_touched_fragment_lineage(&cold_ds, &[], true)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(tracker.incremental_stats().read_iops, 0);
+
+    let loaded = load_touched_fragment_lineage(&cold_ds, &[0, 1], true)
+        .await
+        .unwrap();
+    let stats = tracker.incremental_stats();
+    let (_meta_reads, touched_packs) = meta_and_pack_read_stats(&stats.requests, &pack_paths);
+    assert_eq!(
+        touched_packs.len(),
+        1,
+        "batched lineage lookup for fragments [0, 1] must fetch only 1 of 4 SST packs, got {touched_packs:?}"
+    );
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[&0].row_ids.len(), 4);
+    assert_eq!(loaded[&1].row_ids.len(), 4);
+    assert_eq!(
+        loaded[&0].row_ids.iter().collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+    assert_eq!(
+        loaded[&1].row_ids.iter().collect::<Vec<_>>(),
+        vec![4, 5, 6, 7]
+    );
+    assert!(loaded[&0].created_at.is_some());
+    assert!(loaded[&1].created_at.is_some());
+
+    let err = load_touched_fragment_lineage(&cold_ds, &[0, 9999], false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Internal { .. }),
+        "expected Internal error for missing fragment, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains(&format!(
+            "Update scan matched fragment 9999, which is absent from dataset version {}",
+            cold_ds.version().version
+        )),
+        "unexpected missing-fragment error message: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_load_touched_fragment_lineage_external_lsm_spilled_and_concurrent_cold_coalescing() {
+    let dir = TempStrDir::default();
+    let mut ds = make_srid_multi_frag_dataset(dir.as_str(), 64, 4, false).await;
+    let carriers = force_spill_all_fragments(&mut ds).await;
+    assert_eq!(carriers.len(), 64);
+    ds.upgrade_manifest_to_lsm(Some(external_lsm_config()))
+        .await
+        .unwrap();
+    let pack_paths = frag_l2_pack_paths(&ds).await;
+    assert_eq!(pack_paths.len(), 4, "expected 4 external L2 SST packs");
+
+    let target_frag_id = *carriers.keys().next().unwrap();
+    let target_paths: BTreeSet<String> = carriers[&target_frag_id].iter().cloned().collect();
+    let untouched_paths: BTreeSet<String> = carriers
+        .iter()
+        .filter(|(fid, _)| **fid != target_frag_id)
+        .flat_map(|(_, paths)| paths.iter().cloned())
+        .collect();
+
+    // Single-load cold control.
+    let (control_ds, control_tracker) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let _ = control_tracker.incremental_stats();
+    let control = load_touched_fragment_lineage(&control_ds, &[target_frag_id], true)
+        .await
+        .unwrap();
+    let control_stats = control_tracker.incremental_stats();
+    let (_control_meta_reads, control_packs) =
+        meta_and_pack_read_stats(&control_stats.requests, &pack_paths);
+    let control_touched = matching_carrier_reads(&control_stats.requests, &target_paths);
+    let control_untouched = matching_carrier_reads(&control_stats.requests, &untouched_paths);
+    assert_eq!(control_packs.len(), 1);
+    assert!(control_untouched.is_empty());
+    assert!(!control_touched.is_empty());
+
+    // Concurrent cold calls sharing one Session must coalesce carrier loads to 1x.
+    let (cold_ds, conc_tracker) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let _ = conc_tracker.incremental_stats();
+    let ids = [target_frag_id];
+    let (loaded_a, loaded_b) = tokio::try_join!(
+        load_touched_fragment_lineage(&cold_ds, &ids, true),
+        load_touched_fragment_lineage(&cold_ds, &ids, true),
+    )
+    .unwrap();
+    let conc_stats = conc_tracker.incremental_stats();
+    let (_conc_meta_reads, conc_packs) =
+        meta_and_pack_read_stats(&conc_stats.requests, &pack_paths);
+    let conc_touched = matching_carrier_reads(&conc_stats.requests, &target_paths);
+    let conc_untouched = matching_carrier_reads(&conc_stats.requests, &untouched_paths);
+    assert_eq!(conc_packs.len(), 1);
+    assert!(conc_untouched.is_empty());
+    assert_eq!(conc_touched.len(), control_touched.len());
+
+    let fid_u32 = target_frag_id as u32;
+    assert_eq!(loaded_a[&fid_u32].row_ids, control[&fid_u32].row_ids);
+    assert_eq!(loaded_b[&fid_u32].row_ids, control[&fid_u32].row_ids);
+    assert_eq!(loaded_a[&fid_u32].created_at, control[&fid_u32].created_at);
+    assert_eq!(loaded_b[&fid_u32].created_at, control[&fid_u32].created_at);
+}
+
+#[tokio::test]
+async fn test_update_builder_external_lsm_multi_pack_correctness_history_and_cold_reopen() {
+    let flat_dir = TempStrDir::default();
+    let lsm_dir = TempStrDir::default();
+    let flat = make_srid_multi_frag_dataset(flat_dir.as_str(), 64, 4, false).await;
+    let lsm = make_srid_multi_frag_dataset(lsm_dir.as_str(), 64, 4, true).await;
+    let pre_update_version = lsm.version().version;
+    let pack_paths = frag_l2_pack_paths(&lsm).await;
+    assert_eq!(pack_paths.len(), 4, "expected 4 external L2 SST packs");
+
+    let before_flat = read_all_rows_with_lineage(&flat).await;
+    let before_lsm = read_all_rows_with_lineage(&lsm).await;
+    assert_eq!(before_lsm.len(), 256);
+    assert_eq!(
+        before_lsm
+            .iter()
+            .map(|(k, (v, rid, _, _))| (*k, (*v, *rid)))
+            .collect::<BTreeMap<_, _>>(),
+        before_flat
+            .iter()
+            .map(|(k, (v, rid, _, _))| (*k, (*v, *rid)))
+            .collect::<BTreeMap<_, _>>()
+    );
+
+    let flat_updated = UpdateBuilder::new(Arc::new(flat))
+        .update_where("i IN (0, 1, 4, 5)")
+        .unwrap()
+        .set("j", "i + 1000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(flat_updated.rows_updated, 4);
+
+    let (cold_lsm, tracker) =
+        open_tracked_dataset(lsm_dir.as_str(), Arc::new(Session::default())).await;
+    let _ = tracker.incremental_stats();
+    let lsm_updated = UpdateBuilder::new(cold_lsm)
+        .update_where("i IN (0, 1, 4, 5)")
+        .unwrap()
+        .set("j", "i + 1000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let stats = tracker.incremental_stats();
+    let (_meta_reads, _touched_packs) = meta_and_pack_read_stats(&stats.requests, &pack_paths);
+    assert_eq!(lsm_updated.rows_updated, 4);
+
+    let after_flat = read_all_rows_with_lineage(&flat_updated.new_dataset).await;
+    let after_lsm = read_all_rows_with_lineage(&lsm_updated.new_dataset).await;
+    let flat_end = flat_updated.new_dataset.version().version;
+    let lsm_end = lsm_updated.new_dataset.version().version;
+    assert_eq!(flat_end, 2);
+    assert_eq!(lsm_end, 3);
+    assert_eq!(after_lsm.len(), 256);
+    for key in 0..256i32 {
+        let (flat_val, flat_rid, flat_created, flat_updated_v) = after_flat[&key];
+        let (lsm_val, lsm_rid, lsm_created, lsm_updated_v) = after_lsm[&key];
+        let expected_val = if matches!(key, 0 | 1 | 4 | 5) {
+            key + 1000
+        } else {
+            key
+        };
+        assert_eq!(lsm_val, expected_val, "value mismatch for key {key}");
+        assert_eq!(lsm_val, flat_val, "flat/lsm value mismatch for key {key}");
+        assert_eq!(
+            lsm_rid, before_lsm[&key].1,
+            "stable row id moved for key {key}"
+        );
+        assert_eq!(lsm_rid, flat_rid, "flat/lsm row id mismatch for key {key}");
+        if matches!(key, 0 | 1 | 4 | 5) {
+            assert_eq!(
+                (flat_created, flat_updated_v),
+                (1, flat_end),
+                "unexpected flat version metadata for updated key {key}"
+            );
+            assert_eq!(
+                (lsm_created, lsm_updated_v),
+                (1, lsm_end),
+                "unexpected lsm version metadata for updated key {key}"
+            );
+        } else {
+            assert_eq!(
+                (flat_created, flat_updated_v),
+                (1, 1),
+                "unexpected flat version metadata for untouched key {key}"
+            );
+            assert_eq!(
+                (lsm_created, lsm_updated_v),
+                (1, 1),
+                "unexpected lsm version metadata for untouched key {key}"
+            );
+        }
+    }
+
+    // Historical version must still expose original pre-update rows and row IDs.
+    let historical = lsm_updated
+        .new_dataset
+        .checkout_version(pre_update_version)
+        .await
+        .unwrap();
+    let historical_rows = read_all_rows_with_lineage(&historical).await;
+    assert_eq!(
+        historical_rows
+            .iter()
+            .map(|(k, (v, rid, _, _))| (*k, (*v, *rid)))
+            .collect::<BTreeMap<_, _>>(),
+        before_lsm
+            .iter()
+            .map(|(k, (v, rid, _, _))| (*k, (*v, *rid)))
+            .collect::<BTreeMap<_, _>>()
+    );
+
+    // Cold reopen must agree with Flat on updated values, untouched rows, and stable row IDs.
+    let (reopened, _) = open_tracked_dataset(lsm_dir.as_str(), Arc::new(Session::default())).await;
+    let reopened_rows = read_all_rows_with_lineage(&reopened).await;
+    assert_eq!(reopened_rows, after_lsm);
+
+    let (inserted, updated, deleted) = collect_delta_changes(&reopened, pre_update_version).await;
+    assert!(
+        inserted.is_empty(),
+        "unexpected inserted rows: {inserted:?}"
+    );
+    assert!(
+        deleted.is_empty(),
+        "unexpected deleted row ids: {deleted:?}"
+    );
+    assert_eq!(updated, vec![(0, 1000), (1, 1001), (4, 1004), (5, 1005)]);
+
+    let proj = flat_updated
+        .new_dataset
+        .schema()
+        .project(&["i", "j"])
+        .unwrap();
+    let query_row_ids = vec![
+        before_lsm[&0].1,
+        before_lsm[&1].1,
+        before_lsm[&2].1,
+        before_lsm[&4].1,
+        before_lsm[&5].1,
+        before_lsm[&63].1,
+        before_lsm[&255].1,
+    ];
+    assert_eq!(
+        reopened
+            .take_rows(&query_row_ids, proj.clone())
+            .await
+            .unwrap(),
+        flat_updated
+            .new_dataset
+            .take_rows(&query_row_ids, proj)
+            .await
+            .unwrap()
+    );
+}
+
+async fn collect_delta_changes(
+    dataset: &Dataset,
+    begin_version: u64,
+) -> (Vec<i32>, Vec<(i32, i32)>, Vec<u64>) {
+    let delta = dataset
+        .delta()
+        .compared_against_version(begin_version)
+        .build()
+        .unwrap();
+
+    let mut inserted = Vec::new();
+    let mut inserted_stream = delta.get_inserted_rows().await.unwrap();
+    while let Some(batch) = inserted_stream.try_next().await.unwrap() {
+        inserted.extend_from_slice(batch["i"].as_primitive::<Int32Type>().values());
+    }
+    inserted.sort_unstable();
+
+    let mut updated = Vec::new();
+    let mut updated_stream = delta.get_updated_rows().await.unwrap();
+    while let Some(batch) = updated_stream.try_next().await.unwrap() {
+        let keys = batch["i"].as_primitive::<Int32Type>();
+        let vals = batch["j"].as_primitive::<Int32Type>();
+        for row in 0..batch.num_rows() {
+            updated.push((keys.value(row), vals.value(row)));
+        }
+    }
+    updated.sort_unstable();
+
+    let mut deleted = Vec::new();
+    let mut deleted_stream = delta.get_deleted_row_ids().await.unwrap();
+    while let Some(batch) = deleted_stream.try_next().await.unwrap() {
+        deleted.extend_from_slice(batch[ROW_ID].as_primitive::<UInt64Type>().values());
+    }
+    deleted.sort_unstable();
+
+    (inserted, updated, deleted)
+}
+
+async fn append_key_range(uri: &str, range: std::ops::Range<i32>) -> Dataset {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("i", DataType::Int32, false),
+        Field::new("j", DataType::Int32, false),
+    ]));
+    let count = (range.end - range.start) as usize;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(range.clone())),
+            Arc::new(Int32Array::from_iter_values(range)),
+        ],
+    )
+    .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: count,
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_update_external_lsm_delta_post_v1_compaction_and_noop() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use lance_table::format::LsmDomain;
+
+    let dir = TempStrDir::default();
+    let _ds = make_srid_multi_frag_dataset(dir.as_str(), 64, 4, true).await;
+    let ds = append_key_range(dir.as_str(), 256..260).await;
+    let pre_update_version = ds.version().version;
+    assert_eq!(pre_update_version, 3);
+    let before = read_all_rows_with_lineage(&ds).await;
+    assert_eq!(before.len(), 260);
+    assert_eq!(before[&0].2, 1);
+    assert_eq!(before[&257].2, 3);
+
+    // No-match control must not advance version or produce delta rows.
+    let noop = UpdateBuilder::new(Arc::new(ds))
+        .update_where("i < 0")
+        .unwrap()
+        .set("j", "i + 1000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(noop.rows_updated, 0);
+    assert_eq!(noop.new_dataset.version().version, pre_update_version);
+    let (ins, upd, del) = collect_delta_changes(&noop.new_dataset, pre_update_version).await;
+    assert!(ins.is_empty() && upd.is_empty() && del.is_empty());
+
+    // Update rows created at v1 and a row appended at v3.
+    let updated = UpdateBuilder::new(noop.new_dataset)
+        .update_where("i IN (0, 4, 257)")
+        .unwrap()
+        .set("j", "i + 1000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_updated, 3);
+    let update_version = updated.new_dataset.version().version;
+    assert_eq!(update_version, 4);
+
+    let (reopened, _) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let after = read_all_rows_with_lineage(&reopened).await;
+    assert_eq!(after.len(), 260);
+    for key in 0..260i32 {
+        let (val, rid, created, updated_v) = after[&key];
+        let (old_val, old_rid, old_created, old_updated) = before[&key];
+        assert_eq!(rid, old_rid, "stable row id changed for key {key}");
+        assert_eq!(created, old_created, "created_at changed for key {key}");
+        if matches!(key, 0 | 4 | 257) {
+            assert_eq!(val, key + 1000);
+            assert_eq!(updated_v, update_version);
+        } else {
+            assert_eq!(val, old_val);
+            assert_eq!(updated_v, old_updated);
+        }
+    }
+    let (ins, upd, del) = collect_delta_changes(&reopened, pre_update_version).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(0, 1000), (4, 1004), (257, 1257)]);
+
+    // Data compaction and metadata compaction must preserve row version metadata.
+    let mut compacted = Dataset::open(dir.as_str()).await.unwrap();
+    compact_files(&mut compacted, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    compacted
+        .compact_metadata(LsmDomain::Frag, Some(external_lsm_config()))
+        .await
+        .unwrap();
+
+    let (reopened_compacted, _) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let after_compaction = read_all_rows_with_lineage(&reopened_compacted).await;
+    assert_eq!(after_compaction, after);
+    let (ins, upd, del) = collect_delta_changes(&reopened_compacted, pre_update_version).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(0, 1000), (4, 1004), (257, 1257)]);
+
+    let historical = reopened_compacted
+        .checkout_version(pre_update_version)
+        .await
+        .unwrap();
+    assert_eq!(read_all_rows_with_lineage(&historical).await, before);
+}
+
+#[tokio::test]
+async fn test_update_external_lsm_spilled_lineage_delta_and_locality() {
+    let dir = TempStrDir::default();
+    let mut ds = make_srid_multi_frag_dataset(dir.as_str(), 64, 4, false).await;
+    let carriers = force_spill_all_fragments(&mut ds).await;
+    assert_eq!(carriers.len(), 64);
+    ds.upgrade_manifest_to_lsm(Some(external_lsm_config()))
+        .await
+        .unwrap();
+    let before = read_all_rows_with_lineage(&ds).await;
+    let pre_a = ds.version().version;
+
+    // Case A: writer-placed spilled output lineage (inline_max_bytes = 0).
+    let (cold_a, tracker_a) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let _ = tracker_a.incremental_stats();
+    let res_a = UpdateBuilder::new(cold_a)
+        .update_where("i IN (0, 1)")
+        .unwrap()
+        .set("j", "i + 1000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let stats_a = tracker_a.incremental_stats();
+    let touched_a: BTreeSet<u64> = [*carriers.keys().next().unwrap()].into_iter().collect();
+    assert_touched_and_untouched_staging_io(
+        &stats_a.requests,
+        &carriers,
+        &touched_a,
+        true,
+        true,
+        "external LSM spilled-output update",
+    );
+    let version_a = res_a.new_dataset.version().version;
+    let (reopened_a, _) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let after_a = read_all_rows_with_lineage(&reopened_a).await;
+    for key in [0i32, 1] {
+        assert_eq!(after_a[&key].0, key + 1000);
+        assert_eq!(after_a[&key].1, before[&key].1);
+        assert_eq!(after_a[&key].2, before[&key].2);
+        assert_eq!(after_a[&key].3, version_a);
+    }
+    let (ins, upd, del) = collect_delta_changes(&reopened_a, pre_a).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(0, 1000), (1, 1001)]);
+
+    // Case B: spilled source fragments -> inline output (exercises commit/lineage.rs on LSM).
+    let mut cfg_ds = Dataset::open(dir.as_str()).await.unwrap();
+    cfg_ds
+        .update_config([(SPILL_ROW_LINEAGE_CONFIG_KEY, "false")])
+        .await
+        .unwrap();
+    let pre_b = cfg_ds.version().version;
+    let (cold_b, tracker_b) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let _ = tracker_b.incremental_stats();
+    let res_b = UpdateBuilder::new(cold_b)
+        .update_where("i IN (4, 5)")
+        .unwrap()
+        .set("j", "i + 2000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let stats_b = tracker_b.incremental_stats();
+    let frag_1 = *carriers.keys().nth(1).unwrap();
+    let touched_b: BTreeSet<u64> = [frag_1].into_iter().collect();
+    assert_touched_and_untouched_staging_io(
+        &stats_b.requests,
+        &carriers,
+        &touched_b,
+        true,
+        false,
+        "external LSM spilled-source inline-output update",
+    );
+    let version_b = res_b.new_dataset.version().version;
+    let (reopened_b, _) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let after_b = read_all_rows_with_lineage(&reopened_b).await;
+    for key in [4i32, 5] {
+        assert_eq!(after_b[&key].0, key + 2000);
+        assert_eq!(after_b[&key].1, before[&key].1);
+        assert_eq!(after_b[&key].2, before[&key].2);
+        assert_eq!(after_b[&key].3, version_b);
+    }
+    let (ins, upd, del) = collect_delta_changes(&reopened_b, pre_b).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(4, 2004), (5, 2005)]);
+}
+
+#[tokio::test]
+async fn test_update_external_lsm_retry_after_append_stamps_winning_version() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use lance_table::format::LsmDomain;
+
+    let dir = TempStrDir::default();
+    let base = make_srid_multi_frag_dataset(dir.as_str(), 64, 4, true).await;
+    let pre_version = base.version().version;
+    assert_eq!(pre_version, 2);
+    let before = read_all_rows_with_lineage(&base).await;
+
+    // Prepare an uncommitted Update on the v2 snapshot.
+    let stale = Arc::new(Dataset::open(dir.as_str()).await.unwrap());
+    let executed = UpdateBuilder::new(stale.clone())
+        .update_where("i IN (0, 5)")
+        .unwrap()
+        .set("j", "i + 1000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute_uncommitted_with_artifacts()
+        .await
+        .unwrap();
+    let artifacts = executed.commit_artifacts();
+    let affected_rows = executed.uncommitted.affected_rows.clone();
+    let tx = super::super::build_update_transaction(executed.uncommitted, stale.table_view(), None)
+        .unwrap()
+        .unwrap();
+
+    // Concurrent winning append advances the table to v3.
+    let appended = append_key_range(dir.as_str(), 256..260).await;
+    let append_version = appended.version().version;
+    assert_eq!(append_version, 3);
+    let after_append = read_all_rows_with_lineage(&appended).await;
+
+    // Commit the stale update; rebase must land at v4 and stamp updated=4.
+    let committed = CommitBuilder::new(stale)
+        .with_affected_rows(affected_rows)
+        .with_inserted_row_count(0)
+        .with_artifacts(artifacts)
+        .execute(tx)
+        .await
+        .unwrap();
+    let update_version = committed.version().version;
+    assert_eq!(update_version, 4);
+
+    let (reopened, _) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let after = read_all_rows_with_lineage(&reopened).await;
+    assert_eq!(after.len(), 260);
+    let mut seen_ids = BTreeSet::new();
+    for key in 0..260i32 {
+        let (val, rid, created, updated_v) = after[&key];
+        assert!(seen_ids.insert(rid), "duplicate stable row id {rid}");
+        if matches!(key, 0 | 5) {
+            assert_eq!(val, key + 1000);
+            assert_eq!(rid, before[&key].1);
+            assert_eq!(created, 1);
+            assert_eq!(updated_v, update_version);
+        } else if key >= 256 {
+            assert_eq!(val, key);
+            assert_eq!(rid, after_append[&key].1);
+            assert_eq!(created, append_version);
+            assert_eq!(updated_v, append_version);
+        } else {
+            assert_eq!(val, before[&key].0);
+            assert_eq!(rid, before[&key].1);
+            assert_eq!(created, 1);
+            assert_eq!(updated_v, 1);
+        }
+    }
+
+    let (ins, upd, del) = collect_delta_changes(&reopened, pre_version).await;
+    assert_eq!(ins, vec![256, 257, 258, 259]);
+    assert_eq!(upd, vec![(0, 1000), (5, 1005)]);
+    assert!(del.is_empty());
+
+    let (ins, upd, del) = collect_delta_changes(&reopened, append_version).await;
+    assert!(ins.is_empty());
+    assert_eq!(upd, vec![(0, 1000), (5, 1005)]);
+    assert!(del.is_empty());
+
+    let mut compacted = Dataset::open(dir.as_str()).await.unwrap();
+    compact_files(&mut compacted, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    compacted
+        .compact_metadata(LsmDomain::Frag, Some(external_lsm_config()))
+        .await
+        .unwrap();
+    let (reopened_compacted, _) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let (ins, upd, del) = collect_delta_changes(&reopened_compacted, pre_version).await;
+    assert_eq!(ins, vec![256, 257, 258, 259]);
+    assert_eq!(upd, vec![(0, 1000), (5, 1005)]);
+    assert!(del.is_empty());
+    let (ins, upd, del) = collect_delta_changes(&reopened_compacted, append_version).await;
+    assert!(ins.is_empty());
+    assert_eq!(upd, vec![(0, 1000), (5, 1005)]);
+    assert!(del.is_empty());
+
+    let hist_v2 = reopened_compacted
+        .checkout_version(pre_version)
+        .await
+        .unwrap();
+    assert_eq!(read_all_rows_with_lineage(&hist_v2).await, before);
+    let hist_v3 = reopened_compacted
+        .checkout_version(append_version)
+        .await
+        .unwrap();
+    assert_eq!(read_all_rows_with_lineage(&hist_v3).await, after_append);
+}
+
+async fn make_srid_three_col_dataset(
+    uri: &str,
+    num_frags: i32,
+    rows_per_frag: i32,
+    external_lsm: bool,
+) -> Dataset {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("i", DataType::Int32, false),
+        Field::new("j", DataType::Int32, false),
+        Field::new("keep", DataType::Int32, false),
+    ]));
+    let total = num_frags * rows_per_frag;
+    let vals = Arc::new(Int32Array::from_iter_values(0..total));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![vals.clone(), vals.clone(), vals]).unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: rows_per_frag as usize,
+            mode: WriteMode::Create,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if external_lsm {
+        ds.upgrade_manifest_to_lsm(Some(external_lsm_config()))
+            .await
+            .unwrap();
+    }
+    ds
+}
+
+fn patch_batch(key: i32, new_j: i32) -> (RecordBatch, Arc<ArrowSchema>) {
+    let src_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("i", DataType::Int32, false),
+        Field::new("j", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        src_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![key])),
+            Arc::new(Int32Array::from(vec![new_j])),
+        ],
+    )
+    .unwrap();
+    (batch, src_schema)
+}
+
+async fn read_three_col_rows(dataset: &Dataset) -> BTreeMap<i32, (i32, i32, u64, u64, u64)> {
+    let batches = dataset
+        .scan()
+        .project(&[
+            "i",
+            "j",
+            "keep",
+            ROW_ID,
+            ROW_CREATED_AT_VERSION,
+            ROW_LAST_UPDATED_AT_VERSION,
+        ])
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut rows = BTreeMap::new();
+    for batch in batches {
+        let i_col = batch
+            .column_by_name("i")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let j_col = batch
+            .column_by_name("j")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let keep_col = batch
+            .column_by_name("keep")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let id_col = batch
+            .column_by_name(ROW_ID)
+            .unwrap()
+            .as_primitive::<UInt64Type>();
+        let created_col = batch
+            .column_by_name(ROW_CREATED_AT_VERSION)
+            .unwrap()
+            .as_primitive::<UInt64Type>();
+        let updated_col = batch
+            .column_by_name(ROW_LAST_UPDATED_AT_VERSION)
+            .unwrap()
+            .as_primitive::<UInt64Type>();
+        for idx in 0..batch.num_rows() {
+            rows.insert(
+                i_col.value(idx),
+                (
+                    j_col.value(idx),
+                    keep_col.value(idx),
+                    id_col.value(idx),
+                    created_col.value(idx),
+                    updated_col.value(idx),
+                ),
+            );
+        }
+    }
+    rows
+}
+
+async fn append_three_col_range(uri: &str, range: std::ops::Range<i32>) -> Dataset {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("i", DataType::Int32, false),
+        Field::new("j", DataType::Int32, false),
+        Field::new("keep", DataType::Int32, false),
+    ]));
+    let vals = Arc::new(Int32Array::from_iter_values(range));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![vals.clone(), vals.clone(), vals]).unwrap();
+    let mut ds = Dataset::open(uri).await.unwrap();
+    ds.append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+        .await
+        .unwrap();
+    ds
+}
+
+#[tokio::test]
+async fn test_rewrite_columns_external_lsm_lifecycle_compaction_and_rebase() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::{MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched};
+    use lance_table::format::LsmDomain;
+
+    let dir = TempStrDir::default();
+    let base = make_srid_three_col_dataset(dir.as_str(), 64, 4, true).await;
+    let pack_paths = frag_l2_pack_paths(&base).await;
+    assert_eq!(pack_paths.len(), 4, "expected 4 external L2 SST packs");
+    let before = read_three_col_rows(&base).await;
+    let v_base = base.version().version;
+    assert_eq!(v_base, 2);
+
+    // 1. MergeInsertBuilder with RewriteColumns touching fragment 0 (key 1).
+    let (cold_merge, _) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let (src_a, src_schema_a) = patch_batch(1, 1001);
+    let (after_merge_ds, stats) = MergeInsertBuilder::try_new(cold_merge, vec!["i".to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new([Ok(src_a)], src_schema_a))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    let v_merge = after_merge_ds.version().version;
+    assert_eq!(v_merge, 3);
+
+    let (reopened_merge, _) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let rows_merge = read_three_col_rows(&reopened_merge).await;
+    assert_eq!(rows_merge.len(), 256);
+    for key in 0..256i32 {
+        let (j, keep, rid, created, updated) = rows_merge[&key];
+        assert_eq!(keep, key);
+        assert_eq!(rid, before[&key].2);
+        assert_eq!(created, 1);
+        if key == 1 {
+            assert_eq!(j, 1001);
+            assert_eq!(updated, v_merge);
+        } else {
+            assert_eq!(j, key);
+            assert_eq!(updated, 1);
+        }
+    }
+    let (ins, upd, del) = collect_delta_changes(&reopened_merge, v_base).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(1, 1001)]);
+
+    // 2. Direct Operation::Update with RewriteColumns touching fragment 1 (key 5),
+    // verifying commit reads only touched L2 pack(s) on a cold handle.
+    let (cold_direct, _) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let mut frag_1 = cold_direct.get_fragment(1).unwrap();
+    let (src_b, src_schema_b) = patch_batch(5, 1005);
+    let out_b = frag_1
+        .update_columns_with_offsets(
+            RecordBatchIterator::new([Ok(src_b)], src_schema_b),
+            "i",
+            "i",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_b.matched_offsets.iter().collect::<Vec<_>>(), [1]);
+    let op_b = Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![out_b.fragment],
+        new_fragments: vec![],
+        fields_modified: out_b.fields_modified,
+        mem_wal_dir_id: None,
+        compacted_sstables: vec![],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: Some(UpdateMode::RewriteColumns),
+        inserted_rows_filter: None,
+        updated_fragment_offsets: Some(UpdatedFragmentOffsets(
+            [(1, out_b.matched_offsets)].into_iter().collect(),
+        )),
+    };
+    let (cold_commit, tracker_commit) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let _ = tracker_commit.incremental_stats();
+    let direct_ds = CommitBuilder::new(cold_commit)
+        .with_max_retries(3)
+        .execute(Transaction::new_from_version(v_merge, op_b))
+        .await
+        .unwrap();
+    let direct_stats = tracker_commit.incremental_stats();
+    let (_meta_reads, touched_packs) =
+        meta_and_pack_read_stats(&direct_stats.requests, &pack_paths);
+    assert_eq!(
+        touched_packs.len(),
+        1,
+        "direct RewriteColumns commit should read exactly 1 of {} packs: {touched_packs:?}",
+        pack_paths.len()
+    );
+    let v_direct = direct_ds.version().version;
+    assert_eq!(v_direct, 4);
+
+    let (reopened_direct, _) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let (ins, upd, del) = collect_delta_changes(&reopened_direct, v_merge).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(5, 1005)]);
+
+    // 3. Competing-append rebase on direct RewriteColumns touching fragment 2 (key 9).
+    let (stale, _) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let mut frag_2 = stale.get_fragment(2).unwrap();
+    let (src_c, src_schema_c) = patch_batch(9, 1009);
+    let out_c = frag_2
+        .update_columns_with_offsets(
+            RecordBatchIterator::new([Ok(src_c)], src_schema_c),
+            "i",
+            "i",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_c.matched_offsets.iter().collect::<Vec<_>>(), [1]);
+    let op_c = Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![out_c.fragment],
+        new_fragments: vec![],
+        fields_modified: out_c.fields_modified,
+        mem_wal_dir_id: None,
+        compacted_sstables: vec![],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: Some(UpdateMode::RewriteColumns),
+        inserted_rows_filter: None,
+        updated_fragment_offsets: Some(UpdatedFragmentOffsets(
+            [(2, out_c.matched_offsets)].into_iter().collect(),
+        )),
+    };
+    let appended = append_three_col_range(dir.as_str(), 256..260).await;
+    let v_append = appended.version().version;
+    assert_eq!(v_append, 5);
+    let after_append = read_three_col_rows(&appended).await;
+
+    let rebased = CommitBuilder::new(stale)
+        .with_max_retries(3)
+        .execute(Transaction::new_from_version(v_direct, op_c))
+        .await
+        .unwrap();
+    let v_rebase = rebased.version().version;
+    assert_eq!(v_rebase, 6);
+
+    let (reopened_rebase, _) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let rows_rebase = read_three_col_rows(&reopened_rebase).await;
+    assert_eq!(rows_rebase.len(), 260);
+    for key in 0..260i32 {
+        let (j, keep, rid, created, updated) = rows_rebase[&key];
+        assert_eq!(keep, key);
+        if key == 1 {
+            assert_eq!(
+                (j, rid, created, updated),
+                (1001, before[&key].2, 1, v_merge)
+            );
+        } else if key == 5 {
+            assert_eq!(
+                (j, rid, created, updated),
+                (1005, before[&key].2, 1, v_direct)
+            );
+        } else if key == 9 {
+            assert_eq!(
+                (j, rid, created, updated),
+                (1009, before[&key].2, 1, v_rebase)
+            );
+        } else if key >= 256 {
+            assert_eq!(
+                (j, rid, created, updated),
+                (key, after_append[&key].2, v_append, v_append)
+            );
+        } else {
+            assert_eq!((j, rid, created, updated), (key, before[&key].2, 1, 1));
+        }
+    }
+    let (ins, upd, del) = collect_delta_changes(&reopened_rebase, v_direct).await;
+    assert_eq!(ins, vec![256, 257, 258, 259]);
+    assert_eq!(upd, vec![(9, 1009)]);
+    assert!(del.is_empty());
+    let (ins, upd, del) = collect_delta_changes(&reopened_rebase, v_append).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(9, 1009)]);
+
+    // 4. Data and metadata compaction + cold reopen preserve rows, lineage, and deltas.
+    let mut compacted = Dataset::open(dir.as_str()).await.unwrap();
+    compact_files(&mut compacted, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    compacted
+        .compact_metadata(LsmDomain::Frag, Some(external_lsm_config()))
+        .await
+        .unwrap();
+    let (reopened_compacted, _) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    assert_eq!(read_three_col_rows(&reopened_compacted).await, rows_rebase);
+    let (ins, upd, del) = collect_delta_changes(&reopened_compacted, v_append).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(9, 1009)]);
+    let (ins, upd, del) = collect_delta_changes(&reopened_compacted, v_base).await;
+    assert_eq!(ins, vec![256, 257, 258, 259]);
+    assert_eq!(upd, vec![(1, 1001), (5, 1005), (9, 1009)]);
+    assert!(del.is_empty());
+
+    let hist_base = reopened_compacted.checkout_version(v_base).await.unwrap();
+    assert_eq!(read_three_col_rows(&hist_base).await, before);
+}
+
+#[tokio::test]
+async fn test_rewrite_columns_external_lsm_spilled_lineage_and_bounds() {
+    let dir = TempStrDir::default();
+    let mut ds = make_srid_multi_frag_dataset(dir.as_str(), 64, 4, false).await;
+    let carriers = force_spill_all_fragments(&mut ds).await;
+    assert_eq!(carriers.len(), 64);
+    ds.upgrade_manifest_to_lsm(Some(external_lsm_config()))
+        .await
+        .unwrap();
+    let pack_paths = frag_l2_pack_paths(&ds).await;
+    assert_eq!(pack_paths.len(), 4);
+    let before = read_all_rows_with_lineage(&ds).await;
+    let v_pre = ds.version().version;
+
+    // Direct RewriteColumns touching the first fragment (key 1) on spilled lineage.
+    let frag_id = *carriers.keys().next().unwrap();
+    let cold_stage = Dataset::open(dir.as_str()).await.unwrap();
+    let mut frag = cold_stage.get_fragment(frag_id as usize).unwrap();
+    let (src, src_schema) = patch_batch(1, 1001);
+    let out = frag
+        .update_columns_with_offsets(RecordBatchIterator::new([Ok(src)], src_schema), "i", "i")
+        .await
+        .unwrap();
+    assert_eq!(out.matched_offsets.iter().collect::<Vec<_>>(), [1]);
+    let op = Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![out.fragment.clone()],
+        new_fragments: vec![],
+        fields_modified: out.fields_modified.clone(),
+        mem_wal_dir_id: None,
+        compacted_sstables: vec![],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: Some(UpdateMode::RewriteColumns),
+        inserted_rows_filter: None,
+        updated_fragment_offsets: Some(UpdatedFragmentOffsets(
+            [(frag_id, out.matched_offsets)].into_iter().collect(),
+        )),
+    };
+    let (cold_commit, tracker) =
+        open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let _ = tracker.incremental_stats();
+    let committed = CommitBuilder::new(cold_commit)
+        .execute(Transaction::new_from_version(v_pre, op))
+        .await
+        .unwrap();
+    let stats = tracker.incremental_stats();
+    let (_meta_reads, touched_packs) = meta_and_pack_read_stats(&stats.requests, &pack_paths);
+    assert_eq!(
+        touched_packs.len(),
+        1,
+        "spilled RewriteColumns commit should read exactly 1 of {} packs: {touched_packs:?}",
+        pack_paths.len()
+    );
+    let untouched_carriers: BTreeSet<String> = carriers
+        .iter()
+        .filter(|(fid, _)| **fid != frag_id)
+        .flat_map(|(_, paths)| paths.iter().cloned())
+        .collect();
+    let untouched_reads = matching_carrier_reads(&stats.requests, &untouched_carriers);
+    assert!(
+        untouched_reads.is_empty(),
+        "spilled RewriteColumns commit read untouched carriers: {untouched_reads:?}"
+    );
+    let touched_carriers: BTreeSet<String> = carriers[&frag_id].iter().cloned().collect();
+    let touched_reads = matching_carrier_reads(&stats.requests, &touched_carriers);
+    assert!(
+        !touched_reads.is_empty(),
+        "spilled RewriteColumns commit should read touched fragment {frag_id} carrier"
+    );
+    let v_upd = committed.version().version;
+
+    let (reopened, _) = open_tracked_dataset(dir.as_str(), Arc::new(Session::default())).await;
+    let after = read_all_rows_with_lineage(&reopened).await;
+    for key in 0..256i32 {
+        let (j, rid, created, updated) = after[&key];
+        let (old_j, old_rid, old_created, old_updated) = before[&key];
+        assert_eq!(rid, old_rid);
+        assert_eq!(created, old_created);
+        if key == 1 {
+            assert_eq!(j, 1001);
+            assert_eq!(updated, v_upd);
+        } else {
+            assert_eq!(j, old_j);
+            assert_eq!(updated, old_updated);
+        }
+    }
+    let (ins, upd, del) = collect_delta_changes(&reopened, v_pre).await;
+    assert!(ins.is_empty() && del.is_empty());
+    assert_eq!(upd, vec![(1, 1001)]);
+
+    // Out-of-bounds offset must be rejected with InvalidInput matching Flat.
+    let bad_op = Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![out.fragment],
+        new_fragments: vec![],
+        fields_modified: out.fields_modified,
+        mem_wal_dir_id: None,
+        compacted_sstables: vec![],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: Some(UpdateMode::RewriteColumns),
+        inserted_rows_filter: None,
+        updated_fragment_offsets: Some(UpdatedFragmentOffsets(
+            [(frag_id, roaring::RoaringBitmap::from_iter([4u32]))]
+                .into_iter()
+                .collect(),
+        )),
+    };
+    let err = CommitBuilder::new(reopened)
+        .execute(Transaction::new_from_version(v_upd, bad_op))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+    assert!(
+        err.to_string().contains(&format!(
+            "updatedFragmentOffsets max offset 4 exceeds fragment {frag_id} limit 4"
+        )),
+        "got {err}"
+    );
+}

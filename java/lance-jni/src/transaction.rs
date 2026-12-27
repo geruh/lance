@@ -1363,6 +1363,9 @@ fn convert_to_java_operation_inner<'local>(
         Operation::CompositeOperation(_) => Err(Error::unsupported_error(
             "CompositeOperation transactions are not exposed to the Java bindings".to_string(),
         )),
+        Operation::CompactMetadata { .. } => Err(Error::unsupported_error(
+            "CompactMetadata transactions are not exposed to the Java bindings".to_string(),
+        )),
     }
 }
 
@@ -2404,13 +2407,15 @@ fn convert_to_rust_operation(
             )?;
             let retained_files = if field_id_remap.is_empty() {
                 HashSet::new()
-            } else {
-                manifest
-                    .into_iter()
-                    .flat_map(|manifest| manifest.fragments.iter())
+            } else if let Some(read_dataset) = read_dataset.as_ref() {
+                let resolved_fragments = block_on(read_dataset.inner.resolve_fragments())?;
+                resolved_fragments
+                    .iter()
                     .flat_map(|fragment| fragment.referenced_lance_files())
                     .map(|file| (file.base_id, file.path.clone()))
                     .collect()
+            } else {
+                HashSet::new()
             };
             remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files)?;
             Operation::Merge {

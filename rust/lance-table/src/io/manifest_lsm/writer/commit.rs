@@ -1372,11 +1372,10 @@ mod tests {
         assert_eq!(resolved4.len(), 1);
         assert_eq!(resolved4[0].physical_rows, Some(7));
 
-        // While FLAG_MANIFEST_LSM remains unsupported before final enablement,
-        // restoring from an LSM target is refused by feature-flag validation,
-        // whereas restoring from a flat snapshot succeeds cleanly.
+        // With FLAG_MANIFEST_LSM enabled, restoring from both an LSM target and
+        // a flat snapshot succeeds cleanly.
         let build_cfg = ManifestBuildConfig::default().with_timestamp_nanos(400);
-        let lsm_restore_err = build_lsm_restore_manifest(
+        let v5_from_lsm = build_lsm_restore_manifest(
             &store,
             &base,
             &reader,
@@ -1388,11 +1387,12 @@ mod tests {
             &cfg,
         )
         .await
-        .unwrap_err();
-        assert!(
-            matches!(lsm_restore_err, Error::NotSupported { .. })
-                && lsm_restore_err.to_string().contains("FLAG_MANIFEST_LSM"),
-            "{lsm_restore_err}"
+        .unwrap();
+        assert_eq!(v5_from_lsm.version, 5);
+        let resolved_lsm = reader.resolve_all_fragments(&v5_from_lsm).await.unwrap();
+        assert_eq!(
+            resolved_lsm.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![0, 1]
         );
 
         let v5 = build_lsm_restore_manifest(

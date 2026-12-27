@@ -61,10 +61,17 @@ fn open_overlay_writer<'local>(
 
     let dataset = clone_dataset(env, jdataset)?;
     let fragment_id = fragment_id as u32;
-    let fragment = dataset
-        .inner
-        .get_fragment(fragment_id as usize)
-        .ok_or_else(|| Error::input_error(format!("Fragment not found: {fragment_id}")))?;
+    let meta = block_on(
+        dataset
+            .inner
+            .table_view()
+            .load_fragment(u64::from(fragment_id)),
+    )?
+    .ok_or_else(|| Error::input_error(format!("Fragment not found: {fragment_id}")))?;
+    let fragment = lance::dataset::fragment::FileFragment::new(
+        std::sync::Arc::new(dataset.inner.clone()),
+        meta.into_owned(),
+    );
     let dataset_schema = fragment.dataset().schema();
     let fields = columns
         .iter()

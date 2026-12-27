@@ -50,6 +50,7 @@ pub type LsmBorrowedSlots<'a> = (
 #[derive(Default)]
 struct LsmBorrowedViewCache {
     cell: OnceLock<LsmBorrowedViewSlot>,
+    flat_bitmap: OnceLock<Arc<roaring::RoaringBitmap>>,
 }
 
 struct LsmBorrowedViewSlot {
@@ -582,6 +583,20 @@ impl Manifest {
         self.fragment_offsets = compute_fragment_offsets(&[]);
         self.encoded_fragments = EncodedFragmentCache::default();
         self.lsm_borrowed_view = LsmBorrowedViewCache::default();
+    }
+
+    /// Lazy fragment bitmap for a hand-swapped Flat manifest (`!is_same_manifest`).
+    /// Owned by the manifest so swapping frees it with zero growth on `TableState`.
+    #[doc(hidden)]
+    pub fn detached_flat_fragment_bitmap(&self) -> &Arc<roaring::RoaringBitmap> {
+        self.lsm_borrowed_view.flat_bitmap.get_or_init(|| {
+            Arc::new(
+                self.fragments
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+            )
+        })
     }
 
     /// Borrow or initialize the store/root-scoped sync fragment view for a

@@ -162,3 +162,104 @@ pub(super) async fn validate_and_resolve_physical_rows(
     }
     Ok(fragments)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance_select::RowSetOps;
+    use lance_table::io::manifest_lsm::LsmConfig;
+
+    use super::*;
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::dataset::{WriteMode, WriteParams};
+
+    async fn write_external_lsm(uri: &str) -> usize {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch_schema = Arc::clone(&schema);
+        let batches = (0..3).map(move |i| {
+            Ok(RecordBatch::try_new(
+                Arc::clone(&batch_schema),
+                vec![Arc::new(Int32Array::from(vec![
+                    i * 4,
+                    i * 4 + 1,
+                    i * 4 + 2,
+                    i * 4 + 3,
+                ]))],
+            )
+            .unwrap())
+        });
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(batches, schema),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Create,
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.upgrade_manifest_to_lsm(Some(LsmConfig {
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        ds.count_fragments()
+    }
+
+    #[tokio::test]
+    async fn slice_validation_batches_and_propagates_storage_errors() {
+        let tmp = lance_core::utils::tempfile::TempStrDir::default();
+        let uri = format!("{tmp}/lsm_slice_validation");
+        assert_eq!(write_external_lsm(&uri).await, 3);
+
+        // Cold reopen: valid batched lookup succeeds without hydrating full inventory.
+        let ds = DatasetBuilder::from_uri(&uri).load().await.unwrap();
+        let slices = [
+            FragmentSlice {
+                fragment_id: 2,
+                row_offset: 1,
+                row_count: 2,
+            },
+            FragmentSlice {
+                fragment_id: 0,
+                row_offset: 0,
+                row_count: 2,
+            },
+        ];
+        let rows = physical_rows_from_slices(&ds, &slices).await.unwrap();
+        assert_eq!(rows.len(), Some(4));
+        validate_physical_rows(&ds, &rows).await.unwrap();
+
+        // Missing fragment ID returns InvalidInput.
+        let missing_slice = [FragmentSlice {
+            fragment_id: 99,
+            row_offset: 0,
+            row_count: 1,
+        }];
+        let err = physical_rows_from_slices(&ds, &missing_slice)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        let mut missing_rows = RowAddrTreeMap::new();
+        missing_rows.insert_bitmap(99, RoaringBitmap::from_iter([0]));
+        let err = validate_physical_rows(&ds, &missing_rows)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        // Hide _meta/sst on a fresh cold reopen: both functions must return Err, not panic.
+        std::fs::rename(format!("{uri}/_meta/sst"), format!("{uri}/_meta/hidden")).unwrap();
+        let cold = DatasetBuilder::from_uri(&uri).load().await.unwrap();
+        let err = physical_rows_from_slices(&cold, &slices).await.unwrap_err();
+        assert!(!err.to_string().is_empty(), "{err}");
+        let err = validate_physical_rows(&cold, &rows).await.unwrap_err();
+        assert!(!err.to_string().is_empty(), "{err}");
+    }
+}

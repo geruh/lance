@@ -339,7 +339,7 @@ async fn run_capturing(
     let warnings = CapturedWarnings::default();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     let _guard = tracing::subscriber::set_default(subscriber);
-    let result = run(path, kind, stale).await;
+    let result = Box::pin(run(path, kind, stale)).await;
     (result, warnings)
 }
 
@@ -443,7 +443,7 @@ async fn replayed_segment_commits_do_not_walk_table_history(
         append(&mut dataset, start, ROWS_PER_FILE as i32).await;
     }
 
-    let (result, warnings) = run_capturing(path, kind, &mut stale).await;
+    let (result, warnings) = Box::pin(run_capturing(path, kind, &mut stale)).await;
     result.unwrap();
 
     let walks = warnings
@@ -489,7 +489,7 @@ async fn replayed_segment_commits_serve_values_rewritten_concurrently(
     rewrite(dataset, &keys, concurrent).await;
     let before = segment_ids(&stale, &kind.index_name()).await;
 
-    match run(path, kind, &mut stale).await {
+    match Box::pin(run(path, kind, &mut stale)).await {
         Ok(()) => {}
         Err(crate::Error::CommitConflict { .. } | crate::Error::RetryableCommitConflict { .. }) => {
             return;

@@ -1023,7 +1023,7 @@ fn supported_flags_when(overlay_enabled: bool) -> u64 {
     mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, true);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
-    mark_supported(&mut supported, FLAG_MANIFEST_LSM, false);
+    mark_supported(&mut supported, FLAG_MANIFEST_LSM, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
     mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, true);
@@ -2145,26 +2145,15 @@ mod tests {
     }
 
     #[test]
-    fn test_manifest_lsm_flag_is_unsupported_and_paired() {
+    fn test_manifest_lsm_flag_is_supported_and_paired() {
         assert_eq!(FLAG_MANIFEST_LSM, 4096);
         assert_eq!(
             FLAG_MANIFEST_LSM & (FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX),
             0
         );
-        assert!(!can_read_dataset(FLAG_MANIFEST_LSM));
-        assert!(!can_write_dataset(FLAG_MANIFEST_LSM));
-
-        // Readers and writers before enablement must refuse FLAG_MANIFEST_LSM
-        // with a clear NotSupported error citing the flag name.
-        let write_err = ensure_supported_writer_flags(FLAG_MANIFEST_LSM).unwrap_err();
-        assert!(
-            matches!(write_err, Error::NotSupported { .. }),
-            "{write_err:?}"
-        );
-        assert!(
-            write_err.to_string().contains("FLAG_MANIFEST_LSM"),
-            "{write_err}"
-        );
+        assert!(can_read_dataset(FLAG_MANIFEST_LSM));
+        assert!(can_write_dataset(FLAG_MANIFEST_LSM));
+        ensure_supported_writer_flags(FLAG_MANIFEST_LSM).unwrap();
 
         let mut lsm_manifest = empty_manifest();
         lsm_manifest.reader_feature_flags = FLAG_MANIFEST_LSM;
@@ -2181,12 +2170,8 @@ mod tests {
                 fragment_l0_tail: Vec::new(),
                 index_l0_tail: Vec::new(),
             }));
-        let err = ensure_can_read_manifest(&lsm_manifest).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
-        assert!(err.to_string().contains("FLAG_MANIFEST_LSM"), "{err}");
-        let err = ensure_can_write_manifest(&lsm_manifest).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
-        assert!(err.to_string().contains("FLAG_MANIFEST_LSM"), "{err}");
+        ensure_can_read_manifest(&lsm_manifest).unwrap();
+        ensure_can_write_manifest(&lsm_manifest).unwrap();
 
         // Half-set LSM bit and missing payload must fail closed as corrupt.
         let mut half_reader = empty_manifest();

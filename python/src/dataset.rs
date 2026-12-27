@@ -3829,7 +3829,10 @@ impl Dataset {
     #[pyo3(signature = (filter=None))]
     fn fragment_ids(&self, filter: Option<&Bound<'_, PyAny>>) -> PyResult<crate::bitmap::PyBitmap> {
         let Some(filter) = filter else {
-            return Ok(crate::bitmap::PyBitmap(self.ds.fragment_bitmap().clone()));
+            let bitmap = rt()
+                .block_on(None, self.ds.table_view().resolve_fragment_bitmap())?
+                .infer_error()?;
+            return Ok(crate::bitmap::PyBitmap(bitmap));
         };
         let filter = if let Ok(sql) = filter.cast::<PyString>() {
             ExprFilter::Sql(sql.to_str()?.to_owned())
@@ -3946,9 +3949,11 @@ impl Dataset {
         let candidates = filter
             .map(|filter| self.fragment_ids(Some(filter)))
             .transpose()?;
-        Ok(self
-            .ds
-            .iter_fragments()
+        let fragments = rt()
+            .block_on(None, self.ds.resolve_fragments())?
+            .infer_error()?;
+        Ok(fragments
+            .iter()
             .filter(|fragment| {
                 candidates
                     .as_ref()
@@ -3961,11 +3966,28 @@ impl Dataset {
     }
 
     fn get_fragment(self_: PyRef<'_, Self>, fragment_id: usize) -> PyResult<Option<FileFragment>> {
-        if let Some(fragment) = self_.ds.get_fragment(fragment_id) {
-            Ok(Some(FileFragment::new(fragment)))
-        } else {
-            Ok(None)
-        }
+        let fragment = rt()
+            .block_on(
+                None,
+                self_.ds.table_view().load_fragment(fragment_id as u64),
+            )?
+            .infer_error()?;
+        Ok(fragment.map(|meta| {
+            FileFragment::new(LanceFileFragment::new(self_.ds.clone(), meta.into_owned()))
+        }))
+    }
+
+    #[pyo3(signature = (force_external=false))]
+    fn _upgrade_manifest_to_lsm(&mut self, py: Python<'_>, force_external: bool) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        let config = force_external.then(|| lance_table::io::manifest_lsm::LsmConfig {
+            inline_micro_table_bytes: 0,
+            ..Default::default()
+        });
+        rt().block_on(Some(py), new_self.upgrade_manifest_to_lsm(config))?
+            .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
     }
 
     fn index_cache_entry_count(&self) -> PyResult<usize> {
