@@ -790,13 +790,16 @@ impl<'a> FrontierScanContext<'a> {
         // 3b. Overlay-stale rows inside indexed segments (re-scored from current data).
         if !self.resolved.stale_rows.is_empty() {
             let physical_map = self.resolved.stale_rows.physical_rows();
+            let stale_ids: Vec<u64> = physical_map.keys().map(|&id| u64::from(id)).collect();
             let stale_frags: Vec<Fragment> = self
                 .scanner
                 .dataset
-                .fragments()
-                .iter()
-                .filter(|f| physical_map.contains_key(&(f.id as u32)))
-                .cloned()
+                .table_view()
+                .load_fragments(&stale_ids)
+                .await?
+                .into_iter()
+                .flatten()
+                .map(std::borrow::Cow::into_owned)
                 .collect();
             if !stale_frags.is_empty() {
                 let allow_mask =
@@ -1428,7 +1431,7 @@ impl Scanner {
                         chosen_index_metric = Some(index_metric);
                         let all_segs = self.dataset.load_indices_by_name(&index.name).await?;
                         let index_segments = self.retain_relevant_index_segments(all_segs);
-                        let index_frags = self.get_indexed_frags(&index_segments);
+                        let index_frags = self.get_indexed_frags(&index_segments).await?;
                         if !index_segments.is_empty() && !index_frags.is_empty() {
                             Some((index.name.clone(), index_segments, index_metric))
                         } else {
@@ -1522,7 +1525,7 @@ impl Scanner {
                 fallback_fragments = self
                     .fragments_missing_from_index_segments(&index_name, &non_def_segments)
                     .await?;
-                stale_rows = self.overlay_stale_vector_rows(&non_def_segments)?;
+                stale_rows = self.overlay_stale_vector_rows(&non_def_segments).await?;
                 (native_distance_scale, ann_score_scale) = self
                     .indexed_distance_scales(&resolved_query, &non_def_segments)
                     .await?;
@@ -1657,13 +1660,13 @@ impl Scanner {
             } else if self.index_segments.is_none() {
                 // Automatic selection with only definition-only segment(s) falls back to flat scan;
                 // explicit `with_index_segments` preserves its empty scope (0 rows).
-                fallback_fragments = self.dataset.fragments().as_ref().clone();
+                fallback_fragments = self.dataset.resolve_fragments().await?.as_ref().clone();
             }
         } else {
-            fallback_fragments = self
-                .fragments
-                .clone()
-                .unwrap_or_else(|| self.dataset.fragments().as_ref().clone());
+            fallback_fragments = match self.fragments.clone() {
+                Some(frags) => frags,
+                None => self.dataset.resolve_fragments().await?.as_ref().clone(),
+            };
         }
 
         let is_quantized = resolved_segments

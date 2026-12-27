@@ -1184,14 +1184,16 @@ impl SelectionVectorToPrefilter {
             MaskDomain::RowAddress => prefilter_upper_in_coverage(result.upper, &covered),
             // Match prefilter_upper_in_coverage: restrict only allow lists.
             // Block lists keep all exclusions, even outside the covered fragments.
-            MaskDomain::RowId
-                if !self.is_union
-                    && result.upper.allow_list().is_some()
-                    && covered != **self.dataset.fragment_bitmap() =>
-            {
-                let selection =
-                    PrefilterUnionExec::selection(self.dataset, covered, MaskDomain::RowId).await?;
-                result.upper.intersect_with(&selection)
+            MaskDomain::RowId if !self.is_union && result.upper.allow_list().is_some() => {
+                let live_fragments = self.dataset.resolve_fragment_bitmap().await?;
+                if covered != *live_fragments {
+                    let selection =
+                        PrefilterUnionExec::selection(self.dataset, covered, MaskDomain::RowId)
+                            .await?;
+                    result.upper.intersect_with(&selection)
+                } else {
+                    result.upper
+                }
             }
             MaskDomain::RowId => result.upper,
         };

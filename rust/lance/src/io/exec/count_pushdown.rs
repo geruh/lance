@@ -191,8 +191,10 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         return Ok(None);
     }
     let dataset = filtered_read.dataset().clone();
-    let dataset_fragments: RoaringBitmap =
-        dataset.fragments().iter().map(|f| f.id as u32).collect();
+    let Some(dataset_fragments_ref) = dataset.table_view().cached_fragment_bitmap() else {
+        return Ok(None);
+    };
+    let dataset_fragments = dataset_fragments_ref.as_ref().clone();
     let fragment_scope = if let Some(fragments) = options.fragments.as_ref() {
         let fragment_scope = fragments
             .iter()
@@ -202,15 +204,17 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         // resolves fragment IDs against the current manifest instead of using
         // the descriptors supplied to FilteredReadExec.
         let has_duplicate_fragments = fragment_scope.len() != fragments.len() as u64;
+        let Some(cached_fragments) = dataset.table_view().cached_fragments() else {
+            return Ok(None);
+        };
         let descriptors_are_current = fragments.iter().all(|fragment| {
             let Ok(fragment_id) = u32::try_from(fragment.id) else {
                 return false;
             };
-            if !dataset.fragment_bitmap().contains(fragment_id) {
+            if !dataset_fragments_ref.contains(fragment_id) {
                 return false;
             }
-            let fragment_index = dataset.fragment_bitmap().rank(fragment_id) as usize - 1;
-            dataset.fragments().get(fragment_index) == Some(fragment)
+            cached_fragments.iter().find(|f| f.id == fragment.id) == Some(fragment)
         });
         if has_duplicate_fragments || !descriptors_are_current {
             return Ok(None);
@@ -362,14 +366,21 @@ fn build_scan_branch(
     aggr_exprs: Vec<Arc<AggregateFunctionExpr>>,
 ) -> DFResult<Arc<dyn ExecutionPlan>> {
     let dataset = filtered_read.dataset().clone();
-    let uncovered_fragments: Vec<_> = dataset
-        .fragments()
-        .iter()
-        .filter(|f| uncovered.contains(f.id as u32))
-        .cloned()
-        .collect();
     let mut scan_options = options.clone();
-    scan_options.fragments = Some(Arc::new(uncovered_fragments));
+    if let Some(resident) = dataset.table_view().cached_fragments() {
+        let uncovered_fragments: Vec<_> = resident
+            .iter()
+            .filter(|f| uncovered.contains(f.id as u32))
+            .cloned()
+            .collect();
+        scan_options.fragments = Some(Arc::new(uncovered_fragments));
+    } else {
+        let mut uncovered_addrs = lance_select::RowAddrTreeMap::new();
+        for frag_id in uncovered.iter() {
+            uncovered_addrs.insert_fragment(frag_id);
+        }
+        scan_options.physical_row_addr_prefilter = Some(Arc::new(uncovered_addrs));
+    }
     let scan = FilteredReadExec::try_new(dataset, scan_options, None)?;
     let scan: Arc<dyn ExecutionPlan> = Arc::new(scan);
     let scan_schema = scan.schema();

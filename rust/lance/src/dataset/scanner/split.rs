@@ -6,6 +6,7 @@
 //! workers that scan the splits.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::{Expr, Volatility};
@@ -346,12 +347,27 @@ impl Scanner {
         projection: &Projection,
     ) -> Result<Vec<Vec<FragmentSlice>>> {
         let dataset = &self.dataset;
-        let mut candidates = match &self.fragments {
-            None => dataset.table_view().current_fragment_bitmap().into_owned(),
-            Some(fragments) => {
+        let (inventory, mut candidates) = match &self.fragments {
+            None => {
+                let inventory = dataset.resolve_fragments().await?;
+                let candidates = inventory
+                    .iter()
+                    .filter_map(|fragment| u32::try_from(fragment.id).ok())
+                    .collect();
+                (inventory, candidates)
+            }
+            Some(requested) if requested.is_empty() => (Arc::new(Vec::new()), RoaringBitmap::new()),
+            Some(requested) => {
+                let mut unique_ids: Vec<u64> = requested.iter().map(|f| f.id).collect();
+                unique_ids.sort_unstable();
+                unique_ids.dedup();
+                let resolved = dataset.table_view().load_fragments(&unique_ids).await?;
                 let mut scope = RoaringBitmap::new();
-                for fragment in fragments {
-                    let current = dataset.find_fragment(fragment.id).ok_or_else(|| {
+                for fragment in requested {
+                    let idx = unique_ids
+                        .binary_search(&fragment.id)
+                        .expect("requested fragment id was added to unique_ids");
+                    let current = resolved[idx].as_deref().ok_or_else(|| {
                         Error::invalid_input(format!(
                             "cannot plan splits: with_fragments names fragment_id={}, which is \
                              not in version {} of dataset {}",
@@ -360,7 +376,13 @@ impl Scanner {
                             dataset.uri()
                         ))
                     })?;
-                    let fragment_id = current.id as u32;
+                    let fragment_id = u32::try_from(current.id).map_err(|_| {
+                        Error::invalid_input(format!(
+                            "cannot plan splits: with_fragments names fragment_id={}, which \
+                             exceeds the supported u32 range",
+                            current.id
+                        ))
+                    })?;
                     if !scope.insert(fragment_id) {
                         return Err(Error::invalid_input(format!(
                             "cannot plan splits: with_fragments names fragment_id={fragment_id} \
@@ -368,32 +390,41 @@ impl Scanner {
                         )));
                     }
                 }
-                scope
+                let inventory = match dataset.table_view().cached_fragments() {
+                    Some(all) => Arc::clone(all),
+                    None => Arc::new(
+                        resolved
+                            .into_iter()
+                            .flatten()
+                            .map(std::borrow::Cow::into_owned)
+                            .collect(),
+                    ),
+                };
+                (inventory, scope)
             }
         };
         let filter = self.get_expr_filter()?;
         let mut indexed = RoaringBitmap::new();
-        let mut all_fragments = None;
         if !candidates.is_empty()
             && let Some(filter) = &filter
         {
             let (mut kept, indices) = dataset
-                .candidates_and_indices(
+                .candidates_and_indices_in_scope(
                     ExprFilter::Datafusion(filter.clone()),
                     self.use_scalar_index,
                     &self.ignored_scalar_index_names,
+                    &candidates,
+                    &inventory,
                 )
                 .await?;
             if self.include_deleted_rows {
                 // Index statistics leave out deleted rows, which this scan returns.
-                let loaded = dataset.table_view().load_all_fragments().await?;
                 kept.extend(
-                    loaded
+                    inventory
                         .iter()
                         .filter(|fragment| fragment.deletion_file.is_some())
                         .filter_map(|fragment| u32::try_from(fragment.id).ok()),
                 );
-                all_fragments = Some(loaded);
             }
             candidates &= kept;
             if *policy != IndexSplitPolicy::default()
@@ -421,12 +452,8 @@ impl Scanner {
 
         let mut fragments = Vec::with_capacity(candidates.len() as usize);
         if !candidates.is_empty() {
-            let all_fragments = match all_fragments {
-                Some(fragments) => fragments,
-                None => dataset.table_view().load_all_fragments().await?,
-            };
             let mut planned = RoaringBitmap::new();
-            for fragment in all_fragments.iter() {
+            for fragment in inventory.iter() {
                 let Some(fragment_id) = u32::try_from(fragment.id)
                     .ok()
                     .filter(|id| candidates.contains(*id))

@@ -296,7 +296,10 @@ impl Scanner {
         scan_range: Option<Range<u64>>,
         is_prefilter: bool,
     ) -> Result<PlannedFilteredScan> {
-        let fragments = fragments.unwrap_or(self.dataset.fragments().clone());
+        let fragments = match fragments {
+            Some(fragments) => fragments,
+            None => self.dataset.resolve_fragments().await?,
+        };
         let mut filter_pushed_down = false;
 
         let plan: Arc<dyn ExecutionPlan> = if filter_plan.has_index_query() {
@@ -314,7 +317,7 @@ impl Scanner {
             && !self.filter_references_version_columns(filter_plan)
         {
             filter_pushed_down = true;
-            self.pushdown_scan(false, filter_plan)
+            self.pushdown_scan(false, filter_plan).boxed().await
         } else {
             let ordered = if self.ordering.is_some() || self.nearest.is_some() {
                 // If we are sorting the results there is no need to scan in order
@@ -524,13 +527,15 @@ impl Scanner {
         // An external mask is already the row source and reads current values.
         // It has no stale index entries to exclude or replay outside that mask.
         if !use_external_mask && let Some(index_query) = filter_plan.index_query.as_ref() {
-            let candidate_frags = read_options
-                .fragments
-                .clone()
-                .unwrap_or_else(|| self.dataset.fragments().clone());
-            overlay_stale_rows = self
-                .overlay_stale_index_rows(index_query, candidate_frags.as_slice())
-                .await?;
+            if self.dataset.table_view().may_have_overlay_files() {
+                let candidate_frags = match read_options.fragments.clone() {
+                    Some(frags) => frags,
+                    None => self.dataset.resolve_fragments().await?,
+                };
+                overlay_stale_rows = self
+                    .overlay_stale_index_rows(index_query, candidate_frags.as_slice())
+                    .await?;
+            }
             if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
                 && !overlay_stale_rows.is_empty()
             {
@@ -554,30 +559,77 @@ impl Scanner {
         } else if let Some(index_query) = filter_plan.index_query.clone() {
             // A split can restrict the read through physical slices alone. Scope
             // the index and its coverage to the same fragments as the read.
-            let fragments_in_scope = read_options.selected_fragments(&self.dataset);
-            let fragment_scope = self
-                .covered_fragments_in_scope(&index_query, &fragments_in_scope)
-                .await?;
+            let (fragment_scope, scope_fragment_count, indexed_rows, scan_rows) = if read_options
+                .fragments
+                .is_none()
+                && read_options.physical_row_addr_prefilter.is_none()
+                && self.dataset.table_view().cached_fragments().is_none()
+            {
+                let all_fragments = self.dataset.resolve_fragment_bitmap().await?;
+                let fragment_scope = ScalarIndexExec::fragments_covered_by_index_query(
+                    &index_query,
+                    self.dataset.as_ref(),
+                )
+                .await?
+                    & all_fragments.as_ref();
+                let total_rows = self.dataset.table_view().known_visible_rows();
+                let (indexed_rows, scan_rows) = if fragment_scope.len() == all_fragments.len() {
+                    (total_rows, total_rows)
+                } else if let Some(total) = total_rows {
+                    let uncovered = all_fragments.as_ref() - &fragment_scope;
+                    if uncovered.len() <= 1024 {
+                        let ids: Vec<u64> = uncovered.iter().map(u64::from).collect();
+                        let loaded = self.dataset.table_view().load_fragments(&ids).await?;
+                        let unindexed = loaded
+                            .iter()
+                            .filter_map(Option::as_deref)
+                            .map(|f| f.num_rows().map(|r| r as u64))
+                            .sum::<Option<u64>>();
+                        match unindexed {
+                            Some(unindexed) => (total.checked_sub(unindexed), Some(total)),
+                            None => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                (fragment_scope, all_fragments.len(), indexed_rows, scan_rows)
+            } else {
+                let fragments_in_scope = read_options
+                    .resolve_selected_fragments(&self.dataset)
+                    .await?;
+                let fragment_scope = self
+                    .covered_fragments_in_scope(&index_query, &fragments_in_scope)
+                    .await?;
+                // Manifest counts cover whole selected fragments, even for partial
+                // slices, and need no extra I/O. Unknown counts (legacy manifests,
+                // unknown deletion sizes) leave the whole figure unreported.
+                let mut indexed_rows = Some(0u64);
+                let mut scan_rows = Some(0u64);
+                for fragment in fragments_in_scope.iter() {
+                    let rows = fragment.num_rows().map(|num_rows| num_rows as u64);
+                    scan_rows = rows.and_then(|rows| scan_rows.map(|total| total + rows));
+                    if fragment_scope.contains(fragment.id as u32) {
+                        indexed_rows = rows.and_then(|rows| indexed_rows.map(|total| total + rows));
+                    }
+                }
+                (
+                    fragment_scope,
+                    fragments_in_scope.len() as u64,
+                    indexed_rows,
+                    scan_rows,
+                )
+            };
             if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
-                && fragment_scope.len() != fragments_in_scope.len() as u64
+                && fragment_scope.len() != scope_fragment_count
             {
                 return Err(Error::invalid_input(format!(
                     "scalar_index_policy=require_full: scalar indices cover {} of {} fragments in the scan",
                     fragment_scope.len(),
-                    fragments_in_scope.len()
+                    scope_fragment_count
                 )));
-            }
-            // Manifest counts cover whole selected fragments, even for partial
-            // slices, and need no extra I/O. Unknown counts (legacy manifests,
-            // unknown deletion sizes) leave the whole figure unreported.
-            let mut indexed_rows = Some(0u64);
-            let mut scan_rows = Some(0u64);
-            for fragment in fragments_in_scope.iter() {
-                let rows = fragment.num_rows().map(|num_rows| num_rows as u64);
-                scan_rows = rows.and_then(|rows| scan_rows.map(|total| total + rows));
-                if fragment_scope.contains(fragment.id as u32) {
-                    indexed_rows = rows.and_then(|rows| indexed_rows.map(|total| total + rows));
-                }
             }
             let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
                 .with_fragment_scope(fragment_scope);
@@ -759,7 +811,12 @@ impl Scanner {
             mask
         };
         let index_result = IndexExprResult::exact(mask);
-        let fragments_covered = self.dataset.fragment_bitmap().as_ref().clone();
+        let fragments_covered = self
+            .dataset
+            .resolve_fragment_bitmap()
+            .await?
+            .as_ref()
+            .clone();
         let format = self.index_expr_result_format();
         let batch = index_result.serialize(&fragments_covered, format)?;
         // An index result is one control frame. Preserve both rows even when
@@ -833,8 +890,8 @@ impl Scanner {
             }
             TakeOperation::RowAddrs(addrs) => self.row_addrs_as_take_input(addrs).await,
             TakeOperation::RowOffsets(offsets) => {
-                let mut addrs =
-                    row_offsets_to_row_addresses(&self.dataset.get_fragments(), &offsets).await?;
+                let fragments = self.dataset.resolve_file_fragments().await?;
+                let mut addrs = row_offsets_to_row_addresses(&fragments, &offsets).await?;
                 addrs.retain(|addr| *addr != RowAddress::TOMBSTONE_ROW);
                 self.row_addrs_as_take_input(addrs).await
             }
@@ -900,7 +957,7 @@ impl Scanner {
                 .data_storage_format
                 .lance_file_format()
                 != lance_file::version::ConcreteFileVersion::V1
-            && !self.top_k_keeps_every_row(limit)
+            && !self.top_k_keeps_every_row(limit).await?
             && !self.top_k_exceeds_take_threshold(limit)
         {
             // A top-k keeps only `limit` rows, so the take after the limit can fetch the
@@ -982,15 +1039,29 @@ impl Scanner {
     /// Whether a top-k keeps every row of the scanned fragments, decided as
     /// `TopKLateMaterialization` does: the sort then drops nothing and a take
     /// would re-read every row. Unknown row counts keep the narrowed read.
-    fn top_k_keeps_every_row(&self, limit: i64) -> bool {
+    async fn top_k_keeps_every_row(&self, limit: i64) -> Result<bool> {
         let fetch = self.offset.unwrap_or(0).saturating_add(limit);
-        self.fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments())
+        let Ok(fetch) = usize::try_from(fetch) else {
+            return Ok(false);
+        };
+        if self.fragments.is_none()
+            && let Some(visible) = self.dataset.table_view().known_visible_rows()
+        {
+            return Ok((fetch as u64) >= visible);
+        }
+        let resolved_fragments;
+        let fragments: &[Fragment] = match self.fragments.as_deref() {
+            Some(fragments) => fragments,
+            None => {
+                resolved_fragments = self.dataset.resolve_fragments().await?;
+                resolved_fragments.as_slice()
+            }
+        };
+        Ok(fragments
             .iter()
             .map(|fragment| fragment.num_rows().or(fragment.physical_rows))
             .sum::<Option<usize>>()
-            .is_some_and(|rows| usize::try_from(fetch).is_ok_and(|fetch| fetch >= rows))
+            .is_some_and(|rows| fetch >= rows))
     }
 
     /// Whether a top-k limit is above the take threshold of non-covering ordered reads,
@@ -1048,6 +1119,19 @@ impl Scanner {
         {
             return Ok(false);
         }
+        if self.fragments.is_none()
+            && self.physical_row_addr_prefilter.is_none()
+            && self.dataset.table_view().cached_fragments().is_none()
+        {
+            let all_fragments = self.dataset.resolve_fragment_bitmap().await?;
+            let covered = ScalarIndexExec::fragments_covered_by_index_query(
+                index_query,
+                self.dataset.as_ref(),
+            )
+            .await?
+                & all_fragments.as_ref();
+            return Ok(covered.len() < all_fragments.len());
+        }
         let mut scope = FilteredReadOptions::new(self.dataset.empty_projection());
         if let Some(fragments) = &self.fragments {
             scope = scope.with_fragments(Arc::new(fragments.clone()));
@@ -1055,13 +1139,12 @@ impl Scanner {
         if let Some(rows) = &self.physical_row_addr_prefilter {
             scope = scope.with_physical_row_addr_prefilter(rows.clone());
         }
-        let fragments_in_scope = scope.selected_fragments(&self.dataset);
+        let fragments_in_scope = scope.resolve_selected_fragments(&self.dataset).await?;
         let covered = self
             .covered_fragments_in_scope(index_query, &fragments_in_scope)
             .await?;
         Ok(covered.len() < fragments_in_scope.len() as u64)
     }
-
     /// Conservatively union stale rows across the scalar expression's selected leaves.
     /// The full predicate is replayed, so exclusions also survive expression negation.
     pub(super) async fn overlay_stale_index_rows<'a>(
@@ -1105,14 +1188,24 @@ impl Scanner {
     }
 
     /// Resolve stale vector entries within the requested fragment scope.
-    pub(super) fn overlay_stale_vector_rows(
+    pub(super) async fn overlay_stale_vector_rows(
         &self,
         segments: &[IndexMetadata],
     ) -> Result<IndexVisibility> {
-        let fragments = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+        if self.fragments.is_none() && !self.dataset.table_view().may_have_overlay_files() {
+            return Ok(IndexVisibility::from_physical_rows(
+                self.dataset.clone(),
+                HashMap::new(),
+            ));
+        }
+        let resolved_fragments;
+        let fragments: &[Fragment] = match self.fragments.as_deref() {
+            Some(fragments) => fragments,
+            None => {
+                resolved_fragments = self.dataset.resolve_fragments().await?;
+                resolved_fragments.as_slice()
+            }
+        };
         IndexVisibility::from_segments(self.dataset.clone(), segments, fragments)
     }
 
@@ -1349,15 +1442,15 @@ impl Scanner {
     }
 
     /// Create an Execution plan with a scan node
-    pub(crate) fn scan(
+    pub(crate) async fn scan(
         &self,
         range: Option<Range<u64>>,
         projection: Arc<Schema>,
-    ) -> Arc<dyn ExecutionPlan> {
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let fragments = if let Some(fragment) = self.fragments.as_ref() {
             Arc::new(fragment.clone())
         } else {
-            self.dataset.fragments().clone()
+            self.dataset.resolve_fragments().await?
         };
         let ordered = if self.ordering.is_some() || self.nearest.is_some() {
             // If we are sorting the results there is no need to scan in order
@@ -1365,7 +1458,7 @@ impl Scanner {
         } else {
             self.ordered
         };
-        self.scan_fragments(
+        Ok(self.scan_fragments(
             ScanOptions {
                 ordered,
                 ..Default::default()
@@ -1373,7 +1466,7 @@ impl Scanner {
             projection,
             fragments,
             range,
-        )
+        ))
     }
 
     pub(super) fn scan_fragments(
@@ -1416,7 +1509,7 @@ impl Scanner {
         ))
     }
 
-    fn pushdown_scan(
+    async fn pushdown_scan(
         &self,
         make_deletions_null: bool,
         filter_plan: &ExprFilterPlan,
@@ -1438,7 +1531,7 @@ impl Scanner {
         let fragments = if let Some(fragment) = self.fragments.as_ref() {
             Arc::new(fragment.clone())
         } else {
-            self.dataset.fragments().clone()
+            self.dataset.resolve_fragments().await?
         };
 
         Ok(Arc::new(LancePushdownScanExec::try_new(

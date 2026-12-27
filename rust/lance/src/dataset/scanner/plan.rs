@@ -15,6 +15,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use lance_table::format::Fragment;
+
 use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef, SortOptions};
 use arrow_select::concat::concat_batches;
@@ -384,6 +386,134 @@ impl Scanner {
         LexOrdering::new(sort_exprs)
     }
 
+    // Stream plain projections across externalized fragment packs without
+    // per-pack DataFusion planning or full-table fragment hydration. Keep operators
+    // with table-wide semantics (including row offsets and strict batch sizing) on
+    // the existing single-plan path.
+    async fn stream_fragment_batches(&self) -> Result<Option<DatasetRecordBatchStream>> {
+        use super::source::ScanOptions;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        if self.fragments.is_some()
+            || self.filter.expr_filter.is_some()
+            || self.filter.query_filter.is_some()
+            || self.nearest.is_some()
+            || self.minhash_query.is_some()
+            || self.full_text_query.is_some()
+            || self.aggregate.is_some()
+            || self.offset.is_some()
+            || self.limit.is_some()
+            || self.ordering.is_some()
+            || self.strict_batch_size
+            || self.scan_stats_callback.is_some()
+            || self.include_deleted_rows
+            || self.physical_row_addr_prefilter.is_some()
+            || self.external_row_mask.is_some()
+            || self.projection_plan.must_add_row_offset
+            || self
+                .projection_plan
+                .requested_output_expr
+                .iter()
+                .any(|c| !matches!(c.expr, Expr::Column(_)))
+            || self
+                .dataset
+                .manifest
+                .data_storage_format
+                .lance_file_format()
+                == ConcreteFileVersion::V1
+        {
+            return Ok(None);
+        }
+
+        let Some(mut fragment_stream) = self
+            .dataset
+            .table_view()
+            .try_stream_fragment_batches()
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        let physical = &self.projection_plan.physical_projection;
+        let ordered =
+            if physical.with_row_last_updated_at_version || physical.with_row_created_at_version {
+                // Version columns require ordered scanning because version metadata
+                // is indexed by position within each fragment.
+                true
+            } else {
+                self.ordered
+            };
+        let scan_options = ScanOptions {
+            with_row_id: physical.with_row_id,
+            with_row_address: physical.with_row_addr,
+            with_row_last_updated_at_version: physical.with_row_last_updated_at_version,
+            with_row_created_at_version: physical.with_row_created_at_version,
+            with_make_deletions_null: false,
+            ordered,
+        };
+        let projection = Arc::new(physical.to_bare_schema());
+        let exec_options = self.execution_options();
+
+        let Some(first_fragments) = fragment_stream.try_next().await? else {
+            return Ok(None);
+        };
+        let first_scan = self.scan_fragments(
+            scan_options,
+            Arc::clone(&projection),
+            Arc::new(first_fragments),
+            None,
+        );
+        let final_projection = self.calculate_final_projection(first_scan.schema().as_ref())?;
+        let is_identity_proj = first_scan.schema().fields().len() == final_projection.len()
+            && first_scan
+                .schema()
+                .fields()
+                .iter()
+                .zip(final_projection.iter())
+                .all(|(field, (expr, out_name))| {
+                    field.name() == out_name
+                        && expr
+                            .downcast_ref::<expressions::Column>()
+                            .is_some_and(|col| col.name() == field.name())
+                });
+        let first_plan: Arc<dyn ExecutionPlan> = if is_identity_proj {
+            first_scan
+        } else {
+            Arc::new(DFProjectionExec::try_new(
+                final_projection.clone(),
+                first_scan,
+            )?)
+        };
+        let schema = first_plan.schema();
+        let first_batches = execute_plan(first_plan, exec_options.clone())?;
+
+        let template = self.clone();
+        let final_projection = if is_identity_proj {
+            None
+        } else {
+            Some(Arc::new(final_projection))
+        };
+        let rest_streams = fragment_stream.map(move |batch_res| {
+            let scanner = template.clone();
+            let projection = Arc::clone(&projection);
+            let exec_options = exec_options.clone();
+            let final_projection = final_projection.clone();
+            let fragments = batch_res?;
+            let scan = scanner.scan_fragments(scan_options, projection, Arc::new(fragments), None);
+            let plan: Arc<dyn ExecutionPlan> = match final_projection {
+                None => scan,
+                Some(fp) => Arc::new(DFProjectionExec::try_new(fp.as_ref().clone(), scan)?),
+            };
+            Ok::<_, datafusion::error::DataFusionError>(execute_plan(plan, exec_options)?)
+        });
+        let batches = futures::stream::once(async move { Ok(first_batches) })
+            .chain(rest_streams)
+            .try_flatten();
+        Ok(Some(DatasetRecordBatchStream::new(Box::pin(
+            RecordBatchStreamAdapter::new(schema, batches),
+        ))))
+    }
+
     /// Create a stream from the Scanner.
     pub fn try_into_stream(&self) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         self.try_into_stream_with_output_limit(None)
@@ -408,6 +538,11 @@ impl Scanner {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
             self.reject_pagination()?;
+            if output_limit.is_none()
+                && let Some(stream) = self.stream_fragment_batches().await?
+            {
+                return Ok(stream);
+            }
             let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.
@@ -923,7 +1058,7 @@ impl Scanner {
         }
     }
 
-    fn validate_full_scalar_index_options(&self) -> Result<()> {
+    async fn validate_full_scalar_index_options(&self) -> Result<()> {
         let incompatible = [
             ("use_scalar_index=false", !self.use_scalar_index),
             ("fast_search", self.fast_search),
@@ -950,20 +1085,24 @@ impl Scanner {
                 "scalar_index_policy=require_full is incompatible with {option}"
             )));
         }
-        if let Some(fragments) = &self.fragments
-            && (has_repeated_fragment_ids(fragments)
+        if let Some(fragments) = &self.fragments {
+            let ids: Vec<u64> = fragments.iter().map(|f| f.id).collect();
+            let loaded = self.dataset.table_view().load_fragments(&ids).await?;
+            if has_repeated_fragment_ids(fragments)
                 || fragments
                     .iter()
-                    .any(|f| self.dataset.find_fragment(f.id) != Some(f)))
-        {
-            return Err(Error::invalid_input(
-                "scalar_index_policy=require_full requires unique fragments from the scan snapshot",
-            ));
+                    .zip(loaded)
+                    .any(|(f, current)| current.as_deref() != Some(f))
+            {
+                return Err(Error::invalid_input(
+                    "scalar_index_policy=require_full requires unique fragments from the scan snapshot",
+                ));
+            }
         }
         Ok(())
     }
 
-    pub(super) fn validate_options(&self) -> Result<()> {
+    pub(super) async fn validate_options(&self) -> Result<()> {
         if let Some(minimum) = self.minimum_should_match {
             let Some(lance_index::scalar::inverted::query::FtsQuery::Boolean(query)) =
                 self.full_text_query.as_ref().map(|q| &q.query)
@@ -989,7 +1128,7 @@ impl Scanner {
             }
         }
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
-            self.validate_full_scalar_index_options()?;
+            self.validate_full_scalar_index_options().await?;
         }
         if let Some(index_name) = self.fts_index_name()
             && self.full_text_query.is_none()
@@ -1140,9 +1279,16 @@ impl Scanner {
     }
 
     pub(super) fn has_missing_row_counts(&self) -> bool {
-        self.fragments
-            .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
+        let Some(fragments) = self.fragments.as_deref().or_else(|| {
+            self.dataset
+                .table_view()
+                .cached_fragments()
+                .map(|f| f.as_slice())
+        }) else {
+            // Externalized manifests with authoritative visible_rows always carry physical_rows.
+            return false;
+        };
+        fragments
             .iter()
             .any(|fragment| fragment.physical_rows.is_none())
     }
@@ -1165,9 +1311,13 @@ impl Scanner {
                 &derived_columns,
             )?)?;
             let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
-            let fragment_scope = (self.scalar_index_policy == ScalarIndexPolicy::RequireFull
-                && self.fragments.is_some())
-            .then(|| self.get_fragments_as_bitmap());
+            let fragment_scope = if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && self.fragments.is_some()
+            {
+                Some(self.get_fragments_as_bitmap().await?)
+            } else {
+                None
+            };
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(
@@ -1239,13 +1389,9 @@ impl Scanner {
         Some(start..end)
     }
 
-    fn plan_metadata_scan_range(&self) -> Option<ScanRangePlan> {
+    fn plan_metadata_scan_range(&self, fragments: &[Fragment]) -> Option<ScanRangePlan> {
         self.dataset.manifest().writer_version.as_ref()?;
 
-        let fragments = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
         let mut visible_prefix = Vec::with_capacity(fragments.len() + 1);
         visible_prefix.push(0_u64);
 
@@ -1303,10 +1449,14 @@ impl Scanner {
             // FilteredReadOptions does not support scan ranges when deleted rows are included.
             Ok(None)
         } else {
-            let fragments = self
-                .fragments
-                .as_deref()
-                .unwrap_or_else(|| self.dataset.fragments());
+            let resolved_fragments;
+            let fragments: &[Fragment] = match self.fragments.as_deref() {
+                Some(fragments) => fragments,
+                None => {
+                    resolved_fragments = self.dataset.resolve_fragments().await?;
+                    resolved_fragments.as_slice()
+                }
+            };
             let has_deletions = fragments
                 .iter()
                 .any(|fragment| fragment.deletion_file.is_some());
@@ -1326,7 +1476,7 @@ impl Scanner {
             // V2 range planning is independent of row-ID encoding. Manifest live-row counts
             // remove whole fragments first; filtered read loads deletion vectors only for the
             // retained fragments and trims the residual logical range inside them.
-            if !is_v1 && let Some(plan) = self.plan_metadata_scan_range() {
+            if !is_v1 && let Some(plan) = self.plan_metadata_scan_range(fragments) {
                 return Ok(Some(plan));
             }
 
@@ -1425,11 +1575,20 @@ impl Scanner {
         Box::pin(self.create_plan_impl(None, PlanTarget::Native))
     }
 
-    #[instrument(level = "debug", skip_all)]
     pub(super) async fn create_plan_impl(
         &self,
         session: Option<&dyn Session>,
         target: PlanTarget,
+    ) -> Result<PlanWithDecline> {
+        Box::pin(self.create_plan_inner(session, target, true)).await
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn create_plan_inner(
+        &self,
+        session: Option<&dyn Session>,
+        target: PlanTarget,
+        validate_physical_rows: bool,
     ) -> Result<PlanWithDecline> {
         let native_execution = !matches!(target, PlanTarget::External);
         if self.pagination.is_some() {
@@ -1438,9 +1597,99 @@ impl Scanner {
             ));
         }
         log::trace!("creating scanner plan");
-        self.validate_options()?;
-        if let Some(rows) = &self.physical_row_addr_prefilter {
-            crate::dataset::fragment_slice::validate_physical_rows(&self.dataset, rows).await?;
+        self.validate_options().boxed().await?;
+        if validate_physical_rows && let Some(rows) = &self.physical_row_addr_prefilter {
+            let resolved = crate::dataset::fragment_slice::validate_and_resolve_physical_rows(
+                &self.dataset,
+                rows,
+            )
+            .await?;
+            if let Some(explicit) = &self.fragments {
+                let intersected: Vec<_> = explicit
+                    .iter()
+                    .filter(|fragment| {
+                        u32::try_from(fragment.id)
+                            .ok()
+                            .is_some_and(|id| rows.get(&id).is_some())
+                    })
+                    .cloned()
+                    .collect();
+                if intersected.len() != explicit.len() {
+                    let mut scoped = self.clone();
+                    scoped.fragments = Some(intersected);
+                    return Box::pin(scoped.create_plan_inner(session, target, false)).await;
+                }
+            } else if self.dataset.table_view().cached_fragments().is_none() {
+                let mut scoped = self.clone();
+                scoped.fragments = Some(resolved);
+                return Box::pin(scoped.create_plan_inner(session, target, false)).await;
+            }
+        }
+        if self.fragments.is_none() && self.dataset.table_view().cached_fragments().is_none() {
+            let mut hydrated = self.clone();
+            // O(log N) range fast path for un-filtered, un-ordered scans with an explicit limit
+            // (e.g., `scan().limit(100)` or `scan().offset(K).limit(100)`).
+            let can_use_range_fast_path = self.filter.expr_filter.is_none()
+                && self.filter.query_filter.is_none()
+                && self.nearest.is_none()
+                && self.minhash_query.is_none()
+                && self.external_row_mask.is_none()
+                && self.full_text_query.is_none()
+                && self.ordering.is_none()
+                && !self.include_deleted_rows
+                && self.limit.is_some()
+                && self.physical_row_addr_prefilter.is_none();
+            const MAX_RANGE_FAST_PATH_FRAGMENTS: usize = 64;
+            if can_use_range_fast_path
+                && let Some(req_limit) = self.limit.and_then(|l| u64::try_from(l).ok())
+                && let Some(req_offset) = u64::try_from(self.offset.unwrap_or(0)).ok()
+                && let Some((selected, first_local_offset)) = self
+                    .dataset
+                    .table_view()
+                    .try_resolve_fragments_for_row_range(
+                        req_offset,
+                        req_limit,
+                        MAX_RANGE_FAST_PATH_FRAGMENTS,
+                    )
+                    .await?
+            {
+                hydrated.fragments = Some(selected);
+                hydrated.offset = first_local_offset;
+                return Box::pin(hydrated.create_plan_inner(
+                    session,
+                    target,
+                    validate_physical_rows,
+                ))
+                .await;
+            }
+            // Defer full fragment hydration when a scalar index or vector index can narrow
+            // the fragment set first; downstream paths use leaf-free `resolve_fragment_bitmap()`
+            // and load only matched/uncovered fragments.
+            let is_v1 = self
+                .dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format()
+                == ConcreteFileVersion::V1;
+            let can_defer_fragments = !is_v1
+                && (self.filter.expr_filter.is_some() || self.nearest.is_some())
+                && self.full_text_query.is_none()
+                && self.minhash_query.is_none()
+                && self.filter.query_filter.is_none()
+                && self.ordering.is_none()
+                && !self.include_deleted_rows
+                && self.physical_row_addr_prefilter.is_none()
+                && self.external_row_mask.is_none();
+            if !can_defer_fragments {
+                let resolved = self.dataset.resolve_fragments().await?;
+                hydrated.fragments = Some(resolved.as_ref().clone());
+                return Box::pin(hydrated.create_plan_inner(
+                    session,
+                    target,
+                    validate_physical_rows,
+                ))
+                .await;
+            }
         }
 
         let full_text_query = match &self.full_text_query {
@@ -1476,8 +1725,7 @@ impl Scanner {
             && self
                 .fragments
                 .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments())
-                .is_empty();
+                .map_or(self.dataset.count_fragments() == 0, Vec::is_empty);
         let use_scalar_index = self.use_scalar_index
             && !empty_scope
             && !scan_deleted_storage_rows
@@ -1504,6 +1752,20 @@ impl Scanner {
             return Err(Error::invalid_input_source(
                 "Post-materialization _rowoffset predicates cannot be combined with vector, full text, or MinHash search".into(),
             ));
+        }
+
+        // If full fragment loading was deferred above, check whether an index can actually prune
+        // this scan. Unindexed non-vector scans still need the full fragment list.
+        if self.fragments.is_none()
+            && self.dataset.table_view().cached_fragments().is_none()
+            && self.nearest.is_none()
+            && filter_plan.expr_filter_plan.index_query.is_none()
+        {
+            let resolved = self.dataset.resolve_fragments().await?;
+            let mut hydrated = self.clone();
+            hydrated.fragments = Some(resolved.as_ref().clone());
+            return Box::pin(hydrated.create_plan_inner(session, target, validate_physical_rows))
+                .await;
         }
 
         let (ordered_read, ordered_index_decline) = match self.ordering.as_deref() {
@@ -2706,11 +2968,11 @@ mod tests {
         assert!(error.to_string().contains("must be finite"));
         assert_eq!(scan.nearest.as_ref().unwrap().search_effort, 0.75);
         scan.nprobes(2);
-        scan.validate_options().unwrap();
+        scan.validate_options().await.unwrap();
         assert_eq!(scan.nearest.as_ref().unwrap().minimum_nprobes, 1);
         assert_eq!(scan.nearest.as_ref().unwrap().maximum_nprobes, None);
         scan.search_effort(0.5).unwrap();
-        scan.validate_options().unwrap();
+        scan.validate_options().await.unwrap();
         scan.search_effort(1.0).unwrap();
         assert_eq!(scan.nearest.as_ref().unwrap().search_effort, 1.0);
     }

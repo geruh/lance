@@ -110,7 +110,8 @@ pub async fn evaluate_scoped_exact_scalar_filter(
     }
 
     let loader =
-        ScopedScalarIndexLoader::for_expr(&index_expr, dataset, scope_fragments, segment_uuids);
+        ScopedScalarIndexLoader::for_expr(&index_expr, dataset, scope_fragments, segment_uuids)
+            .await?;
     let result = index_expr
         .evaluate_nullable(&loader, &NoOpMetricsCollector)
         .await?;
@@ -360,7 +361,8 @@ pub async fn evaluate_assigned_scalar_filter(
             )));
         }
     }
-    let unknown_fragments = scope_fragments - dataset.fragment_bitmap().as_ref();
+    let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+    let unknown_fragments = scope_fragments - live_bitmap.as_ref();
     if let Some(fragment) = unknown_fragments.min() {
         return Err(Error::invalid_input(format!(
             "scope_fragments contains unknown fragment ID {fragment}"
@@ -421,7 +423,8 @@ pub async fn evaluate_assigned_scalar_filter(
         dataset,
         Some(scope_fragments),
         Some(&selected),
-    );
+    )
+    .await?;
     let result = index_expr
         .evaluate_nullable(&loader, &NoOpMetricsCollector)
         .await?;
@@ -539,12 +542,13 @@ async fn plan_assigned_scalar_filter(
     };
     let has_refine_expr = plan.refine_expr.is_some();
 
+    let live_bitmap = dataset.resolve_fragment_bitmap().await?;
     let scope = scope_fragments.map_or_else(
-        || dataset.fragment_bitmap().as_ref().clone(),
-        |scope| scope & dataset.fragment_bitmap().as_ref(),
+        || live_bitmap.as_ref().clone(),
+        |scope| scope & live_bitmap.as_ref(),
     );
-    let fragments: Vec<Fragment> = dataset
-        .fragments()
+    let all_fragments = dataset.resolve_fragments().await?;
+    let fragments: Vec<Fragment> = all_fragments
         .iter()
         .filter(|fragment| scope.contains(fragment.id as u32))
         .cloned()

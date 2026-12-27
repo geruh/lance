@@ -201,7 +201,14 @@ impl EvaluatedIndex {
         fragment: &Fragment,
         only_indexed_fragments: bool,
     ) -> FragmentMetadataLoad {
-        let fragment_id = fragment.id as u32;
+        self.fragment_id_metadata_load(fragment.id as u32, only_indexed_fragments)
+    }
+
+    fn fragment_id_metadata_load(
+        &self,
+        fragment_id: u32,
+        only_indexed_fragments: bool,
+    ) -> FragmentMetadataLoad {
         if !self.applicable_fragments.contains(fragment_id) {
             return if only_indexed_fragments {
                 FragmentMetadataLoad::Skip
@@ -551,19 +558,35 @@ struct FilteredReadInternalPlan {
     /// If the index guarantees enough matching rows, this is pushed down during planning
     /// and set to None. Otherwise, it's applied during execution.
     scan_range_after_filter: Option<Range<u64>>,
+    /// Lazily resolved fragment descriptors for externalized manifest scans where
+    /// `options.fragments` is `None`, avoiding full-table hydration and duplicate reads.
+    resolved_fragments: Option<Arc<Vec<Fragment>>>,
 }
 
 impl FilteredReadInternalPlan {
     /// Read every live row of the selected fragments. Which rows those are is
     /// left to the reads of the fragments, so this plan needs no I/O.
-    fn for_all_live_rows(dataset: &Dataset, options: &FilteredReadOptions) -> Self {
+    fn for_all_live_rows(
+        dataset: &Dataset,
+        options: &FilteredReadOptions,
+        fragments: &[Fragment],
+    ) -> Self {
+        let filters = options.full_filter.as_ref().map_or_else(HashMap::new, |f| {
+            let filter = Arc::new(f.clone());
+            fragments
+                .iter()
+                .map(|fragment| (fragment.id as u32, filter.clone()))
+                .collect()
+        });
+        let _ = dataset;
         Self {
             ranges_exclude_deletions: true,
             rows: BTreeMap::new(),
             all_live_rows: true,
             physical_selection: None,
-            filters: options.filters_without_index(dataset),
+            filters,
             scan_range_after_filter: options.scan_range_after_filter.clone(),
+            resolved_fragments: None,
         }
     }
 
@@ -948,6 +971,7 @@ impl FilteredReadExec {
             physical_selection: Some(Arc::new(plan.rows)),
             filters: plan.filters,
             scan_range_after_filter: plan.scan_range_after_filter,
+            resolved_fragments: None,
         };
         let plan_cell = Arc::new(OnceCell::new());
         let _ = plan_cell.set(internal_plan);
@@ -971,14 +995,47 @@ impl FilteredReadExec {
                 if let Some(rows) = &options.physical_row_addr_prefilter {
                     validate_physical_rows(&dataset, rows).await?;
                     if index_input.is_none() {
+                        let (filters, resolved_fragments) = if options.fragments.is_none()
+                            && dataset.table_view().cached_fragments().is_none()
+                        {
+                            let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+                            let needed_ids: Vec<u64> = live_bitmap
+                                .iter()
+                                .filter(|frag_id| rows.get(frag_id).is_some())
+                                .map(u64::from)
+                                .collect();
+                            let filters =
+                                options
+                                    .full_filter
+                                    .as_ref()
+                                    .map_or_else(HashMap::new, |filter| {
+                                        let filter = Arc::new(filter.clone());
+                                        needed_ids
+                                            .iter()
+                                            .map(|&id| (id as u32, filter.clone()))
+                                            .collect()
+                                    });
+                            let loaded = dataset.table_view().load_fragments(&needed_ids).await?;
+                            let resolved = Arc::new(
+                                loaded
+                                    .into_iter()
+                                    .flatten()
+                                    .map(Cow::into_owned)
+                                    .collect::<Vec<_>>(),
+                            );
+                            (filters, Some(resolved))
+                        } else {
+                            (options.filters_without_index(&dataset).await?, None)
+                        };
                         return Ok(FilteredReadInternalPlan {
                             ranges_exclude_deletions: false,
                             rows: BTreeMap::new(),
                             all_live_rows: false,
                             physical_selection: (!options.only_indexed_fragments)
                                 .then(|| rows.clone()),
-                            filters: options.filters_without_index(&dataset),
+                            filters,
                             scan_range_after_filter: options.scan_range_after_filter.clone(),
+                            resolved_fragments,
                         });
                     }
                 }
@@ -1003,7 +1060,6 @@ impl FilteredReadExec {
 
                 // Load fragments to compute the plan
                 let io_parallelism = dataset.table_state.storage.io_parallelism();
-                let fragments = options.selected_fragments(dataset.as_ref());
                 let table = Arc::new(dataset.table_view().to_table());
 
                 let with_deleted_rows = options.with_deleted_rows;
@@ -1013,10 +1069,63 @@ impl FilteredReadExec {
                 // fragments before opening their full metadata.
                 let needs_fragment_offsets = options.scan_range_before_filter.is_some();
                 let only_indexed_fragments = options.only_indexed_fragments;
-                let frag_futs = fragments
+                let (selected_fragments, lazy_resolved) = if options.fragments.is_none()
+                    && dataset.table_view().cached_fragments().is_none()
+                {
+                    let resolved = if needs_fragment_offsets {
+                        let all = dataset.resolve_fragments().await?;
+                        match &options.physical_row_addr_prefilter {
+                            Some(rows) => Arc::new(
+                                all.iter()
+                                    .filter(|f| rows.get(&(f.id as u32)).is_some())
+                                    .cloned()
+                                    .collect(),
+                            ),
+                            None => all,
+                        }
+                    } else {
+                        let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+                        let needed_ids: Vec<u64> = live_bitmap
+                            .iter()
+                            .filter(|frag_id| {
+                                options
+                                    .physical_row_addr_prefilter
+                                    .as_ref()
+                                    .is_none_or(|rows| rows.get(frag_id).is_some())
+                            })
+                            .filter(|frag_id| match &evaluated_index {
+                                Some(index) => matches!(
+                                    index.fragment_id_metadata_load(
+                                        *frag_id,
+                                        only_indexed_fragments
+                                    ),
+                                    FragmentMetadataLoad::Load
+                                ),
+                                None => !only_indexed_fragments,
+                            })
+                            .map(u64::from)
+                            .collect();
+                        let loaded = dataset.table_view().load_fragments(&needed_ids).await?;
+                        Arc::new(
+                            loaded
+                                .into_iter()
+                                .flatten()
+                                .map(Cow::into_owned)
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    (resolved.clone(), Some(resolved))
+                } else {
+                    (
+                        options.resolve_selected_fragments(dataset.as_ref()).await?,
+                        None,
+                    )
+                };
+                let frag_futs = selected_fragments
                     .iter()
                     .filter(|fragment| {
-                        needs_fragment_offsets
+                        lazy_resolved.is_some()
+                            || needs_fragment_offsets
                             || match &evaluated_index {
                                 Some(index) => matches!(
                                     index.fragment_metadata_load(fragment, only_indexed_fragments),
@@ -1046,7 +1155,13 @@ impl FilteredReadExec {
                 };
                 let loaded_fragments =
                     futures::stream::iter(frag_futs).buffered(metadata_readahead);
-                FilteredReadStream::plan_scan(loaded_fragments, &evaluated_index, options).await
+                let mut plan =
+                    FilteredReadStream::plan_scan(loaded_fragments, &evaluated_index, options)
+                        .await?;
+                if let Some(resolved) = lazy_resolved {
+                    plan.resolved_fragments = Some(resolved);
+                }
+                Ok(plan)
             })
             .await
     }
@@ -1069,11 +1184,18 @@ impl FilteredReadExec {
             ctx,
         )
         .await?;
-        let fragments = self
+        let resolved_fallback;
+        let fragments = if let Some(frags) = self
             .options
             .fragments
             .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .or(internal_plan.resolved_fragments.as_ref())
+        {
+            frags
+        } else {
+            resolved_fallback = self.dataset.resolve_fragments().await?;
+            &resolved_fallback
+        };
         Ok(internal_plan.to_external_plan(fragments))
     }
 
@@ -1126,7 +1248,14 @@ impl FilteredReadExec {
                     && index_input.is_none()
                     && options.reads_all_live_rows()
                 {
-                    FilteredReadInternalPlan::for_all_live_rows(&dataset, &options)
+                    let selected = options
+                        .resolve_selected_fragments(&dataset)
+                        .await
+                        .map_err(|e| DataFusionError::External(e.into()))?;
+                    if options.fragments.is_none() {
+                        options.fragments = Some(selected.clone());
+                    }
+                    FilteredReadInternalPlan::for_all_live_rows(&dataset, &options, &selected)
                 } else {
                     Self::get_or_create_plan_impl(
                         &plan_cell,
@@ -1149,11 +1278,23 @@ impl FilteredReadExec {
                     )
                     .with_decoded_column_widths(decoded_column_widths)
                 });
+                let fragment_descriptors = match options
+                    .fragments
+                    .clone()
+                    .or_else(|| plan.resolved_fragments.clone())
+                {
+                    Some(fragments) => fragments,
+                    None => dataset
+                        .resolve_fragments()
+                        .await
+                        .map_err(|e| DataFusionError::External(e.into()))?,
+                };
                 let new_running_stream = FilteredReadStream::try_new(
                     dataset,
                     options,
                     Arc::new(FilteredReadGlobalMetrics::new(&metrics)),
                     plan,
+                    fragment_descriptors,
                     None,
                     None,
                     None,
@@ -1287,13 +1428,14 @@ impl FilteredReadExec {
 
     /// Return the pre-computed plan if one exists, without triggering initialization.
     pub fn plan(&self) -> Option<FilteredReadPlan> {
-        self.plan.get().map(|p| {
+        self.plan.get().and_then(|p| {
             let fragments = self
                 .options
                 .fragments
                 .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments());
-            p.to_external_plan(fragments)
+                .or(p.resolved_fragments.as_ref())
+                .or_else(|| self.dataset.table_view().cached_fragments())?;
+            Some(p.to_external_plan(fragments))
         })
     }
 
@@ -1476,6 +1618,22 @@ impl RowStreamRead {
     ) -> Result<(FilteredReadInternalPlan, Vec<Fragment>)> {
         let options = &self.source.read_options;
         let table = Arc::new(self.dataset.table_view().to_table());
+        let loaded_descriptors: Option<HashMap<u32, Fragment>> = if options.fragments.is_none() {
+            let frag_ids: Vec<u64> = addrs.iter().map(|(&id, _)| u64::from(id)).collect();
+            let loaded = self.dataset.table_view().load_fragments(&frag_ids).await?;
+            Some(
+                loaded
+                    .into_iter()
+                    .flatten()
+                    .map(|frag| {
+                        let frag = frag.into_owned();
+                        (frag.id as u32, frag)
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let fragment_futures = addrs
             .iter()
             .filter_map(|(&fragment_id, requested)| {
@@ -1483,16 +1641,15 @@ impl RowStreamRead {
                 let (position, descriptor) = match &options.fragments {
                     Some(fragments) => {
                         let position = *self.source.scoped_fragment_positions.get(&fragment_id)?;
-                        (position, &fragments[position])
+                        (position, fragments[position].clone())
                     }
                     None => (
                         fragment_id as usize,
-                        self.dataset.find_fragment(u64::from(fragment_id))?,
+                        loaded_descriptors.as_ref()?.get(&fragment_id)?.clone(),
                     ),
                 };
                 let dataset = self.dataset.clone();
                 let table = table.clone();
-                let descriptor = descriptor.clone();
                 Some(async move {
                     let fragment =
                         FilteredReadStream::load_fragment(dataset, table, descriptor, false, false)
@@ -1541,6 +1698,7 @@ impl RowStreamRead {
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
+                resolved_fragments: None,
             },
             fragments,
         ))
@@ -1720,6 +1878,7 @@ impl RowStreamRead {
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
+                resolved_fragments: None,
             });
         };
         let requested = RowAddrMask::from_allowed(ids);
@@ -1767,6 +1926,7 @@ impl RowStreamRead {
             physical_selection: None,
             filters: HashMap::new(),
             scan_range_after_filter: None,
+            resolved_fragments: None,
         })
     }
 
@@ -1813,6 +1973,45 @@ impl RowStreamRead {
             }
             let (plan, fragments) = self.plan_batch_from_addresses(&batch_keys).await?;
             Ok((plan, options.with_fragments(Arc::new(fragments))))
+        } else if options.fragments.is_none()
+            && self.dataset.table_view().cached_fragments().is_none()
+        {
+            let mut unique_ids: Vec<u64> = if keys.null_count() == 0 {
+                keys.values().to_vec()
+            } else {
+                keys.iter().flatten().collect()
+            };
+            unique_ids.sort_unstable();
+            unique_ids.dedup();
+            let candidates = self
+                .dataset
+                .table_view()
+                .resolve_fragments_for_row_id_lookup(&unique_ids)
+                .await?;
+            let scoped_options = options.with_fragments(candidates);
+            let loaded =
+                FilteredReadStream::load_fragments_with_row_ids(&self.dataset, &scoped_options)
+                    .await?;
+            let id_spans = loaded
+                .iter()
+                .map(|fragment| {
+                    fragment
+                        .row_id_sequence
+                        .as_ref()
+                        .and_then(|sequence| sequence.row_id_range())
+                })
+                .collect();
+            let fragments = StableRowIdFragments {
+                fragments: loaded,
+                id_spans,
+            };
+            let plan = Self::plan_batch_from_row_ids(
+                batch_keys,
+                keys,
+                &fragments,
+                scoped_options.physical_row_addr_prefilter.as_deref(),
+            )?;
+            Ok((plan, scoped_options))
         } else {
             let fragments = self.load_stable_row_id_fragments().await?;
             let plan = Self::plan_batch_from_row_ids(
@@ -1828,7 +2027,7 @@ impl RowStreamRead {
     /// Read the batch's planned ranges through the same executor as a scan,
     /// returning the rows in storage order, deduplicated, with the key
     /// column included
-    fn planned_read(
+    async fn planned_read(
         &self,
         internal_plan: FilteredReadInternalPlan,
         options: FilteredReadOptions,
@@ -1839,15 +2038,24 @@ impl RowStreamRead {
             .read_options
             .fragments
             .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
-            .len();
+            .map(|f| f.len())
+            .unwrap_or_else(|| self.dataset.count_fragments());
         // Use the full scope as the stride even when this batch reads a subset.
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
+        let fragment_descriptors = match options
+            .fragments
+            .clone()
+            .or_else(|| internal_plan.resolved_fragments.clone())
+        {
+            Some(fragments) => fragments,
+            None => self.dataset.resolve_fragments().await?,
+        };
         Ok(FilteredReadStream::try_new(
             self.dataset.clone(),
             options,
             self.global_metrics.clone(),
             internal_plan,
+            fragment_descriptors,
             Some(self.scan_scheduler.clone()),
             Some(self.base_schedulers.clone()),
             Some(priority_offset),
@@ -2022,7 +2230,7 @@ impl DisplayAs for FilteredReadExec {
                         .fragments
                         .as_ref()
                         .map(|f| f.len())
-                        .unwrap_or(self.dataset.fragments().len()),
+                        .unwrap_or_else(|| self.dataset.count_fragments()),
                     self.options.scan_range_before_filter,
                     self.options.scan_range_after_filter,
                     self.options.projection.with_row_id,
@@ -2049,7 +2257,7 @@ impl DisplayAs for FilteredReadExec {
                         .fragments
                         .as_ref()
                         .map(|f| f.len())
-                        .unwrap_or(self.dataset.fragments().len()),
+                        .unwrap_or_else(|| self.dataset.count_fragments()),
                     self.options.scan_range_before_filter,
                     self.options.scan_range_after_filter,
                     self.options.projection.with_row_id,
@@ -2132,25 +2340,39 @@ impl ExecutionPlan for FilteredReadExec {
                 ..Statistics::new_unknown(self.schema().as_ref())
             }));
         }
-        let fragments = self.options.selected_fragments(&self.dataset);
-
-        let total_rows = if self.options.with_deleted_rows {
-            if self.options.scan_range_before_filter.is_some()
-                || self.options.scan_range_after_filter.is_some()
-            {
-                return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
-            }
-            let Some(total_rows) = self.retained_physical_row_count(fragments.as_ref()) else {
+        let total_rows = if self.options.fragments.is_none()
+            && !self.options.with_deleted_rows
+            && self.options.physical_row_addr_prefilter.is_none()
+            && let Some(visible) = self.dataset.table_view().known_visible_rows()
+        {
+            visible
+        } else if self.options.fragments.is_none()
+            && self.dataset.table_view().cached_fragments().is_none()
+        {
+            return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
+        } else {
+            let Some(fragments) = self.options.cached_selected_fragments(&self.dataset) else {
                 return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
             };
-            total_rows
-        } else {
-            if fragments.iter().any(|f| f.num_rows().is_none()) {
-                return Err(DataFusionError::Internal(
-                    "Fragments are missing row count stats".to_string(),
-                ));
+
+            if self.options.with_deleted_rows {
+                if self.options.scan_range_before_filter.is_some()
+                    || self.options.scan_range_after_filter.is_some()
+                {
+                    return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
+                }
+                let Some(total_rows) = self.retained_physical_row_count(fragments.as_ref()) else {
+                    return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
+                };
+                total_rows
+            } else {
+                if fragments.iter().any(|f| f.num_rows().is_none()) {
+                    return Err(DataFusionError::Internal(
+                        "Fragments are missing row count stats".to_string(),
+                    ));
+                }
+                fragments.iter().map(|f| f.num_rows().unwrap() as u64).sum()
             }
-            fragments.iter().map(|f| f.num_rows().unwrap() as u64).sum()
         };
         let total_rows = self
             .options

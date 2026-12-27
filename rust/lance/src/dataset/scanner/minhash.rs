@@ -135,10 +135,14 @@ impl Scanner {
             })?;
         let params = MinHashLshIndexParams::from_details_any(details)?;
 
-        let target_fragments: &[Fragment] = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+        let resolved_targets;
+        let target_fragments: &[Fragment] = match self.fragments.as_deref() {
+            Some(targets) => targets,
+            None => {
+                resolved_targets = self.dataset.resolve_fragments().await?;
+                resolved_targets.as_slice()
+            }
+        };
         if target_fragments.is_empty() {
             return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
         }
@@ -156,12 +160,9 @@ impl Scanner {
             None
         } else {
             let overlay_block = stale_rows.block_mask().await?;
+            let indexed_frags = self.get_indexed_frags(&segments).await?;
             let prefilter_source = self
-                .prefilter_source(
-                    filter_plan,
-                    self.get_indexed_frags(&segments),
-                    MaskDomain::RowId,
-                )
+                .prefilter_source(filter_plan, indexed_frags, MaskDomain::RowId)
                 .await?;
             let segments = self.prune_minhash_segments(segments).await;
             Some(Arc::new(MinHashSearchExec::new(
@@ -242,9 +243,10 @@ impl Scanner {
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect();
-        if target == **self.dataset.fragment_bitmap()
-            || validate_segment_params_compatible(&[], &segments).is_err()
-        {
+        let Ok(live_bitmap) = self.dataset.resolve_fragment_bitmap().await else {
+            return segments;
+        };
+        if target == *live_bitmap || validate_segment_params_compatible(&[], &segments).is_err() {
             // Keep the full set so the execution node still reports mismatched parameters.
             return segments;
         }

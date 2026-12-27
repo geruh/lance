@@ -288,10 +288,20 @@ impl CountFromMaskExec {
     /// Live (non-deleted) row count of the covered fragments, from fragment
     /// metadata. Used for an unfiltered stable-row-id count.
     async fn count_live_rows(dataset: &Dataset, fragments_covered: &RoaringBitmap) -> Result<i64> {
-        let frags = dataset
-            .get_fragments()
+        if fragments_covered.len() == dataset.count_fragments() as u64
+            && let Some(visible) = dataset.table_view().known_visible_rows()
+        {
+            return Ok(visible as i64);
+        }
+        let ids: Vec<u64> = fragments_covered.iter().map(u64::from).collect();
+        let loaded = dataset.table_view().load_fragments(&ids).await?;
+        let dataset_arc = Arc::new(dataset.clone());
+        let table = Arc::new(dataset.table_view().to_table());
+        let frags = loaded
             .into_iter()
-            .filter(|f| fragments_covered.contains(f.id() as u32));
+            .flatten()
+            .map(|f| FileFragment::from_table(dataset_arc.clone(), table.clone(), f.into_owned()))
+            .collect::<Vec<_>>();
         let counts = stream::iter(frags)
             .map(|f| async move { f.count_rows(None).await })
             .buffer_unordered(dataset.table_state.storage.as_ref().io_parallelism())
@@ -356,6 +366,8 @@ impl CountFromMaskExec {
     ) -> Result<i64> {
         // ScalarIndexExec serializes physical addresses in both row-id modes.
         // A block list also selects fragments absent from the map.
+        let mut preloaded_frags: Option<HashMap<u32, Fragment>> = None;
+        let live_bitmap = dataset.resolve_fragment_bitmap().await?;
         let (metadata_count, fragments_covered) = if let Some(RowAddrMask::AllowList(rows)) =
             &prefilter
         {
@@ -363,7 +375,30 @@ impl CountFromMaskExec {
             // intersection chooses the last descriptor while find_fragment can
             // choose the first. Keep the existing reader for these manifests.
             let safe_metadata = dataset.manifest.writer_version.is_some()
-                && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
+                && live_bitmap.len() == dataset.count_fragments() as u64;
+            let candidate_ids: Vec<u64> = rows
+                .iter()
+                .filter(|(id, selection)| {
+                    live_bitmap.contains(**id)
+                        && restrict_to_fragments
+                            .as_ref()
+                            .is_none_or(|scope| scope.contains(**id))
+                        && !matches!(selection, RowAddrSelection::Partial(offsets) if offsets.is_empty())
+                })
+                .map(|(&id, _)| u64::from(id))
+                .collect();
+            if candidate_ids.is_empty() {
+                return Ok(0);
+            }
+            let loaded = dataset.table_view().load_fragments(&candidate_ids).await?;
+            let loaded_map: HashMap<u32, Fragment> = loaded
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    let frag = f.into_owned();
+                    (frag.id as u32, frag)
+                })
+                .collect();
             let mut metadata_count = 0;
             let mut remaining = RoaringBitmap::new();
             for (&id, selection) in rows.iter() {
@@ -374,7 +409,7 @@ impl CountFromMaskExec {
                 {
                     continue;
                 }
-                let Some(fragment) = dataset.find_fragment(u64::from(id)) else {
+                let Some(fragment) = loaded_map.get(&id) else {
                     continue;
                 };
                 // Old manifests can have untrusted physical lengths. Retain the existing
@@ -404,18 +439,27 @@ impl CountFromMaskExec {
             if remaining.is_empty() {
                 return Ok(metadata_count);
             }
+            if safe_metadata {
+                preloaded_frags = Some(loaded_map);
+            }
             (metadata_count, remaining)
         } else {
-            let dataset_fragments = dataset.fragment_bitmap().as_ref();
-            (
-                0,
-                match restrict_to_fragments {
-                    Some(restrict) => dataset_fragments & &restrict,
-                    None => dataset_fragments.clone(),
-                },
-            )
+            let dataset_fragments = live_bitmap.as_ref();
+            let covered = match restrict_to_fragments {
+                Some(restrict) => dataset_fragments & &restrict,
+                None => dataset_fragments.clone(),
+            };
+            if prefilter.is_none()
+                && covered.len() == dataset.count_fragments() as u64
+                && let Some(visible) = dataset.table_view().known_visible_rows()
+            {
+                return Ok(visible as i64);
+            }
+            (0, covered)
         };
-        let remaining = Self::count_in_fragments(dataset, prefilter, fragments_covered).await?;
+        let remaining =
+            Self::count_in_fragments(dataset, prefilter, fragments_covered, preloaded_frags)
+                .await?;
         Ok(metadata_count + remaining)
     }
 
@@ -423,6 +467,7 @@ impl CountFromMaskExec {
         dataset: Arc<Dataset>,
         prefilter: Option<RowAddrMask>,
         fragments_covered: RoaringBitmap,
+        preloaded_frags: Option<HashMap<u32, Fragment>>,
     ) -> Result<i64> {
         // Unfiltered stable-row-id counts keep the existing metadata path;
         // non-SRID unfiltered counts deduplicate historic duplicate fragment
@@ -436,30 +481,63 @@ impl CountFromMaskExec {
         // slots are in 1-to-1 bijection with live rows, so counting directly in
         // physical address space avoids loading `RowIdSequence`s or building a
         // full-table bitmap universe.
-        let frag_map: HashMap<u32, &Fragment> = dataset
-            .fragments()
-            .iter()
-            .map(|f| (f.id as u32, f))
-            .collect();
+        let live_bitmap = dataset.resolve_fragment_bitmap().await?;
         let safe_metadata = dataset.manifest.writer_version.is_some()
-            && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
+            && live_bitmap.len() == dataset.count_fragments() as u64;
         let io_parallelism = dataset.table_state.storage.as_ref().io_parallelism();
 
         let mut work = Vec::with_capacity(fragments_covered.len() as usize);
-        for frag_id in fragments_covered.iter() {
-            let frag = frag_map.get(&frag_id).ok_or_else(|| {
-                Error::internal(format!(
-                    "CountFromMaskExec: fragment {} not in manifest",
-                    frag_id
-                ))
-            })?;
-            let physical = frag.physical_rows.ok_or_else(|| {
-                Error::internal(format!(
-                    "CountFromMaskExec: physical_rows missing for fragment {}",
-                    frag_id
-                ))
-            })? as u64;
-            work.push((frag_id, (*frag).clone(), physical));
+        if let Some(all_frags) = dataset.table_view().cached_fragments()
+            && preloaded_frags.is_none()
+        {
+            let frag_map: HashMap<u32, &Fragment> =
+                all_frags.iter().map(|f| (f.id as u32, f)).collect();
+            for frag_id in fragments_covered.iter() {
+                let frag = frag_map.get(&frag_id).ok_or_else(|| {
+                    Error::internal(format!(
+                        "CountFromMaskExec: fragment {} not in manifest",
+                        frag_id
+                    ))
+                })?;
+                let physical = frag.physical_rows.ok_or_else(|| {
+                    Error::internal(format!(
+                        "CountFromMaskExec: physical_rows missing for fragment {}",
+                        frag_id
+                    ))
+                })? as u64;
+                work.push((frag_id, (*frag).clone(), physical));
+            }
+        } else {
+            let owned_map = match preloaded_frags {
+                Some(map) => map,
+                None => {
+                    let ids: Vec<u64> = fragments_covered.iter().map(u64::from).collect();
+                    let loaded = dataset.table_view().load_fragments(&ids).await?;
+                    loaded
+                        .into_iter()
+                        .flatten()
+                        .map(|f| {
+                            let frag = f.into_owned();
+                            (frag.id as u32, frag)
+                        })
+                        .collect()
+                }
+            };
+            for frag_id in fragments_covered.iter() {
+                let frag = owned_map.get(&frag_id).ok_or_else(|| {
+                    Error::internal(format!(
+                        "CountFromMaskExec: fragment {} not in manifest",
+                        frag_id
+                    ))
+                })?;
+                let physical = frag.physical_rows.ok_or_else(|| {
+                    Error::internal(format!(
+                        "CountFromMaskExec: physical_rows missing for fragment {}",
+                        frag_id
+                    ))
+                })? as u64;
+                work.push((frag_id, frag.clone(), physical));
+            }
         }
 
         let prefilter = prefilter.map(Arc::new);

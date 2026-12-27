@@ -1071,7 +1071,7 @@ impl Scanner {
         &self,
         query: &FtsQuery,
     ) -> Result<RoaringBitmap> {
-        let all_fragments = self.get_fragments_as_bitmap();
+        let all_fragments = self.get_fragments_as_bitmap().await?;
 
         let mut referenced_fragments = RoaringBitmap::new();
         if !self
@@ -1555,10 +1555,16 @@ impl Scanner {
             return Ok(None);
         }
 
+        let expands_vocabulary = has_vocabulary_expansion(query);
+        let resolved_fragments = if self.fragments.is_none() || expands_vocabulary {
+            Some(self.dataset.resolve_fragments().await?)
+        } else {
+            None
+        };
         let target_fragments: &[Fragment] = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .unwrap_or_else(|| resolved_fragments.as_deref().unwrap());
         if target_fragments.is_empty() {
             return Ok(None);
         }
@@ -1580,8 +1586,7 @@ impl Scanner {
                 .all(|fragment| fragment.deletion_file.is_none())
             && supports_indexed_stats_residual_compound(query);
 
-        let expands_vocabulary = has_vocabulary_expansion(query);
-
+        let all_fragments_ref = resolved_fragments.as_deref();
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;
             async move {
@@ -1597,7 +1602,7 @@ impl Scanner {
                 // sees indexed terms, so either one sends such a tree to the
                 // fallback.
                 let overlay_scope = if expands_vocabulary {
-                    self.dataset.fragments()
+                    all_fragments_ref.unwrap()
                 } else {
                     target_fragments
                 };
@@ -2071,10 +2076,15 @@ impl Scanner {
         let index = self
             .fts_index_metadata(&column, document_granularity)
             .await?;
+        let resolved_fragments = if self.fragments.is_none() {
+            Some(self.dataset.resolve_fragments().await?)
+        } else {
+            None
+        };
         let target_fragments: &[Fragment] = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .unwrap_or_else(|| resolved_fragments.as_deref().unwrap());
         if self.fragments.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Arc::new(EmptyExec::new(output_schema)));
         }
@@ -2287,7 +2297,7 @@ impl Scanner {
             return Ok(None);
         }
         if params.limit == Some(0)
-            || self.dataset.fragments().is_empty()
+            || self.dataset.table_view().count_fragments() == 0
             || self.fragments.as_ref().is_some_and(Vec::is_empty)
         {
             return Ok(Some(Arc::new(EmptyExec::new(fts_schema(
@@ -2305,8 +2315,9 @@ impl Scanner {
             if corpus_fragments.is_empty() {
                 return Ok(None);
             }
+            let all_fragments = self.dataset.resolve_fragments().await?;
             let FtsOverlayPlan::Unchanged(segments) = self
-                .fts_overlay_plan(column, DocumentGranularity::Row, self.dataset.fragments())
+                .fts_overlay_plan(column, DocumentGranularity::Row, &all_fragments)
                 .await?
             else {
                 return Ok(None);
@@ -2339,7 +2350,7 @@ impl Scanner {
             }
             (corpus_fragments, Some(segments))
         } else {
-            (self.dataset.fragments().to_vec(), None)
+            (self.dataset.resolve_fragments().await?.to_vec(), None)
         };
         let candidate_filter = self
             .prefilter_source(
@@ -2437,15 +2448,20 @@ impl Scanner {
             .await?;
 
         // Get target fragments
+        let is_fuzzy = query.expands_vocabulary();
+        let resolved_fragments = if self.fragments.is_none() || is_fuzzy {
+            Some(self.dataset.resolve_fragments().await?)
+        } else {
+            None
+        };
         let target_fragments: &[Fragment] = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .unwrap_or_else(|| resolved_fragments.as_deref().unwrap());
         if self.fragments.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Arc::new(EmptyExec::new(output_schema)));
         }
 
-        let is_fuzzy = query.expands_vocabulary();
         let (match_plan, flat_match_plan, shared_scorer) = match &index {
             Some(index) => {
                 let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
@@ -2488,7 +2504,7 @@ impl Scanner {
                 }
 
                 let overlay_scope = if is_fuzzy {
-                    self.dataset.fragments()
+                    resolved_fragments.as_deref().unwrap()
                 } else {
                     target_fragments
                 };
@@ -2509,7 +2525,7 @@ impl Scanner {
                             return Ok(Arc::new(EmptyExec::new(output_schema)));
                         }
                         let (flat_frags, flat_filter) = if is_fuzzy {
-                            let all_frags = self.dataset.fragments().to_vec();
+                            let all_frags = resolved_fragments.as_deref().unwrap().to_vec();
                             let candidate_filter = self
                                 .prefilter_source(
                                     filter_plan,
@@ -2580,8 +2596,9 @@ impl Scanner {
                         let candidate_filter = self
                             .prefilter_source(
                                 filter_plan,
-                                self.dataset
-                                    .fragments()
+                                resolved_fragments
+                                    .as_deref()
+                                    .unwrap()
                                     .iter()
                                     .map(|f| f.id as u32)
                                     .collect(),
@@ -2619,7 +2636,7 @@ impl Scanner {
                 // vocabulary over the unfiltered corpus and apply candidate
                 // restrictions at emission so filters never shift the expansion cap).
                 let (flat_frags, flat_filter) = if is_fuzzy {
-                    let all_frags = self.dataset.fragments().to_vec();
+                    let all_frags = resolved_fragments.as_deref().unwrap().to_vec();
                     let candidate_filter = self
                         .prefilter_source(
                             filter_plan,
@@ -2931,10 +2948,15 @@ impl Scanner {
         prefilter_source: &PreFilterSource,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let filter_plan = context.filter_plan;
+        let resolved_fragments = if self.fragments.is_none() || !self.fast_search {
+            Some(self.dataset.resolve_fragments().await?)
+        } else {
+            None
+        };
         let target_fragments: &[Fragment] = self
             .fragments
             .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+            .unwrap_or_else(|| resolved_fragments.as_deref().unwrap());
         // An explicitly empty fragment list selects no rows. The prefilter would
         // already reject every row, but without this the fully covered branch below
         // still opens the segments, builds the scorer and runs a full scan to return
@@ -2951,7 +2973,7 @@ impl Scanner {
         let corpus_fragments = if self.fast_search {
             target_fragments
         } else {
-            self.dataset.fragments()
+            resolved_fragments.as_deref().unwrap()
         };
 
         // Kept per column; see `FlatStatsCoverage`.

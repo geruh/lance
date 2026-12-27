@@ -385,11 +385,11 @@ impl Scanner {
                             self.dataset.load_indices_by_name(&index.name).await?;
                         let index_segments =
                             self.retain_relevant_index_segments(chosen_index_segments.clone());
-                        let index_frags = self.get_indexed_frags(&index_segments);
+                        let index_frags = self.get_indexed_frags(&index_segments).await?;
                         if !index_segments.is_empty()
                             && (!index_frags.is_empty()
                                 || (self.quantized_refine_factor.is_some()
-                                    && self.dataset.fragments().is_empty()))
+                                    && self.dataset.count_fragments() == 0))
                         {
                             Some((index.name.clone(), index_segments, index_metric))
                         } else {
@@ -408,15 +408,26 @@ impl Scanner {
                         } else if !self.fast_search {
                             // `fast_search` skips the flat scan. The estimate uses manifest row
                             // counts (no I/O) and ignores filters, so it is approximate.
-                            let searched_fragments = self
-                                .fragments
-                                .as_deref()
-                                .unwrap_or(self.dataset.fragments().as_slice());
-                            let num_rows: u64 = searched_fragments
-                                .iter()
-                                .filter_map(Fragment::num_rows)
-                                .map(|rows| rows as u64)
-                                .sum();
+                            let num_rows: u64 = if self.fragments.is_none()
+                                && let Some(visible) =
+                                    self.dataset.table_view().known_visible_rows()
+                            {
+                                visible
+                            } else if let Some(searched_fragments) = self.fragments.as_deref() {
+                                searched_fragments
+                                    .iter()
+                                    .filter_map(Fragment::num_rows)
+                                    .map(|rows| rows as u64)
+                                    .sum()
+                            } else {
+                                self.dataset
+                                    .resolve_fragments()
+                                    .await?
+                                    .iter()
+                                    .filter_map(Fragment::num_rows)
+                                    .map(|rows| rows as u64)
+                                    .sum()
+                            };
                             // A warning must never fail the query.
                             let bytes_per_row = (infer_vector_dim(&vector_type).unwrap_or_default()
                                 * element_type.primitive_width().unwrap_or_default())
@@ -450,7 +461,7 @@ impl Scanner {
             && let Some((name, segments, _)) = &index_and_segments
         {
             let selected: HashSet<_> = segments.iter().map(|segment| segment.uuid).collect();
-            let covered = self.get_indexed_frags(segments);
+            let covered = self.get_indexed_frags(segments).await?;
             let missing_contributor = indices.iter().any(|index| {
                 index.name == *name
                     && !selected.contains(&index.uuid)
@@ -479,7 +490,7 @@ impl Scanner {
             }
             // A definition-only index has no files or candidates, even on a populated table.
             if index_segments.iter().all(is_definition_only_segment)
-                || (self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty())
+                || (self.quantized_refine_factor.is_some() && self.dataset.count_fragments() == 0)
             {
                 return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
                     self.is_batch_nearest,
@@ -510,7 +521,7 @@ impl Scanner {
             // These stale rows are blocked from ANN results via the prefilter and re-scored
             // on the targeted flat path below — only the specific stale rows, not the whole
             // fragment, so sparse overlays incur near-zero overhead.
-            let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
+            let stale_rows = self.overlay_stale_vector_rows(&index_segments).await?;
             if self.is_batch_nearest {
                 let mixed = !fallback_fragments.is_empty();
                 if self
@@ -712,7 +723,7 @@ impl Scanner {
             validate_distance_type_for(metric, &element_type)?;
             if let Some(hits) = &filter_plan.hits {
                 let mut scope = RowAddrTreeMap::new();
-                for fragment in self.get_fragments_as_bitmap() {
+                for fragment in self.get_fragments_as_bitmap().await? {
                     scope.insert_fragment(fragment);
                 }
                 let rows = ScopedFilteredRowsExec::new(
@@ -957,7 +968,7 @@ impl Scanner {
         index_segments: &[IndexMetadata],
     ) -> Result<Vec<Fragment>> {
         if let Some(target_fragments) = &self.fragments {
-            let indexed_fragments = self.get_indexed_frags(index_segments);
+            let indexed_fragments = self.get_indexed_frags(index_segments).await?;
             Ok(target_fragments
                 .iter()
                 .filter(|fragment| !indexed_fragments.contains(fragment.id as u32))
@@ -1078,6 +1089,7 @@ impl Scanner {
         let quantized = if let Some(factor) = self.quantized_refine_factor {
             let cache = if matches!(prefilter_source, PreFilterSource::None) {
                 self.quantized_refinement_cache_options(index_segments, filter_plan.expr)
+                    .await?
             } else {
                 None
             };
@@ -1781,11 +1793,18 @@ impl Scanner {
         )?))
     }
 
-    pub(super) fn get_fragments_as_bitmap(&self) -> RoaringBitmap {
+    pub(super) async fn get_fragments_as_bitmap(&self) -> Result<RoaringBitmap> {
         if let Some(fragments) = &self.fragments {
-            RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32))
+            Ok(RoaringBitmap::from_iter(
+                fragments.iter().map(|f| f.id as u32),
+            ))
         } else {
-            self.dataset.fragment_bitmap().as_ref().clone()
+            Ok(self
+                .dataset
+                .resolve_fragment_bitmap()
+                .await?
+                .as_ref()
+                .clone())
         }
     }
 
@@ -1887,8 +1906,8 @@ impl Scanner {
         fragments
     }
 
-    pub(super) fn get_indexed_frags(&self, index: &[IndexMetadata]) -> RoaringBitmap {
-        let all_fragments = self.get_fragments_as_bitmap();
+    pub(super) async fn get_indexed_frags(&self, index: &[IndexMetadata]) -> Result<RoaringBitmap> {
+        let all_fragments = self.get_fragments_as_bitmap().await?;
 
         let mut all_indexed_frags = RoaringBitmap::new();
         for idx in index {
@@ -1897,11 +1916,11 @@ impl Scanner {
             } else {
                 // If any index is missing the fragment bitmap it is safest to just assume we
                 // need all fragments
-                return all_fragments;
+                return Ok(all_fragments);
             }
         }
 
-        all_indexed_frags & all_fragments
+        Ok(all_indexed_frags & all_fragments)
     }
 
     /// Choose the prefilter source for an indexed ANN scan.
@@ -1927,8 +1946,8 @@ impl Scanner {
         }
         let filter_plan = filter_plan.expr;
         if filter_plan.is_empty() && !indices.is_empty() {
-            let excluded_fragments =
-                self.dataset.fragment_bitmap().as_ref() - &self.get_fragments_as_bitmap();
+            let live_bitmap = self.dataset.resolve_fragment_bitmap().await?;
+            let excluded_fragments = live_bitmap.as_ref() - &self.get_fragments_as_bitmap().await?;
             let has_full_index_coverage = indices.iter().all(|index| {
                 index
                     .fragment_bitmap
@@ -1946,30 +1965,36 @@ impl Scanner {
         } else {
             MaskDomain::RowId
         };
-        self.prefilter_source(filter_plan, self.get_indexed_frags(indices), domain)
+        let indexed_frags = self.get_indexed_frags(indices).await?;
+        self.prefilter_source(filter_plan, indexed_frags, domain)
             .await
     }
 
-    fn quantized_refinement_cache_options(
+    async fn quantized_refinement_cache_options(
         &self,
         index: &[IndexMetadata],
         filter_plan: &ExprFilterPlan,
-    ) -> Option<QuantizedRefinementOptions> {
-        self.nearest
-            .as_ref()
-            .filter(|_| {
-                self.quantized_refine_factor.is_some()
-                    && self.filter.is_none()
-                    && filter_plan.is_empty()
-                    && self.fragments.is_none()
-                    && self.index_segments.is_none()
-                    && self.physical_row_addr_prefilter.is_none()
-                    && self.get_indexed_frags(index) == **self.dataset.fragment_bitmap()
-            })
-            .map(|query| QuantizedRefinementOptions {
+    ) -> Result<Option<QuantizedRefinementOptions>> {
+        let Some(query) = self.nearest.as_ref() else {
+            return Ok(None);
+        };
+        if !(self.quantized_refine_factor.is_some()
+            && self.filter.is_none()
+            && filter_plan.is_empty()
+            && self.fragments.is_none()
+            && self.index_segments.is_none()
+            && self.physical_row_addr_prefilter.is_none())
+        {
+            return Ok(None);
+        }
+        let live_bitmap = self.dataset.resolve_fragment_bitmap().await?;
+        let indexed_frags = self.get_indexed_frags(index).await?;
+        Ok(
+            (indexed_frags == *live_bitmap).then_some(QuantizedRefinementOptions {
                 result_count: query.k,
                 exact_factor: query.refine_factor,
-            })
+            }),
+        )
     }
 
     /// Create an Execution plan to do indexed ANN search
@@ -1989,7 +2014,8 @@ impl Scanner {
             prefilter_source,
             masks,
             self.quantized_refine_factor,
-            self.quantized_refinement_cache_options(index, filter_plan.expr),
+            self.quantized_refinement_cache_options(index, filter_plan.expr)
+                .await?,
         )?;
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(DIST_COL, inner_fanout_search.schema().as_ref())?,
@@ -2189,14 +2215,18 @@ impl Scanner {
         domain: MaskDomain,
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() {
-            let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
-                let all_fragments = self.dataset.fragments();
-                let selected: HashSet<_> = fragments.iter().map(|fragment| fragment.id).collect();
-                selected.len() == all_fragments.len()
-                    && all_fragments
+            let has_full_fragment_coverage = match self.fragments.as_ref() {
+                None => true,
+                Some(fragments) => {
+                    let all_fragments = self.dataset.resolve_fragment_bitmap().await?;
+                    let selected: HashSet<u32> = fragments
                         .iter()
-                        .all(|fragment| selected.contains(&fragment.id))
-            });
+                        .filter_map(|fragment| u32::try_from(fragment.id).ok())
+                        .collect();
+                    selected.len() as u64 == all_fragments.len()
+                        && all_fragments.iter().all(|id| selected.contains(&id))
+                }
+            };
             // A full-snapshot scope cannot reject any live row. Avoid materializing its row IDs,
             // but retain self.fragments for unindexed fallback and leave deletion/overlay masks
             // to DatasetPreFilter. Comparing IDs also prevents duplicate fragments hiding a gap.
@@ -2205,22 +2235,6 @@ impl Scanner {
                 return Ok(PreFilterSource::None);
             }
         }
-
-        // Load only fragments covered by the index (and in `.with_fragments()`, if set).
-        let target_ids: Vec<u64> = if let Some(target) = &self.fragments {
-            let target_bitmap: RoaringBitmap = target.iter().map(|f| f.id as u32).collect();
-            (required_frags & target_bitmap)
-                .iter()
-                .map(u64::from)
-                .collect()
-        } else {
-            required_frags.iter().map(u64::from).collect()
-        };
-        let loaded = self
-            .dataset
-            .table_view()
-            .load_fragments(&target_ids)
-            .await?;
 
         let is_legacy = self
             .dataset
@@ -2239,6 +2253,113 @@ impl Scanner {
             }
             _ => self.dataset.empty_projection().with_row_id(),
         };
+
+        // When fragments are not resident and no overlay files exist, an exact scalar index
+        // prefilter can compute coverage directly from `resolve_fragment_bitmap()` and load
+        // ONLY unindexed fragments (0 fragment leaf reads when fully covered).
+        if self.fragments.is_none()
+            && self.dataset.table_view().cached_fragments().is_none()
+            && !is_legacy
+            && filter_plan.is_exact_index_search()
+            && !self.dataset.table_view().may_have_overlay_files()
+        {
+            let index_query = filter_plan.index_query.as_ref().expect_ok()?;
+            let live_bitmap = self.dataset.resolve_fragment_bitmap().await?;
+            let target_bitmap = &required_frags & live_bitmap.as_ref();
+            let covered_frags = self.fragments_covered_by_index_query(index_query).await?;
+            let scope = &target_bitmap & &covered_frags;
+            let missing_bitmap = &target_bitmap - &covered_frags;
+            let has_missing_fragments = !missing_bitmap.is_empty();
+            let mut coverage = scope.clone();
+            let missing = if !self.fast_search && has_missing_fragments {
+                if filter_plan.full_expr.is_none() {
+                    return Err(Error::internal(format!(
+                        "exact scalar prefilter {index_query} has no full predicate to evaluate missing fragments"
+                    )));
+                }
+                let missing_ids: Vec<u64> = missing_bitmap.iter().map(u64::from).collect();
+                let missing_frags: Vec<Fragment> = self
+                    .dataset
+                    .table_view()
+                    .load_fragments(&missing_ids)
+                    .await?
+                    .into_iter()
+                    .flatten()
+                    .map(Cow::into_owned)
+                    .collect();
+                coverage.extend(missing_frags.iter().map(|fragment| fragment.id as u32));
+                let mut refine = filter_plan.clone();
+                refine.make_refine_only();
+                let PlannedFilteredScan { plan, .. } = self
+                    .filtered_read(
+                        &refine,
+                        identity_projection.clone(),
+                        false,
+                        Some(Arc::new(missing_frags)),
+                        None,
+                        true,
+                        None,
+                    )
+                    .await?;
+                Some(plan)
+            } else {
+                None
+            };
+            if scope.is_empty() {
+                if let Some(plan) = missing {
+                    return Ok(PreFilterSource::FilteredRowIds(plan));
+                }
+                let batch = lance_select::IndexExprResult::exact(
+                    lance_select::RowAddrMask::allow_nothing(),
+                )
+                .serialize(&coverage, self.index_expr_result_format())?;
+                let plan = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                    &[vec![batch]],
+                    self.index_expr_result_format().schema().clone(),
+                    None,
+                )?;
+                return Ok(PreFilterSource::ScalarIndexQuery(plan));
+            }
+            let result_format = self.index_expr_result_format();
+            let mut exec =
+                ScalarIndexExec::new(self.dataset.clone(), index_query.clone(), result_format)
+                    .with_fragment_scope(scope.clone());
+            if let Some(segment_uuids) = self
+                .scalar_index_selection
+                .as_ref()
+                .and_then(|selection| selection.segment_uuids.clone())
+            {
+                exec = exec.with_segment_uuids(segment_uuids);
+            }
+            if !has_missing_fragments {
+                return Ok(PreFilterSource::ScalarIndexQuery(Arc::new(exec)));
+            }
+            let plan = crate::io::exec::PrefilterUnionExec::new(
+                self.dataset.clone(),
+                Arc::new(exec),
+                missing,
+                scope,
+                coverage,
+                result_format,
+            );
+            return Ok(PreFilterSource::ScalarIndexQuery(Arc::new(plan)));
+        }
+
+        // Load only fragments covered by the index (and in `.with_fragments()`, if set).
+        let target_ids: Vec<u64> = if let Some(target) = &self.fragments {
+            let target_bitmap: RoaringBitmap = target.iter().map(|f| f.id as u32).collect();
+            (required_frags & target_bitmap)
+                .iter()
+                .map(u64::from)
+                .collect()
+        } else {
+            required_frags.iter().map(u64::from).collect()
+        };
+        let loaded = self
+            .dataset
+            .table_view()
+            .load_fragments(&target_ids)
+            .await?;
         // Keep the legacy storage planner's existing direct-mask eligibility.
         if is_legacy && filter_plan.is_exact_index_search() && self.fragments.is_none() {
             let index_query = filter_plan.index_query.as_ref().expect_ok()?;

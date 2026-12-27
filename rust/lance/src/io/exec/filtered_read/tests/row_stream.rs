@@ -371,6 +371,7 @@ async fn sparse_plan_scopes_only_selected_fragments() {
         physical_selection: None,
         filters: HashMap::new(),
         scan_range_after_filter: None,
+        resolved_fragments: None,
     };
     let options = FilteredReadOptions::basic_full_read(dataset);
     let scheduler = FilteredReadStream::make_scan_scheduler(dataset, &options);
@@ -429,6 +430,7 @@ async fn scoped_fragments_share_one_scheduler_per_base() {
         physical_selection: None,
         filters: HashMap::new(),
         scan_range_after_filter: None,
+        resolved_fragments: None,
     };
     let options = FilteredReadOptions::basic_full_read(&cloned);
     let scheduler = FilteredReadStream::make_scan_scheduler(&cloned, &options);

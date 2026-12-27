@@ -397,12 +397,15 @@ impl FilteredReadOptions {
         Ok(self)
     }
 
-    pub(crate) fn selected_fragments(&self, dataset: &Dataset) -> Arc<Vec<Fragment>> {
-        let fragments = self
-            .fragments
-            .clone()
-            .unwrap_or_else(|| dataset.fragments().clone());
-        match &self.physical_row_addr_prefilter {
+    pub(crate) async fn resolve_selected_fragments(
+        &self,
+        dataset: &Dataset,
+    ) -> Result<Arc<Vec<Fragment>>> {
+        let fragments = match self.fragments.clone() {
+            Some(fragments) => fragments,
+            None => dataset.resolve_fragments().await?,
+        };
+        Ok(match &self.physical_row_addr_prefilter {
             Some(rows) => Arc::new(
                 fragments
                     .iter()
@@ -411,7 +414,27 @@ impl FilteredReadOptions {
                     .collect(),
             ),
             None => fragments,
-        }
+        })
+    }
+
+    pub(crate) fn cached_selected_fragments(
+        &self,
+        dataset: &Dataset,
+    ) -> Option<Arc<Vec<Fragment>>> {
+        let fragments = match self.fragments.clone() {
+            Some(fragments) => fragments,
+            None => dataset.table_view().cached_fragments()?.clone(),
+        };
+        Some(match &self.physical_row_addr_prefilter {
+            Some(rows) => Arc::new(
+                fragments
+                    .iter()
+                    .filter(|fragment| rows.get(&(fragment.id as u32)).is_some())
+                    .cloned()
+                    .collect(),
+            ),
+            None => fragments,
+        })
     }
 
     /// Whether a read without an index can take every live row of the selected
@@ -424,16 +447,20 @@ impl FilteredReadOptions {
     }
 
     /// The filter of every selected fragment when no index answers a part of it.
-    pub(super) fn filters_without_index(&self, dataset: &Dataset) -> HashMap<u32, Arc<Expr>> {
-        self.full_filter
-            .as_ref()
-            .map_or_else(HashMap::new, |filter| {
-                let filter = Arc::new(filter.clone());
-                self.selected_fragments(dataset)
-                    .iter()
-                    .map(|fragment| (fragment.id as u32, filter.clone()))
-                    .collect()
-            })
+    pub(super) async fn filters_without_index(
+        &self,
+        dataset: &Dataset,
+    ) -> Result<HashMap<u32, Arc<Expr>>> {
+        let Some(filter) = self.full_filter.as_ref() else {
+            return Ok(HashMap::new());
+        };
+        let filter = Arc::new(filter.clone());
+        Ok(self
+            .resolve_selected_fragments(dataset)
+            .await?
+            .iter()
+            .map(|fragment| (fragment.id as u32, filter.clone()))
+            .collect())
     }
 
     /// Specify the fragments to read.

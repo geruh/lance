@@ -456,14 +456,16 @@ impl RowStreamRead {
     /// Estimate a whole contiguous fragment for initial row-stream batch
     /// sizing without decoding sample rows.
     async fn initial_fragment_estimate(&self, scan: &ScanBudget) -> Option<(u64, ReadEstimates)> {
-        let (fragment, physical_rows) =
-            self.dataset
-                .get_fragments()
-                .into_iter()
-                .find_map(|fragment| {
-                    let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
-                    (rows > 0).then_some((fragment, rows))
-                })?;
+        let (fragment, physical_rows) = self
+            .dataset
+            .resolve_file_fragments()
+            .await
+            .ok()?
+            .into_iter()
+            .find_map(|fragment| {
+                let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
+                (rows > 0).then_some((fragment, rows))
+            })?;
         let schema = crate::dataset::blob::blob_v2_descriptor_schema(
             &self.source.read_options.projection.to_bare_schema(),
         );
@@ -502,13 +504,17 @@ impl RowStreamRead {
             .read_options
             .fragments
             .as_ref()
-            .unwrap_or_else(|| self.dataset.fragments())
-            .len();
+            .map(|f| f.len())
+            .unwrap_or_else(|| self.dataset.count_fragments());
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
-        let fragment_descriptors = options
+        let fragment_descriptors = match options
             .fragments
             .clone()
-            .unwrap_or_else(|| self.dataset.fragments().clone());
+            .or_else(|| internal_plan.resolved_fragments.clone())
+        {
+            Some(fragments) => fragments,
+            None => self.dataset.resolve_fragments().await?,
+        };
         let output_schema =
             options.with_fragment_id_schema(scan_output_schema(&options.projection, false));
         let mut scoped_fragments = FilteredReadStream::plan_to_scoped_fragments(

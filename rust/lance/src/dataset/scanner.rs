@@ -826,6 +826,7 @@ impl Dataset {
             return Err(Error::invalid_input("filter must not be empty"));
         }
 
+        let live_fragments = self.resolve_fragment_bitmap().await?;
         let requested_fragments = fragment_ids
             .map(|fragment_ids| {
                 let fragment_set = fragment_ids.iter().copied().collect::<RoaringBitmap>();
@@ -834,7 +835,7 @@ impl Dataset {
                         "fragment_ids contains duplicate fragment IDs: {fragment_ids:?}"
                     )));
                 }
-                let unknown = &fragment_set - self.fragment_bitmap().as_ref();
+                let unknown = &fragment_set - live_fragments.as_ref();
                 if !unknown.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "fragment_ids contains unknown fragment IDs: {:?}",
@@ -924,7 +925,7 @@ impl Dataset {
                             "Scalar index '{index_name}' segment {segment_uuid} is missing fragment coverage"
                         ))
                     })?;
-                let current_coverage = coverage & self.fragment_bitmap().as_ref();
+                let current_coverage = coverage & live_fragments.as_ref();
                 if current_coverage.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "Scalar index '{index_name}' segment {segment_uuid} does not cover any current dataset fragments"
@@ -982,11 +983,14 @@ impl Dataset {
             selected_segment_uuids,
         );
         if let Some(fragment_scope) = fragment_scope {
+            let frag_ids: Vec<u64> = fragment_scope.iter().map(u64::from).collect();
             let fragments = self
-                .fragments()
-                .iter()
-                .filter(|fragment| fragment_scope.contains(fragment.id as u32))
-                .cloned()
+                .table_view()
+                .load_fragments(&frag_ids)
+                .await?
+                .into_iter()
+                .flatten()
+                .map(std::borrow::Cow::into_owned)
                 .collect();
             scanner.with_fragments(fragments);
         }

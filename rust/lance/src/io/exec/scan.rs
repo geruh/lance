@@ -1159,7 +1159,11 @@ impl ExecutionPlan for LanceScanExec {
         // not enough: callers can pass duplicates or stale fragments that happen
         // to have the same shape.
         let representative = self.range.is_none()
-            && Arc::ptr_eq(&self.fragments, self.dataset.fragments())
+            && self
+                .dataset
+                .table_view()
+                .cached_fragments()
+                .is_some_and(|frags| Arc::ptr_eq(&self.fragments, frags))
             && !self.config.with_make_deletions_null;
         let measured_stream = column_width::measuring(
             lance_stream.boxed(),

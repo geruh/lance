@@ -1095,6 +1095,20 @@ impl UnseenRowSource {
                 let Ok(indices) = self.dataset.load_indices().await else {
                     return false;
                 };
+                let physical = self.address_domain || !self.dataset.manifest.uses_stable_row_ids();
+                let sibling_count = indices
+                    .iter()
+                    .filter(|idx| idx.name == first.name)
+                    .take(2)
+                    .count();
+                let live_fragments = if !physical && sibling_count > 1 {
+                    let Ok(bm) = self.dataset.resolve_fragment_bitmap().await else {
+                        return false;
+                    };
+                    Some(bm)
+                } else {
+                    None
+                };
                 let mut siblings = indices
                     .iter()
                     .filter(|idx| idx.name == first.name)
@@ -1102,7 +1116,6 @@ impl UnseenRowSource {
                 let Some(head) = siblings.next() else {
                     return false;
                 };
-                let physical = self.address_domain || !self.dataset.manifest.uses_stable_row_ids();
                 if siblings.peek().is_none() {
                     let Some(bitmap) = &head.fragment_bitmap else {
                         return false;
@@ -1129,7 +1142,10 @@ impl UnseenRowSource {
                         };
                         scope |= bitmap;
                     }
-                    scope & self.dataset.fragment_bitmap().as_ref()
+                    scope
+                        & live_fragments
+                            .expect("resolved for multi-sibling non-physical")
+                            .as_ref()
                 };
                 let selected: HashSet<_> = self.segments.iter().map(|idx| idx.uuid).collect();
                 let mut claimed = RoaringBitmap::new();

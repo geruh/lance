@@ -3403,6 +3403,7 @@ impl Dataset {
     }
 
     /// Look up the fragment with `id` in the manifest.
+    #[cfg(test)]
     pub(crate) fn find_fragment(&self, id: u64) -> Option<&Fragment> {
         self.table_view().find_fragment(id)
     }

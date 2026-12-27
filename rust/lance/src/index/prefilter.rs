@@ -7,7 +7,6 @@
 //! row ids can be excluded from the search.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -350,29 +349,46 @@ impl DatasetPreFilter {
         let domain_is_address = force_address_domain || !dataset.manifest.uses_stable_row_ids();
         let restricted_fragments = all_have_bitmaps.then(|| fragments.clone());
         let (deleted_ids, deferred_deletion) = if filter.is_some() {
-            let (missing_frags, frags_with_deletion_files, needs_restriction) =
-                Self::classify_deletion_and_ownership_state(&dataset, &fragments, all_have_bitmaps);
-            if missing_frags.is_empty()
-                && frags_with_deletion_files.is_empty()
-                && !needs_restriction
-            {
-                (None, None)
-            } else if dataset.manifest.uses_stable_row_ids()
-                && !force_address_domain
-                && frags_with_deletion_files.is_empty()
-            {
-                // Resident manifest with stable row IDs and no deletion-file I/O:
-                // build the visibility mask concurrently with scalar/vector I/O and
-                // warm `row_visibility_cache` on the first query.
-                let restrict_to = all_have_bitmaps.then_some(fragments);
-                (
-                    Some(SharedPrerequisite::spawn(
-                        Self::do_create_deletion_mask_row_id(dataset, restrict_to).boxed(),
-                    )),
-                    None,
-                )
-            } else {
-                (
+            match Self::try_classify_deletion_and_ownership_state_sync(
+                &dataset,
+                &fragments,
+                all_have_bitmaps,
+            ) {
+                Some((missing, dels, needs_restriction))
+                    if !missing.is_empty() || !dels.is_empty() || needs_restriction =>
+                {
+                    if dataset.table_view().cached_fragments().is_some()
+                        && dataset.manifest.uses_stable_row_ids()
+                        && !force_address_domain
+                        && dels.is_empty()
+                    {
+                        // Resident manifest with stable row IDs and no deletion-file I/O:
+                        // build the visibility mask concurrently with scalar/vector I/O and
+                        // warm `row_visibility_cache` on the first query.
+                        (
+                            Self::create_deletion_mask_impl(
+                                dataset,
+                                fragments,
+                                all_have_bitmaps,
+                                force_address_domain,
+                            )
+                            .map(SharedPrerequisite::spawn),
+                            None,
+                        )
+                    } else {
+                        (
+                            None,
+                            Some(DeferredDeletionMask {
+                                dataset,
+                                fragments,
+                                restrict_to_fragments: all_have_bitmaps,
+                                force_address_domain,
+                            }),
+                        )
+                    }
+                }
+                Some(_) => (None, None),
+                None => (
                     None,
                     Some(DeferredDeletionMask {
                         dataset,
@@ -380,7 +396,7 @@ impl DatasetPreFilter {
                         restrict_to_fragments: all_have_bitmaps,
                         force_address_domain,
                     }),
-                )
+                ),
             }
         } else {
             (
@@ -440,45 +456,112 @@ impl DatasetPreFilter {
     pub fn has_deletion_or_ownership_mask(dataset: &Dataset, indices: &[IndexMetadata]) -> bool {
         let (fragments, restrict_to_fragments) =
             Self::fragment_coverage_for_indices(dataset, indices);
-        let (missing_frags, frags_with_deletion_files, needs_restriction) =
-            Self::classify_deletion_and_ownership_state(dataset, &fragments, restrict_to_fragments);
-        !missing_frags.is_empty() || !frags_with_deletion_files.is_empty() || needs_restriction
+        match Self::try_classify_deletion_and_ownership_state_sync(
+            dataset,
+            &fragments,
+            restrict_to_fragments,
+        ) {
+            Some((missing_frags, frags_with_deletion_files, needs_restriction)) => {
+                !missing_frags.is_empty()
+                    || !frags_with_deletion_files.is_empty()
+                    || needs_restriction
+            }
+            None => true,
+        }
     }
 
-    fn classify_deletion_and_ownership_state(
+    fn classify_from_bitmap(
         dataset: &Dataset,
+        live_bitmap: &RoaringBitmap,
         fragments: &RoaringBitmap,
         restrict_to_fragments: bool,
     ) -> (Vec<u32>, Vec<u32>, bool) {
         let mut missing_frags = Vec::new();
         let mut frags_with_deletion_files = Vec::new();
-        let view = dataset.table_view();
-        // A retired fragment can be absent from both the current manifest and
-        // the index bitmap after coverage pruning. The no-mask fast path is
-        // safe only if every allocated fragment is still present and covered.
-        // Compare cardinalities instead of enumerating historical/reserved IDs.
-        // Without a stored high water mark, retired trailing IDs are unknown.
-        let needs_restriction = restrict_to_fragments && {
-            let live_fragments = view.fragments();
-            dataset
+        let has_deletion_files = dataset.table_view().may_have_deletion_files();
+        let needs_restriction = restrict_to_fragments
+            && (dataset
                 .manifest
                 .max_fragment_id
-                .is_none_or(|max_id| u64::from(max_id) + 1 != live_fragments.len() as u64)
-                || live_fragments
-                    .iter()
-                    .any(|frag| !fragments.contains(frag.id as u32))
-        };
-        let frag_ids: Vec<u32> = fragments.iter().collect();
-        for (&frag_id, frag) in frag_ids.iter().zip(view.find_fragments(&frag_ids)) {
-            if let Some(frag) = frag {
-                if frag.deletion_file.is_some() {
-                    frags_with_deletion_files.push(frag_id);
-                }
-            } else {
+                .is_none_or(|max_id| u64::from(max_id) + 1 != live_bitmap.len())
+                || !(live_bitmap - fragments).is_empty());
+        for frag_id in fragments.iter() {
+            if !live_bitmap.contains(frag_id) {
                 missing_frags.push(frag_id);
+            } else if has_deletion_files {
+                frags_with_deletion_files.push(frag_id);
             }
         }
         (missing_frags, frags_with_deletion_files, needs_restriction)
+    }
+
+    fn try_classify_deletion_and_ownership_state_sync(
+        dataset: &Dataset,
+        fragments: &RoaringBitmap,
+        restrict_to_fragments: bool,
+    ) -> Option<(Vec<u32>, Vec<u32>, bool)> {
+        if let Some(resident) = dataset.table_view().cached_fragments()
+            && let Some(live_bitmap) = dataset.table_view().cached_fragment_bitmap()
+        {
+            // A retired fragment can be absent from both the current manifest and
+            // the index bitmap after coverage pruning. The no-mask fast path is
+            // safe only if every allocated fragment is still present and covered.
+            // Compare cardinalities instead of enumerating historical/reserved IDs.
+            // Without a stored high water mark, retired trailing IDs are unknown.
+            let live_bitmap = live_bitmap.as_ref();
+            let missing_frags: Vec<u32> = (fragments - live_bitmap).iter().collect();
+            let needs_restriction = restrict_to_fragments
+                && (dataset
+                    .manifest
+                    .max_fragment_id
+                    .is_none_or(|max_id| u64::from(max_id) + 1 != live_bitmap.len())
+                    || !live_bitmap.is_subset(fragments));
+            let frags_with_deletion_files: Vec<u32> = if resident
+                .iter()
+                .any(|frag| frag.deletion_file.is_some())
+            {
+                let mut seen = RoaringBitmap::new();
+                resident
+                    .iter()
+                    .filter_map(|frag| {
+                        let id = frag.id as u32;
+                        (frag.deletion_file.is_some() && fragments.contains(id) && seen.insert(id))
+                            .then_some(id)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return Some((missing_frags, frags_with_deletion_files, needs_restriction));
+        }
+        let live_bitmap = dataset.table_view().cached_fragment_bitmap()?;
+        Some(Self::classify_from_bitmap(
+            dataset,
+            live_bitmap,
+            fragments,
+            restrict_to_fragments,
+        ))
+    }
+
+    async fn classify_deletion_and_ownership_state_async(
+        dataset: &Dataset,
+        fragments: &RoaringBitmap,
+        restrict_to_fragments: bool,
+    ) -> Result<(Vec<u32>, Vec<u32>, bool)> {
+        if let Some(state) = Self::try_classify_deletion_and_ownership_state_sync(
+            dataset,
+            fragments,
+            restrict_to_fragments,
+        ) {
+            return Ok(state);
+        }
+        let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+        Ok(Self::classify_from_bitmap(
+            dataset,
+            live_bitmap.as_ref(),
+            fragments,
+            restrict_to_fragments,
+        ))
     }
 
     /// Like [`Self::new_with_filter_future`], but restricted to an explicit
@@ -503,25 +586,39 @@ impl DatasetPreFilter {
         let domain_is_address = force_address_domain || !dataset.manifest.uses_stable_row_ids();
         let restricted_fragments = Some(fragments.clone());
         let (deleted_ids, deferred_deletion) = if filter.is_some() {
-            let (missing_frags, frags_with_deletion_files, needs_restriction) =
-                Self::classify_deletion_and_ownership_state(&dataset, &fragments, true);
-            if missing_frags.is_empty()
-                && frags_with_deletion_files.is_empty()
-                && !needs_restriction
-            {
-                (None, None)
-            } else if dataset.manifest.uses_stable_row_ids()
-                && !force_address_domain
-                && frags_with_deletion_files.is_empty()
-            {
-                (
-                    Some(SharedPrerequisite::spawn(
-                        Self::do_create_deletion_mask_row_id(dataset, Some(fragments)).boxed(),
-                    )),
-                    None,
-                )
-            } else {
-                (
+            match Self::try_classify_deletion_and_ownership_state_sync(&dataset, &fragments, true) {
+                Some((missing, dels, needs_restriction))
+                    if !missing.is_empty() || !dels.is_empty() || needs_restriction =>
+                {
+                    if dataset.table_view().cached_fragments().is_some()
+                        && dataset.manifest.uses_stable_row_ids()
+                        && !force_address_domain
+                        && dels.is_empty()
+                    {
+                        (
+                            Self::create_deletion_mask_impl(
+                                dataset,
+                                fragments,
+                                true,
+                                force_address_domain,
+                            )
+                            .map(SharedPrerequisite::spawn),
+                            None,
+                        )
+                    } else {
+                        (
+                            None,
+                            Some(DeferredDeletionMask {
+                                dataset,
+                                fragments,
+                                restrict_to_fragments: true,
+                                force_address_domain,
+                            }),
+                        )
+                    }
+                }
+                Some(_) => (None, None),
+                None => (
                     None,
                     Some(DeferredDeletionMask {
                         dataset,
@@ -529,7 +626,7 @@ impl DatasetPreFilter {
                         restrict_to_fragments: true,
                         force_address_domain,
                     }),
-                )
+                ),
             }
         } else {
             (
@@ -563,31 +660,34 @@ impl DatasetPreFilter {
         missing_frags: Vec<u32>,
         frags_with_deletion_files: Vec<u32>,
     ) -> Result<Arc<RowAddrMask>> {
-        let fragments = dataset.get_fragments();
-        let frag_map: Arc<HashMap<u32, &FileFragment>> = Arc::new(HashMap::from_iter(
-            fragments.iter().map(|frag| (frag.id() as u32, frag)),
-        ));
-        let frag_id_deletion_vectors = stream::iter(
-            frags_with_deletion_files
-                .iter()
-                .map(|frag_id| (frag_id, frag_map.clone())),
-        )
-        .map(|(frag_id, frag_map)| async move {
-            let frag = frag_map.get(frag_id).unwrap();
-            frag.get_deletion_vector()
-                .await
-                .transpose()
-                .unwrap()
-                .map(|deletion_vector| (*frag_id, RoaringBitmap::from(deletion_vector.as_ref())))
-        })
-        .collect::<Vec<_>>()
-        .await;
-        let mut frag_id_deletion_vectors = stream::iter(frag_id_deletion_vectors)
-            .buffer_unordered(dataset.table_state.storage.io_parallelism());
-
         let mut deleted_ids = RowAddrTreeMap::new();
-        while let Some((id, deletion_vector)) = frag_id_deletion_vectors.try_next().await? {
-            deleted_ids.insert_bitmap(id, deletion_vector);
+        if !frags_with_deletion_files.is_empty() {
+            let ids: Vec<u64> = frags_with_deletion_files
+                .iter()
+                .copied()
+                .map(u64::from)
+                .collect();
+            let loaded = dataset.table_view().load_fragments(&ids).await?;
+            let table = Arc::new(dataset.table_view().to_table());
+            let frags_with_dels: Vec<FileFragment> = loaded
+                .into_iter()
+                .flatten()
+                .map(std::borrow::Cow::into_owned)
+                .filter(|frag| frag.deletion_file.is_some())
+                .map(|frag| FileFragment::from_table(dataset.clone(), table.clone(), frag))
+                .collect();
+            let mut frag_id_deletion_vectors = stream::iter(frags_with_dels)
+                .map(|frag| async move {
+                    let frag_id = frag.id() as u32;
+                    let dv = frag.get_deletion_vector().await?;
+                    Ok::<_, crate::Error>(dv.map(|dv| (frag_id, RoaringBitmap::from(dv.as_ref()))))
+                })
+                .buffer_unordered(dataset.table_state.storage.io_parallelism());
+            while let Some(item) = frag_id_deletion_vectors.try_next().await? {
+                if let Some((id, deletion_vector)) = item {
+                    deleted_ids.insert_bitmap(id, deletion_vector);
+                }
+            }
         }
 
         for frag_id in missing_frags.into_iter() {
@@ -602,26 +702,29 @@ impl DatasetPreFilter {
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
     ) -> Result<Arc<RowAddrMask>> {
-        let mut fragment_rows = stream::iter(
-            dataset
-                .get_fragments()
-                .into_iter()
-                .filter(|fragment| fragments.contains(fragment.id() as u32)),
-        )
-        .map(|fragment| async move {
-            let id = fragment.id() as u32;
-            // Bound every fragment by its physical row count. Even undeleted
-            // fragments can later intersect with a block filter or overlay;
-            // Full - Partial would expand the entire u32 offset domain.
-            let num_rows = fragment.physical_rows().await?;
-            let mut live_rows = RoaringBitmap::new();
-            live_rows.insert_range(0..num_rows as u32);
-            if let Some(deletions) = fragment.get_deletion_vector().await? {
-                live_rows -= &RoaringBitmap::from(deletions.as_ref());
-            }
-            Ok::<_, crate::Error>((id, live_rows))
-        })
-        .buffer_unordered(dataset.table_state.storage.io_parallelism());
+        let ids: Vec<u64> = fragments.iter().map(u64::from).collect();
+        let loaded = dataset.table_view().load_fragments(&ids).await?;
+        let table = Arc::new(dataset.table_view().to_table());
+        let target_frags: Vec<FileFragment> = loaded
+            .into_iter()
+            .flatten()
+            .map(|f| FileFragment::from_table(dataset.clone(), table.clone(), f.into_owned()))
+            .collect();
+        let mut fragment_rows = stream::iter(target_frags)
+            .map(|fragment| async move {
+                let id = fragment.id() as u32;
+                // Bound every fragment by its physical row count. Even undeleted
+                // fragments can later intersect with a block filter or overlay;
+                // Full - Partial would expand the entire u32 offset domain.
+                let num_rows = fragment.physical_rows().await?;
+                let mut live_rows = RoaringBitmap::new();
+                live_rows.insert_range(0..num_rows as u32);
+                if let Some(deletions) = fragment.get_deletion_vector().await? {
+                    live_rows -= &RoaringBitmap::from(deletions.as_ref());
+                }
+                Ok::<_, crate::Error>((id, live_rows))
+            })
+            .buffer_unordered(dataset.table_state.storage.io_parallelism());
         let mut allowed = RowAddrTreeMap::new();
         while let Some((id, rows)) = fragment_rows.try_next().await? {
             allowed.insert_bitmap(id, rows);
@@ -658,12 +761,34 @@ impl DatasetPreFilter {
                 .io_parallelism()
                 .clamp(1, MAX_VISIBILITY_BATCH_FRAGMENTS);
 
-            let mut frags = dataset_clone.get_fragments().into_iter().filter(|f| {
-                restrict_for_load
-                    .as_ref()
-                    .map(|allow| allow.contains(f.id() as u32))
-                    .unwrap_or(true)
-            });
+            let table = Arc::new(dataset_clone.table_view().to_table());
+            let loaded_frags: Vec<FileFragment> = if let Some(allow) = &restrict_for_load {
+                let ids: Vec<u64> = allow.iter().map(u64::from).collect();
+                dataset_clone
+                    .table_view()
+                    .load_fragments(&ids)
+                    .await?
+                    .into_iter()
+                    .flatten()
+                    .map(|f| {
+                        FileFragment::from_table(
+                            dataset_clone.clone(),
+                            table.clone(),
+                            f.into_owned(),
+                        )
+                    })
+                    .collect()
+            } else {
+                dataset_clone
+                    .resolve_fragments()
+                    .await?
+                    .iter()
+                    .map(|f| {
+                        FileFragment::from_table(dataset_clone.clone(), table.clone(), f.clone())
+                    })
+                    .collect()
+            };
+            let mut frags = loaded_frags.into_iter();
 
             let mut builder = crate::dataset::rowids::bitmap_builder::RowIdMapBuilder::new();
             let mut scratch = Vec::new();
@@ -916,7 +1041,7 @@ impl DatasetPreFilter {
                         return Ok(Arc::new(query_mask.intersect_ref(&cached)));
                     }
                 }
-                let live_bitmap = spec.dataset.fragment_bitmap();
+                let live_bitmap = spec.dataset.resolve_fragment_bitmap().await?;
                 let target_ids: Vec<u64> = rows
                     .iter()
                     .filter_map(|(&frag_id, sel)| {
@@ -1099,56 +1224,105 @@ impl DatasetPreFilter {
         restrict_to_fragments: bool,
         force_address_domain: bool,
     ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
-        let (missing_frags, frags_with_deletion_files, needs_restriction) =
-            Self::classify_deletion_and_ownership_state(
+        if let Some((missing_frags, frags_with_deletion_files, needs_restriction)) =
+            Self::try_classify_deletion_and_ownership_state_sync(
                 &dataset,
                 &fragments,
                 restrict_to_fragments,
-            );
-        if missing_frags.is_empty() && frags_with_deletion_files.is_empty() && !needs_restriction {
-            None
-        } else if dataset.manifest.uses_stable_row_ids() && !force_address_domain {
+            )
+        {
+            if missing_frags.is_empty()
+                && frags_with_deletion_files.is_empty()
+                && !needs_restriction
+            {
+                return None;
+            }
+            return Some(Self::build_deletion_mask_future(
+                dataset,
+                fragments,
+                restrict_to_fragments,
+                force_address_domain,
+                missing_frags,
+                frags_with_deletion_files,
+            ));
+        }
+
+        Some(
+            async move {
+                let (missing_frags, frags_with_deletion_files, needs_restriction) =
+                    Self::classify_deletion_and_ownership_state_async(
+                        &dataset,
+                        &fragments,
+                        restrict_to_fragments,
+                    )
+                    .await?;
+                if missing_frags.is_empty()
+                    && frags_with_deletion_files.is_empty()
+                    && !needs_restriction
+                {
+                    return Ok(Arc::new(RowAddrMask::all_rows()));
+                }
+                Self::build_deletion_mask_future(
+                    dataset,
+                    fragments,
+                    restrict_to_fragments,
+                    force_address_domain,
+                    missing_frags,
+                    frags_with_deletion_files,
+                )
+                .await
+            }
+            .boxed(),
+        )
+    }
+
+    fn build_deletion_mask_future(
+        dataset: Arc<Dataset>,
+        fragments: RoaringBitmap,
+        restrict_to_fragments: bool,
+        force_address_domain: bool,
+        missing_frags: Vec<u32>,
+        frags_with_deletion_files: Vec<u32>,
+    ) -> BoxFuture<'static, Result<Arc<RowAddrMask>>> {
+        if dataset.manifest.uses_stable_row_ids() && !force_address_domain {
             let restrict_to = if restrict_to_fragments {
                 Some(fragments)
             } else {
                 None
             };
-            Some(Self::do_create_deletion_mask_row_id(dataset, restrict_to).boxed())
+            Self::do_create_deletion_mask_row_id(dataset, restrict_to).boxed()
         } else {
             // The deletion files, snapshot identity, and fragment scope are immutable.
-            Some(
-                async move {
-                    let (cache, e_tag) = dataset.table_state.row_visibility_cache(
-                        dataset.manifest(),
-                        &dataset.table_state.metadata_cache,
-                    );
-                    let key = crate::session::caches::RowAddrMaskKey {
-                        version: dataset.manifest().version,
-                        e_tag,
-                        // Bit 0 separates the restricted allow list from the unrestricted
-                        // block list over the same fragments. A version either uses stable
-                        // row ids or not, so these never meet the row-id path's entries.
-                        restrict_hash: Some(
-                            (fragment_set_hash(&fragments) << 1) | restrict_to_fragments as u64,
-                        ),
-                    };
-                    let loader_dataset = dataset.clone();
-                    cache
-                        .get_or_insert_with_key(key, move || async move {
-                            let mask = Self::load_address_mask(
-                                loader_dataset,
-                                fragments,
-                                restrict_to_fragments,
-                                missing_frags,
-                                frags_with_deletion_files,
-                            )
-                            .await?;
-                            Ok(Arc::try_unwrap(mask).unwrap_or_else(|mask| (*mask).clone()))
-                        })
-                        .await
-                }
-                .boxed(),
-            )
+            async move {
+                let (cache, e_tag) = dataset
+                    .table_state
+                    .row_visibility_cache(dataset.manifest(), &dataset.table_state.metadata_cache);
+                let key = crate::session::caches::RowAddrMaskKey {
+                    version: dataset.manifest().version,
+                    e_tag,
+                    // Bit 0 separates the restricted allow list from the unrestricted
+                    // block list over the same fragments. A version either uses stable
+                    // row ids or not, so these never meet the row-id path's entries.
+                    restrict_hash: Some(
+                        (fragment_set_hash(&fragments) << 1) | restrict_to_fragments as u64,
+                    ),
+                };
+                let loader_dataset = dataset.clone();
+                cache
+                    .get_or_insert_with_key(key, move || async move {
+                        let mask = Self::load_address_mask(
+                            loader_dataset,
+                            fragments,
+                            restrict_to_fragments,
+                            missing_frags,
+                            frags_with_deletion_files,
+                        )
+                        .await?;
+                        Ok(Arc::try_unwrap(mask).unwrap_or_else(|mask| (*mask).clone()))
+                    })
+                    .await
+            }
+            .boxed()
         }
     }
 
@@ -1290,9 +1464,8 @@ impl PreFilter for DatasetPreFilter {
             let mut masks = [
                 self.filtered_ids.as_ref().map(|ids| ids.get_ready()),
                 (!filter_validated)
-                    .then_some(self.deleted_ids.as_ref())
-                    .flatten()
-                    .map(|ids| ids.get_ready()),
+                    .then(|| self.deleted_ids.as_ref().map(|ids| ids.get_ready()))
+                    .flatten(),
                 deleted_fragments,
                 self.overlay_block.clone(),
             ]

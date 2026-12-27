@@ -235,21 +235,28 @@ pub(crate) struct ScopedScalarIndexLoader<'a> {
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
-    pub(crate) fn for_expr(
+    pub(crate) async fn for_expr(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
-    ) -> Self {
-        let leaf_fragments = fragments.filter(|scope| {
-            *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
-        });
-        Self {
+    ) -> Result<Self> {
+        let leaf_fragments = if let Some(scope) = fragments {
+            if !Self::contains_negation(expr) {
+                let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+                (*scope != *live_bitmap).then_some(scope)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(Self {
             dataset,
             fragments,
             segment_uuids,
             leaf_fragments,
-        }
+        })
     }
 
     // NOT can turn leaf hits into exclusions outside the fragment scope.
@@ -596,7 +603,8 @@ impl ScalarIndexExec {
                             dataset.as_ref(),
                             fragments,
                             segment_uuids,
-                        );
+                        )
+                        .await?;
                         expr.evaluate_prefilter_with_exactness(&loader, &metrics)
                             .await?
                     }
@@ -611,15 +619,17 @@ impl ScalarIndexExec {
             if preferred_domain == Some(MaskDomain::RowId)
                 && domain == MaskDomain::RowId
                 && matches!(mask, RowAddrMask::AllowList(_))
-                && dataset.fragment_bitmap().is_subset(&covered)
             {
-                record_bound(
-                    &mask,
-                    SCALAR_INDEX_MAX_ALLOWED_METRIC,
-                    SCALAR_INDEX_MAX_BLOCKED_METRIC,
-                    &plan_metrics,
-                );
-                return Ok((mask, MaskDomain::RowId, is_exact));
+                let live_fragments = dataset.resolve_fragment_bitmap().await?;
+                if live_fragments.is_subset(&covered) {
+                    record_bound(
+                        &mask,
+                        SCALAR_INDEX_MAX_ALLOWED_METRIC,
+                        SCALAR_INDEX_MAX_BLOCKED_METRIC,
+                        &plan_metrics,
+                    );
+                    return Ok((mask, MaskDomain::RowId, is_exact));
+                }
             }
             // Match ScalarIndexExec's wire contract even if the leaf index uses
             // stable row IDs: the coverage bitmap is in physical fragments.
@@ -721,7 +731,8 @@ impl ScalarIndexExec {
                         dataset.as_ref(),
                         fragments,
                         segment_uuids,
-                    );
+                    )
+                    .await?;
                     expr.evaluate(&loader, &metrics).await?
                 }
             }
@@ -980,8 +991,6 @@ type FragmentFilterEntry = (u64, Option<Arc<DeletionVector>>);
 struct AddressFilterState {
     dataset: Arc<Dataset>,
     fragment_bitmap: RoaringBitmap,
-    /// Live manifest fragments keyed by fragment_id (last descriptor wins).
-    live_fragments: HashMap<u32, Fragment>,
     /// Lazily loaded `(trusted_physical_rows, deletion_vector)` per touched
     /// fragment, reused across batches within one `MapIndexExec` stream.
     fragment_cache: tokio::sync::Mutex<HashMap<u32, FragmentFilterEntry>>,
@@ -994,15 +1003,9 @@ impl AddressFilterState {
         fragment_bitmap: RoaringBitmap,
         overlay_block: Option<RowAddrMask>,
     ) -> Self {
-        let live_fragments = dataset
-            .fragments()
-            .iter()
-            .map(|frag| (frag.id as u32, frag.clone()))
-            .collect();
         Self {
             dataset,
             fragment_bitmap,
-            live_fragments,
             fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
             overlay_block,
         }
@@ -1019,7 +1022,7 @@ impl AddressFilterState {
             for &frag_id in fragment_ids {
                 if let Some(entry) = cache.get(&frag_id) {
                     resolved.insert(frag_id, entry.clone());
-                } else if self.live_fragments.contains_key(&frag_id) {
+                } else {
                     missing.push(frag_id);
                 }
             }
@@ -1027,29 +1030,42 @@ impl AddressFilterState {
         if missing.is_empty() {
             return Ok(resolved);
         }
+        let missing_u64: Vec<u64> = missing.iter().map(|&id| u64::from(id)).collect();
+        let missing_owned: Vec<(u32, Fragment)> = {
+            let loaded_meta = self
+                .dataset
+                .table_view()
+                .load_fragments(&missing_u64)
+                .await?;
+            missing
+                .into_iter()
+                .zip(loaded_meta)
+                .filter_map(|(frag_id, meta)| meta.map(|frag| (frag_id, frag.into_owned())))
+                .collect()
+        };
         let has_writer_version = self.dataset.manifest.writer_version.is_some();
         let io_parallelism = self.dataset.table_state.storage.io_parallelism();
-        let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(missing)
-            .map(|frag_id| {
-                let dataset = self.dataset.clone();
-                let frag = self.live_fragments[&frag_id].clone();
-                async move {
-                    let file_fragment = FileFragment::new(dataset, frag.clone());
-                    let physical_rows = match (has_writer_version, frag.physical_rows) {
-                        (true, Some(n)) => n as u64,
-                        _ => file_fragment.physical_rows().await? as u64,
-                    };
-                    let deletion_vector = if frag.deletion_file.is_some() {
-                        file_fragment.get_deletion_vector().await?
-                    } else {
-                        None
-                    };
-                    Ok::<_, Error>((frag_id, physical_rows, deletion_vector))
-                }
-            })
-            .buffer_unordered(io_parallelism)
-            .try_collect()
-            .await?;
+        let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> =
+            futures::stream::iter(missing_owned)
+                .map(|(frag_id, frag)| {
+                    let dataset = self.dataset.clone();
+                    async move {
+                        let file_fragment = FileFragment::new(dataset, frag.clone());
+                        let physical_rows = match (has_writer_version, frag.physical_rows) {
+                            (true, Some(n)) => n as u64,
+                            _ => file_fragment.physical_rows().await? as u64,
+                        };
+                        let deletion_vector = if frag.deletion_file.is_some() {
+                            file_fragment.get_deletion_vector().await?
+                        } else {
+                            None
+                        };
+                        Ok::<_, Error>((frag_id, physical_rows, deletion_vector))
+                    }
+                })
+                .buffer_unordered(io_parallelism)
+                .try_collect()
+                .await?;
 
         let mut cache = self.fragment_cache.lock().await;
         for (frag_id, physical_rows, deletion_vector) in loaded {
@@ -1121,10 +1137,11 @@ impl AddressFilterState {
     }
 
     async fn filter_mask(&self, mask: RowAddrMask) -> Result<RowAddrTreeMap> {
+        let live_bitmap = self.dataset.resolve_fragment_bitmap().await?;
         let can_fast_path = match &mask {
             RowAddrMask::AllowList(rows) => !rows.iter().any(|(frag_id, sel)| {
                 self.fragment_bitmap.contains(*frag_id)
-                    && self.live_fragments.contains_key(frag_id)
+                    && live_bitmap.contains(*frag_id)
                     && matches!(sel, RowAddrSelection::Full)
             }),
             RowAddrMask::BlockList(_) => false,
@@ -1138,8 +1155,7 @@ impl AddressFilterState {
                 .iter()
                 .map(|(&frag_id, _)| frag_id)
                 .filter(|frag_id| {
-                    self.fragment_bitmap.contains(*frag_id)
-                        && self.live_fragments.contains_key(frag_id)
+                    self.fragment_bitmap.contains(*frag_id) && live_bitmap.contains(*frag_id)
                 })
                 .collect();
             rows.retain_fragments(kept);
@@ -1177,7 +1193,7 @@ impl AddressFilterState {
         let covered_live: Vec<u32> = self
             .fragment_bitmap
             .iter()
-            .filter(|frag_id| self.live_fragments.contains_key(frag_id))
+            .filter(|frag_id| live_bitmap.contains(*frag_id))
             .collect();
         if covered_live.is_empty() {
             return Ok(RowAddrTreeMap::new());
@@ -1920,7 +1936,8 @@ impl MaterializeIndexExec {
             dataset.as_ref(),
             None,
             segment_uuids.as_deref(),
-        );
+        )
+        .await?;
         let needs_recheck = expr.needs_recheck();
         // This node's contract is a list of row ids (`row_ids_for_mask` below
         // treats the combined mask's values as such), matching `prefilter`'s
@@ -3307,7 +3324,9 @@ mod tests {
             &dataset,
             Some(dataset.fragment_bitmap().as_ref()),
             None,
-        );
+        )
+        .await
+        .unwrap();
         let full_loaded = full_scope_loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -3320,7 +3339,9 @@ mod tests {
         );
 
         // Exercise a loader configured to clip leaf masks to the target fragment.
-        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None);
+        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None)
+            .await
+            .unwrap();
         let scoped_loaded = loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
