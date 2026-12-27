@@ -167,7 +167,8 @@ pub async fn cleanup_frag_reuse_index_with_transaction_properties(
     // records this version cannot interpret, which must refuse the trim.
     let content = load_raw_frag_reuse_content(dataset, frag_reuse_index_meta).await?;
     let history = FragReuseHistory::decode(format, content.into())?;
-    let live_fragments = dataset.fragment_bitmap().as_ref();
+    let live_fragments_arc = dataset.resolve_fragment_bitmap().await?;
+    let live_fragments = live_fragments_arc.as_ref();
     let Some(trimmed) = history.trim(&RetentionContext::new(&indices, live_fragments))? else {
         return Ok(());
     };
@@ -274,7 +275,8 @@ pub(crate) async fn derive_superseded_segments(
                 .map(|bitmap| (idx.uuid, bitmap))
         })
         .collect();
-    let live = dataset.fragment_bitmap().as_ref();
+    let live_arc = dataset.resolve_fragment_bitmap().await?;
+    let live = live_arc.as_ref();
 
     let mut groups: HashMap<&str, Vec<&IndexMetadata>> = HashMap::new();
     for index in stored.iter() {

@@ -31,9 +31,10 @@ use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Future, StreamExt};
 use lance_core::Result;
 use lance_io::storage::Path;
-use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::format::{Fragment, IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::read_manifest;
+use lance_table_runtime::TableState;
 
 use super::remove_prefix;
 use crate::Dataset;
@@ -71,6 +72,8 @@ impl Drop for MemoryPermit {
 /// One manifest produced by [`scan_manifests`], with what was read alongside it.
 pub struct ScannedManifest {
     pub manifest: Arc<Manifest>,
+    /// Live fragments for this snapshot (borrowed from `manifest.fragments` or resolved from storage).
+    pub fragments: Arc<Vec<Fragment>>,
     /// The manifest's own path, relative to the dataset root.
     pub manifest_path: String,
     /// Index metadata from this manifest's index section. Empty when it has none.
@@ -138,6 +141,7 @@ pub fn scan_manifests(dataset: &Dataset, min_version: Option<u64>) -> ManifestSc
     spawn_reader(
         storage,
         base,
+        dataset.table_state.clone(),
         rx_locations,
         tx_manifest,
         &inflight_mem,
@@ -199,6 +203,7 @@ fn spawn_lister(
 fn spawn_reader(
     storage: Arc<lance_io::storage::Storage>,
     base: Path,
+    table_state: TableState,
     mut rx_locations: tokio::sync::mpsc::Receiver<ManifestLocation>,
     tx_manifest: tokio::sync::mpsc::Sender<Result<ScannedManifest>>,
     inflight_mem: &Arc<AtomicUsize>,
@@ -248,21 +253,19 @@ fn spawn_reader(
 
                             let storage = storage.clone();
                             let base = base.clone();
+                            let table_state = table_state.clone();
                             in_flight.push(Box::pin(async move {
-                                let manifest = read_manifest(
-                                    &storage,
-                                    &location.path,
-                                    location.size,
-                                )
-                                .await?;
-                                let indexes = read_manifest_indexes(
-                                    &storage,
-                                    &location,
-                                    &manifest,
-                                )
-                                .await?;
+                                let manifest = Arc::new(
+                                    read_manifest(&storage, &location.path, location.size).await?,
+                                );
+                                let fragments =
+                                    table_state.resolve_fragments_for(&manifest).await?;
+                                let indexes = table_state
+                                    .resolve_manifest_indexes(&location, &manifest)
+                                    .await?;
                                 Ok(ScannedManifest {
-                                    manifest: Arc::new(manifest),
+                                    manifest,
+                                    fragments,
                                     manifest_path: remove_prefix(&location.path, &base)
                                         .to_string(),
                                     indexes,

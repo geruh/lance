@@ -114,6 +114,8 @@ struct ReferencedFiles {
     /// fragment-reuse-index entries. Resolved from
     /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
     frag_reuse_map_ids: HashSet<String>,
+    /// Disaggregated Metadata LSM objects under `_meta/` (`sb`, `sst`, `schema`, `txidx`).
+    meta_paths: HashSet<Path>,
 }
 
 #[derive(Default)]
@@ -439,6 +441,9 @@ struct CleanupTask<'a> {
     // Bounds the encoded bytes of the manifests `process_manifests` holds decoded
     // at once, across this run and its cascaded branches, including previews.
     manifest_budget: Arc<ManifestBudget>,
+    // Shared bounded cache for externalized metadata across all inspected manifests
+    // and cascaded branches in this cleanup run (separate from the live session cache).
+    metadata_cache: lance_table::io::manifest::ManifestInspectionCache,
     delete_execution: Option<Arc<DeleteExecution>>,
     dataset: &'a Dataset,
     policy: CleanupPolicy,
@@ -871,6 +876,7 @@ impl<'a> CleanupTask<'a> {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -884,6 +890,7 @@ impl<'a> CleanupTask<'a> {
         mut delete_execution: Option<Arc<DeleteExecution>>,
         managed_scan_permits: Option<Arc<Semaphore>>,
         manifest_budget: Option<Arc<ManifestBudget>>,
+        metadata_cache: Option<lance_table::io::manifest::ManifestInspectionCache>,
     ) -> Result<Self> {
         if let Some(rules) = &operation.retention_policy {
             validate_retention_policy(rules)?;
@@ -932,6 +939,7 @@ impl<'a> CleanupTask<'a> {
             managed_scan_permits,
             manifest_budget: manifest_budget
                 .unwrap_or_else(|| Arc::new(ManifestBudget::new(get_num_compute_intensive_cpus()))),
+            metadata_cache: metadata_cache.unwrap_or_default(),
             delete_execution,
             dataset: operation.dataset,
             policy: operation.policy.clone(),
@@ -1020,6 +1028,7 @@ impl<'a> CleanupTask<'a> {
                         self.delete_execution.clone(),
                         Some(self.managed_scan_permits.clone()),
                         Some(self.manifest_budget.clone()),
+                        Some(self.metadata_cache.clone()),
                     )?;
                     child.inventory = self.inventory.clone();
                     child.discovery_start = self.discovery_start;
@@ -1359,6 +1368,7 @@ pub async fn cleanup_cascade_branch(
         operation,
         CleanupAction::Execute,
         ManifestPlan::default(),
+        None,
         None,
         None,
         None,

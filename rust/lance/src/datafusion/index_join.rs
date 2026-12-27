@@ -122,12 +122,7 @@ fn uncovered_row_count(uncovered_fragments: &[Fragment], key: &LookupIndex) -> u
 
 /// The live fragments `key`'s index does not cover.
 fn uncovered_fragments(key: &LookupIndex) -> Vec<Fragment> {
-    key.dataset()
-        .fragments()
-        .iter()
-        .filter(|fragment| !key.coverage.contains(fragment.id as u32))
-        .cloned()
-        .collect()
+    key.uncovered_fragments.clone()
 }
 
 /// The table scan `plan` reads, looking through aliases.

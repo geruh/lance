@@ -294,7 +294,7 @@ impl Dataset {
             }
         };
         let coverages = match plan {
-            Some(plan) => tagged_segment_coverages(self, &segments, stored, plan)?,
+            Some(plan) => tagged_segment_coverages(self, &segments, stored, plan).await?,
             None => resolve_query_segment_coverages_from_metadata(self, &segments, stored).await?,
         };
         let mut fresh_segments = Vec::with_capacity(segments.len());

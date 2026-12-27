@@ -126,17 +126,18 @@ async fn eligible_live_rows(
     covered: &RoaringBitmap,
     stale: &HashMap<u32, RoaringBitmap>,
 ) -> Result<HashMap<u32, RoaringBitmap>> {
+    let ids: Vec<u64> = covered.iter().map(u64::from).collect();
+    let fragments: Vec<_> = dataset
+        .table_view()
+        .load_fragments(&ids)
+        .await?
+        .into_iter()
+        .flatten()
+        .map(std::borrow::Cow::into_owned)
+        .collect();
     let mut scanner = dataset.scan();
     scanner
-        .with_fragments(
-            dataset
-                .manifest()
-                .fragments
-                .iter()
-                .filter(|fragment| covered.contains(fragment.id as u32))
-                .cloned()
-                .collect(),
-        )
+        .with_fragments(fragments)
         .with_row_address()
         .project(&[column])?;
     let mut batches = scanner.try_into_stream().await?;

@@ -296,9 +296,9 @@ impl AdmittedFtsSnapshot<'_> {
         }
         let fragment = self
             .dataset
-            .fragments()
-            .iter()
-            .find(|fragment| fragment.id == u64::from(fragment_id))
+            .table_view()
+            .load_fragment(u64::from(fragment_id))
+            .await?
             .filter(|fragment| fragment.deletion_file.is_none() && fragment.overlays.is_empty())
             .ok_or_else(unsupported)?;
         let rows = fragment

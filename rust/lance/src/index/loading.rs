@@ -1222,6 +1222,7 @@ impl Dataset {
         // other segments registered under the same name, because a search opens
         // every segment of the name a parser reports and asks all of them.
         let mut pending_parsers = Vec::new();
+        let mut live_fragments: Option<Arc<RoaringBitmap>> = None;
         for index in indices {
             if ignored_index_names.contains(&index.name) {
                 continue;
@@ -1245,9 +1246,16 @@ impl Dataset {
 
             // Only include indices with non-empty fragment bitmaps: a search needs a
             // segment that covers a fragment of the dataset.
-            let has_non_empty_bitmap = index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                !bitmap.is_empty() && !(bitmap & self.fragment_bitmap().as_ref()).is_empty()
-            });
+            let has_non_empty_bitmap = match index.fragment_bitmap.as_ref() {
+                Some(bitmap) if !bitmap.is_empty() => {
+                    let live = match &live_fragments {
+                        Some(live) => live,
+                        None => live_fragments.insert(self.resolve_fragment_bitmap().await?),
+                    };
+                    !(bitmap & live.as_ref()).is_empty()
+                }
+                _ => false,
+            };
 
             // Dependencies and carried columns do not add query inputs.
             if input_fields.is_empty() || !has_non_empty_bitmap {
@@ -3091,11 +3099,24 @@ impl DatasetIndexInternalExt for Dataset {
                 "Please upgrade lance to 0.8+ to use this function".to_string(),
             ))?;
         }
-        Ok(self
-            .fragments()
-            .iter()
-            .filter(|f| !total_fragment_bitmap.contains(f.id as u32))
-            .cloned()
+        if let Some(all_fragments) = self.table_view().cached_fragments() {
+            return Ok(all_fragments
+                .iter()
+                .filter(|f| !total_fragment_bitmap.contains(f.id as u32))
+                .cloned()
+                .collect());
+        }
+        let live_bitmap = self.resolve_fragment_bitmap().await?;
+        let uncovered = live_bitmap.as_ref() - &total_fragment_bitmap;
+        if uncovered.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<u64> = uncovered.iter().map(u64::from).collect();
+        let loaded = self.table_view().load_fragments(&ids).await?;
+        Ok(loaded
+            .into_iter()
+            .flatten()
+            .map(std::borrow::Cow::into_owned)
             .collect())
     }
 
@@ -3103,6 +3124,7 @@ impl DatasetIndexInternalExt for Dataset {
         let indices = self
             .load_indices_with_verified_legacy_json_coverage(name)
             .await?;
+        let all_fragments = self.resolve_fragments().await?;
         indices
             .iter()
             .map(|index| {
@@ -3110,7 +3132,7 @@ impl DatasetIndexInternalExt for Dataset {
                     "Please upgrade lance to 0.8+ to use this function".to_string(),
                 ))?;
                 let mut indexed_frags = Vec::with_capacity(fragment_bitmap.len() as usize);
-                for frag in self.fragments().iter() {
+                for frag in all_fragments.iter() {
                     if fragment_bitmap.contains(frag.id as u32) {
                         indexed_frags.push(frag.clone());
                     }

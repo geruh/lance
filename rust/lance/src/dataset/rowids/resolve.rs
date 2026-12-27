@@ -3,6 +3,7 @@
 
 //! Resolve requested IDs while preserving complete-index lookup semantics.
 
+use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Weak};
 
@@ -184,6 +185,42 @@ impl PreparedFragment {
 /// before delegating to the cached per-fragment / full-index path.
 const INLINE_DIRECT_TAKE_MAX_IDS: usize = 256;
 
+async fn try_resolve_cached_row_id_index(
+    dataset: &Dataset,
+    row_ids: &[u64],
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    let (scoped_cache, e_tag) = dataset
+        .table_state
+        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+    let Some(index) = scoped_cache
+        .get_with_key(&RowIdIndexKey {
+            version: dataset.manifest.version,
+            with_deletions: true,
+            e_tag,
+        })
+        .await
+    else {
+        return Ok(None);
+    };
+    let next_row_id = dataset.manifest.next_row_id;
+    if row_ids.iter().all(|&id| id < next_row_id) {
+        return Ok(Some(index.get_many(row_ids)?));
+    }
+    let mut result = vec![None; row_ids.len()];
+    let in_bounds: Vec<(usize, u64)> = row_ids
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, id)| id < next_row_id)
+        .collect();
+    let in_bounds_ids: Vec<u64> = in_bounds.iter().map(|&(_, id)| id).collect();
+    let resolved = index.get_many(&in_bounds_ids)?;
+    for ((pos, _), addr) in in_bounds.into_iter().zip(resolved) {
+        result[pos] = addr;
+    }
+    Ok(Some(result))
+}
+
 /// Fast low-allocation resolution for small `Dataset::take_rows` batches over
 /// bounded inline fragments, preserving every `Dataset` metadata error boundary,
 /// `next_row_id` upper bound, base-path-qualified deletion cache key, and warm
@@ -256,6 +293,12 @@ pub(super) async fn try_resolve_inline_take_row_ids(
     // Step 2: Reuse an already-cached view-scoped `MergedSourceGroup` route.
     if let Some(addresses) = super::group::try_resolve_cached_group(dataset, row_ids).await? {
         return Ok(Some(addresses));
+    }
+
+    // Externalized manifests leave `manifest.fragments` empty; skip the direct
+    // inline-row-id-span fast path without async fragment resolution.
+    if !dataset.table_view().has_inline_manifest_fragments() {
+        return Ok(None);
     }
 
     // Step 3: Preserve `Dataset`'s per-fragment metadata validation on every
@@ -454,25 +497,48 @@ pub async fn resolve_row_ids(
     row_ids: &[u64],
     with_deletions: bool,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
+    Ok(
+        resolve_row_ids_with_fragments(dataset, row_ids, with_deletions)
+            .await?
+            .map(|(addrs, _)| addrs),
+    )
+}
+
+/// Like [`resolve_row_ids`], also returning any external-LSM candidate
+/// [`Fragment`] metadata already fetched during scoped row-ID routing so
+/// callers (`take_rows`) can borrow it directly without a second lookup.
+/// Returns `None` for the fragment map on Flat and inline-LSM snapshots.
+pub(super) async fn resolve_row_ids_with_fragments(
+    dataset: &Dataset,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<(Vec<Option<RowAddress>>, Option<HashMap<u32, Fragment>>)>> {
     if !dataset.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
     // Allocation uses an exclusive high-water mark, preserved by clone/restore.
     // It cannot route lower IDs or prove that a partially searched ID is absent.
     if row_ids.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((Vec::new(), None)));
     }
     if with_deletions && row_ids.iter().all(|id| *id >= dataset.manifest.next_row_id) {
-        return Ok(Some(vec![None; row_ids.len()]));
+        return Ok(Some((vec![None; row_ids.len()], None)));
     }
     if !with_deletions {
         return get_row_id_index_with(dataset, with_deletions)
             .await?
-            .map(|index| index.get_many(row_ids))
+            .map(|index| index.get_many(row_ids).map(|addrs| (addrs, None)))
             .transpose();
     }
+    // Prefer an already-resident full RowIdIndex on unhydrated snapshots even for
+    // large requests (> 256 IDs) so warm sparse queries avoid resolving metadata.
+    if dataset.table_view().cached_fragments().is_none()
+        && let Some(addresses) = try_resolve_cached_row_id_index(dataset, row_ids).await?
+    {
+        return Ok(Some((addresses, None)));
+    }
     if let Some(addresses) = super::group::try_resolve_with_group(dataset, row_ids).await? {
-        return Ok(Some(addresses));
+        return Ok(Some((addresses, None)));
     }
     // Sort once for fragment-bound slicing, but retain every original position.
     // Only the exclusive allocation bound can discard IDs without inspecting
@@ -488,8 +554,12 @@ pub async fn resolve_row_ids(
     let mut unique_ids: Vec<_> = sorted.iter().map(|&(id, _)| id).collect();
     unique_ids.dedup();
     let mut found = vec![None; unique_ids.len()];
-    let loaded_fragments = dataset.table_view().load_all_fragments().await?;
-    let fragments: Vec<&Fragment> = loaded_fragments.iter().collect();
+    let view = dataset.table_view();
+    let preload_resolved = view.cached_fragments().is_none();
+    let resolved_fragments = view
+        .resolve_fragments_for_row_id_lookup(&unique_ids)
+        .await?;
+    let fragments: Vec<&Fragment> = resolved_fragments.iter().collect();
     let (
         cached_fragments,
         loaded_fragments_count,
@@ -497,9 +567,10 @@ pub async fn resolve_row_ids(
         excluded_fragments,
         parallelism,
     ) = resolve_fragments(dataset, &fragments, &unique_ids, &mut found).await?;
+    drop(fragments);
     tracing::debug!(
         event = "row_id_fragment_resolution",
-        total_fragments = loaded_fragments.len(),
+        total_fragments = resolved_fragments.len(),
         cached_fragments,
         loaded_fragments = loaded_fragments_count,
         prepared_fragments,
@@ -518,7 +589,30 @@ pub async fn resolve_row_ids(
         }
         result[original_position] = found[unique_position];
     }
-    Ok(Some(result))
+    let preloaded = if preload_resolved {
+        let needed: RoaringBitmap = result
+            .iter()
+            .flatten()
+            .map(|addr| addr.fragment_id())
+            .collect();
+        if needed.is_empty() {
+            None
+        } else {
+            let candidate_vec =
+                Arc::try_unwrap(resolved_fragments).unwrap_or_else(|arc| (*arc).clone());
+            let mut map = HashMap::with_capacity(needed.len() as usize);
+            for fragment in candidate_vec {
+                let fid = fragment.id as u32;
+                if needed.contains(fid) {
+                    map.insert(fid, fragment);
+                }
+            }
+            Some(map)
+        }
+    } else {
+        None
+    };
+    Ok(Some((result, preloaded)))
 }
 
 /// Resolve sorted deduplicated `unique_ids` against `fragments`, accumulating

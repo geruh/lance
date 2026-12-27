@@ -508,7 +508,8 @@ impl Dataset {
         };
         if all_vector {
             let fields = source_segments[0].dependency_fields();
-            if self.manifest.fragments.iter().any(|fragment| {
+            let resolved_fragments = self.resolve_fragments().await?;
+            if resolved_fragments.iter().any(|fragment| {
                 fragment.overlays.iter().any(|overlay| {
                     overlay_affects_index(overlay, &fields, source_dataset_version, self.schema())
                 })
@@ -529,7 +530,7 @@ impl Dataset {
                         coverage |= bitmap;
                     }
                 }
-                coverage &= self.fragment_bitmap().as_ref();
+                coverage &= self.resolve_fragment_bitmap().await?.as_ref();
                 if let Some(merged) = vector::merge::refresh_merge(
                     self,
                     &source_segments,
@@ -631,21 +632,27 @@ impl Dataset {
             &sources,
             None,
             remap.rescan_fragments,
-        )?;
+        )
+        .await?;
         // Copied document files retain their original snapshot binding. Refresh
         // postings and stored columns together so publication can verify both.
+        let live_fragments = self.resolve_fragment_bitmap().await?;
         let covered_fts = all_inverted && !expected_covering_fields.is_empty();
-        if covered_fts
-            && (!refresh.is_empty()
-                || source_segments
-                    .iter()
-                    .any(|s| super::fts_covering::needs_rescan(self, s)))
-        {
+        let mut any_needs_rescan = false;
+        if covered_fts && refresh.is_empty() {
+            for s in &source_segments {
+                if super::fts_covering::needs_rescan(self, s).await? {
+                    any_needs_rescan = true;
+                    break;
+                }
+            }
+        }
+        if covered_fts && (!refresh.is_empty() || any_needs_rescan) {
             let fragments = source_segments
                 .iter()
                 .filter_map(|s| s.fragment_bitmap.as_ref())
                 .fold(refresh.affected_fragments(), |acc, b| acc | b)
-                & self.fragment_bitmap().as_ref();
+                & live_fragments.as_ref();
             // Rebuilt from rows: the output records its own minor version.
             return super::fts_covering::rebuild_segment(
                 self,
@@ -661,7 +668,7 @@ impl Dataset {
         // Keep physical admission for each source before it opens through v0.
         // Its projected fragments can contain rows from other sources as well.
         let staged = if has_srid_fri && v0_remapped {
-            let live = self.fragment_bitmap().as_ref();
+            let live = live_fragments.as_ref();
             Some(
                 source_segments
                     .iter()
@@ -695,7 +702,7 @@ impl Dataset {
             && staged_coverage
                 .iter()
                 .flatten()
-                .any(|coverage| !coverage.is_subset(self.fragment_bitmap()))
+                .any(|coverage| !coverage.is_subset(live_fragments.as_ref()))
         {
             return Err(Error::invalid_input(
                 "NGram merge_segments: source segments cover retired fragments but no applicable \
@@ -741,12 +748,12 @@ impl Dataset {
             }
             let plan = if let Some(kind) = row_merge {
                 if kind == RowMergeKind::Fm && refresh.is_empty() {
-                    ScalarMergePlan::staged_fm_merge(self, &merge)?
+                    ScalarMergePlan::staged_fm_merge(self, &merge).await?
                 } else {
                     ScalarMergePlan::rows(self, &merge, &refresh, None, &[], kind).await?
                 }
             } else {
-                ScalarMergePlan::summary(self, &merge, &refresh, &[])?
+                ScalarMergePlan::summary(self, &merge, &refresh, &[]).await?
             };
             let uuid = Uuid::new_v4();
             let output = plan.execute(self, staged, uuid, progress).await?;
@@ -758,7 +765,7 @@ impl Dataset {
             )
         };
         if !source_ids.contains(&merged_segment.uuid) {
-            super::fts_covering::record_population(&mut merged_segment, self);
+            super::fts_covering::record_population(&mut merged_segment, self).await?;
             if let Some(unproven) = unproven_btree_coverage {
                 // A later v0 compaction may retire these sources. Certify a
                 // same-snapshot merge only if its output kept proven coverage.
@@ -972,11 +979,19 @@ impl Dataset {
         tagged_mapping: Option<&frag_reuse_reader::FragmentReuseIndex>,
     ) -> Result<(Arc<Vec<IndexMetadata>>, BTreeSet<String>, HashSet<Uuid>)> {
         let (mut unverifiable, mut unverifiable_uuids) = (BTreeSet::new(), HashSet::new());
-        if !self.manifest.uses_stable_row_ids() {
+        if !self.manifest.uses_stable_row_ids()
+            || !indices
+                .iter()
+                .any(|idx| index_is_usable(idx) && idx.zone_coverage_requires_verification())
+        {
             return Ok((indices, unverifiable, unverifiable_uuids));
         }
         let is_tagged = fri.is_some_and(|fri| fri.index_version == 1);
-        let live = self.fragment_bitmap().as_ref();
+        let live = if is_tagged {
+            None
+        } else {
+            Some(self.resolve_fragment_bitmap().await?)
+        };
         let candidates: Vec<usize> = indices
             .iter()
             .enumerate()
@@ -987,16 +1002,15 @@ impl Dataset {
                         || idx
                             .fragment_bitmap
                             .as_ref()
-                            .is_some_and(|bm| !bm.is_disjoint(live))))
+                            .is_some_and(|bm| !bm.is_disjoint(live.as_deref().unwrap()))))
                 .then_some(pos)
             })
             .collect();
         if candidates.is_empty() {
             return Ok((indices, unverifiable, unverifiable_uuids));
         }
-        let mut empty_frags: RoaringBitmap = self
-            .manifest
-            .fragments
+        let all_fragments = self.resolve_fragments().await?;
+        let mut empty_frags: RoaringBitmap = all_fragments
             .iter()
             .filter(|f| f.num_rows() == Some(0))
             .map(|f| f.id as u32)
@@ -1141,7 +1155,8 @@ impl Dataset {
         index: &IndexMetadata,
         is_bloom_filter: bool,
     ) -> Option<RoaringBitmap> {
-        let mut coverage = index.effective_fragment_bitmap(self.fragment_bitmap())?;
+        let live_fragments = self.resolve_fragment_bitmap().await.ok()?;
+        let mut coverage = index.effective_fragment_bitmap(&live_fragments)?;
         if coverage.is_empty() {
             return Some(coverage);
         }
@@ -1638,7 +1653,8 @@ async fn decide_partial_composition(
     let before_by_segment = planner.coverage(&existing_refs);
     let lost = covered_by(&before_by_segment) - covered_by(&planner.coverage(&published));
     if !lost.is_empty() {
-        let live = dataset.fragment_bitmap().as_ref();
+        let live_fragments = dataset.resolve_fragment_bitmap().await?;
+        let live = live_fragments.as_ref();
         let gone = |uuid: &Uuid| {
             removed_uuids.contains(uuid) || dropped.iter().any(|gone| gone.uuid == *uuid)
         };
@@ -1746,7 +1762,7 @@ async fn decide_segment_commit_with_contracts(
         )));
     };
 
-    let dataset_fragments = dataset.fragment_bitmap().as_ref().clone();
+    let dataset_fragments = dataset.resolve_fragment_bitmap().await?.as_ref().clone();
     let ngram_segments: Vec<_> = segments
         .iter()
         .filter(|segment| {
@@ -2679,9 +2695,11 @@ impl DatasetIndexExt for Dataset {
                         self.schema(),
                     )?
                 {
-                    let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                        bitmap.intersection_len(self.fragment_bitmap().as_ref()) > 0
-                    });
+                    let live_bitmap = self.resolve_fragment_bitmap().await?;
+                    let non_empty = idx
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|bitmap| bitmap.intersection_len(live_bitmap.as_ref()) > 0);
                     let details = idx.index_details.clone().map(IndexDetails);
                     let is_fts_index = details.as_ref().is_some_and(IndexDetails::supports_fts);
                     // FTS indices must always be returned even if empty, because FTS queries

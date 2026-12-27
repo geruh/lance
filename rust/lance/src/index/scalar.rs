@@ -183,12 +183,14 @@ pub(crate) enum TrainingRows {
 }
 
 /// The fragments with these ids, in id order, erroring on an unknown id.
-fn fragments_by_id(dataset: &Dataset, ids: Vec<u32>) -> Result<Vec<Fragment>> {
+async fn fragments_by_id(dataset: &Dataset, ids: Vec<u32>) -> Result<Vec<Fragment>> {
     let ids: Vec<u32> = ids.into_iter().sorted().dedup().collect();
+    let ids_u64: Vec<u64> = ids.iter().copied().map(u64::from).collect();
+    let loaded = dataset.table_view().load_fragments(&ids_u64).await?;
     ids.iter()
-        .zip(dataset.get_frags_from_ordered_ids(&ids))
+        .zip(loaded)
         .map(|(id, fragment)| {
-            fragment.map(|f| f.metadata().clone()).ok_or_else(|| {
+            fragment.map(|f| f.into_owned()).ok_or_else(|| {
                 Error::invalid_input_source(format!("No fragment with id {}", id).into())
             })
         })
@@ -478,7 +480,7 @@ pub(crate) async fn scan_training_data(
         }
         Some(TrainingRows::RowAddrs(rows)) => {
             let ids = rows.iter().map(|(id, _)| *id).collect();
-            scan.with_fragments(fragments_by_id(dataset, ids)?)
+            scan.with_fragments(fragments_by_id(dataset, ids).await?)
                 .with_physical_row_addr_prefilter(rows);
         }
         None => {}
@@ -539,10 +541,9 @@ pub(crate) async fn load_training_data(
     if train {
         // Use the training request to scan data with fragment filtering
         if let Some(ref fragment_ids) = training_request.fragment_ids {
-            let selection = Some(TrainingRows::Fragments(fragments_by_id(
-                dataset,
-                fragment_ids.clone(),
-            )?));
+            let selection = Some(TrainingRows::Fragments(
+                fragments_by_id(dataset, fragment_ids.clone()).await?,
+            ));
             scan_training_data(dataset, column, criteria, selection, options).await
         } else {
             scan_training_data(dataset, column, criteria, selection, options).await
@@ -1649,6 +1650,7 @@ pub struct AdmittedFtsSnapshot<'a> {
     dataset: &'a Dataset,
     memory: Arc<FtsSearchMemory>,
     indices: lance_table_runtime::AdmittedIndexSection,
+    live_fragments: Arc<roaring::RoaringBitmap>,
 }
 
 /// The complete selected segment roster for one column of a pinned snapshot.
@@ -1745,9 +1747,9 @@ impl<'a> AdmittedFtsSnapshot<'a> {
     /// Verify the manifest generation and admit its raw index section before
     /// selecting or opening native FTS segment files.
     pub async fn open(dataset: &'a Dataset, memory: Arc<FtsSearchMemory>) -> Result<Self> {
+        let resolved_fragments = dataset.resolve_fragments().await?;
         if dataset.staged_indices.is_some()
-            || dataset
-                .fragments()
+            || resolved_fragments
                 .iter()
                 .any(|fragment| fragment.deletion_file.is_some() || !fragment.overlays.is_empty())
         {
@@ -1755,6 +1757,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
                 "admitted FTS requires committed coverage without overlays or deletions",
             ));
         }
+        let live_fragments = dataset.resolve_fragment_bitmap().await?;
         let snapshot = dataset.manifest();
         let location = dataset.manifest_location();
         if location.version != snapshot.version {
@@ -1777,6 +1780,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             dataset,
             memory,
             indices: section,
+            live_fragments,
         })
     }
 
@@ -1810,7 +1814,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             0,
             Some(self.memory.as_ref()),
         )?;
-        for frag_id in self.dataset.fragment_bitmap().iter() {
+        for frag_id in self.live_fragments.iter() {
             let covered = column.segments.iter().any(|segment| {
                 segment
                     .fragment_bitmap
@@ -1883,7 +1887,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             self.validate_complete_coverage(&segments)?;
         } else {
             let covered = self.validate_disjoint_coverage(&segments)?;
-            if covered < self.dataset.fragment_bitmap().len() {
+            if covered < self.live_fragments.len() {
                 let top_scalar = self
                     .dataset
                     .schema()
@@ -1917,7 +1921,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
     /// column before starting corpus statistics. With disjoint subsets, the
     /// total cardinality proves coverage without allocating a bitmap union.
     pub fn validate_complete_coverage(&self, segments: &[IndexMetadata]) -> Result<()> {
-        if self.validate_disjoint_coverage(segments)? != self.dataset.fragment_bitmap().len() {
+        if self.validate_disjoint_coverage(segments)? != self.live_fragments.len() {
             return Err(Error::backpressure(
                 "admitted FTS requires indexed coverage for every pinned fragment",
             ));
@@ -1926,7 +1930,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
     }
 
     fn validate_disjoint_coverage(&self, segments: &[IndexMetadata]) -> Result<u64> {
-        let live = self.dataset.fragment_bitmap();
+        let live = self.live_fragments.as_ref();
         let mut covered = 0_u64;
         for (ordinal, segment) in segments.iter().enumerate() {
             let bitmap = segment.fragment_bitmap.as_ref().ok_or_else(|| {
@@ -1995,7 +1999,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
         if stored.uuid != uuid
             || coverage != Some(expected_coverage)
             || coverage.is_none_or(|bitmap| {
-                bitmap.is_empty() || !bitmap.is_subset(dataset.fragment_bitmap())
+                bitmap.is_empty() || !bitmap.is_subset(self.live_fragments.as_ref())
             })
         {
             return Err(Error::backpressure(
@@ -3049,7 +3053,9 @@ mod tests {
         source.fragment_bitmap = Some([0].into_iter().collect());
         let rescan = [1].into_iter().collect::<roaring::RoaringBitmap>();
         let refresh =
-            merge::RefreshScope::from_segments(&dataset, &[&source], None, rescan.clone()).unwrap();
+            merge::RefreshScope::from_segments(&dataset, &[&source], None, rescan.clone())
+                .await
+                .unwrap();
         assert_eq!(refresh.affected_fragments(), rescan);
     }
 

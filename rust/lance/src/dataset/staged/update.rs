@@ -75,9 +75,10 @@ impl<'a> StagedUpdateBuilder<'a> {
             .build()?
             .with_deletion_options(deletion_options);
         let write_version = base_job.write_version();
+        let target_fragments = target.resolve_fragments().await?;
         let (passes, local_committed_ids) = build_update_passes(
             base_job,
-            &target.manifest.fragments,
+            &target_fragments,
             &self.tx.state.changes.local_fragment_ids(),
             self.tx.base.manifest.next_row_id,
             self.tx

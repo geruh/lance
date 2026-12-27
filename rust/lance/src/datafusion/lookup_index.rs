@@ -42,6 +42,8 @@ pub struct LookupIndex {
     /// after the index was built may have made stale, as fragment id to row
     /// offsets.
     pub stale_rows: HashMap<u32, RoaringBitmap>,
+    /// Fragments not covered by any segment of the index.
+    pub uncovered_fragments: Vec<lance_table::format::Fragment>,
     /// The key's Arrow bytes per row, when an earlier scan of this version
     /// measured it.
     pub measured_key_bytes: Option<f64>,
@@ -103,7 +105,13 @@ pub async fn load_lookup_index(
         }
     }
 
-    let overlaid = overlaid_fragments(dataset.fragments());
+    let resolved_fragments = dataset.resolve_fragments().await?;
+    let overlaid = overlaid_fragments(resolved_fragments.as_slice());
+    let uncovered_fragments = resolved_fragments
+        .iter()
+        .filter(|fragment| !coverage.contains(fragment.id as u32))
+        .cloned()
+        .collect();
     let mut stale_rows = HashMap::new();
     for segment in &segments {
         collect_overlay_stale_rows_for_segment(
@@ -132,6 +140,7 @@ pub async fn load_lookup_index(
         segments: segments.len(),
         coverage,
         stale_rows,
+        uncovered_fragments,
         measured_key_bytes,
     }))
 }

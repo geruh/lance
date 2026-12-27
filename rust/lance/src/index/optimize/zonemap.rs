@@ -158,11 +158,11 @@ impl Rebuild {
 /// `covered`, the fragments that its file holds.
 fn live_claim(
     dataset: &Dataset,
+    live: &RoaringBitmap,
     segment: &IndexMetadata,
     covered: &RoaringBitmap,
 ) -> RoaringBitmap {
-    let live = dataset.fragment_bitmap();
-    let mut claim = covered & live.as_ref();
+    let mut claim = covered & live;
     if dataset.manifest.uses_stable_row_ids()
         && segment.zone_coverage_requires_verification()
         && let Some(claimed) = segment.effective_fragment_bitmap(live)
@@ -314,7 +314,8 @@ impl ZoneMapMaintenance {
             .filter_map(|s| s.fragment_bitmap.as_ref().map(|b| (s.uuid, b)))
             .chain(listing.empty_segments.iter().map(|id| (*id, &empty)))
             .collect::<HashMap<_, _>>();
-        let live = dataset.fragment_bitmap().as_ref();
+        let live_arc = dataset.resolve_fragment_bitmap().await?;
+        let live = live_arc.as_ref();
         let mut candidates = Vec::with_capacity(groups.len());
         let (min_fragments, min_segments) = match trigger {
             Trigger::Append { .. } => (self.min_fragments as u64, self.merge_segments),
@@ -343,7 +344,7 @@ impl ZoneMapMaintenance {
             }
             let claims = segments
                 .iter()
-                .map(|s| live_claim(dataset, s, coverage[&s.uuid]))
+                .map(|s| live_claim(dataset, live, s, coverage[&s.uuid]))
                 .collect::<Vec<_>>();
             // Indexing a pending fragment that a stale segment claims rebuilds
             // the whole segment. If no pass can admit that, do not count it as

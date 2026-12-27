@@ -168,15 +168,16 @@ pub async fn resolve_fts_target(
     }
 
     let segment_only = selected.is_some() && requested_fragments.is_none();
-    let fragments: Vec<Fragment> = dataset
-        .fragments()
+    let all_fragments = dataset.resolve_fragments().await?;
+    let fragments: Vec<Fragment> = all_fragments
         .iter()
         .filter(|fragment| {
             requested_fragments.is_none_or(|scope| scope.contains(fragment.id as u32))
         })
         .cloned()
         .collect();
-    let live_fragments = dataset.fragment_bitmap().as_ref();
+    let live_fragments_arc = dataset.resolve_fragment_bitmap().await?;
+    let live_fragments = live_fragments_arc.as_ref();
     let indexed_fragments = metadata
         .iter()
         .try_fold(RoaringBitmap::new(), |mut coverage, segment| {

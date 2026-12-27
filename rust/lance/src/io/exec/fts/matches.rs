@@ -263,37 +263,51 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
     // The metadata cache handles fetch and decode as usual. Each query admits
     // the decoded backing immediately after acquisition, before retaining it
     // across another read or sharing it with a scorer.
-    let loads = stream::iter(fragments)
-        .map(|id| async move {
-            let Some(fragment) = dataset.get_fragment(id as usize) else {
-                return Result::Ok(None);
-            };
-            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
-            let sequence_pin = memory
-                .map(|memory| memory.pin_cached_metadata(&sequence))
-                .transpose()?;
-            let deletions = fragment.get_deletion_vector().await?;
-            let deletion_pin = memory
-                .zip(deletions.as_ref())
-                .map(|(memory, deletions)| memory.pin_cached_metadata(deletions))
-                .transpose()?;
-            let lookup = FragmentRowIdLookup::new(sequence, deletions);
-            // Reserve before the lookup is shared. Its search index is built
-            // lazily by the first scorer that needs it.
-            let index_bytes = lookup.segment_index_bytes();
-            let segment_index = memory
-                .filter(|_| index_bytes > 0)
-                .map(FtsSearchMemory::reservation);
-            reserve_bytes(segment_index.as_ref(), index_bytes)?;
-            Ok(Some((
-                id,
-                RetainedFragmentRowIds {
-                    lookup,
-                    _sequence: sequence_pin,
-                    _deletions: deletion_pin,
-                    _segment_index: segment_index,
-                },
-            )))
+    let frag_ids: Vec<u64> = fragments.iter().map(u64::from).collect();
+    let loaded_fragments: Vec<(u32, Option<lance_table::format::Fragment>)> = {
+        let loaded = dataset.table_view().load_fragments(&frag_ids).await?;
+        fragments
+            .into_iter()
+            .zip(loaded)
+            .map(|(id, frag)| (id, frag.map(std::borrow::Cow::into_owned)))
+            .collect()
+    };
+    let reader_dataset = Arc::new(dataset.clone());
+    let loads = stream::iter(loaded_fragments)
+        .map(|(id, loaded)| {
+            let reader_dataset = reader_dataset.clone();
+            async move {
+                let Some(meta) = loaded else {
+                    return Result::Ok(None);
+                };
+                let fragment = crate::dataset::fragment::FileFragment::new(reader_dataset, meta);
+                let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+                let sequence_pin = memory
+                    .map(|memory| memory.pin_cached_metadata(&sequence))
+                    .transpose()?;
+                let deletions = fragment.get_deletion_vector().await?;
+                let deletion_pin = memory
+                    .zip(deletions.as_ref())
+                    .map(|(memory, deletions)| memory.pin_cached_metadata(deletions))
+                    .transpose()?;
+                let lookup = FragmentRowIdLookup::new(sequence, deletions);
+                // Reserve before the lookup is shared. Its search index is built
+                // lazily by the first scorer that needs it.
+                let index_bytes = lookup.segment_index_bytes();
+                let segment_index = memory
+                    .filter(|_| index_bytes > 0)
+                    .map(FtsSearchMemory::reservation);
+                reserve_bytes(segment_index.as_ref(), index_bytes)?;
+                Ok(Some((
+                    id,
+                    RetainedFragmentRowIds {
+                        lookup,
+                        _sequence: sequence_pin,
+                        _deletions: deletion_pin,
+                        _segment_index: segment_index,
+                    },
+                )))
+            }
         })
         .buffer_unordered(dataset.table_state.storage.io_parallelism());
     futures::pin_mut!(loads);

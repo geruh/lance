@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::pin::Pin;
@@ -23,6 +24,7 @@ use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
+use lance_table::format::Fragment;
 use lance_table_runtime::{
     MissingRowPolicy, TableView, TakeOptions, TakeProjection, TakeSelection,
 };
@@ -323,6 +325,7 @@ async fn execute_take(
                     ..Default::default()
                 },
                 io_stats,
+                None,
             )
             .await
         }
@@ -352,8 +355,17 @@ async fn take_expressions(
     projection: Arc<ProjectionPlan>,
     options: TakeOptions,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    preloaded_fragments: Option<&HashMap<u32, Fragment>>,
 ) -> Result<RecordBatch> {
-    let batch = take_stored_expressions(view, selection, projection, options, io_stats).await?;
+    let batch = take_stored_expressions(
+        view,
+        selection,
+        projection,
+        options,
+        io_stats,
+        preloaded_fragments,
+    )
+    .await?;
     Ok(convert_lance_json_to_arrow(&batch)?)
 }
 
@@ -370,6 +382,7 @@ pub async fn take_stored_addresses(
         projection,
         TakeOptions::default(),
         None,
+        None,
     )
     .await
 }
@@ -380,14 +393,16 @@ async fn take_stored_expressions(
     mut projection: Arc<ProjectionPlan>,
     options: TakeOptions,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    preloaded_fragments: Option<&HashMap<u32, Fragment>>,
 ) -> Result<RecordBatch> {
     let batch = view
-        .take_physical_with_io_stats(
+        .take_physical_with_preloaded_fragments(
             selection,
             &projection.physical_projection,
             projection.must_add_row_offset,
             options,
             io_stats,
+            preloaded_fragments,
         )
         .await?;
     let Some(batch) = batch else {
@@ -511,15 +526,17 @@ async fn execute_rows_take(
 ) -> Result<RecordBatch> {
     let strict = missing_row_policy == MissingRowPolicy::Error;
     let resolved_addrs: Vec<u64>;
+    let mut preloaded_fragments: Option<HashMap<u32, Fragment>> = None;
     let selection = match rows {
         TakeRowsRef::Ids([]) => TakeSelection::RowAddresses(&[]),
         TakeRowsRef::Ids(ids) => {
-            if let Some(resolved) = crate::dataset::rowids::resolve_take_row_ids(
-                dataset,
-                ids,
-                !options.ignore_deletions,
-            )
-            .await?
+            if let Some((resolved, preloaded)) =
+                crate::dataset::rowids::resolve_take_row_ids_with_fragments(
+                    dataset,
+                    ids,
+                    !options.ignore_deletions,
+                )
+                .await?
             {
                 if strict {
                     let missing = ids
@@ -538,6 +555,7 @@ async fn execute_rows_take(
                     }
                 }
                 resolved_addrs = resolved.into_iter().flatten().map(u64::from).collect();
+                preloaded_fragments = preloaded;
                 TakeSelection::RowAddresses(&resolved_addrs)
             } else {
                 TakeSelection::RowAddresses(ids)
@@ -551,11 +569,25 @@ async fn execute_rows_take(
     let view = dataset.table_view();
     let batch = match output {
         TakeOutput::Schema(projection) => {
-            view.take_with_options_with_io_stats(selection, &projection, options, io_stats)
-                .await?
+            view.take_with_options_and_preloaded_fragments(
+                selection,
+                &projection,
+                options,
+                io_stats,
+                preloaded_fragments.as_ref(),
+            )
+            .await?
         }
         TakeOutput::Expressions(projection) => {
-            take_expressions(&view, selection, projection, options, io_stats).await?
+            take_expressions(
+                &view,
+                selection,
+                projection,
+                options,
+                io_stats,
+                preloaded_fragments.as_ref(),
+            )
+            .await?
         }
     };
     // A physical-address take omits deleted rows without naming them.

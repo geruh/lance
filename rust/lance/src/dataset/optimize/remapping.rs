@@ -205,10 +205,13 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     // Remapping advances the index watermark for fragment-reuse cleanup, but it
     // does not incorporate overlays committed after the source index was built.
     // Exclude those fragments so queries scan their current values instead.
-    if let Some(fragment_bitmap) = &mut bitmap_after_remap {
+    if let Some(fragment_bitmap) = &mut bitmap_after_remap
+        && dataset.table_view().may_have_overlay_files()
+    {
+        let fragments = dataset.resolve_fragments().await?;
         remove_overlay_stale_frags(
             fragment_bitmap,
-            &dataset.manifest.fragments,
+            &fragments,
             &curr_index_meta,
             dataset.schema(),
         );
@@ -235,7 +238,8 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             // Zones cannot be remapped in place. Leaving the segment untouched
             // would pin the history even after an explicit remap-and-cleanup
             // pass. Rebuild only its live coverage, preserving its settings.
-            let coverage = bitmap & dataset.fragment_bitmap().as_ref();
+            let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+            let coverage = bitmap & live_bitmap.as_ref();
             let column = dataset.schema().field_path(curr_index_meta.fields[0])?;
             let scalar_index = dataset
                 .open_scalar_index(&column, index_id, &NoOpMetricsCollector)
@@ -747,7 +751,7 @@ async fn materialize_hops(
         steps,
         admitted,
         claimed,
-        fragment_rows: known_fragment_rows(dataset, ledger),
+        fragment_rows: known_fragment_rows(dataset, ledger).await?,
         materialization_budget_bytes: DEFAULT_MATERIALIZATION_BUDGET_BYTES,
     })))
 }
@@ -756,7 +760,10 @@ async fn materialize_hops(
 /// knows: live fragments from the manifest, retired sources and produced
 /// destinations from the transitions' digests. A digest records the count
 /// at the transition, which is the physical size the fragment keeps.
-fn known_fragment_rows(dataset: &Dataset, ledger: &FragReuseLedger) -> HashMap<u32, u64> {
+async fn known_fragment_rows(
+    dataset: &Dataset,
+    ledger: &FragReuseLedger,
+) -> Result<HashMap<u32, u64>> {
     let mut rows = HashMap::new();
     for transition in ledger.transitions() {
         for digest in transition
@@ -769,13 +776,13 @@ fn known_fragment_rows(dataset: &Dataset, ledger: &FragReuseLedger) -> HashMap<u
             }
         }
     }
-    for fragment in dataset.fragments().iter() {
+    for fragment in dataset.resolve_fragments().await?.iter() {
         if let (Ok(id), Some(physical_rows)) = (u32::try_from(fragment.id), fragment.physical_rows)
         {
             rows.insert(id, physical_rows as u64);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Remap one segment of a user index through a tagged history's
@@ -879,32 +886,29 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     let provenance = effective_provenance(&ledger, &stored_bitmap, curr_index_meta.dataset_version);
 
     let lineage = entry.fragment_bitmap.clone().unwrap_or_default();
-    let (hops, mut coverage, admitted) = match plan_tagged_remap(
-        &ledger,
-        &provenance,
-        dataset.fragment_bitmap().as_ref(),
-        &lineage,
-    ) {
-        TaggedRemapPlan::Identity => return Ok(()),
-        TaggedRemapPlan::Blocked { fragment } => {
-            log::info!(
-                "Skipping remap of index {} ({}): at fragment {} its coverage reaches a \
+    let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+    let (hops, mut coverage, admitted) =
+        match plan_tagged_remap(&ledger, &provenance, live_bitmap.as_ref(), &lineage) {
+            TaggedRemapPlan::Identity => return Ok(()),
+            TaggedRemapPlan::Blocked { fragment } => {
+                log::info!(
+                    "Skipping remap of index {} ({}): at fragment {} its coverage reaches a \
                  transition it only partially covers (a stable partition, or any hop after \
                  a stable-partition restamp) or a retired fragment the history no longer \
                  maps. Queries keep translating through the reuse index; rebuild the index \
                  to catch it up",
-                curr_index_meta.name,
-                curr_index_meta.uuid,
-                fragment
-            );
-            return Ok(());
-        }
-        TaggedRemapPlan::Remap {
-            hops,
-            coverage,
-            admitted,
-        } => (hops, coverage, admitted),
-    };
+                    curr_index_meta.name,
+                    curr_index_meta.uuid,
+                    fragment
+                );
+                return Ok(());
+            }
+            TaggedRemapPlan::Remap {
+                hops,
+                coverage,
+                admitted,
+            } => (hops, coverage, admitted),
+        };
 
     if !hops.is_empty() {
         // The rewrite streams the segment through the reader's loading path,
@@ -931,12 +935,15 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     // Overlays committed after the source index was built are not
     // incorporated by the remap; exclude those fragments so queries scan
     // their current values instead (mirrors the v0 path).
-    remove_overlay_stale_frags(
-        &mut coverage,
-        &dataset.manifest.fragments,
-        &curr_index_meta,
-        dataset.schema(),
-    );
+    if dataset.table_view().may_have_overlay_files() {
+        let fragments = dataset.resolve_fragments().await?;
+        remove_overlay_stale_frags(
+            &mut coverage,
+            &fragments,
+            &curr_index_meta,
+            dataset.schema(),
+        );
+    }
 
     // Straddle-only outcome: coverage was dropped but no address moves, so
     // the index files stay as they are and only the swapped bitmap (plus the

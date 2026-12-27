@@ -102,7 +102,7 @@ pub struct DatasetIndexRemapperOptions {}
 pub(crate) async fn load_indices_for_remapping(
     dataset: &Dataset,
 ) -> Result<Option<Arc<Vec<IndexMetadata>>>> {
-    if dataset.manifest.index_section.is_none() {
+    if !dataset.table_view().may_have_indices() {
         return Ok(None);
     }
 

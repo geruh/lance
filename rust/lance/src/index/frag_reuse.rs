@@ -521,7 +521,8 @@ async fn fri_query_plan_for_listing(
         } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
             && let Some(bitmap) = &entry.fragment_bitmap
         {
-            let mut coverage = bitmap & dataset.fragment_bitmap().as_ref();
+            let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+            let mut coverage = bitmap & live_bitmap.as_ref();
             if let Some(removed) = fts_withdrawals.get(&source.uuid) {
                 coverage -= removed;
             }
@@ -611,19 +612,20 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
     segments: &[&IndexMetadata],
     stored: &[IndexMetadata],
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let live_bitmap = dataset.resolve_fragment_bitmap().await?;
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
     else {
         return segments
             .iter()
-            .map(|segment| direct_coverage(dataset, segment))
+            .map(|segment| direct_coverage(live_bitmap.as_ref(), segment))
             .collect();
     };
     if fri.index_version == 0 {
         return segments
             .iter()
-            .map(|segment| direct_coverage(dataset, segment))
+            .map(|segment| direct_coverage(live_bitmap.as_ref(), segment))
             .collect();
     }
     if fri.index_version != 1 {
@@ -635,15 +637,15 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
 
     let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
     let plan = fri_query_plan(dataset, fri, stored, &mapping, segments).await?;
-    tagged_segment_coverages(dataset, segments, stored, &plan)
+    tagged_segment_coverages(dataset, segments, stored, &plan).await
 }
 
 fn direct_coverage(
-    dataset: &Dataset,
+    live_bitmap: &RoaringBitmap,
     segment: &IndexMetadata,
 ) -> lance_core::Result<RoaringBitmap> {
     segment
-        .effective_fragment_bitmap(dataset.fragment_bitmap())
+        .effective_fragment_bitmap(live_bitmap)
         .ok_or_else(|| {
             Error::invalid_input(format!(
                 "Index '{}' segment {} is missing fragment coverage",
@@ -652,12 +654,13 @@ fn direct_coverage(
         })
 }
 
-pub(crate) fn tagged_segment_coverages(
+pub(crate) async fn tagged_segment_coverages(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     stored: &[IndexMetadata],
     plan: &FriQueryPlan,
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let live_bitmap = dataset.resolve_fragment_bitmap().await?;
     let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
         stored.iter().map(|entry| (entry.uuid, entry)).collect();
     segments
@@ -670,7 +673,7 @@ pub(crate) fn tagged_segment_coverages(
                         segment.uuid
                     ))
                 })?;
-                let mut coverage = direct_coverage(dataset, stored)?;
+                let mut coverage = direct_coverage(live_bitmap.as_ref(), stored)?;
                 if let Some(removed) = plan.fts_withdrawals.get(&segment.uuid) {
                     coverage -= removed;
                 }
@@ -798,6 +801,7 @@ pub(crate) async fn tagged_merge_claim(
         .filter(|entry| entry.name == index_name)
         .collect();
     let plan = fri_query_plan(dataset, fri, &stored, &mapping, &members).await?;
+    let live_bitmap = dataset.resolve_fragment_bitmap().await?;
     let mut claim = RoaringBitmap::new();
     let mut retained = RoaringBitmap::new();
     let mut found = 0;
@@ -806,7 +810,7 @@ pub(crate) async fn tagged_merge_claim(
         let mut dormant = false;
         let coverage = match plan.segments.get(&entry.uuid) {
             Some(SegmentRemappingPlan::Identity) => entry
-                .effective_fragment_bitmap(dataset.fragment_bitmap())
+                .effective_fragment_bitmap(live_bitmap.as_ref())
                 .map(|mut coverage| {
                     if let Some(removed) = plan.fts_withdrawals.get(&entry.uuid) {
                         coverage -= removed;

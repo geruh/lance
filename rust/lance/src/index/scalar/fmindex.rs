@@ -59,17 +59,16 @@ pub(in crate::index) async fn try_reuse_or_rebuild(
 ) -> Result<Option<IndexMetadata>> {
     lance_index::resources::admission::check_unscoped_index_build("FM index segment merge")?;
     let segments = merge.segments();
-    let live_fragments = dataset.fragment_bitmap();
+    let live_fragments = dataset.resolve_fragment_bitmap().await?;
     // Returning the staged UUID is safe only if the lifecycle never touched
     // its provenance and every covered fragment still exists.
     if let &[segment] = segments
         && refresh.is_empty()
         && staged.is_none()
         && !has_remapped_coverage
-        && segment
-            .fragment_bitmap
-            .as_ref()
-            .is_some_and(|coverage| !coverage.is_empty() && coverage.is_subset(live_fragments))
+        && segment.fragment_bitmap.as_ref().is_some_and(|coverage| {
+            !coverage.is_empty() && coverage.is_subset(live_fragments.as_ref())
+        })
     {
         let mut reused = segment.clone();
         reused.minor_version = crate::index::segment::copied_minor_version(segment);
@@ -84,7 +83,7 @@ pub(in crate::index) async fn try_reuse_or_rebuild(
             ) && segment
                 .fragment_bitmap
                 .as_ref()
-                .is_some_and(|coverage| !coverage.is_disjoint(live_fragments))
+                .is_some_and(|coverage| !coverage.is_disjoint(live_fragments.as_ref()))
         })
     });
     if needs_tagged_translation {

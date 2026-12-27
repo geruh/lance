@@ -12,7 +12,6 @@ use lance_table::format::pb;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use prost::Message;
-use roaring::RoaringBitmap;
 
 use super::{
     DatasetRecordBatchStream, ExecutionStatsCallback, FragmentSlice, MaterializationStyle,
@@ -118,6 +117,7 @@ impl Dataset {
             )));
         }
         let version = self.manifest.version;
+        let mut selected_by_id = std::collections::BTreeMap::new();
         for &FragmentSlice {
             fragment_id,
             row_offset,
@@ -131,9 +131,16 @@ impl Dataset {
                     "fragment slice {reason}: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={version}"
                 ))
             };
-            let fragment = self
-                .find_fragment(u64::from(fragment_id))
-                .ok_or_else(|| error("references a fragment that is not present", None))?;
+            let fragment = match selected_by_id.entry(fragment_id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let loaded = self
+                        .table_view()
+                        .try_load_fragment_sync(u64::from(fragment_id))?
+                        .ok_or_else(|| error("references a fragment that is not present", None))?;
+                    entry.insert(loaded)
+                }
+            };
             let physical_rows = trusted_manifest_physical_rows(&self.manifest, fragment);
             let end = row_offset
                 .checked_add(row_count)
@@ -145,21 +152,10 @@ impl Dataset {
                 return Err(error("is outside fragment bounds", physical_rows));
             }
         }
-        let fragment_ids = slices
-            .iter()
-            .map(|slice| slice.fragment_id)
-            .collect::<RoaringBitmap>();
-        let mut manifest = self.manifest.as_ref().clone();
-        manifest.fragments = Arc::new(
-            self.manifest
-                .fragments
-                .iter()
-                .filter(|fragment| {
-                    u32::try_from(fragment.id).is_ok_and(|id| fragment_ids.contains(id))
-                })
-                .cloned()
-                .collect(),
-        );
+        let mut manifest = (*self
+            .table_view()
+            .detached_manifest_with_fragments(selected_by_id.into_values().collect()))
+        .clone();
         // With an index section, a filtered scan reads the manifest file again.
         manifest.index_section = None;
         let state = PartialState {

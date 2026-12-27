@@ -99,7 +99,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
 
     // `ExistingIndex` shares its coverage behind an `Arc`, so the sources handed to
     // the builder report what the builder actually did with them.
-    let sources = existing_index_sources(&dataset, &ivf_view);
+    let sources = existing_index_sources(&dataset, &ivf_view).await.unwrap();
     optimize_vector_indices_v2(
         &dataset,
         Some(VectorIndexInput {
@@ -119,7 +119,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
         "a delta append reads no existing row, so it must build no filter"
     );
 
-    let sources = existing_index_sources(&dataset, &ivf_view);
+    let sources = existing_index_sources(&dataset, &ivf_view).await.unwrap();
     optimize_vector_indices_v2(
         &dataset,
         Some(VectorIndexInput {

@@ -153,19 +153,26 @@ fn stored_fields_parts<'a>(
 // logical coverage. Record their original ownership so a later delta never admits
 // old hits for an in-place rewrite. Older writers without the hint rebuild safely.
 const POPULATION: &str = "lance.fts.covering_population";
-fn population(segment: &IndexMetadata, dataset: &Dataset) -> Option<String> {
-    population_parts(segment.uuid, segment.fragment_bitmap.as_ref()?, dataset)
+async fn population(segment: &IndexMetadata, dataset: &Dataset) -> Result<Option<String>> {
+    let Some(fragment_bitmap) = segment.fragment_bitmap.as_ref() else {
+        return Ok(None);
+    };
+    population_parts(segment.uuid, fragment_bitmap, dataset).await
 }
 
-fn population_parts(
+async fn population_parts(
     uuid: Uuid,
     fragment_bitmap: &RoaringBitmap,
     dataset: &Dataset,
-) -> Option<String> {
+) -> Result<Option<String>> {
+    let frag_ids: Vec<u64> = fragment_bitmap.iter().map(u64::from).collect();
+    let loaded = dataset.table_view().load_fragments(&frag_ids).await?;
     let mut digest = blake3::Hasher::new();
     digest.update(uuid.as_bytes());
-    for frag_id in fragment_bitmap {
-        let frag = dataset.find_fragment(frag_id as u64)?;
+    for (frag_id, frag) in fragment_bitmap.iter().zip(loaded.iter()) {
+        let Some(frag) = frag.as_ref() else {
+            return Ok(None);
+        };
         digest.update(&frag_id.to_le_bytes());
         if dataset.manifest().uses_stable_row_ids() {
             // A delete+reinsert can give a live row its predecessor's stable ID.
@@ -200,26 +207,27 @@ fn population_parts(
             }
         }
     }
-    Some(digest.finalize().to_hex().to_string())
+    Ok(Some(digest.finalize().to_hex().to_string()))
 }
 
-pub fn record_population(segment: &mut IndexMetadata, dataset: &Dataset) {
+pub async fn record_population(segment: &mut IndexMetadata, dataset: &Dataset) -> Result<()> {
     if stored_fields(segment).is_none() {
-        return;
+        return Ok(());
     }
     if let Some(files) = &mut segment.files {
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     }
-    if let Some(value) = population(segment, dataset) {
+    if let Some(value) = population(segment, dataset).await? {
         segment.metadata.insert(POPULATION.into(), value);
     } else {
         segment.metadata.remove(POPULATION);
     }
+    Ok(())
 }
 
 /// Only a build that reads the table can stamp a new source for stored values.
 pub(super) async fn record_build(segment: &mut IndexMetadata, dataset: &Dataset) -> Result<()> {
-    record_population(segment, dataset);
+    record_population(segment, dataset).await?;
     if stored_fields(segment).is_some() {
         segment.metadata.remove(COVERING_SOURCE);
         if let Some(source) = source_snapshot(dataset).await? {
@@ -245,7 +253,9 @@ pub(super) async fn record_build_segment(
     segment
         .files_mut()
         .sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    if let Some(value) = population_parts(segment.uuid(), segment.fragment_bitmap(), dataset) {
+    if let Some(value) =
+        population_parts(segment.uuid(), segment.fragment_bitmap(), dataset).await?
+    {
         segment.metadata_mut().insert(POPULATION.into(), value);
     } else {
         segment.metadata_mut().remove(POPULATION);
@@ -259,13 +269,15 @@ pub(super) async fn record_build_segment(
     Ok(())
 }
 
-pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
-    stored_fields(segment).is_some()
-        && !segment
-            .metadata
-            .get(POPULATION)
-            .zip(population(segment, dataset))
-            .is_some_and(|(stored, live)| *stored == live)
+pub async fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> Result<bool> {
+    if stored_fields(segment).is_none() {
+        return Ok(false);
+    }
+    Ok(!segment
+        .metadata
+        .get(POPULATION)
+        .zip(population(segment, dataset).await?)
+        .is_some_and(|(stored, live)| *stored == live))
 }
 
 /// Rebuild the postings and their payload from exactly the same pinned population.
@@ -1014,6 +1026,11 @@ impl FtsCoveringExec {
         };
 
         let indices = dataset.load_indices().await?;
+        let overlaid_fragments = if dataset.table_view().may_have_overlay_files() {
+            Some(dataset.resolve_fragments().await?)
+        } else {
+            None
+        };
         let mut payloads = Vec::new();
         for field in projection.to_bare_schema().fields {
             if input.schema().column_with_name(&field.name).is_some() {
@@ -1037,16 +1054,18 @@ impl FtsCoveringExec {
                             .fragment_bitmap
                             .as_ref()
                             .is_some_and(|b| !b.is_empty())
-                        && !dataset.manifest.fragments.iter().any(|f| {
-                            !f.overlays.is_empty()
-                                && segment
-                                    .fragment_bitmap
-                                    .as_ref()
-                                    .is_some_and(|b| b.contains(f.id as u32))
-                                && f.overlays.iter().any(|o| {
-                                    o.committed_version > segment.dataset_version
-                                        && o.data_file.fields.contains(&field.id)
-                                })
+                        && !overlaid_fragments.as_deref().is_some_and(|frags| {
+                            frags.iter().any(|f| {
+                                !f.overlays.is_empty()
+                                    && segment
+                                        .fragment_bitmap
+                                        .as_ref()
+                                        .is_some_and(|b| b.contains(f.id as u32))
+                                    && f.overlays.iter().any(|o| {
+                                        o.committed_version > segment.dataset_version
+                                            && o.data_file.fields.contains(&field.id)
+                                    })
+                            })
                         })
                         && segment.files.is_some()
                         && segment.index_details.as_ref().is_some_and(|d| {

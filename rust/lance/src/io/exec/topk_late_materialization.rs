@@ -624,11 +624,18 @@ fn max_rows(read: &FilteredReadExec) -> Option<usize> {
     if let Some(rows) = read.plan().and_then(|plan| plan.rows.len()) {
         return Some(rows as usize);
     }
-    read.options()
-        .fragments
-        .as_deref()
-        .map(Vec::as_slice)
-        .unwrap_or_else(|| read.dataset().fragments().as_slice())
+    if let Some(fragments) = read.options().fragments.as_deref() {
+        return fragments
+            .iter()
+            .map(|fragment| fragment.num_rows().or(fragment.physical_rows))
+            .sum();
+    }
+    if let Some(visible) = read.dataset().table_view().known_visible_rows() {
+        return usize::try_from(visible).ok();
+    }
+    read.dataset()
+        .table_view()
+        .cached_fragments()?
         .iter()
         .map(|fragment| fragment.num_rows().or(fragment.physical_rows))
         .sum()

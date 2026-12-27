@@ -377,7 +377,13 @@ impl Dataset {
         let query_groups = listing
             .as_ref()
             .map(|listing| group_indices(&listing.indices, names));
-        let snapshot = SnapshotFacts::new(self, options.resolve_data_file_sizes).await?;
+        let resolved_fragments = self.resolve_fragments().await?;
+        let snapshot = SnapshotFacts::new(
+            self,
+            resolved_fragments.as_slice(),
+            options.resolve_data_file_sizes,
+        )
+        .await?;
         let mut statistics: HashMap<&str, usize> = HashMap::with_capacity(groups.len());
         let mut results: Vec<IndexScanStatistics> = Vec::with_capacity(names.len());
         for &name in names {
@@ -451,7 +457,7 @@ impl Dataset {
             }
         });
         let mut legacy_vector_coverage = if !has_reuse {
-            overlapping_legacy_vector_segments(self, segments)
+            overlapping_legacy_vector_segments(self, segments, snapshot.live_fragments.as_ref())
         } else {
             HashMap::new()
         };
@@ -567,6 +573,7 @@ fn group_indices<'a, 'n>(
 fn overlapping_legacy_vector_segments(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
+    live_fragments: &RoaringBitmap,
 ) -> HashMap<Uuid, Option<RoaringBitmap>> {
     // Pre-details manifests can omit both the type marker and the file list.
     // A vector-typed key is only a hint. Detailed inspection checks the files
@@ -603,7 +610,7 @@ fn overlapping_legacy_vector_segments(
         overlapping |= &seen & bitmap;
         seen |= bitmap;
     }
-    overlapping &= dataset.fragment_bitmap().as_ref();
+    overlapping &= live_fragments;
     declared()
         .filter(|(segment, bitmap)| segment.index_version == 0 && !bitmap.is_disjoint(&overlapping))
         .map(|(segment, _)| (segment.uuid, None))
@@ -647,6 +654,7 @@ async fn collect_manifest_statistics(
     } else {
         None
     };
+    let live_bitmap = dataset.resolve_fragment_bitmap().await?;
     for stored in segments {
         let segment_context = format!("{context}, segment {}", stored.uuid);
         let configuration = recorded_configuration(stored)
@@ -682,7 +690,7 @@ async fn collect_manifest_statistics(
             if derived_empty {
                 Some(RoaringBitmap::new())
             } else {
-                segment.effective_fragment_bitmap(dataset.fragment_bitmap())
+                segment.effective_fragment_bitmap(live_bitmap.as_ref())
             }
         });
         // The scanner checks domains before verifying legacy JSON coverage.
@@ -718,7 +726,9 @@ async fn collect_manifest_statistics(
         } else if (needs_type_recovery && json_domain.is_none())
             || (check_plain_fts
                 && fts_withdrawals.is_none()
-                && !plain_fts_rewrite_candidates(dataset, stored).is_empty())
+                && !plain_fts_rewrite_candidates(dataset, stored)
+                    .await?
+                    .is_empty())
         {
             None
         } else if dataset.manifest().uses_stable_row_ids()
@@ -746,7 +756,7 @@ async fn collect_manifest_statistics(
                     .await?;
                 unverifiable
                     .is_empty()
-                    .then(|| verified[0].effective_fragment_bitmap(dataset.fragment_bitmap()))
+                    .then(|| verified[0].effective_fragment_bitmap(live_bitmap.as_ref()))
                     .flatten()
             } else {
                 None
@@ -821,7 +831,7 @@ async fn collect_manifest_statistics(
         });
     }
 
-    let current = dataset.fragment_bitmap();
+    let current = dataset.resolve_fragment_bitmap().await?;
     let totals = snapshot.rows;
     // All scanner candidates must prove one query domain.
     let agrees_on_json_domain = !has_json
@@ -1266,6 +1276,7 @@ type DataFiles<'a> = HashMap<DataFileKey<'a>, (&'a DataFile, Option<u64>)>;
 
 struct SnapshotFacts<'a> {
     fragments: FragmentFacts<'a>,
+    live_fragments: Arc<RoaringBitmap>,
     overlaid: HashMap<u32, &'a Fragment>,
     rows: Rows,
     data_bytes: Option<u64>,
@@ -1273,12 +1284,16 @@ struct SnapshotFacts<'a> {
 }
 
 impl<'a> SnapshotFacts<'a> {
-    async fn new(dataset: &'a Dataset, resolve_sizes: bool) -> Result<Self> {
-        let fragments = FragmentFacts::new(dataset)?;
-        let current = dataset.fragment_bitmap();
+    async fn new(
+        dataset: &Dataset,
+        resolved_fragments: &'a [Fragment],
+        resolve_sizes: bool,
+    ) -> Result<Self> {
+        let fragments = FragmentFacts::new(dataset, resolved_fragments)?;
+        let current = dataset.resolve_fragment_bitmap().await?;
         let context = format!("snapshot {}", dataset.manifest().version);
-        let rows = fragments.sum_rows(current, &context)?;
-        let mut files = fragments.data_files(current, &context)?;
+        let rows = fragments.sum_rows(&current, &context)?;
+        let mut files = fragments.data_files(&current, &context)?;
         if resolve_sizes {
             resolve_missing_sizes(dataset, &mut files, &context).await?;
         }
@@ -1289,7 +1304,8 @@ impl<'a> SnapshotFacts<'a> {
         )?;
         Ok(Self {
             fragments,
-            overlaid: overlaid_fragments(&dataset.manifest().fragments),
+            live_fragments: current,
+            overlaid: overlaid_fragments(resolved_fragments),
             rows,
             data_bytes,
             resolved_sizes: resolve_sizes.then_some(files),
@@ -1360,11 +1376,11 @@ struct FragmentFacts<'a> {
 }
 
 impl<'a> FragmentFacts<'a> {
-    fn new(dataset: &'a Dataset) -> Result<Self> {
+    fn new(dataset: &Dataset, resolved_fragments: &'a [Fragment]) -> Result<Self> {
         let manifest = dataset.manifest();
         let trust_rows = manifest.writer_version.is_some();
-        let mut by_id = HashMap::with_capacity(manifest.fragments.len());
-        for fragment in manifest.fragments.iter() {
+        let mut by_id = HashMap::with_capacity(resolved_fragments.len());
+        for fragment in resolved_fragments.iter() {
             let version = manifest.version;
             let id = fragment.id;
             let fragment_id = u32::try_from(id).map_err(|_| {

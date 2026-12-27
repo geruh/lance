@@ -39,6 +39,7 @@ async fn explain_cleanup_does_not_delete_files() {
         execution.delete_execution,
         Some(execution.managed_scan_permits),
         Some(execution.manifest_budget),
+        None,
     )
     .unwrap()
     .run()

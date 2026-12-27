@@ -19,6 +19,7 @@ use futures::{FutureExt, Stream, StreamExt, TryStreamExt, future::BoxFuture};
 use lance_datafusion::exec::{execute_plan_with_context, get_session_context, get_task_context};
 use lance_index::scalar::inverted::{DOC_INDEX_COL, SCORE_COL};
 use lance_io::stream::RecordBatchStream;
+use lance_table::format::Fragment;
 
 use super::{DatasetRecordBatchStream, Scanner};
 use crate::dataset::mem_wal::DatasetMemWalExt;
@@ -417,10 +418,10 @@ impl Scanner {
         }
         if let Some(fragments) = &self.fragments {
             let mut seen = std::collections::HashSet::new();
-            for fragment in fragments {
-                if !seen.insert(fragment.id)
-                    || self.dataset.find_fragment(fragment.id) != Some(fragment)
-                {
+            let ids: Vec<u64> = fragments.iter().map(|f| f.id).collect();
+            let loaded = self.dataset.table_view().load_fragments(&ids).await?;
+            for (fragment, current) in fragments.iter().zip(loaded) {
+                if !seen.insert(fragment.id) || current.as_deref() != Some(fragment) {
                     return Err(MetadataExecutionError::UnsupportedMetadata(
                         "fragment scope must contain unique fragments from this read view".into(),
                     ));
@@ -504,10 +505,14 @@ impl Scanner {
             && scope.physical_row_addr_prefilter.is_none()
         {
             return Ok(async move {
-                let fragments = scope
-                    .fragments
-                    .as_deref()
-                    .unwrap_or(scope.dataset.fragments());
+                let resolved_fragments;
+                let fragments: &[Fragment] = match scope.fragments.as_deref() {
+                    Some(fragments) => fragments,
+                    None => {
+                        resolved_fragments = scope.dataset.resolve_fragments().await?;
+                        resolved_fragments.as_slice()
+                    }
+                };
                 let mut count = 0;
                 for fragment in fragments {
                     count += match fragment.num_rows() {

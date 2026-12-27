@@ -193,11 +193,17 @@ async fn price_fragment(
     matched: usize,
     patched_ids: &HashSet<i32>,
 ) -> Result<Option<(u128, u128)>> {
-    let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
-        Error::internal(format!(
-            "Merge insert matched fragment {fragment_id}, which is not in the dataset"
-        ))
-    })?;
+    let loaded = dataset
+        .table_view()
+        .load_fragment(u64::from(fragment_id))
+        .await?
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "Merge insert matched fragment {fragment_id}, which is not in the dataset"
+            ))
+        })?;
+    let fragment =
+        crate::dataset::fragment::FileFragment::new(Arc::new(dataset.clone()), loaded.into_owned());
     let Some(physical_rows) = fragment.metadata().physical_rows.filter(|rows| *rows > 0) else {
         return Ok(None);
     };

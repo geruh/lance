@@ -285,6 +285,7 @@ impl CleanupOperation<'_> {
                     None,
                     None,
                     Some(root.manifest_budget.clone()),
+                    Some(root.metadata_cache.clone()),
                 )?;
                 child.tags = root.tags.clone();
                 child.fast_path = root.fast_path && !child.policy.delete_unverified;
@@ -532,6 +533,8 @@ impl DistributedCleanupPlan {
             dataset.indices_dir(),
             dataset.deletions_dir(),
             base.clone().join("_fri"),
+            base.clone()
+                .join(lance_table::io::manifest::EXTERNAL_METADATA_DIR),
         ] {
             self.work.push((id, Scan::List(dir)));
         }

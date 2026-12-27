@@ -163,15 +163,32 @@ pub(super) async fn resolve_take_row_ids(
     row_ids: &[u64],
     with_deletions: bool,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
+    Ok(
+        resolve_take_row_ids_with_fragments(dataset, row_ids, with_deletions)
+            .await?
+            .map(|(addrs, _)| addrs),
+    )
+}
+
+pub(super) async fn resolve_take_row_ids_with_fragments(
+    dataset: &Dataset,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<
+    Option<(
+        Vec<Option<RowAddress>>,
+        Option<std::collections::HashMap<u32, Fragment>>,
+    )>,
+> {
     if !dataset.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
     if let Some(addresses) =
         resolve::try_resolve_inline_take_row_ids(dataset, row_ids, with_deletions).await?
     {
-        return Ok(Some(addresses));
+        return Ok(Some((addresses, None)));
     }
-    resolve_row_ids(dataset, row_ids, with_deletions).await
+    resolve::resolve_row_ids_with_fragments(dataset, row_ids, with_deletions).await
 }
 /// The [`RowIdIndex`] a row-id -> row-address translation needs, or `None` when
 /// the dataset has no stable row ids and an id already *is* an address, so there
@@ -624,9 +641,26 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
         .storage
         .io_parallelism()
         .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
+    let frag_ids: Vec<u64> = addrs.iter().map(|(&id, _)| u64::from(id)).collect();
+    let loaded = dataset.table_view().load_fragments(&frag_ids).await?;
+    let ds_arc = Arc::new(dataset.clone());
+    let table = Arc::new(dataset.table_view().to_table());
+    let frag_map: std::collections::HashMap<u32, crate::dataset::FileFragment> = loaded
+        .into_iter()
+        .flatten()
+        .map(|frag| {
+            let frag = frag.into_owned();
+            let id = frag.id as u32;
+            (
+                id,
+                crate::dataset::FileFragment::from_table(ds_arc.clone(), table.clone(), frag),
+            )
+        })
+        .collect();
     translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
-        dataset
-            .get_fragment(fragment_id as usize)
+        frag_map
+            .get(&fragment_id)
+            .cloned()
             .map(|file_fragment| async move {
                 let sequence_fut = load_row_id_sequence(dataset, file_fragment.metadata());
                 let deletion_fut = file_fragment.get_deletion_vector();
@@ -806,11 +840,23 @@ pub async fn row_addrs_to_row_ids(
     }
 
     let mut ids: Vec<Option<u64>> = vec![None; addrs.len()];
+    let frag_ids: Vec<u64> = entries_by_fragment
+        .keys()
+        .map(|&id| u64::from(id))
+        .collect();
+    let loaded_fragments: std::collections::HashMap<u32, lance_table::format::Fragment> = dataset
+        .table_view()
+        .load_fragments(&frag_ids)
+        .await?
+        .into_iter()
+        .flatten()
+        .map(|frag| (frag.id as u32, frag.into_owned()))
+        .collect();
     for (fragment_id, mut entries) in entries_by_fragment {
-        let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+        let Some(fragment) = loaded_fragments.get(&fragment_id) else {
             continue;
         };
-        let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+        let sequence = load_row_id_sequence(dataset, fragment).await?;
         entries.sort_unstable_by_key(|&(offset, _)| offset);
         let segments = sequence.segments();
         let mut seg_idx = 0usize;
@@ -880,6 +926,12 @@ pub async fn row_addrs_to_row_ids(
 pub async fn row_ids_to_row_addrs(dataset: &Dataset, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
     if row_ids.is_empty() {
         return Ok(Vec::new());
+    }
+    if dataset.table_view().cached_fragments().is_none() {
+        let Some(addrs) = resolve_row_ids(dataset, row_ids, true).await? else {
+            return Ok(row_ids.iter().copied().map(Some).collect());
+        };
+        return Ok(addrs.into_iter().map(|addr| addr.map(u64::from)).collect());
     }
     let Some(index) = get_row_id_index(dataset).await? else {
         return Ok(row_ids.iter().copied().map(Some).collect());
@@ -979,12 +1031,20 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
     // Loaded concurrently (bounded by io_parallelism): on a dataset with many
     // fragments, loading each one's row id sequence and deletion vector in
     // turn serializes IO that has no reason to wait on the last one.
-    let to_load: Vec<_> = fragment_ids
+    let ids: Vec<u64> = fragment_ids.into_iter().map(u64::from).collect();
+    let loaded_meta = dataset.table_view().load_fragments(&ids).await?;
+    let ds_arc = Arc::new(dataset.clone());
+    let table = Arc::new(dataset.table_view().to_table());
+    let to_load: Vec<_> = loaded_meta
         .into_iter()
-        .filter_map(|fragment_id| {
-            dataset
-                .get_fragment(fragment_id as usize)
-                .map(|fragment| (fragment_id, fragment))
+        .flatten()
+        .map(|frag| {
+            let frag = frag.into_owned();
+            let frag_id = frag.id as u32;
+            (
+                frag_id,
+                crate::dataset::FileFragment::from_table(ds_arc.clone(), table.clone(), frag),
+            )
         })
         .collect();
     let loaded: Vec<_> = futures::stream::iter(to_load)

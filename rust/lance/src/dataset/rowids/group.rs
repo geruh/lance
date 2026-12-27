@@ -202,6 +202,12 @@ async fn try_resolve_with_threshold(
             .map(Some);
     }
 
+    // Unhydrated externalized snapshots route cold stable-row-ID lookups via
+    // conservative directory bounds; never hydrate the full inventory here.
+    if dataset.table_view().cached_fragments().is_none() {
+        return Ok(None);
+    }
+
     let fragments = dataset.table_view().load_all_fragments().await?;
     if fragments.len() <= min_candidates {
         return Ok(None);

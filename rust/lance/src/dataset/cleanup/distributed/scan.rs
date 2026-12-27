@@ -30,7 +30,7 @@ pub fn scan_partition<'a>(
                 ..Default::default()
             },
         };
-        output.scan(dataset, work, inventory_shard).await?;
+        Box::pin(output.scan(dataset, work, inventory_shard)).await?;
         output
             .tx
             .send(CleanupRecord {
@@ -352,7 +352,12 @@ impl Output<'_> {
                 ))
                 .await?;
             }
-            for path in refs.delete_paths.into_iter().chain(refs.tx_paths) {
+            for path in refs
+                .delete_paths
+                .into_iter()
+                .chain(refs.tx_paths)
+                .chain(refs.meta_paths)
+            {
                 self.emit(Fact::reference(format!("f{path}"), Member::Group, flags))
                     .await?;
             }
@@ -573,7 +578,9 @@ impl Admission {
             }
             FileReference::IndexUuid(uuid) => format!("i{uuid}"),
             FileReference::RowMapId(map) => format!("r{map}"),
-            FileReference::DeletionFile(path) | FileReference::TransactionFile(path) => {
+            FileReference::DeletionFile(path)
+            | FileReference::TransactionFile(path)
+            | FileReference::MetaObject(path) => {
                 format!("f{path}")
             }
             _ => format!("t{}", file.path),

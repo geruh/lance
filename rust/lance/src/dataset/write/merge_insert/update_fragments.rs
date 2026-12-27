@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
+
 use super::adaptive::{self, MatchCounts};
 use super::job::fragment_update_session_context;
 use super::{MergeInsertBudget, analysis};
@@ -847,7 +849,10 @@ impl MergeInsertJob {
             match frag_id.first() {
                 Some(ScalarValue::UInt64(Some(frag_id))) => {
                     let frag_id = *frag_id;
-                    let Some(fragment) = dataset.get_fragment(frag_id as usize) else {
+                    let loaded = dataset.table_view().load_fragment(frag_id).await?;
+                    let Some(fragment) = loaded.map(|f| {
+                        crate::dataset::fragment::FileFragment::new(dataset.clone(), f.into_owned())
+                    }) else {
                         error!(
                             fragment_id = frag_id,
                             dataset_uri = %dataset.uri(),
@@ -949,6 +954,24 @@ impl MergeInsertJob {
         // for now.
         let mut all_fields_updated = HashSet::new();
 
+        let rewrite_ids: Vec<u64> = if has_updated_columns {
+            rewrites.iter().map(|r| r.fragment_id).collect()
+        } else {
+            Vec::new()
+        };
+        let loaded_rewrites: HashMap<u64, Fragment> = if rewrite_ids.is_empty() {
+            HashMap::new()
+        } else {
+            dataset
+                .table_view()
+                .load_fragments(&rewrite_ids)
+                .await?
+                .into_iter()
+                .flatten()
+                .map(|f| (f.id, f.into_owned()))
+                .collect()
+        };
+
         for rewrite in &mut rewrites {
             if !has_updated_columns {
                 continue;
@@ -958,9 +981,9 @@ impl MergeInsertJob {
                 continue;
             };
             all_fields_updated.extend(updated_fields.iter().map(|&f| f as u32));
-            if let Some(fragment) = dataset.get_fragment(rewrite.fragment_id as usize) {
+            if let Some(fragment) = loaded_rewrites.get(&rewrite.fragment_id) {
                 let mut tombstoned = HashSet::new();
-                for data_file in &fragment.metadata().files {
+                for data_file in &fragment.files {
                     for field in data_file.fields.iter() {
                         if updated_fields.contains(field) {
                             tombstoned.insert(*field);

@@ -4,7 +4,6 @@
 //! Replacement data shared by scalar segment optimization and physical merges.
 
 use std::borrow::Cow;
-use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -105,7 +104,8 @@ impl<'a> ScalarMergePlan<'a> {
         let (stale, selection) = refresh
             .row_replacements(dataset, unindexed, address_domain)
             .await?;
-        let live = dataset.fragment_bitmap().as_ref();
+        let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+        let live = live_bitmap.as_ref();
         let mut coverage = RoaringBitmap::new();
         let mut filters = Vec::with_capacity(segments.len());
         for segment in segments {
@@ -133,7 +133,7 @@ impl<'a> ScalarMergePlan<'a> {
             };
             coverage |= keep.as_ref();
             let filter = build_old_data_filter(dataset, &keep, &retired, address_domain).await?;
-            filters.push(exclude_stale_rows(dataset, filter, &stale));
+            filters.push(exclude_stale_rows(dataset, filter, &stale).await?);
         }
         coverage |= &refresh.rescan_fragments;
         coverage.extend(unindexed.iter().map(|fragment| fragment.id as u32));
@@ -149,22 +149,25 @@ impl<'a> ScalarMergePlan<'a> {
         })
     }
 
-    pub(in crate::index) fn staged_fm_merge(
+    pub(in crate::index) async fn staged_fm_merge(
         dataset: &Dataset,
         sources: &'a MergeSources<'a>,
     ) -> Result<Self> {
         let segments = sources.segments();
-        let live_fragments = dataset.fragment_bitmap();
+        let live_fragments = dataset.resolve_fragment_bitmap().await?;
         // Pure merges preserve values from the source snapshot. A deletion
         // in a still-live fragment can be undone before committing this segment.
         let mut coverage = RoaringBitmap::new();
         let mut filters = Vec::with_capacity(segments.len());
-        for (segment, to_keep) in segments.iter().zip(effective_coverage(dataset, segments)?) {
+        for (segment, to_keep) in segments
+            .iter()
+            .zip(effective_coverage(dataset, segments).await?)
+        {
             coverage |= &to_keep;
             filters.push(Some(OldIndexDataFilter::Fragments {
                 to_keep,
                 to_remove: segment
-                    .deleted_fragment_bitmap(live_fragments)
+                    .deleted_fragment_bitmap(live_fragments.as_ref())
                     .unwrap_or_default(),
             }));
         }
@@ -180,16 +183,16 @@ impl<'a> ScalarMergePlan<'a> {
         })
     }
 
-    pub(in crate::index) fn summary(
+    pub(in crate::index) async fn summary(
         dataset: &Dataset,
         sources: &'a MergeSources<'a>,
         refresh: &RefreshScope,
         unindexed: &[Fragment],
     ) -> Result<Self> {
         let segments = sources.segments();
-        let training_fragments = refresh.fragments_to_scan(dataset, unindexed)?;
+        let training_fragments = refresh.fragments_to_scan(dataset, unindexed).await?;
         let replaced: RoaringBitmap = training_fragments.iter().map(|f| f.id as u32).collect();
-        let mut retained_fragments = effective_coverage(dataset, segments)?;
+        let mut retained_fragments = effective_coverage(dataset, segments).await?;
         let mut output_coverage = replaced.clone();
         for retained in &mut retained_fragments {
             *retained -= &replaced;
@@ -290,14 +293,32 @@ pub(in crate::index) struct RefreshScope {
 }
 
 // Planning and execution must use the same live coverage and build watermark.
-fn visit_overlay_sources<'a>(
+async fn visit_overlay_sources<'a>(
     dataset: &Dataset,
     selected_old_indices: &[&'a IndexMetadata],
     live_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
     known_overlays: Option<&HashMap<u32, &Fragment>>,
     mut visit: impl FnMut(&'a IndexMetadata, &IndexMetadata, &HashMap<u32, &Fragment>) -> Result<()>,
 ) -> Result<()> {
-    let local = LazyCell::new(|| overlaid_fragments(&dataset.manifest.fragments));
+    let needs_local_overlays = known_overlays.is_none()
+        && has_overlay_files(dataset)
+        && selected_old_indices.iter().any(|&source| {
+            let foreign_fts = crate::index::provenance::is_plain_address_fts(source)
+                && crate::index::provenance::local_build_version(dataset, source).is_none();
+            foreign_fts || source.dataset_version < dataset.manifest.version
+        });
+    let resolved_fragments = if needs_local_overlays {
+        Some(dataset.resolve_fragments().await?)
+    } else {
+        None
+    };
+    let local_overlaid = resolved_fragments
+        .as_deref()
+        .map(|frags| overlaid_fragments(frags));
+    let overlaid = match known_overlays.or(local_overlaid.as_ref()) {
+        Some(overlaid) if !overlaid.is_empty() => overlaid,
+        _ => return Ok(()),
+    };
     for &source in selected_old_indices {
         let mut segment = Cow::Borrowed(source);
         // A foreign build watermark cannot rule out any local overlay.
@@ -308,10 +329,6 @@ fn visit_overlay_sources<'a>(
         }
         if segment.dataset_version >= dataset.manifest.version {
             continue;
-        }
-        let overlaid = known_overlays.unwrap_or_else(|| &local);
-        if overlaid.is_empty() {
-            break;
         }
         if let Some(coverage) = live_coverage {
             // Tagged bitmaps name retired sources. Match overlays against each
@@ -341,7 +358,7 @@ pub(in crate::index) fn has_overlay_files(dataset: &Dataset) -> bool {
 
 /// Select whole source owners. The fragment list passed to a build remains
 /// reserved for genuinely uncovered data.
-pub(in crate::index) fn overlay_owners<'a>(
+pub(in crate::index) async fn overlay_owners<'a>(
     dataset: &Dataset,
     segments: &[&'a IndexMetadata],
     overlaid: Option<&HashMap<u32, &Fragment>>,
@@ -371,12 +388,13 @@ pub(in crate::index) fn overlay_owners<'a>(
             }
             Ok(())
         },
-    )?;
+    )
+    .await?;
     Ok(owners)
 }
 
 /// Scheduling needs just the fragment ids. Workers compute offsets from their pinned sources.
-pub(in crate::index) fn refresh_fragments(
+pub(in crate::index) async fn refresh_fragments(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     live_coverage: &HashMap<Uuid, RoaringBitmap>,
@@ -390,12 +408,13 @@ pub(in crate::index) fn refresh_fragments(
         |_, segment, overlaid| {
             collect_overlay_stale_frags(segment, overlaid, &mut missing, dataset.schema())
         },
-    )?;
-    super::fragments_by_id(dataset, missing.iter().collect())
+    )
+    .await?;
+    super::fragments_by_id(dataset, missing.iter().collect()).await
 }
 
 impl RefreshScope {
-    pub(in crate::index) fn from_segments(
+    pub(in crate::index) async fn from_segments(
         dataset: &Dataset,
         selected_old_indices: &[&IndexMetadata],
         live_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
@@ -426,7 +445,8 @@ impl RefreshScope {
                     )
                 }
             },
-        )?;
+        )
+        .await?;
         if !(stale_offsets.is_empty() && rescan_fragments.is_empty())
             && let Some(source) = selected_old_indices.first()
             && !source.covering_fields.is_empty()
@@ -459,24 +479,28 @@ impl RefreshScope {
     }
 
     /// Select the current values without computing an old-index filter.
-    pub(in crate::index) fn training_rows(
+    pub(in crate::index) async fn training_rows(
         &self,
         dataset: &Dataset,
         unindexed: &[Fragment],
-    ) -> TrainingRows {
-        let fragments = unindexed.iter().chain(
-            self.rescan_fragments
-                .iter()
-                .filter_map(|id| dataset.find_fragment(u64::from(id))),
-        );
+    ) -> Result<TrainingRows> {
+        let rescan_ids: Vec<u64> = self.rescan_fragments.iter().map(u64::from).collect();
+        let rescan_loaded = if rescan_ids.is_empty() {
+            Vec::new()
+        } else {
+            dataset.table_view().load_fragments(&rescan_ids).await?
+        };
+        let fragments = unindexed
+            .iter()
+            .chain(rescan_loaded.iter().filter_map(|f| f.as_deref()));
         if self.stale_rows.is_empty() {
-            return TrainingRows::Fragments(fragments.cloned().collect());
+            return Ok(TrainingRows::Fragments(fragments.cloned().collect()));
         }
         let mut selection = self.stale_rows.clone();
         for fragment in fragments {
             selection.insert_fragment(fragment.id as u32);
         }
-        TrainingRows::RowAddrs(selection)
+        Ok(TrainingRows::RowAddrs(selection))
     }
 
     /// Old entries use the index's identifier domain. Training reads physical rows of this snapshot.
@@ -494,34 +518,37 @@ impl RefreshScope {
         } else {
             self.stale_rows.clone()
         };
-        Ok((stale_rows, self.training_rows(dataset, unindexed)))
+        Ok((stale_rows, self.training_rows(dataset, unindexed).await?))
     }
 
-    pub(in crate::index) fn fragments_to_scan(
+    pub(in crate::index) async fn fragments_to_scan(
         &self,
         dataset: &Dataset,
         unindexed: &[Fragment],
     ) -> Result<Vec<Fragment>> {
         let mut ids = self.affected_fragments();
         ids.extend(unindexed.iter().map(|f| f.id as u32));
-        super::fragments_by_id(dataset, ids.iter().collect())
+        super::fragments_by_id(dataset, ids.iter().collect()).await
     }
 }
 
 /// Remove `stale_rows` from a segment's old-data filter ([`OldIndexDataFilter`]): the rows
 /// an overlay replaced after the segment was built, keyed like the filter (see
 /// [`RefreshScope::row_replacements`]). The merge re-reads them.
-pub(in crate::index) fn exclude_stale_rows(
+pub(in crate::index) async fn exclude_stale_rows(
     dataset: &Dataset,
     filter: Option<OldIndexDataFilter>,
     stale_rows: &RowAddrTreeMap,
-) -> Option<OldIndexDataFilter> {
+) -> Result<Option<OldIndexDataFilter>> {
     if stale_rows.is_empty() {
-        return filter;
+        return Ok(filter);
     }
-    let (mut to_keep, to_remove, mut deleted_rows) = match filter? {
+    let Some(filter) = filter else {
+        return Ok(None);
+    };
+    let (mut to_keep, to_remove, mut deleted_rows) = match filter {
         OldIndexDataFilter::RowIds(valid) => {
-            return Some(OldIndexDataFilter::RowIds(valid - stale_rows));
+            return Ok(Some(OldIndexDataFilter::RowIds(valid - stale_rows)));
         }
         OldIndexDataFilter::Fragments { to_keep, to_remove } => {
             (to_keep, to_remove, RowAddrTreeMap::new())
@@ -531,6 +558,23 @@ pub(in crate::index) fn exclude_stale_rows(
             to_remove,
             deleted_rows,
         } => (to_keep, to_remove, deleted_rows),
+    };
+    let touched_ids: Vec<u64> = to_keep
+        .iter()
+        .filter(|id| stale_rows.get_fragment_bitmap(*id).is_some())
+        .map(u64::from)
+        .collect();
+    let loaded_frags: HashMap<u64, Fragment> = if touched_ids.is_empty() {
+        HashMap::new()
+    } else {
+        dataset
+            .table_view()
+            .load_fragments(&touched_ids)
+            .await?
+            .into_iter()
+            .flatten()
+            .map(|f| (f.id, f.into_owned()))
+            .collect()
     };
     // Each source owns only its fragments. Copying the entire overlay mask per
     // source would multiply memory by the number of segments in the merge.
@@ -543,8 +587,8 @@ pub(in crate::index) fn exclude_stale_rows(
             }
             // A fully replaced fragment still belongs to the output, but contributes
             // no old entries or layout. Only retire it from this source's allow-list.
-            if let Some(rows) = dataset
-                .find_fragment(u64::from(id))
+            if let Some(rows) = loaded_frags
+                .get(&u64::from(id))
                 .and_then(|f| f.physical_rows)
                 && positions.len() == rows as u64
                 && let Some(last) = positions.max()
@@ -558,12 +602,12 @@ pub(in crate::index) fn exclude_stale_rows(
     }
     to_keep -= &replaced;
     if deleted_rows.is_empty() {
-        Some(OldIndexDataFilter::Fragments { to_keep, to_remove })
+        Ok(Some(OldIndexDataFilter::Fragments { to_keep, to_remove }))
     } else {
-        Some(OldIndexDataFilter::RowAddresses {
+        Ok(Some(OldIndexDataFilter::RowAddresses {
             to_keep,
             to_remove,
             deleted_rows,
-        })
+        }))
     }
 }

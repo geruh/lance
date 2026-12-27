@@ -900,18 +900,22 @@ pub async fn flat_search_fragments(
         .with_row_address(filter_by_row_addr)
         .with_base_schedulers(BaseSchedulers::new(config.io_buffer_size_bytes))
         .with_scan_scheduler(ScanScheduler::new(store.clone(), config));
-    let table = dataset.table_view().to_table();
+    let table = Arc::new(dataset.table_view().to_table());
     let covered: HashSet<u32> = fragments
         .iter()
         .map(|fragment| fragment.id as u32)
         .collect();
-    for fragment in fragments {
-        let fragment = table.get_fragment(fragment.id as usize).ok_or_else(|| {
+    let frag_ids: Vec<u64> = fragments.iter().map(|fragment| fragment.id).collect();
+    let loaded_fragments = dataset.table_view().load_fragments(&frag_ids).await?;
+    for (fragment, loaded) in fragments.iter().zip(loaded_fragments) {
+        let loaded = loaded.ok_or_else(|| {
             Error::invalid_input(format!(
                 "fragment {} is absent from the snapshot",
                 fragment.id
             ))
         })?;
+        let fragment =
+            lance_table_runtime::fragment::FileFragment::new(table.clone(), loaded.into_owned());
         let mut reader = fragment.open(&schema, read_config.clone()).await?;
         if let Some(stats) = io_stats.clone() {
             reader = reader.with_io_stats(stats);

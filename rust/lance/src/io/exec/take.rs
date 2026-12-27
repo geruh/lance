@@ -151,9 +151,16 @@ impl TakeStream {
     }
 
     async fn do_open_reader(&self, fragment_id: u32) -> DataFusionResult<Arc<FragmentReader>> {
-        let fragment = self
+        let loaded = self
             .dataset
-            .get_fragment(fragment_id as usize)
+            .table_view()
+            .load_fragment(u64::from(fragment_id))
+            .await
+            .map_err(|e| DataFusionError::External(e.into()))?;
+        let fragment = loaded
+            .map(|meta| {
+                crate::dataset::fragment::FileFragment::new(self.dataset.clone(), meta.into_owned())
+            })
             .ok_or_else(|| {
                 let branch = self
                     .dataset

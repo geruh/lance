@@ -286,9 +286,10 @@ impl FragmentReuseIndex {
         for transition in ledger.transitions() {
             readers.push(cache::open_mapping(dataset, transition).await?);
         }
+        let live_fragments = dataset.resolve_fragment_bitmap().await?;
         Ok(Arc::new(Self {
             ledger,
-            live_fragments: dataset.fragment_bitmap().clone(),
+            live_fragments,
             readers,
         }))
     }

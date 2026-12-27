@@ -96,7 +96,8 @@ async fn load_precomputed_partitions(
     let ds = builder.load().await?;
     let stream = ds.scan().try_into_stream().await?;
     let lookup = src_dataset
-        .fragments()
+        .resolve_fragments()
+        .await?
         .iter()
         .map(|frag| {
             vec![

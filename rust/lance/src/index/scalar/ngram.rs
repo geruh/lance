@@ -105,7 +105,9 @@ pub(in crate::index) async fn open_and_merge_segments(
     if crate::index::append::tagged_segment_coverage(dataset, segments, staged)
         .await?
         .is_some()
-        && let Some(segment) = segments.iter().find(|segment| {
+    {
+        let live_bitmap = dataset.resolve_fragment_bitmap().await?;
+        if let Some(segment) = segments.iter().find(|segment| {
             use crate::index::frag_reuse::SegmentRemappingPlan;
             match staged.and_then(|plans| plans.get(&segment.uuid)) {
                 // A staged segment's bitmap already holds its planned live
@@ -115,15 +117,15 @@ pub(in crate::index) async fn open_and_merge_segments(
                 None => segment
                     .fragment_bitmap
                     .as_ref()
-                    .is_none_or(|bitmap| !bitmap.is_subset(dataset.fragment_bitmap().as_ref())),
+                    .is_none_or(|bitmap| !bitmap.is_subset(live_bitmap.as_ref())),
             }
-        })
-    {
-        return Err(Error::not_supported(format!(
-            "NGram segment {} needs address translation under the tagged fragment reuse \
-             history and cannot be merged; rebuild the index instead",
-            segment.uuid
-        )));
+        }) {
+            return Err(Error::not_supported(format!(
+                "NGram segment {} needs address translation under the tagged fragment reuse \
+                 history and cannot be merged; rebuild the index instead",
+                segment.uuid
+            )));
+        }
     }
     let results_are_row_addresses = super::shared_segment_domain(dataset, "NGram", segments)?;
     let segments = segments.iter().map(|&s| s.clone()).collect::<Vec<_>>();

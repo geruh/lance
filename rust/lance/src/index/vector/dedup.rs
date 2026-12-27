@@ -322,20 +322,22 @@ async fn plan(
                 meta.uuid
             )));
         }
-        for fragment in dataset.fragments().iter() {
-            if meta
-                .fragment_bitmap
-                .as_ref()
-                .is_none_or(|ids| ids.contains(fragment.id as u32))
-                && fragment.overlays.iter().any(|overlay| {
-                    overlay.committed_version > meta.dataset_version
-                        && overlay.data_file.fields.contains(&field)
-                })
-            {
-                return Err(Error::invalid_input(format!(
-                    "column '{column}' has stale index values in segment {} after an overlay update; rebuild the index",
-                    meta.uuid
-                )));
+        if dataset.table_view().may_have_overlay_files() {
+            for fragment in dataset.resolve_fragments().await?.iter() {
+                if meta
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(fragment.id as u32))
+                    && fragment.overlays.iter().any(|overlay| {
+                        overlay.committed_version > meta.dataset_version
+                            && overlay.data_file.fields.contains(&field)
+                    })
+                {
+                    return Err(Error::invalid_input(format!(
+                        "column '{column}' has stale index values in segment {} after an overlay update; rebuild the index",
+                        meta.uuid
+                    )));
+                }
             }
         }
         let mask = if meta.results_are_row_addrs() {

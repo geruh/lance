@@ -1708,15 +1708,18 @@ impl Scanner {
             ));
         }
 
+        // Manifest LSM keys fragments by unique u64 ID, so duplicate IDs can
+        // only exist in older Flat manifests whose cached bitmap is already resident.
         if self.fragments.is_none()
-            && self.dataset.fragment_bitmap().len() < self.dataset.count_fragments() as u64
+            && let Some(cached_bitmap) = self.dataset.table_view().cached_fragment_bitmap()
+            && cached_bitmap.len() < self.dataset.count_fragments() as u64
+            && let Some(cached_fragments) = self.dataset.table_view().cached_fragments()
         {
             // Older manifests can reuse an ID, which makes ID-based tags ambiguous.
             // The cached bitmap lets valid manifests skip the duplicate search.
             let mut seen = RoaringBitmap::new();
-            if let Some(fragment) = self
-                .dataset
-                .iter_fragments()
+            if let Some(fragment) = cached_fragments
+                .iter()
                 .find(|fragment| !seen.insert(fragment.id as u32))
             {
                 return Err(Error::invalid_input(format!(

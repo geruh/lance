@@ -302,8 +302,9 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                 .state
                 .changes
                 .resolve_created_at_versions(&mut updated_fragments)?;
+            let target_fragments = self.builder.dataset().resolve_fragments().await?;
             let local_committed_ids = super::local_committed_fragment_ids(
-                &self.builder.dataset().manifest.fragments,
+                &target_fragments,
                 &local_ids,
                 self.tx.base.manifest.next_row_id,
             )?;

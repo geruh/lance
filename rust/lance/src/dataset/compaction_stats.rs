@@ -40,6 +40,18 @@ impl Dataset {
     pub fn column_layout_stats(&self) -> Vec<FragmentColumnLayoutStats> {
         lance_table_runtime::optimize::column_layout_stats(self.schema(), self.fragments())
     }
+
+    /// Async counterpart to [`Self::column_layout_stats`] that resolves fragments
+    /// on demand for externalized manifests.
+    pub async fn resolve_column_layout_stats(
+        &self,
+    ) -> crate::Result<Vec<FragmentColumnLayoutStats>> {
+        let fragments = self.resolve_fragments().await?;
+        Ok(lance_table_runtime::optimize::column_layout_stats(
+            self.schema(),
+            fragments.as_slice(),
+        ))
+    }
 }
 
 #[cfg(test)]

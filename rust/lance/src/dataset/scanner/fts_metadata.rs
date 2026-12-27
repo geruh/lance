@@ -21,7 +21,7 @@ use lance_index::scalar::inverted::query::{
     FtsQuery, MatchQuery, Operator, try_collect_query_tokens,
 };
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::IndexMetadata;
+use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use super::{MetadataExecutionError, Scanner, TotalHits, TrackTotalHits};
@@ -176,10 +176,16 @@ impl Scanner {
             TrackTotalHits::UpTo(cap) => cap.get(),
             _ => u64::MAX,
         };
-        let targets = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+        let resolved_targets;
+        let targets: &[Fragment] = match self.fragments.as_deref() {
+            Some(targets) => targets,
+            None => {
+                resolved_targets = self.dataset.resolve_fragments().await?;
+                resolved_targets.as_slice()
+            }
+        };
+        let target_by_id: HashMap<u32, &Fragment> =
+            targets.iter().map(|f| (f.id as u32, f)).collect();
         let mut residual: RoaringBitmap = targets.iter().map(|f| f.id as u32).collect();
         // Ambiguous, overlay-affected and legacy fragments are verified against
         // visible values, so there is no cross-segment set of visited row IDs.
@@ -269,7 +275,7 @@ impl Scanner {
                                 if id != hi.fragment_id() || !owned.contains(id) {
                                     return None;
                                 }
-                                let fragment = self.dataset.find_fragment(u64::from(id))?;
+                                let fragment = *target_by_id.get(&id)?;
                                 if hi.row_offset() as usize >= fragment.physical_rows? {
                                     return None;
                                 }
@@ -424,10 +430,14 @@ impl Scanner {
         context: Arc<TaskContext>,
     ) -> Result<u64> {
         let mut scope = self.clone();
-        let targets = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+        let resolved_targets;
+        let targets: &[Fragment] = match self.fragments.as_deref() {
+            Some(targets) => targets,
+            None => {
+                resolved_targets = self.dataset.resolve_fragments().await?;
+                resolved_targets.as_slice()
+            }
+        };
         scope.with_fragments(
             targets
                 .iter()
@@ -481,10 +491,24 @@ async fn build_wave_unfiltered_masks(
     primary_io_parallelism: usize,
 ) -> Result<Vec<Arc<RowAddrMask>>> {
     let trust_physical_rows = dataset.manifest.writer_version.is_some();
+    let all_ids: Vec<u64> = wave_owned
+        .iter()
+        .flat_map(|owned| owned.iter().map(u64::from))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let loaded_by_id: HashMap<u32, Fragment> = dataset
+        .table_view()
+        .load_fragments(&all_ids)
+        .await?
+        .into_iter()
+        .flatten()
+        .map(|f| (f.id as u32, f.into_owned()))
+        .collect();
     let mut needs_io = BTreeSet::new();
     for owned in wave_owned {
         for frag_id in owned.iter() {
-            let Some(fragment) = dataset.find_fragment(u64::from(frag_id)) else {
+            let Some(fragment) = loaded_by_id.get(&frag_id) else {
                 continue;
             };
             if fragment.deletion_file.is_some()
@@ -495,9 +519,14 @@ async fn build_wave_unfiltered_masks(
             }
         }
     }
+    let reader_dataset = Arc::new(dataset.clone());
     let fragments_needing_io: Vec<_> = needs_io
         .into_iter()
-        .filter_map(|frag_id| dataset.get_fragment(frag_id as usize))
+        .filter_map(|frag_id| {
+            loaded_by_id.get(&frag_id).map(|meta| {
+                crate::dataset::fragment::FileFragment::new(reader_dataset.clone(), meta.clone())
+            })
+        })
         .collect();
     let fetched: HashMap<u32, RoaringBitmap> = if fragments_needing_io.is_empty() {
         HashMap::new()
@@ -522,7 +551,7 @@ async fn build_wave_unfiltered_masks(
     for owned in wave_owned {
         let mut allowed = RowAddrTreeMap::new();
         for frag_id in owned.iter() {
-            let Some(fragment) = dataset.find_fragment(u64::from(frag_id)) else {
+            let Some(fragment) = loaded_by_id.get(&frag_id) else {
                 continue;
             };
             if let Some(live_rows) = fetched.get(&frag_id) {
