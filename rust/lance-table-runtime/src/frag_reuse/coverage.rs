@@ -56,12 +56,25 @@ pub async fn undeferrable_rewrite_segments(
         }
         None => None,
     };
-    let live: RoaringBitmap = dataset
-        .manifest
-        .fragments
+    let mut candidate_ids: Vec<u64> = stored
         .iter()
-        .filter_map(|fragment| u32::try_from(fragment.id).ok())
+        .filter(|index| !is_system_index(index))
+        .filter_map(|index| index.fragment_bitmap.as_ref())
+        .filter(|bitmap| bitmap.is_disjoint(rewritten))
+        .flat_map(|bitmap| bitmap.iter().map(u64::from))
         .collect();
+    candidate_ids.sort_unstable();
+    candidate_ids.dedup();
+    let live: RoaringBitmap = if candidate_ids.is_empty() {
+        RoaringBitmap::new()
+    } else {
+        Box::pin(dataset.view().load_fragments(&candidate_ids))
+            .await?
+            .into_iter()
+            .zip(candidate_ids)
+            .filter_map(|(found, id)| found.and_then(|_| u32::try_from(id).ok()))
+            .collect()
+    };
     undeferrable_segments_covering(
         dataset,
         stored.iter(),

@@ -11,7 +11,6 @@ use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
-use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
 };
@@ -40,7 +39,8 @@ impl TableState {
         } else if let Some(snapshot) = self.catch_up_snapshot(manifest) {
             Ok(snapshot.indices.as_deref().cloned().unwrap_or_default())
         } else {
-            read_manifest_indexes(&self.storage, &self.manifest_location, manifest).await
+            self.resolve_manifest_indexes(&self.manifest_location, manifest)
+                .await
         }
     }
 
@@ -48,6 +48,10 @@ impl TableState {
         &self,
         manifest: &Arc<Manifest>,
     ) -> Result<(Vec<IndexMetadata>, bool)> {
+        if manifest.is_lsm() {
+            let indices = self.lsm_reader().resolve_all_indices(manifest).await?;
+            return Ok((indices, true));
+        }
         let Some(pos) = manifest.index_section else {
             return Ok((vec![], true));
         };
@@ -625,11 +629,12 @@ async fn validate_historical_index_coverage(
         return Ok(());
     }
     let registered = table.load_index_metadata().await?;
+    let live_fragments = resolve_table_fragment_bitmap(table).await?;
     let pending = added
         .map(|index| {
             (
                 index,
-                unregistered_live_coverage(table, index, &registered),
+                unregistered_live_coverage(&live_fragments, index, &registered),
                 index.dependency_fields(),
             )
         })
@@ -687,8 +692,9 @@ async fn validate_unhooked_index_coverage(
         return Ok(());
     }
     let registered = table.load_index_metadata().await?;
+    let live_fragments = resolve_table_fragment_bitmap(table).await?;
     for index in older {
-        let mut unverified = unregistered_live_coverage(table, index, &registered);
+        let mut unverified = unregistered_live_coverage(&live_fragments, index, &registered);
         if !unverified.is_empty() && index.dataset_version < table.version_id() {
             verify_coverage_history(table, index, &mut unverified).await?;
         }
@@ -702,15 +708,19 @@ async fn validate_unhooked_index_coverage(
     Ok(())
 }
 
+async fn resolve_table_fragment_bitmap(table: &Table) -> Result<Arc<RoaringBitmap>> {
+    table.view().resolve_fragment_bitmap().await
+}
+
 fn unregistered_live_coverage(
-    table: &Table,
+    live_fragments: &RoaringBitmap,
     index: &IndexMetadata,
     registered: &[IndexMetadata],
 ) -> RoaringBitmap {
     let Some(bitmap) = &index.fragment_bitmap else {
         return RoaringBitmap::new();
     };
-    let mut unverified = bitmap & table.fragment_bitmap().as_ref();
+    let mut unverified = bitmap & live_fragments;
     if let Some(stored) = registered.iter().find(|stored| {
         stored.uuid == index.uuid
             && stored.base_id == index.base_id
@@ -751,7 +761,8 @@ async fn verify_coverage_history(
         let Some(earlier) = coverage_snapshot(table, version).await? else {
             break;
         };
-        let introduced = &pending - earlier.fragment_bitmap().as_ref();
+        let earlier_fragments = resolve_table_fragment_bitmap(&earlier).await?;
+        let introduced = &pending - earlier_fragments.as_ref();
         if !introduced.is_empty() {
             // Only an Append can prove that these newly allocated IDs could
             // never be projected from retired fragments by FRI.
@@ -798,8 +809,8 @@ async fn indexed_fragment_unchanged(
     fields: &[i32],
 ) -> Result<bool> {
     let (Some(before), Some(after)) = (
-        earlier.view().find_fragment(id),
-        later.view().find_fragment(id),
+        earlier.view().resolve_fragment(id).await?,
+        later.view().resolve_fragment(id).await?,
     ) else {
         return Ok(false);
     };
@@ -858,8 +869,8 @@ async fn indexed_fragment_unchanged(
         return Ok(false);
     }
     Ok(!revives_rows(
-        before,
-        after,
+        &before,
+        &after,
         |file| read_table_deletion_file(earlier, id, file),
         |file| read_table_deletion_file(later, id, file),
     )

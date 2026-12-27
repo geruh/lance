@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
-use itertools::Either;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
@@ -38,6 +37,11 @@ use crate::caches::DSMetadataCache;
 use crate::manifest::{TaggedManifest, etags_match, normalized_etag};
 use crate::refs::{self, BranchIdentifier, BranchReservation, Branches, Refs, Tags};
 use crate::{FileFragment, TableBuilder, TableSession};
+
+mod layout;
+
+pub use layout::find_fragment_in_slice;
+use layout::{LsmRuntimeCache, LsmSnapshotCache};
 
 /// A loaded Lance table snapshot with its manifest and reference handles.
 ///
@@ -143,6 +147,8 @@ pub struct TableState {
     pub branch_identifier: Arc<BranchIdentifier>,
     pub fragment_bitmap: Arc<RoaringBitmap>,
     fragments_sorted: bool,
+    lsm_active: Option<Arc<LsmSnapshotCache>>,
+    lsm_runtime_cache: Arc<Mutex<LsmRuntimeCache>>,
     pub metadata_cache: Arc<DSMetadataCache>,
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<StorageParams>>,
@@ -184,7 +190,16 @@ impl TableState {
         base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
-        let (fragment_bitmap, fragments_sorted) = build_fragment_index(&manifest.fragments);
+        let (fragment_bitmap, fragments_sorted, lsm_active) = if manifest.manifest_lsm.is_some() {
+            (
+                Arc::new(RoaringBitmap::new()),
+                true,
+                Some(Arc::new(LsmSnapshotCache::new(&storage, &base, manifest))),
+            )
+        } else {
+            let (bm, sorted) = build_fragment_index(&manifest.fragments);
+            (bm, sorted, None)
+        };
         Self {
             snapshot: Arc::new(SnapshotIdentity::new(&storage)),
             storage,
@@ -203,6 +218,8 @@ impl TableState {
             branch_identifier,
             fragment_bitmap,
             fragments_sorted,
+            lsm_active,
+            lsm_runtime_cache: Arc::new(Mutex::new(LsmRuntimeCache::default())),
             metadata_cache,
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
@@ -314,9 +331,20 @@ impl TableState {
         if new.base_paths != current.base_paths {
             self.clear_base_stores();
         }
-        let (fragment_bitmap, fragments_sorted) = build_fragment_index(&new.fragments);
-        self.fragment_bitmap = fragment_bitmap;
-        self.fragments_sorted = fragments_sorted;
+        if new.manifest_lsm.is_some() {
+            self.fragment_bitmap = Arc::new(RoaringBitmap::new());
+            self.fragments_sorted = true;
+            self.lsm_active = Some(Arc::new(LsmSnapshotCache::new(
+                &self.storage,
+                &self.base,
+                new,
+            )));
+        } else {
+            let (fragment_bitmap, fragments_sorted) = build_fragment_index(&new.fragments);
+            self.fragment_bitmap = fragment_bitmap;
+            self.fragments_sorted = fragments_sorted;
+            self.lsm_active = None;
+        }
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
@@ -400,6 +428,17 @@ impl TableState {
                 fragment.metadata.clear();
                 write_bytes(&fragment.encode_to_vec());
             }
+            if let Some(lsm) = manifest.manifest_lsm.as_ref() {
+                // Externalized LSM manifests leave `manifest.fragments` empty; include the
+                // fragment-visibility fields of `manifest_lsm` so distinct snapshots without
+                // ETags never collide while index-only L0 commits preserve cache reuse.
+                let mut pb_lsm = pb::ManifestLsmMetadata::from(lsm.as_ref());
+                pb_lsm.index_l0_tail.clear();
+                write_bytes(&[1u8]);
+                write_bytes(&pb_lsm.encode_to_vec());
+            } else {
+                write_bytes(&[0u8]);
+            }
             format!("row-visibility:{}", hash.finalize().to_hex())
         };
         let fingerprint = if self.is_same_manifest(manifest) {
@@ -428,44 +467,6 @@ fn build_fragment_index(fragments: &[Fragment]) -> (Arc<RoaringBitmap>, bool) {
         prev_id = Some(fragment.id);
     }
     (Arc::new(bitmap), strictly_sorted)
-}
-
-#[inline]
-fn advance_gallop<'a>(
-    fragments: &'a [Fragment],
-    cursor: &mut usize,
-    prev: &mut Option<u64>,
-    last: &mut Option<&'a Fragment>,
-    id: u64,
-) -> Option<&'a Fragment> {
-    if *prev == Some(id) {
-        return *last;
-    }
-    let len = fragments.len();
-    if *cursor < len && fragments[*cursor].id < id {
-        let mut step = 1usize;
-        while *cursor + step < len && fragments[*cursor + step].id < id {
-            *cursor += step;
-            step <<= 1;
-        }
-        let end = (*cursor + step + 1).min(len);
-        *cursor += fragments[*cursor..end].partition_point(|fragment| fragment.id < id);
-    }
-    let found = fragments.get(*cursor).filter(|fragment| fragment.id == id);
-    if found.is_some() {
-        *cursor += 1;
-    }
-    *prev = Some(id);
-    *last = found;
-    found
-}
-
-fn build_fragment_map(fragments: &[Fragment]) -> HashMap<u64, &Fragment> {
-    let mut by_id = HashMap::with_capacity(fragments.len());
-    for fragment in fragments {
-        by_id.entry(fragment.id).or_insert(fragment);
-    }
-    by_id
 }
 
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
@@ -1046,113 +1047,11 @@ impl<'a> TableView<'a> {
         Ok(exists)
     }
 
-    fn fragments_are_sorted(&self) -> bool {
-        self.state.is_same_manifest(self.manifest) && self.state.fragments_sorted
-    }
-
-    /// Look up the fragment with `id` in the manifest.
-    pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
-        let fragments = self.manifest.fragments.as_slice();
-        if self.fragments_are_sorted() {
-            fragments
-                .binary_search_by_key(&id, |fragment| fragment.id)
-                .ok()
-                .map(|idx| &fragments[idx])
-        } else if self.state.is_same_manifest(self.manifest) {
-            fragments.iter().find(|fragment| fragment.id == id)
-        } else {
-            self.manifest.find_present_fragment(id)
-        }
-    }
-
-    /// Look up fragments for the given ids.
-    ///
-    /// The ids do not need to be sorted or deduplicated.
-    #[inline]
-    pub fn find_fragments<'b>(
-        &'b self,
-        ids: &'b [u32],
-    ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
-        let fragments = self.manifest.fragments.as_slice();
-        if self.fragments_are_sorted() && ids.windows(2).all(|w| w[0] <= w[1]) {
-            let mut cursor = 0usize;
-            let mut prev = None;
-            let mut last = None;
-            Either::Left(ids.iter().map(move |&id| {
-                advance_gallop(fragments, &mut cursor, &mut prev, &mut last, u64::from(id))
-            }))
-        } else {
-            let by_id = (ids.len() > 1).then(|| build_fragment_map(fragments));
-            let same_manifest = self.state.is_same_manifest(self.manifest);
-            let manifest = self.manifest;
-            Either::Right(ids.iter().map(move |&id| {
-                let id = u64::from(id);
-                if let Some(by_id) = &by_id {
-                    by_id.get(&id).copied()
-                } else if same_manifest {
-                    fragments.iter().find(|fragment| fragment.id == id)
-                } else {
-                    manifest.find_present_fragment(id)
-                }
-            }))
-        }
-    }
-
-    /// Load fragment metadata for `id` in this snapshot.
-    ///
-    /// Returns `Ok(None)` when `id` is absent. Borrows directly from the loaded
-    /// manifest without cloning; legacy manifests with out-of-order or duplicate
-    /// fragment IDs follow [`Manifest::find_present_fragment`].
-    pub(crate) async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
-        Ok(self.find_fragment(id).map(Cow::Borrowed))
-    }
-
-    /// Load fragment metadata for each requested ID in order, preserving
-    /// duplicates and returning `None` for IDs absent from this snapshot.
-    ///
-    /// Borrows directly from the loaded manifest without cloning; legacy
-    /// manifests with out-of-order or duplicate fragment IDs follow
-    /// [`Manifest::find_present_fragment`].
-    #[doc(hidden)]
-    pub async fn load_fragments(&self, ids: &[u64]) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        if ids.len() == 1 {
-            return Ok(vec![self.find_fragment(ids[0]).map(Cow::Borrowed)]);
-        }
-        let fragments = self.manifest.fragments.as_slice();
-        if self.fragments_are_sorted() && ids.windows(2).all(|w| w[0] <= w[1]) {
-            let mut cursor = 0usize;
-            let mut prev = None;
-            let mut last = None;
-            Ok(ids
-                .iter()
-                .map(|&id| {
-                    advance_gallop(fragments, &mut cursor, &mut prev, &mut last, id)
-                        .map(Cow::Borrowed)
-                })
-                .collect())
-        } else {
-            let by_id = build_fragment_map(fragments);
-            Ok(ids
-                .iter()
-                .map(|&id| by_id.get(&id).copied().map(Cow::Borrowed))
-                .collect())
-        }
-    }
-
-    /// Load all fragments in this snapshot.
-    ///
-    /// Returns a cloned handle to the snapshot's fragment list without cloning
-    /// individual [`Fragment`] entries.
-    #[doc(hidden)]
-    pub async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
-        Ok(self.manifest.fragments.clone())
-    }
-
     /// Count live rows in this snapshot.
     pub async fn count_rows(&self) -> Result<usize> {
+        if let Some(visible_rows) = self.known_visible_rows() {
+            return Ok(visible_rows as usize);
+        }
         let trust_metadata = self.manifest.writer_version.is_some();
         let mut num_rows = 0;
         let mut need_io = Vec::new();
@@ -1184,9 +1083,10 @@ impl<'a> TableView<'a> {
 
     /// Count deleted rows in this snapshot.
     pub async fn count_deleted_rows(&self) -> Result<usize> {
+        let fragments = self.resolve_fragments().await?;
         let mut deleted_rows = 0;
         let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
+        for fragment in fragments.iter() {
             match &fragment.deletion_file {
                 None => {}
                 Some(DeletionFile {
@@ -1303,42 +1203,6 @@ impl<'a> TableView<'a> {
 
     pub fn manifest_location(&self) -> &'a ManifestLocation {
         &self.state.manifest_location
-    }
-
-    pub fn count_fragments(&self) -> usize {
-        self.manifest.fragments.len()
-    }
-
-    pub fn fragments(&self) -> &'a Arc<Vec<Fragment>> {
-        &self.manifest.fragments
-    }
-
-    /// Iterate over manifest fragments without allocating data readers.
-    pub fn iter_fragments(&self) -> impl Iterator<Item = &'a Fragment> + use<'a> {
-        self.manifest.fragments.iter()
-    }
-
-    /// Ids of the fragments in this version.
-    pub fn fragment_bitmap(&self) -> &'a Arc<RoaringBitmap> {
-        &self.state.fragment_bitmap
-    }
-
-    /// Ids of the fragments in the active manifest, reusing `state.fragment_bitmap`
-    /// when the manifest has not been replaced and computing from `manifest.fragments`
-    /// otherwise.
-    #[doc(hidden)]
-    pub fn current_fragment_bitmap(&self) -> Cow<'a, RoaringBitmap> {
-        if self.state.is_same_manifest(self.manifest) {
-            Cow::Borrowed(self.state.fragment_bitmap.as_ref())
-        } else {
-            Cow::Owned(
-                self.manifest
-                    .fragments
-                    .iter()
-                    .map(|fragment| fragment.id as u32)
-                    .collect(),
-            )
-        }
     }
 
     pub fn tags(&self) -> Tags<'a> {
@@ -2147,12 +2011,28 @@ impl Table {
             .collect()
     }
 
-    /// Get a readable fragment by its persisted id.
+    /// Get a readable fragment by its persisted id (zero I/O, requires resident fragments).
     ///
     /// Returns `None` when the id is absent from this snapshot.
     pub fn get_fragment(&self, id: usize) -> Option<FileFragment> {
-        let fragment = self.view().find_fragment(id as u64)?.clone();
+        let fragment = self.view().find_resident_fragment(id as u64)?.clone();
         Some(FileFragment::new(Arc::new(self.clone()), fragment))
+    }
+
+    /// Resolve a readable [`FileFragment`] by persisted id asynchronously.
+    pub async fn resolve_file_fragment(&self, id: usize) -> Result<Option<FileFragment>> {
+        let Some(fragment) = self.view().load_fragment(id as u64).await? else {
+            return Ok(None);
+        };
+        Ok(Some(FileFragment::new(
+            Arc::new(self.clone()),
+            fragment.into_owned(),
+        )))
+    }
+
+    /// Resolve the live fragment ID bitmap asynchronously.
+    pub async fn resolve_fragment_bitmap(&self) -> Result<Arc<RoaringBitmap>> {
+        self.view().resolve_fragment_bitmap().await
     }
 
     /// Count live rows in this snapshot.
@@ -2497,5 +2377,31 @@ impl Table {
     /// The commit handler used to resolve this table's manifests.
     pub fn commit_handler(&self) -> Arc<dyn CommitHandler> {
         self.state.commit_handler.clone()
+    }
+
+    /// Returns true if this snapshot uses the Manifest LSM format.
+    pub fn is_manifest_lsm(&self) -> bool {
+        self.manifest.is_lsm()
+    }
+
+    /// Create an [`LsmManifestReader`](lance_table::io::manifest_lsm::LsmManifestReader)
+    /// bound to this table's object store, base path, and session-level bounded [`SstCache`].
+    pub fn lsm_reader(&self) -> lance_table::io::manifest_lsm::LsmManifestReader {
+        self.view().lsm_reader()
+    }
+
+    /// Resolve all live fragments in scan order (O(1) for Flat, lazy on-demand for Manifest LSM).
+    pub async fn resolve_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        self.view().resolve_fragments().await
+    }
+
+    /// Resolve a single fragment by persisted `id` (`O(log N)` point lookup on Manifest LSM).
+    pub async fn resolve_fragment(&self, id: u64) -> Result<Option<Fragment>> {
+        self.view().resolve_fragment(id).await
+    }
+
+    /// Resolve readable [`FileFragment`] handles in scan order, supporting both Flat and LSM tables.
+    pub async fn resolve_file_fragments(&self) -> Result<Vec<FileFragment>> {
+        self.view().resolve_file_fragments().await
     }
 }

@@ -37,11 +37,14 @@ use super::objects::{
     resolve_nested_ref, resolve_object_store_and_path,
 };
 
-type SnapshotSuperblockMemo = (
-    u64,
-    Option<String>,
-    Arc<tokio::sync::OnceCell<Arc<LoadedSuperblock>>>,
-);
+#[derive(Clone)]
+struct SnapshotSuperblockMemo {
+    backend: lance_io::storage::BackendIdentity,
+    base: Path,
+    manifest_version: u64,
+    external_sb_path: Option<String>,
+    superblock: Arc<tokio::sync::OnceCell<Arc<LoadedSuperblock>>>,
+}
 
 /// Reader for Manifest LSM snapshots bound to a primary [`Storage`], base path,
 /// optional registered clone base stores, and bounded [`SstCache`].
@@ -83,17 +86,27 @@ impl LsmManifestReader {
     }
 
     /// Attach a snapshot-scoped single-flight superblock cell and immutable `_meta`
-    /// read cache so one opened snapshot never reads the same `.sb` or `.sst` range twice,
-    /// even when the session-level [`SstCache`] is cold or 0-capacity.
+    /// read cache scoped to `(backend, base, manifest_version, external_sb_path)` so
+    /// one opened snapshot never reads the same `.sb` or `.sst` range twice, even when
+    /// the session-level [`SstCache`] is cold or 0-capacity, and two roots sharing a
+    /// version and relative path never collide.
     #[doc(hidden)]
     pub fn with_snapshot_cache(
         mut self,
+        backend: lance_io::storage::BackendIdentity,
+        base: Path,
         manifest_version: u64,
         external_sb_path: Option<String>,
         superblock: Arc<tokio::sync::OnceCell<Arc<LoadedSuperblock>>>,
         read_cache: Arc<SstCache>,
     ) -> Self {
-        self.snapshot_sb = Some((manifest_version, external_sb_path, superblock));
+        self.snapshot_sb = Some(SnapshotSuperblockMemo {
+            backend,
+            base,
+            manifest_version,
+            external_sb_path,
+            superblock,
+        });
         self.snapshot_cache = Some(read_cache);
         self
     }
@@ -149,11 +162,14 @@ impl LsmManifestReader {
             LsmSuperblockLocation::External(obj_ref) => Some(obj_ref.relative_path.as_str()),
             LsmSuperblockLocation::Inline(_) => None,
         };
-        if let Some((snap_ver, snap_path, cell)) = &self.snapshot_sb
-            && *snap_ver == manifest.version
-            && snap_path.as_deref() == external_path
+        if let Some(memo) = &self.snapshot_sb
+            && memo.backend.ptr_eq(&self.primary_store.backend_identity())
+            && memo.base == self.primary_base
+            && memo.manifest_version == manifest.version
+            && memo.external_sb_path.as_deref() == external_path
         {
-            let loaded = cell
+            let loaded = memo
+                .superblock
                 .get_or_try_init(|| async {
                     let loaded = self.load_superblock_uncached_snapshot(manifest).await?;
                     Ok::<_, Error>(Arc::new(loaded))

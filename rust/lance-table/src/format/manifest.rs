@@ -16,7 +16,7 @@ use prost::Message;
 use prost_types::Timestamp;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
@@ -35,6 +35,55 @@ use lance_core::datatypes::{Projectable, Schema};
 use lance_core::{Error, Result};
 use lance_io::storage::{Storage, StorageRegistry};
 use lance_io::utils::read_struct;
+
+/// Borrowed `OnceLock` slots for a detached Manifest LSM snapshot's fragments
+/// and fragment bitmap.
+#[doc(hidden)]
+pub type LsmBorrowedSlots<'a> = (
+    &'a OnceLock<Arc<Vec<Fragment>>>,
+    &'a OnceLock<Arc<roaring::RoaringBitmap>>,
+);
+
+/// Store/root-scoped borrowed sync view for direct hand-swapped Manifest LSM
+/// manifests (never holds superblock or SST caches; those live in the runtime).
+/// Ignored by equality and reset on clone so swapping a manifest frees its view.
+#[derive(Default)]
+struct LsmBorrowedViewCache {
+    cell: OnceLock<LsmBorrowedViewSlot>,
+}
+
+struct LsmBorrowedViewSlot {
+    backend: lance_io::storage::BackendIdentity,
+    base: lance_io::storage::Path,
+    fragments: OnceLock<Arc<Vec<Fragment>>>,
+    fragment_bitmap: OnceLock<Arc<roaring::RoaringBitmap>>,
+}
+
+impl Clone for LsmBorrowedViewCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for LsmBorrowedViewCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for LsmBorrowedViewCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LsmBorrowedViewCache")
+            .field("initialized", &self.cell.get().is_some())
+            .finish()
+    }
+}
+
+impl DeepSizeOf for LsmBorrowedViewCache {
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        0
+    }
+}
 
 /// Manifest of a dataset
 ///
@@ -134,6 +183,10 @@ pub struct Manifest {
     /// Encoded bytes of `fragments`, reused when this manifest, or one derived
     /// from it, is written. Ignored by equality.
     encoded_fragments: EncodedFragmentCache,
+
+    /// Store/root-scoped borrowed fragment view for hand-swapped LSM manifests.
+    /// Ignored by equality and reset on clone.
+    lsm_borrowed_view: LsmBorrowedViewCache,
 
     /// Disaggregated Metadata LSM Commit Pointer extension (present iff `FLAG_MANIFEST_LSM` is set).
     pub manifest_lsm: Option<Box<ManifestLsmMetadata>>,
@@ -275,6 +328,7 @@ impl Manifest {
             clustering: Vec::new(),
             max_clustering_id: 0,
             encoded_fragments: EncodedFragmentCache::default(),
+            lsm_borrowed_view: LsmBorrowedViewCache::default(),
             manifest_lsm: None,
         }
     }
@@ -317,6 +371,7 @@ impl Manifest {
             clustering: previous.clustering.clone(),
             max_clustering_id: previous.max_clustering_id,
             encoded_fragments: EncodedFragmentCache::default(),
+            lsm_borrowed_view: LsmBorrowedViewCache::default(),
             manifest_lsm: None,
         }
     }
@@ -510,6 +565,7 @@ impl Manifest {
             clustering: self.clustering.clone(),
             max_clustering_id: self.max_clustering_id,
             encoded_fragments: EncodedFragmentCache::default(),
+            lsm_borrowed_view: LsmBorrowedViewCache::default(),
             manifest_lsm: cloned_lsm,
         }
     }
@@ -525,6 +581,48 @@ impl Manifest {
         self.fragments = Arc::new(Vec::new());
         self.fragment_offsets = compute_fragment_offsets(&[]);
         self.encoded_fragments = EncodedFragmentCache::default();
+        self.lsm_borrowed_view = LsmBorrowedViewCache::default();
+    }
+
+    /// Borrow or initialize the store/root-scoped sync fragment view for a
+    /// hand-swapped LSM manifest. Returns `None` if already bound to a
+    /// different store or root so two roots never share borrowed state.
+    #[doc(hidden)]
+    pub fn lsm_borrowed_view(
+        &self,
+        backend: &lance_io::storage::BackendIdentity,
+        base: &lance_io::storage::Path,
+    ) -> Option<LsmBorrowedSlots<'_>> {
+        let slot = self
+            .lsm_borrowed_view
+            .cell
+            .get_or_init(|| LsmBorrowedViewSlot {
+                backend: backend.clone(),
+                base: base.clone(),
+                fragments: OnceLock::new(),
+                fragment_bitmap: OnceLock::new(),
+            });
+        if slot.backend.ptr_eq(backend) && slot.base == *base {
+            Some((&slot.fragments, &slot.fragment_bitmap))
+        } else {
+            None
+        }
+    }
+
+    /// Peek an already-initialized store/root-scoped sync fragment view without
+    /// binding this manifest to `(backend, base)`.
+    #[doc(hidden)]
+    pub fn peek_lsm_borrowed_view(
+        &self,
+        backend: &lance_io::storage::BackendIdentity,
+        base: &lance_io::storage::Path,
+    ) -> Option<LsmBorrowedSlots<'_>> {
+        let slot = self.lsm_borrowed_view.cell.get()?;
+        if slot.backend.ptr_eq(backend) && slot.base == *base {
+            Some((&slot.fragments, &slot.fragment_bitmap))
+        } else {
+            None
+        }
     }
 
     /// Encoded `pb::DataFragment` bytes of `fragments`, by position, if the
@@ -1685,6 +1783,7 @@ impl TryFrom<pb::Manifest> for Manifest {
                 .or(p.transaction_section_deprecated)
                 .map(|i| i as usize),
             encoded_fragments: EncodedFragmentCache::default(),
+            lsm_borrowed_view: LsmBorrowedViewCache::default(),
             fragment_offsets,
             next_row_id: p.next_row_id,
             data_storage_format,

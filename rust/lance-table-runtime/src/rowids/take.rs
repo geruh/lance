@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
@@ -9,12 +10,13 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
-use lance_table::format::RowIdMeta;
+use lance_table::format::{Fragment, RowIdMeta};
 use lance_table::rowids::{
     InlineRowIdSpan, inspect_inline_row_id_span, read_row_ids, segment::U64Segment,
 };
+use roaring::RoaringBitmap;
 
-use super::get_row_id_index_with_cache;
+use super::{get_row_id_index_with_cache, load_row_id_index_for_fragments};
 use crate::Table;
 use crate::caches::RowIdIndexKey;
 use crate::io::deletion::read_table_deletion_file;
@@ -68,8 +70,11 @@ impl CacheKey for InlineRowIdRangesKey<'_> {
 }
 
 fn inline_row_id_ranges(table: &Table) -> Result<Option<Vec<InlineRowIdRange>>> {
+    if !table.view().has_inline_manifest_fragments() {
+        return Ok(None);
+    }
     let mut ranges = Vec::new();
-    for (slot, fragment) in table.iter_fragments().enumerate() {
+    for (slot, fragment) in table.manifest.fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             return Ok(None);
         };
@@ -163,8 +168,11 @@ impl CacheKey for InlineRowIdSpansKey<'_> {
 }
 
 fn inline_row_id_spans(table: &Table) -> Result<Option<Vec<InlineRowIdSpanEntry>>> {
+    if !table.view().has_inline_manifest_fragments() {
+        return Ok(None);
+    }
     let mut spans = Vec::new();
-    for (slot, fragment) in table.iter_fragments().enumerate() {
+    for (slot, fragment) in table.manifest.fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             return Ok(None);
         };
@@ -312,28 +320,104 @@ pub async fn try_resolve_point_take_row_id(
     lookup_inline_row_id(table, row_id, with_deletions, &cache).await
 }
 
-pub async fn resolve_take_row_ids(
+async fn resolve_external_lsm_take_row_ids_with_fragments(
+    table: &Table,
+    row_ids: &[u64],
+    cache: &LanceCache,
+) -> Result<(Vec<Option<RowAddress>>, Option<HashMap<u32, Fragment>>)> {
+    if row_ids.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let next_row_id = table.manifest.next_row_id;
+    if row_ids.iter().all(|id| *id >= next_row_id) {
+        return Ok((vec![None; row_ids.len()], None));
+    }
+    let (scoped_cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
+    if let Some(index) = scoped_cache
+        .get_with_key(&RowIdIndexKey {
+            version: table.manifest.version,
+            with_deletions: true,
+            e_tag,
+        })
+        .await
+    {
+        return Ok((index.get_many(row_ids)?, None));
+    }
+    let mut unique_ids: Vec<u64> = row_ids
+        .iter()
+        .copied()
+        .filter(|&id| id < next_row_id)
+        .collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    let candidates = table
+        .view()
+        .resolve_fragments_for_row_id_lookup(&unique_ids)
+        .await?;
+    if candidates.is_empty() {
+        return Ok((vec![None; row_ids.len()], None));
+    }
+    let index = load_row_id_index_for_fragments(table, &candidates, true).await?;
+    let addresses = index.get_many(row_ids)?;
+    let needed: RoaringBitmap = addresses
+        .iter()
+        .flatten()
+        .map(|addr| addr.fragment_id())
+        .collect();
+    if needed.is_empty() {
+        return Ok((addresses, None));
+    }
+    let candidate_vec = Arc::try_unwrap(candidates).unwrap_or_else(|arc| (*arc).clone());
+    let mut preloaded = HashMap::with_capacity(needed.len() as usize);
+    for fragment in candidate_vec {
+        let fid = fragment.id as u32;
+        if needed.contains(fid) {
+            preloaded.insert(fid, fragment);
+        }
+    }
+    Ok((addresses, Some(preloaded)))
+}
+
+pub async fn resolve_take_row_ids_with_fragments(
     table: &Table,
     row_ids: &[u64],
     with_deletions: bool,
-) -> Result<Option<Vec<Option<RowAddress>>>> {
+) -> Result<Option<(Vec<Option<RowAddress>>, Option<HashMap<u32, Fragment>>)>> {
     if !table.manifest.uses_stable_row_ids() {
         return Ok(None);
-    }
-    if let [id] = row_ids
-        && let Some(address) = try_resolve_point_take_row_id(table, *id, with_deletions).await?
-    {
-        return Ok(Some(vec![address]));
     }
     let cache = table
         .state
         .session
         .index_cache()
         .with_key_prefix(table.uri());
+    if with_deletions && table.view().cached_fragments().is_none() {
+        return resolve_external_lsm_take_row_ids_with_fragments(table, row_ids, &cache)
+            .await
+            .map(Some);
+    }
+    if let [id] = row_ids
+        && let Some(address) = try_resolve_point_take_row_id(table, *id, with_deletions).await?
+    {
+        return Ok(Some((vec![address], None)));
+    }
     get_row_id_index_with_cache(table, with_deletions, &cache)
         .await?
-        .map(|index| index.get_many(row_ids))
+        .map(|index| index.get_many(row_ids).map(|addrs| (addrs, None)))
         .transpose()
+}
+
+#[cfg(test)]
+async fn resolve_take_row_ids(
+    table: &Table,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    Ok(
+        resolve_take_row_ids_with_fragments(table, row_ids, with_deletions)
+            .await?
+            .map(|(addrs, _)| addrs),
+    )
 }
 
 #[cfg(test)]
@@ -908,6 +992,84 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             vec![Some(RowAddress::new_from_parts(16, 0))]
+        );
+    }
+
+    #[tokio::test]
+    async fn lsm_manifest_skips_inline_range_and_span_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::from_absolute_path(dir.path()).unwrap();
+        let store = Storage::local();
+        let version = ConcreteFileVersion::V2_1;
+
+        let schema_batch = record_batch!(("i", Int32, [0])).unwrap();
+        let mut manifest = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(vec![]),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        manifest.next_row_id = 100;
+        manifest.max_fragment_id = Some(3);
+        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_MANIFEST_LSM;
+        manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_MANIFEST_LSM;
+        manifest.manifest_lsm = Some(Box::new(lance_table::format::ManifestLsmMetadata {
+            format_version: lance_table::format::MANIFEST_LSM_FORMAT_VERSION,
+            total_fragments: 4,
+            total_rows: 16,
+            visible_rows: 16,
+            superblock: lance_table::format::LsmSuperblockLocation::Inline(Box::default()),
+            fragment_l0_tail: vec![],
+            index_l0_tail: vec![],
+        }));
+        publish_manifest(&store, &base, &mut manifest).await;
+
+        let err = TableBuilder::from_uri(dir.path().to_str().unwrap())
+            .load()
+            .await
+            .expect_err("reader before FLAG_MANIFEST_LSM opt-in must refuse LSM manifest");
+        assert!(
+            matches!(err, Error::NotSupported { .. })
+                && err.to_string().contains("FLAG_MANIFEST_LSM"),
+            "unexpected error: {err}"
+        );
+
+        // Construct a detached LSM view over a flat table state to test internal
+        // LSM read-path skipping while FLAG_MANIFEST_LSM stays gated.
+        let flat_dir = tempfile::tempdir().unwrap();
+        let flat_base = Path::from_absolute_path(flat_dir.path()).unwrap();
+        let mut flat_manifest = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(vec![]),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        publish_manifest(&store, &flat_base, &mut flat_manifest).await;
+        let mut table = TableBuilder::from_uri(flat_dir.path().to_str().unwrap())
+            .load()
+            .await
+            .unwrap();
+        table.manifest = Arc::new(manifest);
+
+        assert!(table.is_manifest_lsm());
+        assert!(inline_row_id_ranges(&table).unwrap().is_none());
+        assert!(inline_row_id_spans(&table).unwrap().is_none());
+        let cache = table
+            .state
+            .session
+            .index_cache()
+            .with_key_prefix(table.uri());
+        assert!(
+            cached_inline_row_id_spans(&table, &cache)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            try_resolve_point_take_row_id(&table, 0, true)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

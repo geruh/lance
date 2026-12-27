@@ -127,7 +127,16 @@ impl Table {
     /// # }
     /// ```
     pub fn column_layout_stats(&self) -> Vec<FragmentColumnLayoutStats> {
-        column_layout_stats(self.schema(), &self.manifest.fragments)
+        column_layout_stats(self.schema(), self.fragments())
+    }
+
+    /// Async counterpart to [`Self::column_layout_stats`] that resolves fragments
+    /// on demand for externalized manifests.
+    pub async fn resolve_column_layout_stats(
+        &self,
+    ) -> lance_core::Result<Vec<FragmentColumnLayoutStats>> {
+        let fragments = self.resolve_fragments().await?;
+        Ok(column_layout_stats(self.schema(), fragments.as_slice()))
     }
 }
 

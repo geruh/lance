@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, UInt64Array};
@@ -10,6 +11,7 @@ use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_core::datatypes::{OnMissing, OnTypeMismatch, Projectable, Projection, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{ROW_ADDR, ROW_OFFSET, ROW_OFFSET_FIELD, Result, is_system_column};
+use lance_table::format::Fragment;
 
 use super::{TakeOptions, TakeSelection};
 use crate::TableView;
@@ -79,13 +81,26 @@ impl TakeProjection {
         options: TakeOptions,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<RecordBatch> {
+        self.take_with_preloaded(view, selection, options, io_stats, None)
+            .await
+    }
+
+    pub(super) async fn take_with_preloaded(
+        &self,
+        view: TableView<'_>,
+        selection: TakeSelection<'_>,
+        options: TakeOptions,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        preloaded_fragments: Option<&HashMap<u32, Fragment>>,
+    ) -> Result<RecordBatch> {
         let physical_batch = view
-            .take_physical_with_io_stats(
+            .take_physical_with_preloaded_fragments(
                 selection,
                 &self.physical,
                 self.with_row_offset,
                 options,
                 io_stats,
+                preloaded_fragments,
             )
             .await?;
 
