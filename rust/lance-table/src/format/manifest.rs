@@ -1566,7 +1566,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
                 build_metadata: wv.build_metadata.clone(),
             }),
         fragments: vec![],
-        fragment_tree: None,
+        manifest_lsm: None,
         table_metadata: m.table_metadata.clone(),
         version_aux_data: m.version_aux_data as u64,
         index_section: m.index_section.map(|i| i as u64),

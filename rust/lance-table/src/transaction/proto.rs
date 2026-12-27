@@ -424,7 +424,7 @@ impl TryFrom<pb::Transaction> for Transaction {
             }
             // prost drops unrecognized oneof fields, so an operation from a
             // newer writer is indistinguishable from a missing one.
-            None => Operation::Unknown {},
+            Some(pb::transaction::Operation::CompactMetadata(_)) | None => Operation::Unknown {},
         };
         Ok(Self {
             read_version: message.read_version,
