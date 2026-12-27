@@ -559,17 +559,18 @@ impl ScalarIndexExec {
         async move { fut.await.map(|(mask, _)| mask) }.boxed()
     }
 
-    /// Evaluate the upper bound consumed by a selection-vector prefilter, in the
-    /// row-address domain this node's results are in, also returning whether
-    /// the resolved mask is an exact candidate set (not an upper-bound
-    /// overestimate).
+    /// Evaluate the upper bound consumed by a selection-vector prefilter, also
+    /// returning whether the resolved mask is an exact candidate set.
     ///
-    /// This is only used when the physical prefilter input is this node itself.
-    /// Wrapped or data-rechecked inputs must still execute their complete stream.
-    pub(crate) fn prefilter_mask_with_exactness_future(
+    /// When `preferred_domain` is `Some(MaskDomain::RowId)` and the scalar index
+    /// already produces a `RowId`-domain `AllowList` covering every live fragment
+    /// in the dataset, returns the `RowId` mask directly instead of round-tripping
+    /// `RowId -> RowAddress -> RowId`.
+    pub(crate) fn prefilter_mask_with_exactness_for_domain(
         &self,
         context: &Arc<datafusion::execution::TaskContext>,
-    ) -> BoxFuture<'static, Result<(RowAddrMask, bool)>> {
+        preferred_domain: Option<MaskDomain>,
+    ) -> BoxFuture<'static, Result<(RowAddrMask, MaskDomain, bool)>> {
         let expr = self.expr.clone();
         let dataset = self.dataset.clone();
         let plan_metrics = self.metrics.clone();
@@ -601,6 +602,25 @@ impl ScalarIndexExec {
                     }
                 }
             };
+            let covered =
+                Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
+            // If the consumer already wants `RowId` domain and this index returned a
+            // `RowId`-domain `AllowList` covering every live fragment, preserve
+            // `MaskDomain::RowId` directly (avoiding a `RowId -> RowAddress -> RowId`
+            // translation roundtrip; `DatasetPreFilter` still enforces deletions/ownership).
+            if preferred_domain == Some(MaskDomain::RowId)
+                && domain == MaskDomain::RowId
+                && matches!(mask, RowAddrMask::AllowList(_))
+                && dataset.fragment_bitmap().is_subset(&covered)
+            {
+                record_bound(
+                    &mask,
+                    SCALAR_INDEX_MAX_ALLOWED_METRIC,
+                    SCALAR_INDEX_MAX_BLOCKED_METRIC,
+                    &plan_metrics,
+                );
+                return Ok((mask, MaskDomain::RowId, is_exact));
+            }
             // Match ScalarIndexExec's wire contract even if the leaf index uses
             // stable row IDs: the coverage bitmap is in physical fragments.
             let mask = if domain == MaskDomain::RowId {
@@ -616,11 +636,29 @@ impl ScalarIndexExec {
                 SCALAR_INDEX_MAX_BLOCKED_METRIC,
                 &plan_metrics,
             );
-            let covered =
-                Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
-            Ok((prefilter_upper_in_coverage(mask, &covered), is_exact))
+            Ok((
+                prefilter_upper_in_coverage(mask, &covered),
+                MaskDomain::RowAddress,
+                is_exact,
+            ))
         }
         .boxed()
+    }
+
+    /// Evaluate the upper bound consumed by a selection-vector prefilter, in the
+    /// row-address domain this node's results are in, also returning whether
+    /// the resolved mask is an exact candidate set (not an upper-bound
+    /// overestimate).
+    ///
+    /// This is only used when the physical prefilter input is this node itself.
+    /// Wrapped or data-rechecked inputs must still execute their complete stream.
+    #[cfg(test)]
+    pub(crate) fn prefilter_mask_with_exactness_future(
+        &self,
+        context: &Arc<datafusion::execution::TaskContext>,
+    ) -> BoxFuture<'static, Result<(RowAddrMask, bool)>> {
+        let fut = self.prefilter_mask_with_exactness_for_domain(context, None);
+        async move { fut.await.map(|(mask, _, is_exact)| (mask, is_exact)) }.boxed()
     }
 
     pub async fn fragments_covered_by_index_query(

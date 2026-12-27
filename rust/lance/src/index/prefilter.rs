@@ -22,7 +22,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::stream;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_derive::async_trait;
-use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
+use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 use tokio::join;
@@ -188,6 +188,22 @@ fn fragment_set_hash(fragments: &RoaringBitmap) -> u64 {
     hasher.finish()
 }
 
+/// Maximum number of candidate stable row IDs for which `DatasetPreFilter` and
+/// `SegmentFilter` resolve liveness/ownership directly via `resolve_row_ids`
+/// instead of materializing a full-table deletion/ownership mask.
+const SCOPED_ROW_ID_PREFILTER_LIMIT: u64 = 16_384;
+
+/// Deferred deletion/ownership parameters evaluated lazily inside `wait_for_ready()`
+/// once `filtered_ids` has resolved. When `filtered_ids` is a selective `AllowList`,
+/// this validates only the matched rows/fragments instead of scanning every fragment
+/// in the dataset.
+pub(super) struct DeferredDeletionMask {
+    dataset: Arc<Dataset>,
+    fragments: RoaringBitmap,
+    restrict_to_fragments: bool,
+    force_address_domain: bool,
+}
+
 /// Filter out row ids that we know are not relevant to the query.
 ///
 /// This could be both rows that are deleted or a prefilter
@@ -199,6 +215,11 @@ pub struct DatasetPreFilter {
     // and allow list at the same time we start searching the query.  We will await
     // these tasks only when we've done as much work as we can without them.
     pub(super) deleted_ids: Option<Arc<SharedPrerequisite<Arc<RowAddrMask>>>>,
+    pub(super) deferred_deletion: Option<DeferredDeletionMask>,
+    pub(super) candidate_owners: tokio::sync::OnceCell<Vec<(u64, u32)>>,
+    pub(super) deferred_init: tokio::sync::Mutex<()>,
+    pub(super) restricted_fragments: Option<RoaringBitmap>,
+    pub(super) domain_is_address: bool,
     pub(super) filtered_ids: Option<Arc<SharedPrerequisite<Arc<RowAddrMask>>>>,
     // Fragment IDs whose data is still in the index but has been removed from the dataset.
     // Used by FTS merge-on-read to prune stale fragments at search time.
@@ -217,6 +238,9 @@ pub struct DatasetPreFilter {
     // True only when the query prefilter mask was proven exact (no residual
     // recheck needed and not an upper-bound overestimate from e.g. ZoneMap/Bloom).
     pub(super) is_exact_mask: Arc<AtomicBool>,
+    // True when `filtered_ids` already filtered out deleted rows and fragments outside
+    // `restricted_fragments` during domain translation (e.g. RowAddress AllowList -> RowId).
+    pub(super) filter_already_validated: Arc<AtomicBool>,
 }
 
 impl DatasetPreFilter {
@@ -283,6 +307,11 @@ impl DatasetPreFilter {
     ) -> Self {
         Self {
             deleted_ids: None,
+            deferred_deletion: None,
+            candidate_owners: tokio::sync::OnceCell::new(),
+            deferred_init: tokio::sync::Mutex::new(()),
+            restricted_fragments: None,
+            domain_is_address: false,
             filtered_ids: filter.map(SharedPrerequisite::spawn),
             deleted_fragments: None,
             overlay_block: None,
@@ -291,6 +320,7 @@ impl DatasetPreFilter {
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
             is_exact_mask: Arc::new(AtomicBool::new(false)),
+            filter_already_validated: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -319,16 +349,61 @@ impl DatasetPreFilter {
         force_address_domain: bool,
     ) -> Self {
         let (fragments, all_have_bitmaps) = Self::fragment_coverage_for_indices(&dataset, indices);
-        let deleted_ids = Self::create_deletion_mask_impl(
-            dataset,
-            fragments,
-            all_have_bitmaps,
-            force_address_domain,
-        )
-        .map(SharedPrerequisite::spawn);
+        let domain_is_address = force_address_domain || !dataset.manifest.uses_stable_row_ids();
+        let restricted_fragments = all_have_bitmaps.then(|| fragments.clone());
+        let (deleted_ids, deferred_deletion) = if filter.is_some() {
+            let (missing_frags, frags_with_deletion_files, needs_restriction) =
+                Self::classify_deletion_and_ownership_state(&dataset, &fragments, all_have_bitmaps);
+            if missing_frags.is_empty()
+                && frags_with_deletion_files.is_empty()
+                && !needs_restriction
+            {
+                (None, None)
+            } else if dataset.manifest.uses_stable_row_ids()
+                && !force_address_domain
+                && frags_with_deletion_files.is_empty()
+            {
+                // Resident manifest with stable row IDs and no deletion-file I/O:
+                // build the visibility mask concurrently with scalar/vector I/O and
+                // warm `row_visibility_cache` on the first query.
+                let restrict_to = all_have_bitmaps.then_some(fragments);
+                (
+                    Some(SharedPrerequisite::spawn(
+                        Self::do_create_deletion_mask_row_id(dataset, restrict_to).boxed(),
+                    )),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    Some(DeferredDeletionMask {
+                        dataset,
+                        fragments,
+                        restrict_to_fragments: all_have_bitmaps,
+                        force_address_domain,
+                    }),
+                )
+            }
+        } else {
+            (
+                Self::create_deletion_mask_impl(
+                    dataset,
+                    fragments,
+                    all_have_bitmaps,
+                    force_address_domain,
+                )
+                .map(SharedPrerequisite::spawn),
+                None,
+            )
+        };
         let filtered_ids = filter.map(SharedPrerequisite::spawn);
         Self {
             deleted_ids,
+            deferred_deletion,
+            candidate_owners: tokio::sync::OnceCell::new(),
+            deferred_init: tokio::sync::Mutex::new(()),
+            restricted_fragments,
+            domain_is_address,
             filtered_ids,
             deleted_fragments: None,
             overlay_block: None,
@@ -337,10 +412,11 @@ impl DatasetPreFilter {
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
             is_exact_mask: Arc::new(AtomicBool::new(false)),
+            filter_already_validated: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn fragment_coverage_for_indices(
+    pub(crate) fn fragment_coverage_for_indices(
         dataset: &Dataset,
         indices: &[IndexMetadata],
     ) -> (RoaringBitmap, bool) {
@@ -436,12 +512,52 @@ impl DatasetPreFilter {
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
         force_address_domain: bool,
     ) -> Self {
-        let deleted_ids =
-            Self::create_deletion_mask_impl(dataset, fragments, true, force_address_domain)
-                .map(SharedPrerequisite::spawn);
+        let domain_is_address = force_address_domain || !dataset.manifest.uses_stable_row_ids();
+        let restricted_fragments = Some(fragments.clone());
+        let (deleted_ids, deferred_deletion) = if filter.is_some() {
+            let (missing_frags, frags_with_deletion_files, needs_restriction) =
+                Self::classify_deletion_and_ownership_state(&dataset, &fragments, true);
+            if missing_frags.is_empty()
+                && frags_with_deletion_files.is_empty()
+                && !needs_restriction
+            {
+                (None, None)
+            } else if dataset.manifest.uses_stable_row_ids()
+                && !force_address_domain
+                && frags_with_deletion_files.is_empty()
+            {
+                (
+                    Some(SharedPrerequisite::spawn(
+                        Self::do_create_deletion_mask_row_id(dataset, Some(fragments)).boxed(),
+                    )),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    Some(DeferredDeletionMask {
+                        dataset,
+                        fragments,
+                        restrict_to_fragments: true,
+                        force_address_domain,
+                    }),
+                )
+            }
+        } else {
+            (
+                Self::create_deletion_mask_impl(dataset, fragments, true, force_address_domain)
+                    .map(SharedPrerequisite::spawn),
+                None,
+            )
+        };
         let filtered_ids = filter.map(SharedPrerequisite::spawn);
         Self {
             deleted_ids,
+            deferred_deletion,
+            candidate_owners: tokio::sync::OnceCell::new(),
+            deferred_init: tokio::sync::Mutex::new(()),
+            restricted_fragments,
+            domain_is_address,
             filtered_ids,
             deleted_fragments: None,
             overlay_block: None,
@@ -450,6 +566,7 @@ impl DatasetPreFilter {
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
             is_exact_mask: Arc::new(AtomicBool::new(false)),
+            filter_already_validated: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -611,6 +728,11 @@ impl DatasetPreFilter {
     pub(crate) fn only_deletions(&self) -> bool {
         let Self {
             deleted_ids: _,
+            deferred_deletion: _,
+            candidate_owners: _,
+            deferred_init: _,
+            restricted_fragments: _,
+            domain_is_address: _,
             filtered_ids,
             deleted_fragments,
             overlay_block,
@@ -619,6 +741,7 @@ impl DatasetPreFilter {
             probed_rows: _,
             query_membership: _,
             is_exact_mask: _,
+            filter_already_validated: _,
         } = self;
         filtered_ids.is_none() && deleted_fragments.is_none() && overlay_block.is_none()
     }
@@ -626,6 +749,13 @@ impl DatasetPreFilter {
     /// Attach an exactness flag written by the filter loader before resolving.
     pub(crate) fn with_exact_mask(mut self, is_exact_mask: Arc<AtomicBool>) -> Self {
         self.is_exact_mask = is_exact_mask;
+        self
+    }
+
+    /// Attach a flag indicating that `filtered_ids` already enforced live-row
+    /// deletion filtering and `restricted_fragments` ownership during translation.
+    pub(crate) fn with_validated_filter_flag(mut self, validated: Arc<AtomicBool>) -> Self {
+        self.filter_already_validated = validated;
         self
     }
 
@@ -641,6 +771,9 @@ impl DatasetPreFilter {
         if self.final_mask.lock().unwrap().get().is_some() {
             return true;
         }
+        if self.deferred_deletion.is_some() {
+            return false;
+        }
         self.filtered_ids
             .as_ref()
             .is_none_or(|prereq| prereq.is_ready())
@@ -648,6 +781,276 @@ impl DatasetPreFilter {
                 .deleted_ids
                 .as_ref()
                 .is_none_or(|prereq| prereq.is_ready())
+    }
+
+    /// Restrict this already-ready filtered prefilter to one segment's `owned_fragments`
+    /// without building a full-segment ownership mask over the entire table.
+    ///
+    /// Returns `Ok(Some(mask))` when the restriction can be computed cleanly from
+    /// `self.mask()` (e.g. empty mask, single-segment/superset base, or selective
+    /// `AllowList`), or `Ok(None)` when the caller should fall back to
+    /// `segment_ownership_mask`.
+    pub(crate) async fn restrict_to_segment(
+        &self,
+        dataset: &Dataset,
+        owned_fragments: &RoaringBitmap,
+        address_domain: bool,
+    ) -> Result<Option<Arc<RowAddrMask>>> {
+        let base_mask = self.mask();
+        if mask_selects_nothing(&base_mask) {
+            return Ok(Some(base_mask));
+        }
+        let target_is_address = address_domain || !dataset.manifest.uses_stable_row_ids();
+        if self.domain_is_address != target_is_address {
+            return Ok(None);
+        }
+        // Single-segment (or subset-restricted) base already enforced ownership to
+        // `restricted ⊆ owned_fragments` and deletions in the same domain.
+        if self
+            .restricted_fragments
+            .as_ref()
+            .is_some_and(|restricted| restricted.is_subset(owned_fragments))
+        {
+            return Ok(Some(base_mask));
+        }
+        let RowAddrMask::AllowList(rows) = base_mask.as_ref() else {
+            return Ok(None);
+        };
+        if target_is_address {
+            let mut filtered = RowAddrTreeMap::new();
+            for (&frag_id, selection) in rows.iter() {
+                if !owned_fragments.contains(frag_id) {
+                    continue;
+                }
+                match selection {
+                    RowAddrSelection::Full => filtered.insert_fragment(frag_id),
+                    RowAddrSelection::Partial(bm) if !bm.is_empty() => {
+                        filtered.insert_bitmap(frag_id, bm.clone());
+                    }
+                    RowAddrSelection::Partial(_) => {}
+                }
+            }
+            return Ok(Some(Arc::new(RowAddrMask::from_allowed(filtered))));
+        }
+        if rows
+            .len()
+            .is_some_and(|n| n <= SCOPED_ROW_ID_PREFILTER_LIMIT)
+            && let Some(id_iter) = rows.row_addrs()
+        {
+            // All segments share this query mask and snapshot. Resolving the same
+            // stable IDs for each segment can walk the entire table each time.
+            let owners = self
+                .candidate_owners
+                .get_or_try_init(|| async move {
+                    let ids: Vec<u64> = id_iter.map(u64::from).collect();
+                    let addrs = crate::dataset::rowids::resolve_row_ids(dataset, &ids, true)
+                        .await?
+                        .unwrap_or_default();
+                    Ok::<_, crate::Error>(
+                        ids.into_iter()
+                            .zip(addrs)
+                            .filter_map(|(id, addr)| Some((id, addr?.fragment_id())))
+                            .collect(),
+                    )
+                })
+                .await?;
+            let mut surviving = RowAddrTreeMap::new();
+            for &(rid, fragment_id) in owners {
+                if owned_fragments.contains(fragment_id) {
+                    surviving.insert(rid);
+                }
+            }
+            return Ok(Some(Arc::new(RowAddrMask::from_allowed(surviving))));
+        }
+        Ok(None)
+    }
+
+    async fn apply_deferred_deletion_mask(
+        spec: &DeferredDeletionMask,
+        query_mask: Arc<RowAddrMask>,
+    ) -> Result<Arc<RowAddrMask>> {
+        if mask_selects_nothing(&query_mask) {
+            return Ok(query_mask);
+        }
+        if let RowAddrMask::AllowList(rows) = query_mask.as_ref() {
+            if spec.dataset.manifest.uses_stable_row_ids() && !spec.force_address_domain {
+                // On a warm handle where the full visibility mask is already cached,
+                // intersect in memory instead of re-resolving large candidate lists.
+                if rows.len().is_none_or(|n| n > 256) {
+                    let (cache, e_tag) = spec.dataset.table_state.row_visibility_cache(
+                        spec.dataset.manifest(),
+                        &spec.dataset.table_state.metadata_cache,
+                    );
+                    let key = crate::session::caches::RowAddrMaskKey {
+                        version: spec.dataset.manifest().version,
+                        e_tag,
+                        restrict_hash: spec
+                            .restrict_to_fragments
+                            .then(|| fragment_set_hash(&spec.fragments)),
+                    };
+                    if let Some(cached) = cache.get_with_key(&key).await {
+                        return Ok(Arc::new(query_mask.intersect_ref(&cached)));
+                    }
+                }
+                if rows
+                    .len()
+                    .is_some_and(|n| n <= SCOPED_ROW_ID_PREFILTER_LIMIT)
+                    && let Some(id_iter) = rows.row_addrs()
+                {
+                    let ids: Vec<u64> = id_iter.map(u64::from).collect();
+                    let addrs = crate::dataset::rowids::resolve_row_ids(&spec.dataset, &ids, true)
+                        .await?
+                        .unwrap_or_default();
+                    let mut surviving = RowAddrTreeMap::new();
+                    for (rid, addr) in ids.into_iter().zip(addrs) {
+                        if let Some(addr) = addr
+                            && (!spec.restrict_to_fragments
+                                || spec.fragments.contains(addr.fragment_id()))
+                        {
+                            surviving.insert(rid);
+                        }
+                    }
+                    return Ok(Arc::new(RowAddrMask::from_allowed(surviving)));
+                }
+            } else {
+                // On a warm handle, reuse the cached address-domain visibility mask
+                // instead of rebuilding per-fragment bitmaps on broad filters.
+                {
+                    let (cache, e_tag) = spec.dataset.table_state.row_visibility_cache(
+                        spec.dataset.manifest(),
+                        &spec.dataset.table_state.metadata_cache,
+                    );
+                    let key = crate::session::caches::RowAddrMaskKey {
+                        version: spec.dataset.manifest().version,
+                        e_tag,
+                        restrict_hash: Some(
+                            (fragment_set_hash(&spec.fragments) << 1)
+                                | spec.restrict_to_fragments as u64,
+                        ),
+                    };
+                    if let Some(cached) = cache.get_with_key(&key).await {
+                        return Ok(Arc::new(query_mask.intersect_ref(&cached)));
+                    }
+                }
+                let target_ids: Vec<u64> = rows
+                    .iter()
+                    .filter_map(|(&frag_id, sel)| {
+                        if spec.restrict_to_fragments && !spec.fragments.contains(frag_id) {
+                            return None;
+                        }
+                        if matches!(sel, RowAddrSelection::Partial(bm) if bm.is_empty()) {
+                            return None;
+                        }
+                        Some(u64::from(frag_id))
+                    })
+                    .collect();
+                if target_ids.is_empty() {
+                    return Ok(Arc::new(RowAddrMask::allow_nothing()));
+                }
+                let loaded = spec
+                    .dataset
+                    .table_view()
+                    .load_fragments(&target_ids)
+                    .await?;
+                let has_writer_version = spec.dataset.manifest.writer_version.is_some();
+                let mut allowed = RowAddrTreeMap::new();
+                let mut io_frags: Vec<Fragment> = Vec::new();
+                for frag in loaded.into_iter().flatten() {
+                    let frag_id = frag.id as u32;
+                    let Some(sel) = rows.get(&frag_id) else {
+                        continue;
+                    };
+                    if frag.deletion_file.is_none()
+                        && has_writer_version
+                        && let Some(num_rows) = frag.physical_rows
+                    {
+                        let num_rows = num_rows as u64;
+                        let live = match sel {
+                            RowAddrSelection::Full => {
+                                let mut bm = RoaringBitmap::new();
+                                bm.insert_range(0..num_rows as u32);
+                                bm
+                            }
+                            RowAddrSelection::Partial(bm) => {
+                                let mut bm = bm.clone();
+                                if let Ok(end) = u32::try_from(num_rows)
+                                    && bm.max().is_some_and(|m| m >= end)
+                                {
+                                    bm.remove_range(end..);
+                                }
+                                bm
+                            }
+                        };
+                        if !live.is_empty() {
+                            allowed.insert_bitmap(frag_id, live);
+                        }
+                    } else {
+                        io_frags.push(frag.into_owned());
+                    }
+                }
+                if !io_frags.is_empty() {
+                    let table = Arc::new(spec.dataset.table_view().to_table());
+                    let mut fragment_rows = stream::iter(io_frags.into_iter().map(|frag| {
+                        let frag_id = frag.id as u32;
+                        let sel = rows.get(&frag_id).cloned();
+                        let dataset = spec.dataset.clone();
+                        let table = table.clone();
+                        async move {
+                            let Some(sel) = sel else {
+                                return Ok::<_, crate::Error>((frag_id, RoaringBitmap::new()));
+                            };
+                            let file_frag = FileFragment::from_table(dataset, table, frag.clone());
+                            let num_rows = match (has_writer_version, frag.physical_rows) {
+                                (true, Some(n)) => n as u64,
+                                _ => file_frag.physical_rows().await? as u64,
+                            };
+                            let mut live = match sel {
+                                RowAddrSelection::Full => {
+                                    let mut bm = RoaringBitmap::new();
+                                    bm.insert_range(0..num_rows as u32);
+                                    bm
+                                }
+                                RowAddrSelection::Partial(mut bm) => {
+                                    if let Ok(end) = u32::try_from(num_rows)
+                                        && bm.max().is_some_and(|m| m >= end)
+                                    {
+                                        bm.remove_range(end..);
+                                    }
+                                    bm
+                                }
+                            };
+                            if !live.is_empty()
+                                && frag.deletion_file.is_some()
+                                && let Some(deletions) = file_frag.get_deletion_vector().await?
+                            {
+                                live -= &RoaringBitmap::from(deletions.as_ref());
+                            }
+                            Ok((frag_id, live))
+                        }
+                    }))
+                    .buffer_unordered(spec.dataset.table_state.storage.io_parallelism());
+                    while let Some((frag_id, live)) = fragment_rows.try_next().await? {
+                        if !live.is_empty() {
+                            allowed.insert_bitmap(frag_id, live);
+                        }
+                    }
+                }
+                return Ok(Arc::new(RowAddrMask::from_allowed(allowed)));
+            }
+        }
+
+        // Fallback for block-lists or very large row-ID allow-lists: build the standard
+        // deletion/ownership mask and intersect identically to the eager path.
+        if let Some(del_fut) = Self::create_deletion_mask_impl(
+            spec.dataset.clone(),
+            spec.fragments.clone(),
+            spec.restrict_to_fragments,
+            spec.force_address_domain,
+        ) {
+            let del_mask = del_fut.await?;
+            return Ok(Arc::new(query_mask.intersect_ref(&del_mask)));
+        }
+        Ok(query_mask)
     }
 
     /// Sets the deleted fragment IDs to block during search.
@@ -838,10 +1241,57 @@ impl PreFilter for DatasetPreFilter {
     /// allows `filter_row_ids` to be a synchronous method.
     #[instrument(level = "debug", skip(self))]
     async fn wait_for_ready(&self) -> Result<()> {
+        if self.final_mask.lock().unwrap().get().is_some() {
+            return Ok(());
+        }
         if let Some(filtered_ids) = &self.filtered_ids {
             filtered_ids.wait_ready().await?;
         }
-        if let Some(deleted_ids) = &self.deleted_ids {
+        if let Some(spec) = &self.deferred_deletion {
+            let _guard = self.deferred_init.lock().await;
+            if self.final_mask.lock().unwrap().get().is_some() {
+                return Ok(());
+            }
+            let deleted_fragments = self.deleted_fragments.as_ref().map(|deleted| {
+                let mut block_list = RowAddrTreeMap::new();
+                for frag_id in deleted.iter() {
+                    block_list.insert_fragment(frag_id);
+                }
+                Arc::new(RowAddrMask::from_block(block_list))
+            });
+            let mut masks = [
+                self.filtered_ids.as_ref().map(|ids| ids.get_ready()),
+                deleted_fragments,
+                self.overlay_block.clone(),
+            ]
+            .into_iter()
+            .flatten();
+            let query_mask = match masks.next() {
+                None => Arc::new(RowAddrMask::default()),
+                Some(first) => match masks.next() {
+                    None => first,
+                    Some(second) => {
+                        let combined = masks.fold(first.intersect_ref(&second), |acc, mask| {
+                            acc.intersect_with(&mask)
+                        });
+                        Arc::new(combined)
+                    }
+                },
+            };
+            let resolved = if self.filter_already_validated.load(Ordering::Acquire)
+                && self.deleted_fragments.is_none()
+                && self.overlay_block.is_none()
+            {
+                query_mask
+            } else {
+                Self::apply_deferred_deletion_mask(spec, query_mask).await?
+            };
+            let final_mask = self.final_mask.lock().unwrap();
+            let _ = final_mask.set(resolved);
+            return Ok(());
+        }
+        let filter_validated = self.filter_already_validated.load(Ordering::Acquire);
+        if !filter_validated && let Some(deleted_ids) = &self.deleted_ids {
             deleted_ids.wait_ready().await?;
         }
         let final_mask = self.final_mask.lock().unwrap();
@@ -858,7 +1308,10 @@ impl PreFilter for DatasetPreFilter {
             });
             let mut masks = [
                 self.filtered_ids.as_ref().map(|ids| ids.get_ready()),
-                self.deleted_ids.as_ref().map(|ids| ids.get_ready()),
+                (!filter_validated)
+                    .then_some(self.deleted_ids.as_ref())
+                    .flatten()
+                    .map(|ids| ids.get_ready()),
                 deleted_fragments,
                 self.overlay_block.clone(),
             ]
@@ -881,6 +1334,7 @@ impl PreFilter for DatasetPreFilter {
 
     fn is_empty(&self) -> bool {
         self.deleted_ids.is_none()
+            && self.deferred_deletion.is_none()
             && self.filtered_ids.is_none()
             && self.deleted_fragments.is_none()
             && self.overlay_block.is_none()
@@ -963,6 +1417,11 @@ mod test {
     fn query_filter(mask: Option<RowAddrMask>) -> Arc<DatasetPreFilter> {
         Arc::new(DatasetPreFilter {
             deleted_ids: None,
+            deferred_deletion: None,
+            candidate_owners: tokio::sync::OnceCell::new(),
+            deferred_init: tokio::sync::Mutex::new(()),
+            restricted_fragments: None,
+            domain_is_address: false,
             filtered_ids: mask
                 .map(|mask| SharedPrerequisite::spawn(async move { Ok(Arc::new(mask)) })),
             deleted_fragments: None,
@@ -972,6 +1431,7 @@ mod test {
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
             is_exact_mask: Arc::new(AtomicBool::new(false)),
+            filter_already_validated: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1293,6 +1753,11 @@ mod test {
         });
         let filter = DatasetPreFilter {
             deleted_ids: None,
+            deferred_deletion: None,
+            candidate_owners: tokio::sync::OnceCell::new(),
+            deferred_init: tokio::sync::Mutex::new(()),
+            restricted_fragments: None,
+            domain_is_address: false,
             filtered_ids: None,
             deleted_fragments: None,
             overlay_block: Some(mask.clone()),
@@ -1301,6 +1766,7 @@ mod test {
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
             is_exact_mask: Arc::new(AtomicBool::new(false)),
+            filter_already_validated: Arc::new(AtomicBool::new(false)),
         };
         let mut offsets = vec![u32::MAX];
         filter.filter_row_offsets_into(&rows[..8], &mut offsets);
@@ -1343,6 +1809,11 @@ mod test {
         let (mask, probes) = lookup::tests::broad_mask_and_probes();
         let filter = DatasetPreFilter {
             deleted_ids: None,
+            deferred_deletion: None,
+            candidate_owners: tokio::sync::OnceCell::new(),
+            deferred_init: tokio::sync::Mutex::new(()),
+            restricted_fragments: None,
+            domain_is_address: false,
             filtered_ids: None,
             deleted_fragments: None,
             overlay_block: Some(mask.clone()),
@@ -1351,6 +1822,7 @@ mod test {
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
             is_exact_mask: Arc::new(AtomicBool::new(false)),
+            filter_already_validated: Arc::new(AtomicBool::new(false)),
         };
         let mut offsets = Vec::new();
         for probe in &probes {
@@ -2105,5 +2577,306 @@ mod test {
             &old_ds,
             &full_coverage
         ));
+
+        // Only the appended fragment has candidates. Its first row was just deleted.
+        let start = 3_u64 << 32;
+        let candidates = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([start, start + 1]));
+        let prefilter = DatasetPreFilter::new_with_filter_future(
+            Arc::new(old_ds),
+            &full_coverage,
+            Some(futures::future::ready(Ok(Arc::new(candidates))).boxed()),
+            false,
+        );
+        prefilter.wait_for_ready().await.unwrap();
+        assert!(!prefilter.mask().selected(start));
+        assert!(prefilter.mask().selected(start + 1));
+    }
+
+    #[tokio::test]
+    async fn test_restrict_to_segment_rejects_domain_mismatch() {
+        let initial = BatchGenerator::new()
+            .col(Box::new(IncrementingInt32::new().named("x")))
+            .batch(12);
+        let mut ds = Dataset::write(
+            initial,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Retire leading fragment 0 and partially delete fragment 2.
+        ds.delete("x < 3 OR x = 7").await.unwrap();
+        let ds = Arc::new(ds);
+        let all_idx = vec![IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            name: "vec_idx".to_string(),
+            fields: vec![0],
+            covering_fields: vec![],
+            dataset_version: ds.manifest.version,
+            fragment_bitmap: Some(RoaringBitmap::from_iter(1..4)),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        }];
+        // Candidate RowIds across fragments 0 (retired), 1 (live), 2 (x=7 deleted, x=8 live), 3 (live).
+        let candidates = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0_u64, 3, 7, 8, 9]));
+        let prefilter = DatasetPreFilter::new_with_filter_future(
+            ds.clone(),
+            &all_idx,
+            Some(futures::future::ready(Ok(Arc::new(candidates))).boxed()),
+            false,
+        );
+        prefilter.wait_for_ready().await.unwrap();
+
+        let seg_frags = RoaringBitmap::from_iter([1, 2]);
+        // Mismatched target domain (address_domain = true vs RowId base) must decline to restrict.
+        assert!(
+            prefilter
+                .restrict_to_segment(ds.as_ref(), &seg_frags, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Matching RowId domain restricts to surviving live rows in fragments {1, 2}: {3, 8}.
+        let scoped = prefilter
+            .restrict_to_segment(ds.as_ref(), &seg_frags, false)
+            .await
+            .unwrap()
+            .expect("matching domain should restrict selective RowId allow list");
+        assert_eq!(
+            *scoped,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3_u64, 8]))
+        );
+        // The first segment must not narrow the shared candidates for the second.
+        let owners = prefilter.candidate_owners.get().unwrap();
+        assert_eq!(owners, &[(3, 1), (8, 2), (9, 3)]);
+        let other = prefilter
+            .restrict_to_segment(ds.as_ref(), &RoaringBitmap::from_iter([3]), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *other,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([9_u64]))
+        );
+    }
+
+    #[rstest]
+    #[case::addr_domain(false)]
+    #[case::stable_row_ids(true)]
+    #[tokio::test]
+    async fn test_deferred_vector_prefilter_randomized_parity(#[case] enable_stable_row_ids: bool) {
+        use crate::index::{DatasetIndexExt, vector::VectorIndexParams};
+        use arrow_array::{
+            FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+            UInt64Array,
+        };
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::{IndexType, optimize::OptimizeOptions, scalar::ScalarIndexParams};
+        use lance_linalg::distance::MetricType;
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        let dim = 4_i32;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("tag", DataType::Int32, false),
+            Field::new("grp", DataType::Int32, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+                false,
+            ),
+        ]));
+        let mut rng = StdRng::seed_from_u64(0xD3F3_22ED_0001 + u64::from(enable_stable_row_ids));
+
+        let make_batch = |start: i32, count: i32, rng: &mut StdRng| {
+            let ids: Vec<i32> = (start..start + count).collect();
+            let tags: Vec<i32> = ids.iter().map(|i| (i * 7 + 3) % 16).collect();
+            let grps: Vec<i32> = ids.iter().map(|i| i % 5).collect();
+            let mut vals = Vec::with_capacity((count * dim) as usize);
+            for id in &ids {
+                // Distinct deterministic coordinates prevent exact distance ties.
+                for d in 0..dim {
+                    let jitter: f32 = rng.random_range(-0.4..0.4);
+                    vals.push((*id as f32) * 0.031 + (d as f32) * 0.17 + jitter);
+                }
+            }
+            let vec_col =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim).unwrap();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(tags)),
+                    Arc::new(Int32Array::from(grps)),
+                    Arc::new(vec_col),
+                ],
+            )
+            .unwrap()
+        };
+
+        let write_params = WriteParams {
+            max_rows_per_file: 6,
+            enable_stable_row_ids,
+            ..Default::default()
+        };
+        let b1 = make_batch(0, 48, &mut rng);
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(b1)], schema.clone()),
+            "memory://",
+            Some(write_params.clone()),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["tag"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        let vec_params = VectorIndexParams::ivf_flat(2, MetricType::L2);
+        ds.create_index(&["vec"], IndexType::Vector, None, &vec_params, true)
+            .await
+            .unwrap();
+
+        // Append two more indexed vector segments (3 vector segments total).
+        for start in [48_i32, 84_i32] {
+            let b = make_batch(start, 36, &mut rng);
+            ds.append(
+                RecordBatchIterator::new([Ok(b)], schema.clone()),
+                Some(write_params.clone()),
+            )
+            .await
+            .unwrap();
+            ds.optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+        }
+        assert!(
+            ds.load_indices_by_name("vec_idx").await.unwrap().len() >= 3,
+            "expected multi-segment vector index"
+        );
+
+        // Retire leading fragment 0, delete a whole middle fragment, and scatter partial deletions.
+        let mut partial_deletes = Vec::new();
+        for id in 6..120 {
+            if !(54..60).contains(&id) && rng.random_bool(0.25) {
+                partial_deletes.push(id.to_string());
+            }
+        }
+        let delete_pred = format!(
+            "id < 6 OR (id >= 54 AND id < 60) OR id IN ({})",
+            partial_deletes.join(",")
+        );
+        ds.delete(&delete_pred).await.unwrap();
+
+        let verify_queries = |ds: &Dataset, rng: &mut StdRng| {
+            let filters: Vec<Option<String>> = vec![
+                Some("tag = 3".into()),
+                Some("tag = 11".into()),
+                Some("tag IN (2, 9)".into()),
+                Some("tag < 9".into()),
+                Some("tag = 999999".into()),
+                Some("tag != 0".into()),
+                Some("tag != 1 AND tag != 2".into()),
+                Some("grp = 2".into()),
+                Some("grp != 0".into()),
+                Some("tag IN (1, 4, 7, 10) AND grp != 3".into()),
+                None,
+            ];
+            let queries: Vec<(Option<String>, Vec<f32>, usize)> = filters
+                .into_iter()
+                .map(|f| {
+                    let q: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..4.0)).collect();
+                    let k = rng.random_range(1..=12);
+                    (f, q, k)
+                })
+                .collect();
+            let ds = ds.clone();
+            async move {
+                for (filter, q_vals, k) in queries {
+                    let q = Float32Array::from(q_vals);
+                    let run = |use_index: bool| {
+                        let ds = ds.clone();
+                        let filter = filter.clone();
+                        let q = q.clone();
+                        async move {
+                            let mut scan = ds.scan();
+                            scan.project(&["id", "tag", "grp"]).unwrap().with_row_id();
+                            if let Some(f) = &filter {
+                                scan.filter(f).unwrap();
+                            }
+                            scan.use_index(use_index);
+                            scan.nearest("vec", &q, k).unwrap();
+                            if use_index {
+                                scan.nprobes(100);
+                            }
+                            scan.prefilter(true);
+                            let batch = scan.try_into_batch().await.unwrap();
+                            let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+                            let rids = batch["_rowid"]
+                                .as_any()
+                                .downcast_ref::<UInt64Array>()
+                                .unwrap();
+                            let dists = batch["_distance"]
+                                .as_any()
+                                .downcast_ref::<Float32Array>()
+                                .unwrap();
+                            (0..batch.num_rows())
+                                .map(|i| (ids.value(i), rids.value(i), dists.value(i)))
+                                .collect::<Vec<_>>()
+                        }
+                    };
+                    let got = run(true).await;
+                    let expected = run(false).await;
+                    assert_eq!(
+                        got.len(),
+                        expected.len(),
+                        "row count mismatch for filter={filter:?}, srid={enable_stable_row_ids}"
+                    );
+                    for (idx, ((g_id, g_rid, g_d), (e_id, e_rid, e_d))) in
+                        got.iter().zip(expected.iter()).enumerate()
+                    {
+                        assert_eq!(
+                            (g_id, g_rid),
+                            (e_id, e_rid),
+                            "row {idx} mismatch for filter={filter:?}, srid={enable_stable_row_ids}: got={got:?} expected={expected:?}"
+                        );
+                        assert!(
+                            (g_d - e_d).abs() < 1e-4,
+                            "distance mismatch at {idx} for filter={filter:?}: {g_d} vs {e_d}"
+                        );
+                    }
+                }
+            }
+        };
+
+        // Pass 1: all live fragments covered by scalar + 3 vector segments (with retired leading frag).
+        verify_queries(&ds, &mut rng).await;
+
+        // Pass 2: append unindexed fragments + delete one row in them so mixed indexed + flat tail is verified too.
+        let tail = make_batch(120, 12, &mut rng);
+        ds.append(
+            RecordBatchIterator::new([Ok(tail)], schema.clone()),
+            Some(write_params),
+        )
+        .await
+        .unwrap();
+        ds.delete("id = 123").await.unwrap();
+        verify_queries(&ds, &mut rng).await;
     }
 }

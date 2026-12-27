@@ -673,6 +673,7 @@ mod tests {
                 filter: SegmentFilter {
                     prefilter: pre_filter,
                     result_mask: None,
+                    restrict_results_to_prefilter: false,
                 },
             },
             searched,
