@@ -708,6 +708,40 @@ impl Transaction {
         read_version_state: Option<ReadVersionState<'_>>,
         new_version: u64,
     ) -> Result<()> {
+        if !final_indices
+            .iter()
+            .any(|idx| idx.name == MEM_WAL_INDEX_NAME)
+        {
+            return Ok(());
+        }
+        let read_fragments = read_version_state.map(|state| {
+            state
+                .manifest
+                .fragments
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .collect()
+        });
+        Self::apply_mem_wal_index_coverage_with_read_fragments(
+            final_indices,
+            segments_before,
+            read_version_state,
+            read_fragments,
+            new_version,
+        )
+    }
+
+    /// Apply MemWAL index-coverage rules using an explicit live-fragment bitmap
+    /// for the transaction's read version (used by Manifest LSM commits where
+    /// `read_manifest.fragments` is empty).
+    #[doc(hidden)]
+    pub fn apply_mem_wal_index_coverage_with_read_fragments(
+        final_indices: &mut [IndexMetadata],
+        segments_before: &LogicalIndexSegments,
+        read_version_state: Option<ReadVersionState<'_>>,
+        read_fragments: Option<RoaringBitmap>,
+        new_version: u64,
+    ) -> Result<()> {
         let Some(pos) = final_indices
             .iter()
             .position(|idx| idx.name == MEM_WAL_INDEX_NAME)
@@ -733,12 +767,12 @@ impl Transaction {
             })
             .transpose()?
             .flatten();
-        Self::rederive_mem_wal_coverage(
+        Self::rederive_mem_wal_coverage_with_fragments(
             final_indices,
             pos,
             details,
             segments_before,
-            read_version_state.map(|state| state.manifest),
+            read_fragments,
             read_details,
             new_version,
         )
@@ -750,9 +784,36 @@ impl Transaction {
     pub(super) fn rederive_mem_wal_coverage(
         final_indices: &mut [IndexMetadata],
         pos: usize,
-        mut details: MemWalIndexDetails,
+        details: MemWalIndexDetails,
         segments_before: &LogicalIndexSegments,
         read_manifest: Option<&Manifest>,
+        read_details: Option<MemWalIndexDetails>,
+        new_version: u64,
+    ) -> Result<()> {
+        let read_fragments: Option<RoaringBitmap> = read_manifest.map(|manifest| {
+            manifest
+                .fragments
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .collect()
+        });
+        Self::rederive_mem_wal_coverage_with_fragments(
+            final_indices,
+            pos,
+            details,
+            segments_before,
+            read_fragments,
+            read_details,
+            new_version,
+        )
+    }
+
+    fn rederive_mem_wal_coverage_with_fragments(
+        final_indices: &mut [IndexMetadata],
+        pos: usize,
+        mut details: MemWalIndexDetails,
+        segments_before: &LogicalIndexSegments,
+        read_fragments: Option<RoaringBitmap>,
         read_details: Option<MemWalIndexDetails>,
         new_version: u64,
     ) -> Result<()> {
@@ -788,14 +849,6 @@ impl Transaction {
         // Every fragment live when the transaction read the table. An index
         // spanning all of them holds every row compacted by then. An empty
         // table is trivially covered: every compacted row has been deleted.
-        let read_fragments: Option<RoaringBitmap> = read_manifest.map(|manifest| {
-            manifest
-                .fragments
-                .iter()
-                .map(|fragment| fragment.id as u32)
-                .collect()
-        });
-
         let covers_read_version = |segments: &[CoverageIdentity]| -> bool {
             let Some(required) = read_fragments.as_ref() else {
                 return false;
@@ -2622,6 +2675,7 @@ impl Transaction {
     }
 }
 
+mod lsm_delta;
 mod lsm_helpers;
 
 #[cfg(test)]

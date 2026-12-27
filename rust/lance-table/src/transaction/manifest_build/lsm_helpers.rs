@@ -13,8 +13,8 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::{
-    RANGE_SEGMENTS_CONFIG_KEY, changes_auto_cleanup_config, check_blob_nesting,
-    range_segments_enabled, reencode_inline_row_ids, writes_config_key,
+    LogicalIndexSegments, RANGE_SEGMENTS_CONFIG_KEY, changes_auto_cleanup_config,
+    check_blob_nesting, range_segments_enabled, reencode_inline_row_ids, writes_config_key,
     writes_zone_write_seeds_version_config,
 };
 use crate::feature_flags::{
@@ -36,13 +36,12 @@ use crate::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_detail
 use crate::transaction::logical::ParentHeader;
 use crate::transaction::prepare::FragReuseUpdate;
 use crate::transaction::row_version::init_fresh_fragment_row_metadata;
-use crate::transaction::{Operation, Transaction};
+use crate::transaction::{Operation, ReadVersionState, Transaction};
 
 const LIVE_PROBE_BATCH_SIZE: usize = 64;
 
 /// Prove whether each segment of a multi-segment index still covers at least
 /// one live fragment after deleting `deleted_ids`.
-#[allow(dead_code)]
 pub(super) async fn resolve_multi_segment_live_coverage(
     parent: &Manifest,
     reader: &LsmManifestReader,
@@ -166,13 +165,11 @@ pub(super) async fn resolve_multi_segment_live_coverage(
 
 /// A missing entry means the lookup was never completed. An explicit `None`
 /// proves absence on this exact landing snapshot, including a reserved ID.
-#[allow(dead_code)]
 pub(super) struct ResolvedFragments<'a> {
-    parent: &'a Manifest,
-    entries: Vec<(u64, Option<Fragment>)>,
+    pub(super) parent: &'a Manifest,
+    pub(super) entries: Vec<(u64, Option<Fragment>)>,
 }
 
-#[allow(dead_code)]
 impl<'a> ResolvedFragments<'a> {
     pub(super) async fn resolve(
         reader: &LsmManifestReader,
@@ -276,7 +273,6 @@ fn apply_range_segments_with_parent(
 
 /// Extract the [`ParentHeader`] from an immutable Manifest LSM parent in O(1)
 /// using the LSM superblock's `total_fragments` count (zero fragment reads).
-#[allow(dead_code)]
 pub(super) fn parent_header_from_lsm_parent<'a>(
     parent: &'a Manifest,
     total_fragments: u64,
@@ -614,15 +610,6 @@ impl Transaction {
             &frag_reuse,
             migration_next_row_id,
         )?;
-        for idx in touched_existing_indices.iter().chain(new_indices.iter()) {
-            if idx.name == MEM_WAL_INDEX_NAME
-                && load_mem_wal_index_details(idx.clone())?.tracks_coverage()
-            {
-                return Err(Error::not_supported(
-                    "CreateIndex on a Manifest LSM table with MemWAL coverage tracking is not yet supported",
-                ));
-            }
-        }
         let mut final_touched = touched_existing_indices.to_vec();
         let mut changed_clustering_references = ChangedReferences::default();
         Self::apply_create_index_rules(
@@ -660,6 +647,49 @@ impl Transaction {
             extra_writer_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
         }
         Ok((extra_reader_flags, extra_writer_flags))
+    }
+
+    /// Resolve `read_version_state`'s live fragment bitmap (only when MemWAL
+    /// coverage tracking is active) and apply MemWAL index-coverage derivation
+    /// without hydrating fragment payloads.
+    #[doc(hidden)]
+    pub async fn apply_lsm_mem_wal_index_coverage(
+        reader: &LsmManifestReader,
+        final_indices: &mut [IndexMetadata],
+        segments_before: &LogicalIndexSegments,
+        read_version_state: Option<ReadVersionState<'_>>,
+        new_version: u64,
+    ) -> Result<()> {
+        let Some(mem_wal) = final_indices
+            .iter()
+            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+        else {
+            return Ok(());
+        };
+        if !load_mem_wal_index_details(mem_wal.clone())?.tracks_coverage() {
+            return Ok(());
+        }
+        let read_fragments = match read_version_state {
+            Some(state) if state.manifest.is_lsm() => {
+                Some(reader.resolve_live_fragment_ids(state.manifest).await?)
+            }
+            Some(state) => Some(
+                state
+                    .manifest
+                    .fragments
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+            ),
+            None => None,
+        };
+        Self::apply_mem_wal_index_coverage_with_read_fragments(
+            final_indices,
+            segments_before,
+            read_version_state,
+            read_fragments,
+            new_version,
+        )
     }
 }
 
