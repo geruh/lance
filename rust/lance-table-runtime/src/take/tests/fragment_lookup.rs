@@ -645,3 +645,53 @@ async fn test_current_fragment_bitmap_swaps_clones_and_in_place_edits() {
     drop(swap_handle);
     assert!(weak_swapped.iter().all(|w| w.strong_count() == 0));
 }
+
+#[tokio::test]
+async fn test_fragment_lookup_sorted_walk_and_unsorted_fallback_shapes() {
+    // 1. Sorted with gaps: dense sorted, sparse sorted, duplicates, missing, single-ID, unsorted.
+    let (_dir, gapped) =
+        custom_fragment_table(&[(2, &[20]), (5, &[50]), (11, &[110]), (25, &[250])]).await;
+    let view = gapped.view();
+    assert_lookup_parity(
+        view,
+        &[2, 2, 5, 7, 11, 11, 25, 99],
+        &[
+            Some(0),
+            Some(0),
+            Some(1),
+            None,
+            Some(2),
+            Some(2),
+            Some(3),
+            None,
+        ],
+    )
+    .await;
+    assert_lookup_parity(
+        view,
+        &[25, 2, 99, 11, 2, 5],
+        &[Some(3), Some(0), None, Some(2), Some(0), Some(1)],
+    )
+    .await;
+    assert_lookup_parity(view, &[11], &[Some(2)]).await;
+    assert_lookup_parity(view, &[12], &[None]).await;
+
+    // 2. Unsorted + duplicate legacy manifest: first-match semantics must hold for single and batch.
+    let (_legacy_dir, legacy) =
+        custom_fragment_table(&[(10, &[100]), (5, &[50]), (10, &[999]), (20, &[200])]).await;
+    let legacy_view = legacy.view();
+    assert_lookup_parity(
+        legacy_view,
+        &[5, 10, 10, 15, 20],
+        &[Some(1), Some(0), Some(0), None, Some(3)],
+    )
+    .await;
+    assert_lookup_parity(
+        legacy_view,
+        &[20, 10, 5, 10, 99],
+        &[Some(3), Some(0), Some(1), Some(0), None],
+    )
+    .await;
+    assert_lookup_parity(legacy_view, &[10], &[Some(0)]).await;
+    assert_lookup_parity(legacy_view, &[99], &[None]).await;
+}

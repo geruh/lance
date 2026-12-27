@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
+use itertools::Either;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
@@ -141,6 +142,7 @@ pub struct TableState {
     // Keep the incarnation opened by this handle; the name may later be reused.
     pub branch_identifier: Arc<BranchIdentifier>,
     pub fragment_bitmap: Arc<RoaringBitmap>,
+    fragments_sorted: bool,
     pub metadata_cache: Arc<DSMetadataCache>,
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<StorageParams>>,
@@ -182,6 +184,7 @@ impl TableState {
         base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
+        let (fragment_bitmap, fragments_sorted) = build_fragment_index(&manifest.fragments);
         Self {
             snapshot: Arc::new(SnapshotIdentity::new(&storage)),
             storage,
@@ -198,7 +201,8 @@ impl TableState {
             index_cache,
             commit_handler,
             branch_identifier,
-            fragment_bitmap: Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect()),
+            fragment_bitmap,
+            fragments_sorted,
             metadata_cache,
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
@@ -310,7 +314,9 @@ impl TableState {
         if new.base_paths != current.base_paths {
             self.clear_base_stores();
         }
-        self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
+        let (fragment_bitmap, fragments_sorted) = build_fragment_index(&new.fragments);
+        self.fragment_bitmap = fragment_bitmap;
+        self.fragments_sorted = fragments_sorted;
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
@@ -410,14 +416,56 @@ impl TableState {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ManifestFragmentLookup {
-    /// `state.fragment_bitmap` matches `manifest` and every fragment has a unique ID.
-    IndexedUnique,
-    /// `state.fragment_bitmap` matches `manifest`, which contains duplicate fragment IDs.
-    IndexedDuplicate,
-    /// `manifest` was replaced independently of `state.fragment_bitmap`.
-    Detached,
+fn build_fragment_index(fragments: &[Fragment]) -> (Arc<RoaringBitmap>, bool) {
+    let mut bitmap = RoaringBitmap::new();
+    let mut strictly_sorted = true;
+    let mut prev_id: Option<u64> = None;
+    for fragment in fragments {
+        bitmap.insert(fragment.id as u32);
+        if prev_id.is_some_and(|prev| fragment.id <= prev) {
+            strictly_sorted = false;
+        }
+        prev_id = Some(fragment.id);
+    }
+    (Arc::new(bitmap), strictly_sorted)
+}
+
+#[inline]
+fn advance_gallop<'a>(
+    fragments: &'a [Fragment],
+    cursor: &mut usize,
+    prev: &mut Option<u64>,
+    last: &mut Option<&'a Fragment>,
+    id: u64,
+) -> Option<&'a Fragment> {
+    if *prev == Some(id) {
+        return *last;
+    }
+    let len = fragments.len();
+    if *cursor < len && fragments[*cursor].id < id {
+        let mut step = 1usize;
+        while *cursor + step < len && fragments[*cursor + step].id < id {
+            *cursor += step;
+            step <<= 1;
+        }
+        let end = (*cursor + step + 1).min(len);
+        *cursor += fragments[*cursor..end].partition_point(|fragment| fragment.id < id);
+    }
+    let found = fragments.get(*cursor).filter(|fragment| fragment.id == id);
+    if found.is_some() {
+        *cursor += 1;
+    }
+    *prev = Some(id);
+    *last = found;
+    found
+}
+
+fn build_fragment_map(fragments: &[Fragment]) -> HashMap<u64, &Fragment> {
+    let mut by_id = HashMap::with_capacity(fragments.len());
+    for fragment in fragments {
+        by_id.entry(fragment.id).or_insert(fragment);
+    }
+    by_id
 }
 
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
@@ -998,62 +1046,56 @@ impl<'a> TableView<'a> {
         Ok(exists)
     }
 
-    fn manifest_fragment_lookup(&self) -> ManifestFragmentLookup {
-        if !self.state.is_same_manifest(self.manifest) {
-            ManifestFragmentLookup::Detached
-        } else if self.manifest.fragments.len() == self.state.fragment_bitmap.len() as usize {
-            ManifestFragmentLookup::IndexedUnique
-        } else {
-            ManifestFragmentLookup::IndexedDuplicate
-        }
-    }
-
-    fn lookup_manifest_fragment(
-        &self,
-        id: u64,
-        mode: ManifestFragmentLookup,
-    ) -> Option<&'a Fragment> {
-        let id_u32 = u32::try_from(id).ok()?;
-        match mode {
-            ManifestFragmentLookup::IndexedUnique => {
-                if !self.state.fragment_bitmap.contains(id_u32) {
-                    return None;
-                }
-                let index = self.state.fragment_bitmap.rank(id_u32) as usize - 1;
-                if let Some(fragment) = self
-                    .manifest
-                    .fragments
-                    .get(index)
-                    .filter(|fragment| fragment.id == id)
-                {
-                    return Some(fragment);
-                }
-            }
-            ManifestFragmentLookup::IndexedDuplicate => {
-                if !self.state.fragment_bitmap.contains(id_u32) {
-                    return None;
-                }
-            }
-            ManifestFragmentLookup::Detached => {}
-        }
-        self.manifest.find_present_fragment(id)
+    fn fragments_are_sorted(&self) -> bool {
+        self.state.is_same_manifest(self.manifest) && self.state.fragments_sorted
     }
 
     /// Look up the fragment with `id` in the manifest.
     pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
-        self.lookup_manifest_fragment(id, self.manifest_fragment_lookup())
+        let fragments = self.manifest.fragments.as_slice();
+        if self.fragments_are_sorted() {
+            fragments
+                .binary_search_by_key(&id, |fragment| fragment.id)
+                .ok()
+                .map(|idx| &fragments[idx])
+        } else if self.state.is_same_manifest(self.manifest) {
+            fragments.iter().find(|fragment| fragment.id == id)
+        } else {
+            self.manifest.find_present_fragment(id)
+        }
     }
 
     /// Look up fragments for the given ids.
     ///
     /// The ids do not need to be sorted or deduplicated.
+    #[inline]
     pub fn find_fragments<'b>(
         &'b self,
         ids: &'b [u32],
     ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
-        let mode = self.manifest_fragment_lookup();
-        ids.iter()
-            .map(move |&id| self.lookup_manifest_fragment(u64::from(id), mode))
+        let fragments = self.manifest.fragments.as_slice();
+        if self.fragments_are_sorted() && ids.windows(2).all(|w| w[0] <= w[1]) {
+            let mut cursor = 0usize;
+            let mut prev = None;
+            let mut last = None;
+            Either::Left(ids.iter().map(move |&id| {
+                advance_gallop(fragments, &mut cursor, &mut prev, &mut last, u64::from(id))
+            }))
+        } else {
+            let by_id = (ids.len() > 1).then(|| build_fragment_map(fragments));
+            let same_manifest = self.state.is_same_manifest(self.manifest);
+            let manifest = self.manifest;
+            Either::Right(ids.iter().map(move |&id| {
+                let id = u64::from(id);
+                if let Some(by_id) = &by_id {
+                    by_id.get(&id).copied()
+                } else if same_manifest {
+                    fragments.iter().find(|fragment| fragment.id == id)
+                } else {
+                    manifest.find_present_fragment(id)
+                }
+            }))
+        }
     }
 
     /// Load fragment metadata for `id` in this snapshot.
@@ -1076,11 +1118,28 @@ impl<'a> TableView<'a> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mode = self.manifest_fragment_lookup();
-        Ok(ids
-            .iter()
-            .map(|&id| self.lookup_manifest_fragment(id, mode).map(Cow::Borrowed))
-            .collect())
+        if ids.len() == 1 {
+            return Ok(vec![self.find_fragment(ids[0]).map(Cow::Borrowed)]);
+        }
+        let fragments = self.manifest.fragments.as_slice();
+        if self.fragments_are_sorted() && ids.windows(2).all(|w| w[0] <= w[1]) {
+            let mut cursor = 0usize;
+            let mut prev = None;
+            let mut last = None;
+            Ok(ids
+                .iter()
+                .map(|&id| {
+                    advance_gallop(fragments, &mut cursor, &mut prev, &mut last, id)
+                        .map(Cow::Borrowed)
+                })
+                .collect())
+        } else {
+            let by_id = build_fragment_map(fragments);
+            Ok(ids
+                .iter()
+                .map(|&id| by_id.get(&id).copied().map(Cow::Borrowed))
+                .collect())
+        }
     }
 
     /// Load all fragments in this snapshot.
