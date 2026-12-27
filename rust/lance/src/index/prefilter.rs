@@ -23,7 +23,6 @@ use futures::stream;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_derive::async_trait;
 use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
-use lance_table::format::Fragment;
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use tokio::join;
@@ -380,26 +379,24 @@ impl DatasetPreFilter {
     ) -> (Vec<u32>, Vec<u32>, bool) {
         let mut missing_frags = Vec::new();
         let mut frags_with_deletion_files = Vec::new();
-        let frag_map: HashMap<u32, &Fragment> = HashMap::from_iter(
-            dataset
-                .manifest
-                .fragments
-                .iter()
-                .map(|frag| (frag.id as u32, frag)),
-        );
+        let view = dataset.table_view();
         // A retired fragment can be absent from both the current manifest and
         // the index bitmap after coverage pruning. The no-mask fast path is
         // safe only if every allocated fragment is still present and covered.
         // Compare cardinalities instead of enumerating historical/reserved IDs.
         // Without a stored high water mark, retired trailing IDs are unknown.
-        let needs_restriction = restrict_to_fragments
-            && (dataset
+        let needs_restriction = restrict_to_fragments && {
+            let live_fragments = view.fragments();
+            dataset
                 .manifest
                 .max_fragment_id
-                .is_none_or(|max_id| u64::from(max_id) + 1 != frag_map.len() as u64)
-                || frag_map.keys().any(|id| !fragments.contains(*id)));
-        for frag_id in fragments.iter() {
-            let frag = frag_map.get(&frag_id);
+                .is_none_or(|max_id| u64::from(max_id) + 1 != live_fragments.len() as u64)
+                || live_fragments
+                    .iter()
+                    .any(|frag| !fragments.contains(frag.id as u32))
+        };
+        let frag_ids: Vec<u32> = fragments.iter().collect();
+        for (&frag_id, frag) in frag_ids.iter().zip(view.find_fragments(&frag_ids)) {
             if let Some(frag) = frag {
                 if frag.deletion_file.is_some() {
                     frags_with_deletion_files.push(frag_id);
@@ -1986,5 +1983,82 @@ mod test {
                 "sync helper diverged from DatasetPreFilter::new().is_empty() for {label}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_has_deletion_or_ownership_mask_after_manifest_replacement() {
+        let initial = BatchGenerator::new()
+            .col(Box::new(IncrementingInt32::new().named("x")))
+            .batch(9);
+        let mut old_ds = Dataset::write(
+            initial,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(old_ds.fragments().len(), 3);
+
+        let mut new_ds = old_ds.clone();
+        let schema = Arc::new(old_ds.schema().into());
+        let extra = arrow_array::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::Int32Array::from_iter_values(
+                100..104,
+            ))],
+        )
+        .unwrap();
+        new_ds
+            .append(
+                arrow_array::RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 4);
+
+        let make_idx = |frags: RoaringBitmap| IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            name: "vec_idx".to_string(),
+            fields: vec![0],
+            covering_fields: vec![],
+            dataset_version: 1,
+            fragment_bitmap: Some(frags),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+
+        // Replacing the manifest directly leaves old_ds.table_state.fragment_bitmap stale ({0,1,2}).
+        old_ds.manifest = new_ds.manifest.clone();
+        let old_coverage = vec![make_idx(RoaringBitmap::from_iter(0..3))];
+        assert!(DatasetPreFilter::has_deletion_or_ownership_mask(
+            &old_ds,
+            &old_coverage
+        ));
+        assert!(!DatasetPreFilter::new(Arc::new(old_ds.clone()), &old_coverage, None).is_empty());
+
+        let full_coverage = vec![make_idx(RoaringBitmap::from_iter(0..4))];
+        assert!(!DatasetPreFilter::has_deletion_or_ownership_mask(
+            &old_ds,
+            &full_coverage
+        ));
+
+        // Deleting a row in the appended fragment must also be seen through TableView::find_fragment.
+        new_ds.delete("x = 100").await.unwrap();
+        old_ds.manifest = new_ds.manifest.clone();
+        assert!(DatasetPreFilter::has_deletion_or_ownership_mask(
+            &old_ds,
+            &full_coverage
+        ));
     }
 }
