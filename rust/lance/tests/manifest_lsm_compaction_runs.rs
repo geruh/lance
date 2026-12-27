@@ -16,6 +16,9 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::{WriteMode, WriteParams};
+use lance::index::DatasetIndexExt;
+use lance_index::IndexType;
+use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_table::format::LsmDomain;
 use lance_table::io::manifest_lsm::{CompactionPolicy, LsmConfig};
 
@@ -110,7 +113,8 @@ async fn add_then_delete_across_two_compactions_matches_flat() {
     let mut flat = create(&flat_uri, false).await;
     let mut lsm = create(&lsm_uri, true).await;
 
-    // Run 1: new fragment past the external base, then compact.
+    // Run 1: new fragment past the external base, index it, then compact.
+    let idx_params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
     for ds in [&mut flat, &mut lsm] {
         ds.append(
             RecordBatchIterator::new(vec![Ok(batch(8, 4))], schema()),
@@ -118,6 +122,9 @@ async fn add_then_delete_across_two_compactions_matches_flat() {
         )
         .await
         .unwrap();
+        ds.create_index(&["id"], IndexType::Scalar, None, &idx_params, true)
+            .await
+            .unwrap();
     }
     lsm.compact_metadata(LsmDomain::Frag, Some(config()))
         .await
@@ -131,9 +138,24 @@ async fn add_then_delete_across_two_compactions_matches_flat() {
         .await
         .unwrap();
 
-    // Cold reopen of the latest version.
+    // Cold reopen of the latest version: rows, fragments, filtered count, and index coverage.
     let reopened = DatasetBuilder::from_uri(&lsm_uri).load().await.unwrap();
     assert_eq!(observe(&reopened).await, observe(&flat).await);
+    let flat_indices = flat.load_indices().await.unwrap();
+    let lsm_indices = reopened.load_indices().await.unwrap();
+    assert_eq!(lsm_indices.len(), flat_indices.len());
+    for (li, fi) in lsm_indices.iter().zip(flat_indices.iter()) {
+        assert_eq!(li.name, fi.name);
+        assert_eq!(li.fragment_bitmap, fi.fragment_bitmap);
+    }
+    assert_eq!(
+        reopened.count_rows(Some("id = 3".into())).await.unwrap(),
+        flat.count_rows(Some("id = 3".into())).await.unwrap()
+    );
+    assert_eq!(
+        reopened.count_rows(Some("id = 10".into())).await.unwrap(),
+        0
+    );
 
     // Every historical snapshot: LSM versions include extra maintenance commits, so
     // compare the visible rows for each version the LSM table has.

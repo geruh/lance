@@ -6,7 +6,7 @@
 //! [`LsmManifestReader`].
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -37,6 +37,86 @@ use super::super::objects::{
 use super::LsmManifestReader;
 
 impl LsmManifestReader {
+    /// Check which of `ids` are present in the supplied L2 packs/leaves.
+    /// IDs outside all leaf ranges are rejected without any object-store I/O.
+    pub(crate) async fn l2_contains_fragment_ids(
+        &self,
+        manifest: &Manifest,
+        effective_base_id: Option<u32>,
+        l2_packs: &[pb::FragmentBasePackRef],
+        l2_leaves: &[pb::FragmentLeafPointer],
+        ids: &[u64],
+    ) -> Result<HashSet<u64>> {
+        if ids.is_empty() || l2_packs.is_empty() || l2_leaves.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut unique: Vec<u64> = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+
+        let mut by_pack: BTreeMap<usize, BTreeMap<usize, Vec<u64>>> = BTreeMap::new();
+        let mut leaves_count_per_pack: Vec<usize> = vec![0; l2_packs.len()];
+        for leaf in l2_leaves {
+            leaves_count_per_pack[leaf.pack_index as usize] += 1;
+        }
+        for &id in &unique {
+            let leaf_idx = l2_leaves.partition_point(|l| l.max_fragment_id < id);
+            if let Some(leaf) = l2_leaves.get(leaf_idx)
+                && id >= leaf.min_fragment_id
+                && id <= leaf.max_fragment_id
+            {
+                by_pack
+                    .entry(leaf.pack_index as usize)
+                    .or_default()
+                    .entry(leaf_idx)
+                    .or_default()
+                    .push(id);
+            }
+        }
+        if by_pack.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let mut pack_futs = Vec::with_capacity(by_pack.len());
+        for (pack_idx, leaf_map) in by_pack {
+            let pack = &l2_packs[pack_idx];
+            let expected_leaf_count = leaves_count_per_pack[pack_idx];
+            pack_futs.push(async move {
+                let obj = pack.object.as_ref().ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", "L2 pack missing object")
+                })?;
+                let (_resolved, store, path) =
+                    self.resolve_meta_store_and_path(manifest, effective_base_id, obj)?;
+                let reqs: Vec<(&pb::FragmentLeafPointer, Vec<u64>)> = leaf_map
+                    .into_iter()
+                    .map(|(li, qids)| (&l2_leaves[li], qids))
+                    .collect();
+                lookup_frag_base_pack_ids(
+                    &store,
+                    &path,
+                    pack,
+                    expected_leaf_count,
+                    &reqs,
+                    self.read_caches(),
+                )
+                .await
+            });
+        }
+        let results: Vec<Vec<(u64, Option<Fragment>)>> = stream::iter(pack_futs)
+            .buffered(LSM_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let mut present = HashSet::new();
+        for found in results {
+            for (id, maybe_frag) in found {
+                if maybe_frag.is_some() {
+                    present.insert(id);
+                }
+            }
+        }
+        Ok(present)
+    }
+
     /// Resolve a single fragment by `fragment_id` using O(log N) L2 leaf binary search and
     /// filter-pruned L1/L0 delta reads.
     pub async fn lookup_fragment(

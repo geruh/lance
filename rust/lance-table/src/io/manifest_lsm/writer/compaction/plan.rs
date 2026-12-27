@@ -39,6 +39,48 @@ use crate::io::manifest_lsm::store::{
     LSM_READ_CONCURRENCY, LsmManifestReader, coalesce_action_list, join_relative_path,
 };
 
+/// Omit `RemoveFragment` actions from a coalesced full-L1 merge whenever the
+/// target fragment did not exist in the L2 base at the start of the interval
+/// (e.g. added in an earlier L1 run and deleted in a later run).
+async fn strip_absent_l2_removals(
+    reader: &LsmManifestReader,
+    snapshot_manifest: &Manifest,
+    effective_base_id: Option<u32>,
+    l2_packs: &[pb::FragmentBasePackRef],
+    l2_leaves: &[pb::FragmentLeafPointer],
+    coalesced: &mut Vec<pb::FragmentDeltaAction>,
+) -> Result<()> {
+    let removed_ids: Vec<u64> = coalesced
+        .iter()
+        .filter(|act| {
+            matches!(
+                act.action,
+                Some(pb::fragment_delta_action::Action::RemoveFragment(_))
+            )
+        })
+        .map(|act| act.fragment_id)
+        .collect();
+    if removed_ids.is_empty() {
+        return Ok(());
+    }
+    let present = reader
+        .l2_contains_fragment_ids(
+            snapshot_manifest,
+            effective_base_id,
+            l2_packs,
+            l2_leaves,
+            &removed_ids,
+        )
+        .await?;
+    coalesced.retain(|act| {
+        !matches!(
+            act.action,
+            Some(pb::fragment_delta_action::Action::RemoveFragment(_))
+        ) || present.contains(&act.fragment_id)
+    });
+    Ok(())
+}
+
 pub async fn inspect_domain_status(
     reader: &LsmManifestReader,
     manifest: &Manifest,
@@ -541,7 +583,16 @@ async fn plan_domain_compaction_impl(
                 }
                 drop(pending);
                 merged_actions.extend(coalesced_l0);
-                let coalesced = coalesce_action_list(merged_actions)?;
+                let mut coalesced = coalesce_action_list(merged_actions)?;
+                strip_absent_l2_removals(
+                    reader,
+                    snapshot_manifest,
+                    inherited_base,
+                    &l2_packs,
+                    &l2_leaves,
+                    &mut coalesced,
+                )
+                .await?;
                 let prepared_merged = prepare_partitioned_frag_l1(
                     &coalesced,
                     &l2_packs,
@@ -647,7 +698,16 @@ async fn plan_domain_compaction_impl(
                         merged_actions.extend(batch);
                     }
                     drop(pending);
-                    let coalesced = coalesce_action_list(merged_actions)?;
+                    let mut coalesced = coalesce_action_list(merged_actions)?;
+                    strip_absent_l2_removals(
+                        reader,
+                        snapshot_manifest,
+                        inherited_base,
+                        &next_packs,
+                        &next_leaves,
+                        &mut coalesced,
+                    )
+                    .await?;
                     let prepared_merged = prepare_partitioned_frag_l1(
                         &coalesced,
                         &next_packs,
