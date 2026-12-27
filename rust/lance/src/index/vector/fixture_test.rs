@@ -460,6 +460,10 @@ mod test {
                 &q,
                 Arc::new(DatasetPreFilter {
                     deleted_ids: None,
+                    deferred_deletion: None,
+                    deferred_init: tokio::sync::Mutex::new(()),
+                    restricted_fragments: None,
+                    domain_is_address: false,
                     filtered_ids: None,
                     deleted_fragments: None,
                     overlay_block: None,
@@ -468,6 +472,7 @@ mod test {
                     probed_rows: Default::default(),
                     query_membership: tokio::sync::OnceCell::new(),
                     is_exact_mask: Default::default(),
+                    filter_already_validated: Default::default(),
                 }),
                 &NoOpMetricsCollector,
             )

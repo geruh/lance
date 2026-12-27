@@ -575,6 +575,7 @@ fn source_mask_future(
     has_external_mask: bool,
     metrics: &ExecutionPlanMetricsSet,
     dataset: Arc<Dataset>,
+    preferred_domain: Option<MaskDomain>,
 ) -> Result<(Option<SourceMaskFuture>, Arc<std::sync::atomic::AtomicBool>)> {
     let exact_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut shared_filter = None;
@@ -615,12 +616,13 @@ fn source_mask_future(
                 None
             } else {
                 let target_flag = (!has_external_mask).then(|| exact_flag.clone());
-                Some(scalar_index_prefilter_mask(
+                Some(scalar_index_prefilter_mask_for_domain(
                     src_node,
                     partition,
                     context,
                     dataset,
                     target_flag,
+                    preferred_domain,
                 )?)
             }
         }
@@ -682,6 +684,7 @@ pub(crate) fn build_prefilter(
     metrics: &ExecutionPlanMetricsSet,
     address_domain: bool,
 ) -> Result<Arc<DatasetPreFilter>> {
+    let target = prefilter_domain(address_domain);
     let (source, exact_flag) = source_mask_future(
         context,
         partition,
@@ -689,12 +692,26 @@ pub(crate) fn build_prefilter(
         masks.external_mask.is_some(),
         metrics,
         ds.clone(),
+        Some(target),
     )?;
-    let (filter, overlay_block) =
-        filter_in_domain(source, masks, ds.clone(), prefilter_domain(address_domain));
+    let validated_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ownership_scope = (!address_domain && ds.manifest.uses_stable_row_ids()).then(|| {
+        let (frags, all_have_bitmaps) =
+            DatasetPreFilter::fragment_coverage_for_indices(&ds, index_meta);
+        all_have_bitmaps.then_some(frags)
+    });
+    let (filter, overlay_block) = filter_in_domain_with_validation(
+        source,
+        masks,
+        ds.clone(),
+        target,
+        ownership_scope.flatten(),
+        Some(validated_flag.clone()),
+    );
     let mut prefilter =
         DatasetPreFilter::new_with_filter_future(ds, index_meta, filter, address_domain)
-            .with_exact_mask(exact_flag);
+            .with_exact_mask(exact_flag)
+            .with_validated_filter_flag(validated_flag);
     if let Some(overlay_block) = overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
     }
@@ -726,6 +743,7 @@ pub(crate) fn source_mask_in_domain(
         false,
         metrics,
         dataset.clone(),
+        Some(domain),
     )?;
     let (mask, _) = filter_in_domain(source, PreFilterMasks::default(), dataset, domain);
     Ok(mask)
@@ -751,6 +769,17 @@ fn filter_in_domain(
     ds: Arc<Dataset>,
     target: MaskDomain,
 ) -> (Option<MaskFuture>, Option<RowAddrMask>) {
+    filter_in_domain_with_validation(source, masks, ds, target, None, None)
+}
+
+fn filter_in_domain_with_validation(
+    source: Option<SourceMaskFuture>,
+    masks: PreFilterMasks,
+    ds: Arc<Dataset>,
+    target: MaskDomain,
+    ownership_scope: Option<RoaringBitmap>,
+    validated_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> (Option<MaskFuture>, Option<RowAddrMask>) {
     let PreFilterMasks {
         overlay_block,
         external_mask,
@@ -762,12 +791,47 @@ fn filter_in_domain(
         Some(overlay) => (None, Some(Arc::unwrap_or_clone(overlay.mask))),
         None => (None, None),
     };
+    let can_validate_on_translate = overlay_to_translate.is_none()
+        && overlay_block.is_none()
+        && external_mask.is_none()
+        && domains_differ
+        && target == MaskDomain::RowId;
     let filter: Option<MaskFuture> = match (source, external_mask) {
         (Some(source), external) => {
             let ds = ds.clone();
             Some(
                 async move {
                     let SourceMask { mask, translations } = source.await?;
+                    // When translating a RowAddress AllowList -> RowId with no external/overlay
+                    // mask, restrict to `ownership_scope` before translating so
+                    // `translate_addr_treemap_to_row_ids` proves liveness, deletions, and
+                    // fragment ownership in one pass.
+                    if can_validate_on_translate
+                        && translations.is_none()
+                        && mask.domain == MaskDomain::RowAddress
+                        && let RowAddrMask::AllowList(addrs) = mask.mask.as_ref()
+                    {
+                        let restricted: std::borrow::Cow<'_, RowAddrTreeMap> =
+                            match &ownership_scope {
+                                Some(scope)
+                                    if !addrs.iter().all(|(&fid, _)| scope.contains(fid)) =>
+                                {
+                                    let mut filtered = addrs.clone();
+                                    filtered.retain_fragments(scope.iter());
+                                    std::borrow::Cow::Owned(filtered)
+                                }
+                                _ => std::borrow::Cow::Borrowed(addrs),
+                            };
+                        let row_ids = crate::dataset::rowids::translate_addr_treemap_to_row_ids(
+                            &ds,
+                            restricted.as_ref(),
+                        )
+                        .await?;
+                        if let Some(flag) = validated_flag {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        return Ok(Arc::new(RowAddrMask::from_allowed(row_ids)));
+                    }
                     let translates = needs_translation(&mask)
                         || external.as_ref().is_some_and(&needs_translation);
                     match translations {
@@ -846,6 +910,7 @@ pub(crate) fn build_prefilter_restricted_to_fragments(
     metrics: &ExecutionPlanMetricsSet,
     address_domain: bool,
 ) -> Result<Arc<DatasetPreFilter>> {
+    let target = prefilter_domain(address_domain);
     let (source, _) = source_mask_future(
         context,
         partition,
@@ -853,9 +918,9 @@ pub(crate) fn build_prefilter_restricted_to_fragments(
         masks.external_mask.is_some(),
         metrics,
         ds.clone(),
+        Some(target),
     )?;
-    let (filter, overlay_block) =
-        filter_in_domain(source, masks, ds.clone(), prefilter_domain(address_domain));
+    let (filter, overlay_block) = filter_in_domain(source, masks, ds.clone(), target);
     let mut prefilter =
         DatasetPreFilter::new_restricted_to_fragments(ds, fragments, filter, address_domain);
     if let Some(overlay_block) = overlay_block {
@@ -1051,14 +1116,28 @@ pub(crate) fn scalar_index_prefilter_mask(
     dataset: Arc<Dataset>,
     exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<BoxFuture<'static, Result<DomainMask>>> {
+    scalar_index_prefilter_mask_for_domain(source, partition, context, dataset, exact_flag, None)
+}
+
+pub(crate) fn scalar_index_prefilter_mask_for_domain(
+    source: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+    context: Arc<datafusion::execution::TaskContext>,
+    dataset: Arc<Dataset>,
+    exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    preferred_domain: Option<MaskDomain>,
+) -> Result<BoxFuture<'static, Result<DomainMask>>> {
     if let Some(scalar) = source.downcast_ref::<ScalarIndexExec>() {
-        let mask = scalar.prefilter_mask_with_exactness_future(&context);
+        let mask = scalar.prefilter_mask_with_exactness_for_domain(&context, preferred_domain);
         Ok(async move {
-            let (mask, is_exact) = mask.await?;
+            let (mask, domain, is_exact) = mask.await?;
             if let Some(flag) = exact_flag {
                 flag.store(is_exact, std::sync::atomic::Ordering::Release);
             }
-            Ok(DomainMask::row_addrs(Arc::new(mask)))
+            Ok(DomainMask {
+                mask: Arc::new(mask),
+                domain,
+            })
         }
         .boxed())
     } else {
@@ -2749,6 +2828,7 @@ mod tests {
                         false,
                         &ExecutionPlanMetricsSet::new(),
                         self.dataset.clone(),
+                        None,
                     )
                     .map(|(mask, _)| mask.expect("a filtered MultiMatch field loads a prefilter"))
                 })
