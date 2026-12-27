@@ -17,6 +17,7 @@ use super::super::{
     idx_l0_tail_bytes, idx_l1_partition_count, maintenance_required_error, read_frag_l0_actions,
     read_idx_l0_actions, rebind_frag_root, rebind_idx_root, validate_superblock_base_id,
 };
+use super::l2::selective_l2_frag_compaction;
 use super::select::{
     RangeKey, blocked_packs_for_coalesce, check_frag_compaction_budget, check_l1_merge_budget,
     classify_l1_ranges, find_coalesce_groups, is_pack_underfilled,
@@ -598,7 +599,20 @@ async fn plan_domain_compaction_impl(
                 let l1_count_before = l1_runs.len();
                 let l1_parts_before = frag_l1_partition_count(&l1_runs);
                 let staged_before = staged_paths.len();
-                let (next_packs, next_leaves, mut next_l1) = (l2_packs, l2_leaves, l1_runs);
+                let (next_packs, next_leaves, mut next_l1) = selective_l2_frag_compaction(
+                    object_store,
+                    base_path,
+                    reader,
+                    snapshot_manifest,
+                    None,
+                    uses_stable_row_ids,
+                    l2_packs,
+                    l2_leaves,
+                    l1_runs,
+                    config,
+                    &mut staged_paths,
+                )
+                .await?;
                 let next_l1_parts = frag_l1_partition_count(&next_l1);
                 let made_l2_progress = next_l1.len() < l1_count_before
                     || next_l1_parts < l1_parts_before

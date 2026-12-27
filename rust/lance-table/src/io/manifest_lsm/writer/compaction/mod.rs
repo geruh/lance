@@ -4,6 +4,7 @@
 //! Compaction types, precondition validation, run-budget admission,
 //! partitioned L1 preparation, and atomic superblock application.
 
+mod l2;
 mod plan;
 mod select;
 

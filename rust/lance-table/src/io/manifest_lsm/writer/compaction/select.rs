@@ -251,7 +251,7 @@ pub(super) enum FragWorkKind<'a> {
 }
 
 pub(super) struct FragCompactionCandidate<'a> {
-    cost_bytes: u64,
+    pub(super) cost_bytes: u64,
     priority: (u8, u64, u64),
     pub(super) kind: FragWorkKind<'a>,
 }
