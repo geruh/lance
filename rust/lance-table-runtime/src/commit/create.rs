@@ -9,7 +9,9 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::storage::Path;
 use lance_io::storage::{Storage, StorageParams};
-use lance_table::feature_flags::{CoveringContract, FLAG_TABLE_UUID, ensure_can_write_manifest};
+use lance_table::feature_flags::{
+    CoveringContract, FLAG_MANIFEST_LSM, FLAG_TABLE_UUID, ensure_can_write_manifest,
+};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
 };
@@ -44,6 +46,7 @@ struct CloneSource {
     manifest_location: ManifestLocation,
     new_base_id: u32,
     updated_indices: Vec<IndexMetadata>,
+    rewrote_indices: bool,
 }
 
 /// Mint a `dir_id` that differs from `exclude_dir_id` and whose directory
@@ -230,7 +233,14 @@ pub(super) async fn commit_new_dataset_with_publication(
             ensure_can_write_manifest(&source_manifest)?;
             // Prepare the cloned index metadata now: an uncloneable tagged FRI
             // history must be rejected before anything is written to the target.
-            let indices = if let Some(index_section_pos) = source_manifest.index_section {
+            let indices = if source_manifest.is_lsm() {
+                lance_table::io::manifest_lsm::LsmManifestReader::new(
+                    Arc::clone(&source_store),
+                    source_base_path.clone(),
+                )
+                .resolve_all_indices(&source_manifest)
+                .await?
+            } else if let Some(index_section_pos) = source_manifest.index_section {
                 let reader = source_store.open(&source_manifest_location.path).await?;
                 let section: pb::IndexSection =
                     lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
@@ -256,6 +266,7 @@ pub(super) async fn commit_new_dataset_with_publication(
         }
         let new_base_id =
             lance_table::format::BasePath::unused_id(source_manifest.base_paths.keys().copied())?;
+        let mut rewrote_indices = false;
         // Resolve the new MemWAL identity before relocating any fragment
         // reuse entries, since relocation can spill files into the target.
         for index in &mut indices {
@@ -266,6 +277,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                     source_manifest.version,
                     details.for_new_incarnation(dir_id),
                 )?;
+                rewrote_indices = true;
             }
         }
         let mut updated_indices = Vec::with_capacity(indices.len());
@@ -298,6 +310,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                 .await?;
                 index = relocated;
                 spilled_clone_files.extend(spilled);
+                rewrote_indices = true;
             } else if !*is_shallow {
                 // Deep clone: keep metadata but normalize base to local.
                 index.base_id = None;
@@ -319,6 +332,7 @@ pub(super) async fn commit_new_dataset_with_publication(
             manifest_location: source_manifest_location,
             new_base_id,
             updated_indices,
+            rewrote_indices,
         })
     } else {
         None
@@ -337,7 +351,7 @@ pub(super) async fn commit_new_dataset_with_publication(
     };
 
     let staged = async {
-        let (mut manifest, indices) = if let (
+        let (mut manifest, indices, rebuild_lsm_deep_clone) = if let (
             Operation::Clone {
                 is_shallow,
                 ref_name,
@@ -353,20 +367,41 @@ pub(super) async fn commit_new_dataset_with_publication(
                 manifest_location: source_manifest_location,
                 new_base_id,
                 updated_indices,
+                rewrote_indices,
             }),
         ) = (&transaction.operation, clone_source)
         {
             if *is_shallow {
-                let new_manifest = source_manifest.shallow_clone(
+                let mut new_manifest = source_manifest.shallow_clone(
                     ref_name.clone(),
                     ref_path.clone(),
                     new_base_id,
                     branch_name.clone(),
                     transaction_file.clone(),
                 );
-                (new_manifest, updated_indices)
+                if rewrote_indices && new_manifest.is_lsm() {
+                    let source_reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                        Arc::clone(&source_store),
+                        source_base_path.clone(),
+                    );
+                    let extra_spilled =
+                        lance_table::io::manifest_lsm::rewrite_lsm_shallow_clone_indices(
+                            storage,
+                            base_path,
+                            &source_reader,
+                            &source_manifest,
+                            &mut new_manifest,
+                            &updated_indices,
+                            new_base_id,
+                            &lance_table::io::manifest_lsm::LsmConfig::default(),
+                        )
+                        .await?;
+                    spilled_clone_files.extend(extra_spilled);
+                }
+                (new_manifest, updated_indices, false)
             } else {
                 // Deep clone: build a manifest that references local files (no external bases)
+                let source_is_lsm = source_manifest.is_lsm();
                 let mut new_manifest = source_manifest.clone();
                 if !source_manifest.has_managed_blobs() {
                     let has_blob_v2 = source_manifest
@@ -384,7 +419,19 @@ pub(super) async fn commit_new_dataset_with_publication(
                 new_manifest.index_section = None; // will be rewritten below
                 new_manifest.transaction_file =
                     (!transaction_file.is_empty()).then_some(transaction_file.clone());
-                let mut new_frags = new_manifest.fragments.as_ref().clone();
+                let mut new_frags = if source_is_lsm {
+                    new_manifest.manifest_lsm = None;
+                    new_manifest.reader_feature_flags &= !FLAG_MANIFEST_LSM;
+                    new_manifest.writer_feature_flags &= !FLAG_MANIFEST_LSM;
+                    lance_table::io::manifest_lsm::LsmManifestReader::new(
+                        Arc::clone(&source_store),
+                        source_base_path.clone(),
+                    )
+                    .resolve_all_fragments(&source_manifest)
+                    .await?
+                } else {
+                    new_manifest.fragments.as_ref().clone()
+                };
                 for f in &mut new_frags {
                     for df in f.referenced_lance_files_mut() {
                         df.base_id = None;
@@ -422,12 +469,12 @@ pub(super) async fn commit_new_dataset_with_publication(
                         .await?;
                 }
 
-                (new_manifest, updated_indices)
+                (new_manifest, updated_indices, source_is_lsm)
             }
         } else {
             let (manifest, indices) =
                 transaction.build_manifest(None, vec![], &transaction_file, &build_config)?;
-            (manifest, indices)
+            (manifest, indices, false)
         };
 
         // Branches keep the source UUID. Independent clones inherit only the opt-in.
@@ -443,7 +490,21 @@ pub(super) async fn commit_new_dataset_with_publication(
         if !manifest.uses_non_reusable_field_ids() {
             fix_schema(&mut manifest)?;
         }
-        Ok((manifest, indices))
+        if rebuild_lsm_deep_clone {
+            let lsm_manifest = Box::pin(lance_table::io::manifest_lsm::cutover_flat_to_lsm(
+                storage,
+                base_path,
+                &manifest,
+                &indices,
+                manifest.version,
+                manifest.timestamp_nanos,
+                &lance_table::io::manifest_lsm::LsmConfig::default(),
+            ))
+            .await?;
+            Ok((lsm_manifest, Vec::new()))
+        } else {
+            Ok((manifest, indices))
+        }
     }
     .await;
     let (mut manifest, indices) = match staged {

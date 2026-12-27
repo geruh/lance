@@ -420,6 +420,7 @@ pub(super) async fn load_attempt_indices(
                 | Operation::ReserveFragments { .. }
                 | Operation::UpdateConfig { .. }
                 | Operation::UpdateBases { .. }
+                | Operation::CompactMetadata { .. }
                 | Operation::UpdateMemWalState { .. }
         )
     {

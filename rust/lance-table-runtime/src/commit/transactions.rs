@@ -246,9 +246,9 @@ async fn load_transaction_input(
             .as_ref()
             .and_then(|_| cached.indices.as_ref().and_then(Weak::upgrade));
         if !is_latest
-            || manifest
-                .as_ref()
-                .is_some_and(|manifest| manifest.index_section.is_none() || indices.is_some())
+            || manifest.as_ref().is_some_and(|manifest| {
+                indices.is_some() || (!manifest.is_lsm() && manifest.index_section.is_none())
+            })
         {
             if let Some(manifest) = &manifest {
                 ensure_can_read_manifest(manifest)?;
@@ -425,10 +425,17 @@ pub(super) async fn load_checked_snapshot(
             ),
         });
     }
-    let indices = read_bound_indices(&mut sections, reader.as_ref(), true)
-        .await?
-        .map(Arc::unwrap_or_clone)
-        .unwrap_or_default();
+    let indices = if sections.manifest.is_lsm() {
+        source
+            .lsm_reader()
+            .resolve_all_indices(&sections.manifest)
+            .await?
+    } else {
+        read_bound_indices(&mut sections, reader.as_ref(), true)
+            .await?
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
+    };
     source.view().ensure_branch_exists().await?;
     Ok((sections.manifest, indices))
 }
@@ -473,7 +480,7 @@ async fn finish_transaction(
         TransactionInput::GenerationFallback => None,
     };
     let is_verified = verified.is_some();
-    let (sections, transaction, location, indices, reader) = match verified {
+    let (sections, transaction, location, mut indices, reader) = match verified {
         Some((sections, transaction, indices, reader)) => (
             sections,
             transaction,
@@ -501,12 +508,20 @@ async fn finish_transaction(
         }
     };
     let version = sections.manifest.version;
-    if let Some(indices) = &indices {
-        state
-            .session
-            .observe_index_metadata(&sections.manifest, indices);
-    }
     let manifest = is_latest.then(|| Arc::new(sections.manifest));
+    if let Some(manifest) = &manifest {
+        // An LSM manifest has no inline index section. Bind the index domain
+        // to the same verified publication before rebasing on its coverage.
+        if manifest.is_lsm() {
+            let (resolved, _) = state
+                .read_index_metadata_generation_verified(manifest)
+                .await?;
+            indices = Some(Arc::new(resolved));
+        }
+        if let Some(indices) = &indices {
+            state.session.observe_index_metadata(manifest, indices);
+        }
+    }
     if is_verified
         && matches!(source, TransactionReadSource::SessionCache)
         && let Some(transaction) = &transaction

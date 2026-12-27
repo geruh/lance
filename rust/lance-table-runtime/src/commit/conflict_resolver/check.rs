@@ -8,7 +8,6 @@ use super::*;
 use lance_table::transaction::action::{Footprint, Verdict, Window};
 
 impl<'a> TransactionRebase<'a> {
-    #[allow(dead_code)]
     pub(crate) fn operation(&self) -> &Operation {
         &self.transaction.operation
     }

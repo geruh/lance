@@ -17,10 +17,10 @@ use lance_table::transaction::{
     DataOverlayGroup, FragmentColumnRewrite, Operation, UpdateMode, has_writer_placed_lineage,
 };
 
+use crate::TableView;
 use crate::rowids::{
     RowVersionKind, load_row_id_sequence_from_context, load_row_version_sequence_from_context,
 };
-use crate::{Table, TableView};
 
 fn overlays_have_rows(overlays: &[DataOverlayFile]) -> bool {
     overlays.iter().any(|overlay| match &overlay.coverage {
@@ -37,7 +37,7 @@ pub(super) fn overlay_group_has_rows(group: &DataOverlayGroup) -> bool {
 /// the parent of this attempt. Its fragment metadata also identifies the files
 /// to use if a retry changes the target or its lineage placement.
 pub(super) async fn load_attempt_lineage(
-    table: &Table,
+    table: TableView<'_>,
     operation: &Operation,
 ) -> Result<Option<Arc<SpilledRowLineage>>> {
     if table.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
@@ -71,14 +71,7 @@ pub(super) async fn load_attempt_lineage(
                 .collect();
             let removed: HashSet<_> = removed_fragment_ids.iter().copied().collect();
             if has_carried_ids {
-                load_update_sources(
-                    table.view(),
-                    new_fragments,
-                    &updated,
-                    &removed,
-                    &mut spilled,
-                )
-                .await?;
+                load_update_sources(table, new_fragments, &updated, &removed, &mut spilled).await?;
             }
 
             if let Some(offsets) = offsets_to_stamp {
@@ -129,19 +122,7 @@ pub(super) async fn load_attempt_lineage(
     };
 
     if !targets.is_empty() {
-        load_versions(
-            table.view(),
-            table.manifest.fragments.iter().filter(|f| {
-                targets.contains(&f.id)
-                    && matches!(
-                        f.last_updated_at_version_meta,
-                        Some(RowDatasetVersionMeta::Column)
-                    )
-            }),
-            RowVersionKind::LastUpdatedAt,
-            &mut spilled,
-        )
-        .await?;
+        load_last_updated_at_lineage_into(table, &targets, &mut spilled).await?;
     }
     Ok(Some(Arc::new(spilled)))
 }
@@ -210,20 +191,31 @@ async fn load_last_updated_at_lineage(
         return Ok(SpilledRowLineage::new());
     }
     let mut spilled = SpilledRowLineage::new();
+    load_last_updated_at_lineage_into(view, fragment_ids, &mut spilled).await?;
+    Ok(spilled)
+}
+
+async fn load_last_updated_at_lineage_into(
+    view: TableView<'_>,
+    fragment_ids: &HashSet<u64>,
+    spilled: &mut SpilledRowLineage,
+) -> Result<()> {
+    let mut target_ids: Vec<u64> = fragment_ids.iter().copied().collect();
+    target_ids.sort_unstable();
+    let resolved = view.load_fragments(&target_ids).await?;
     load_versions(
         view,
-        view.manifest.fragments.iter().filter(|f| {
-            fragment_ids.contains(&f.id)
-                && matches!(
-                    f.last_updated_at_version_meta,
-                    Some(RowDatasetVersionMeta::Column)
-                )
+        resolved.iter().filter_map(Option::as_deref).filter(|f| {
+            matches!(
+                f.last_updated_at_version_meta,
+                Some(RowDatasetVersionMeta::Column)
+            )
         }),
         RowVersionKind::LastUpdatedAt,
-        &mut spilled,
+        spilled,
     )
     .await?;
-    Ok(spilled)
+    Ok(())
 }
 
 async fn load_update_sources(
@@ -241,16 +233,61 @@ async fn load_update_sources(
             needed.extend(read_row_ids(bytes)?.iter());
         }
     }
-    let fragments = view.manifest.fragments.as_slice();
-    if needed.is_empty()
-        || !fragments.iter().any(|fragment| {
-            matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
-                || matches!(
+    if needed.is_empty() {
+        return Ok(());
+    }
+    if view.manifest.is_lsm() || view.cached_fragments().is_none() {
+        let mut touched_ids: Vec<u64> = updated.iter().chain(removed.iter()).copied().collect();
+        touched_ids.sort_unstable();
+        touched_ids.dedup();
+        let touched = view.load_fragments(&touched_ids).await?;
+        let touched_refs_iter = touched.iter().filter_map(Option::as_deref);
+        load_row_ids(view, touched_refs_iter.clone(), spilled).await?;
+        let mut touched_refs: Vec<&Fragment> = touched_refs_iter.collect();
+        touched_refs.sort_by_key(|fragment| fragment.id);
+        let (complete, sources) = find_sources(touched_refs, &needed, spilled);
+        if !complete {
+            let all = view.resolve_fragments().await?;
+            let fragments = all.as_slice();
+            load_row_ids(view, fragments.iter(), spilled).await?;
+            let mut ordered: Vec<&Fragment> = fragments.iter().collect();
+            ordered.sort_by_key(|fragment| fragment.id);
+            let (_, sources) = find_sources(ordered, &needed, spilled);
+            return load_versions(
+                view,
+                sources.into_iter().filter(|fragment| {
+                    matches!(
+                        fragment.created_at_version_meta,
+                        Some(RowDatasetVersionMeta::Column)
+                    )
+                }),
+                RowVersionKind::CreatedAt,
+                spilled,
+            )
+            .await;
+        }
+        return load_versions(
+            view,
+            sources.into_iter().filter(|fragment| {
+                matches!(
                     fragment.created_at_version_meta,
                     Some(RowDatasetVersionMeta::Column)
                 )
-        })
-    {
+            }),
+            RowVersionKind::CreatedAt,
+            spilled,
+        )
+        .await;
+    }
+    let fragments = view.resolve_fragments().await?;
+    let fragments = fragments.as_slice();
+    if !fragments.iter().any(|fragment| {
+        matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
+            || matches!(
+                fragment.created_at_version_meta,
+                Some(RowDatasetVersionMeta::Column)
+            )
+    }) {
         return Ok(());
     }
 

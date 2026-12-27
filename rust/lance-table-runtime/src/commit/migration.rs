@@ -65,6 +65,25 @@ pub(super) async fn migrate_manifest(
     Ok(())
 }
 
+pub(super) async fn migrate_fragment_stats(
+    dataset: &Table,
+    fragments: Arc<Vec<Fragment>>,
+    recompute_stats: bool,
+) -> Result<Arc<Vec<Fragment>>> {
+    if !recompute_stats
+        && fragments.iter().all(|f| {
+            f.num_rows().map(|n| n > 0).unwrap_or(false)
+                && f.files.iter().all(|f| f.file_size_bytes.get().is_some())
+        })
+    {
+        return Ok(fragments);
+    }
+
+    migrate_fragments(dataset, &fragments, recompute_stats)
+        .await
+        .map(Arc::new)
+}
+
 #[cfg(test)]
 fn check_storage_version(manifest: &mut Manifest) -> Result<()> {
     lance_table::format::storage_contract::check_manifest_storage_version(manifest)
