@@ -113,6 +113,24 @@ impl<'a> TransactionRebase<'a> {
             } = &mut self.transaction.operation
             && matches!(update_mode, Some(UpdateMode::RewriteRows) | None)
         {
+            let mut lookup_ids: Vec<u64> = updated_fragments
+                .iter()
+                .filter(|updated| {
+                    let Some((read, _)) = self.initial_fragments.get(&updated.id) else {
+                        return false;
+                    };
+                    update_mode.is_some() || is_deletion_only_post_image(updated, read)
+                })
+                .map(|updated| updated.id)
+                .collect();
+            lookup_ids.sort_unstable();
+            lookup_ids.dedup();
+            let loaded_current = dataset.view().load_fragments(&lookup_ids).await?;
+            let current_map: HashMap<u64, &Fragment> = loaded_current
+                .iter()
+                .filter_map(Option::as_deref)
+                .map(|frag| (frag.id, frag))
+                .collect();
             for updated in updated_fragments {
                 let Some((read, _)) = self.initial_fragments.get(&updated.id) else {
                     continue;
@@ -120,7 +138,8 @@ impl<'a> TransactionRebase<'a> {
                 if update_mode.is_none() && !is_deletion_only_post_image(updated, read) {
                     continue;
                 }
-                if let Some(current) = dataset.manifest.find_present_fragment(updated.id) {
+                let current = current_map.get(&updated.id).copied();
+                if let Some(current) = current {
                     // This post-image changes deletions only. A disjoint
                     // overlay can have stamped another row that stays here.
                     updated.last_updated_at_version_meta =
@@ -167,32 +186,40 @@ impl<'a> TransactionRebase<'a> {
                     fragments_to_read.sort_unstable();
                     fragments_to_read.dedup();
                 }
-                // We read the deletion files on the *current* dataset.
-                let files_to_read = dataset
-                    .fragments()
-                    .as_slice()
-                    .iter()
-                    .filter_map(|fragment| {
-                        if fragments_to_read.contains(&fragment.id) {
-                            Some((fragment.id, fragment.deletion_file.clone()))
-                        } else {
-                            None
+                let rewrite_set: HashSet<u64> = fragments_ids_to_rewrite.iter().copied().collect();
+                // We read the deletion files on the *current* dataset (resolving
+                // lazily so Manifest LSM does not read empty inline fragments).
+                let existing_deletion_vecs = futures::stream::iter(fragments_to_read)
+                    .map(|fragment_id| {
+                        let must_exist = rewrite_set.contains(&fragment_id);
+                        async move {
+                            let Some(current) = dataset.resolve_fragment(fragment_id).await? else {
+                                if must_exist {
+                                    return Err(Error::retryable_commit_conflict_source(
+                                        dataset.manifest.version,
+                                        format!(
+                                            "Fragment {fragment_id} disappeared during deletion rebase"
+                                        )
+                                        .into(),
+                                    ));
+                                }
+                                return Ok::<_, Error>(None);
+                            };
+                            let dv = match current.deletion_file {
+                                Some(file) => {
+                                    read_table_deletion_file(dataset, fragment_id, &file).await?
+                                }
+                                None => Arc::new(DeletionVector::NoDeletions),
+                            };
+                            Ok::<_, Error>(Some((fragment_id, dv)))
                         }
-                    })
-                    .collect::<Vec<_>>();
-                let existing_deletion_vecs = futures::stream::iter(files_to_read)
-                    .map(|(fragment_id, deletion_file)| async move {
-                        let dv = match deletion_file {
-                            Some(file) => {
-                                read_table_deletion_file(dataset, fragment_id, &file).await?
-                            }
-                            None => Arc::new(DeletionVector::NoDeletions),
-                        };
-                        Ok::<_, Error>((fragment_id, dv))
                     })
                     .buffered(dataset.state.storage.as_ref().io_parallelism())
                     .try_collect::<Vec<_>>()
-                    .await?;
+                    .await?
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
 
                 // Rows the current version already deleted, by fragment.
                 let mut existing_deletions = RowAddrTreeMap::new();
@@ -384,12 +411,7 @@ impl<'a> TransactionRebase<'a> {
         }
 
         for (fragment_id, coverage) in coverage_by_fragment {
-            let Some(current_fragment) = dataset
-                .fragments()
-                .as_slice()
-                .iter()
-                .find(|f| f.id == fragment_id)
-            else {
+            let Some(current_fragment) = dataset.view().load_fragment(fragment_id).await? else {
                 // The fragment is gone entirely; the overlay is orphaned.
                 return Err(Error::retryable_commit_conflict_source(
                     dataset.manifest.version,
@@ -401,7 +423,7 @@ impl<'a> TransactionRebase<'a> {
                 ));
             };
             let current_deletions =
-                read_fragment_deletion_bitmap(dataset, current_fragment).await?;
+                read_fragment_deletion_bitmap(dataset, current_fragment.as_ref()).await?;
             let initial_deletions = match self.initial_fragments.get(&fragment_id) {
                 Some((initial_fragment, _)) => {
                     read_fragment_deletion_bitmap(dataset, initial_fragment).await?
@@ -605,17 +627,17 @@ impl<'a> TransactionRebase<'a> {
             if dataset.manifest.version != self.transaction.read_version
                 && let Some(read) = &self.read_fragments
             {
+                let current_fragments = dataset.resolve_fragments().await?;
                 let mut rewrites =
-                    Transaction::merge_rewritten_fields(&read.fragments, dataset.fragments());
+                    Transaction::merge_rewritten_fields(&read.fragments, &current_fragments);
                 if let Some(moved) = &read.moved_files {
-                    keep_unmoved_rewrites(&mut rewrites, dataset.fragments(), moved);
+                    keep_unmoved_rewrites(&mut rewrites, &current_fragments, moved);
                 }
                 // A restore can remove or bring back an overlay without
                 // changing any base file. The query path only masks overlays
                 // committed after the build.
                 let read_version = self.transaction.read_version;
-                let historical_overlays = dataset
-                    .fragments()
+                let historical_overlays = current_fragments
                     .iter()
                     .filter(|fragment| {
                         fragment
@@ -625,21 +647,25 @@ impl<'a> TransactionRebase<'a> {
                     })
                     .map(|fragment| fragment.id)
                     .collect::<HashSet<_>>();
-                let current = dataset.view();
+                let current_by_id: HashMap<u64, &Fragment> = current_fragments
+                    .iter()
+                    .map(|fragment| (fragment.id, fragment))
+                    .collect();
                 rewrites.extend(read.fragments.iter().filter_map(|before| {
                     if before.overlays.is_empty() && !historical_overlays.contains(&before.id) {
                         return None;
                     }
-                    let after = current.find_fragment(before.id)?;
+                    let after = *current_by_id.get(&before.id)?;
                     let mut fields = missing_overlay_fields(before, after, read_version);
                     fields.extend(missing_overlay_fields(after, before, read_version));
                     (!fields.is_empty()).then_some((before.id, fields))
                 }));
+                let live_bitmap = dataset.resolve_fragment_bitmap().await?;
                 Transaction::withdraw_in_place_rewrites(
                     new_indices,
                     rewrites,
                     dataset.schema(),
-                    dataset.fragment_bitmap().as_ref(),
+                    live_bitmap.as_ref(),
                     self.current_lineage.as_ref(),
                 );
 
@@ -656,7 +682,7 @@ impl<'a> TransactionRebase<'a> {
                     .collect::<HashMap<_, _>>();
                 let mut revived_fragments = RoaringBitmap::new();
                 // Both deletion files are addressable through the current dataset.
-                for current in dataset.fragments().iter() {
+                for current in current_fragments.iter() {
                     if covered_fragments.contains(current.id as u32)
                         && let Some(previous) = previously_deleted_fragments.get(&current.id)
                         && revives_rows(

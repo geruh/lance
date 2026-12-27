@@ -21,6 +21,8 @@ pub(super) struct RowHistory {
     // First mutation of fragments absent at the staged read version.
     first_new_changes: HashMap<u64, u64>,
     superseded: Vec<(u64, u64, Option<DeletionFile>)>,
+    // Defer unhydrated LSM fragment checks until check_row_history can batch-resolve them.
+    pending_uncached_changes: Vec<(u64, u64, Option<DeletionFile>, bool)>,
     check_intermediate_keys: Option<bool>,
     // Keep the existing precedence of incompatible transaction pairs.
     key_error: Option<Error>,
@@ -35,6 +37,7 @@ impl RowHistory {
             inherited_stamps_to_check: HashMap::new(),
             first_new_changes: HashMap::new(),
             superseded: Vec::new(),
+            pending_uncached_changes: Vec::new(),
             check_intermediate_keys: None,
             key_error: None,
         })
@@ -45,6 +48,65 @@ impl RowHistory {
             .entry(version)
             .or_default()
             .push(fragment.clone());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_fragment_change(
+        &mut self,
+        id: u64,
+        version: u64,
+        deletion_file: Option<DeletionFile>,
+        touched: bool,
+        read_fragment_deletion: Option<bool>,
+        keys: Option<&KeyExistenceFilter>,
+        affected_rows: Option<&RowAddrTreeMap>,
+    ) {
+        // A concurrent restore can introduce an inserted key in any fragment.
+        // Standalone callers can check the newest version first. A mask
+        // equal to the read snapshot may have restored an earlier deletion.
+        let may_revive_key = keys.is_some()
+            && match read_fragment_deletion {
+                Some(has_deletion) => has_deletion,
+                None if self.inserted_row_count == Some(0) => false,
+                None => {
+                    self.first_new_changes
+                        .entry(id)
+                        .and_modify(|first| *first = (*first).min(version))
+                        .or_insert(version);
+                    true
+                }
+            };
+        if !touched && !may_revive_key {
+            return;
+        }
+        let next = (version, deletion_file);
+        let last = match self.latest.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(next);
+                return;
+            }
+        };
+        let (earlier_version, earlier_file) = if version > last.0 {
+            std::mem::replace(last, next)
+        } else {
+            next
+        };
+        if earlier_file == last.1 {
+            return;
+        }
+        let check_keys = may_revive_key
+            && keys.is_some_and(|filter| {
+                *self.check_intermediate_keys.get_or_insert_with(|| {
+                    self.inserted_row_count != Some(0)
+                        && !proves_no_inserts(self.read.schema(), filter)
+                })
+            });
+        let may_delete_row = earlier_file.is_some()
+            && affected_rows.is_some_and(|rows| rows.get(&(id as u32)).is_some());
+        if check_keys || may_delete_row {
+            self.superseded.push((id, earlier_version, earlier_file));
+        }
     }
 }
 
@@ -150,58 +212,39 @@ impl TransactionRebase<'_> {
         else {
             return;
         };
+        let uncached_lsm = keys.is_some() && history.read.view().cached_fragments().is_none();
         for fragment in updated_fragments {
             let id = fragment.id;
-            // A concurrent restore can introduce an inserted key in any fragment.
-            // Standalone callers can check the newest version first. A mask
-            // equal to the read snapshot may have restored an earlier deletion.
             let touched = self.affected_rows.is_some() && self.initial_fragments.contains_key(&id);
-            let may_revive_key = keys.is_some()
-                && match history.read.view().find_fragment(id) {
-                    Some(read) => read.deletion_file.is_some(),
-                    None if history.inserted_row_count == Some(0) => false,
-                    None => {
-                        history
-                            .first_new_changes
-                            .entry(id)
-                            .and_modify(|first| *first = (*first).min(version))
-                            .or_insert(version);
-                        true
-                    }
-                };
-            if !touched && !may_revive_key {
+            if uncached_lsm {
+                history.pending_uncached_changes.push((
+                    id,
+                    version,
+                    fragment.deletion_file.clone(),
+                    touched,
+                ));
                 continue;
             }
-            let next = (version, fragment.deletion_file.clone());
-            let last = match history.latest.entry(id) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    entry.insert(next);
-                    continue;
-                }
-            };
-            let (earlier_version, earlier_file) = if version > last.0 {
-                std::mem::replace(last, next)
-            } else {
-                next
-            };
-            if earlier_file == last.1 {
-                continue;
-            }
-            let check_keys = may_revive_key
-                && keys.is_some_and(|filter| {
-                    *history.check_intermediate_keys.get_or_insert_with(|| {
-                        history.inserted_row_count != Some(0)
-                            && !proves_no_inserts(history.read.schema(), filter)
-                    })
-                });
-            let may_delete_row = earlier_file.is_some()
-                && self
-                    .affected_rows
-                    .is_some_and(|rows| rows.get(&(id as u32)).is_some());
-            if check_keys || may_delete_row {
-                history.superseded.push((id, earlier_version, earlier_file));
-            }
+            let read_fragment_deletion = keys
+                .is_some()
+                .then(|| {
+                    history
+                        .read
+                        .view()
+                        .cached_fragments()
+                        .and_then(|frags| crate::table::find_fragment_in_slice(frags, id))
+                        .map(|read| read.deletion_file.is_some())
+                })
+                .flatten();
+            history.record_fragment_change(
+                id,
+                version,
+                fragment.deletion_file.clone(),
+                touched,
+                read_fragment_deletion,
+                keys,
+                self.affected_rows,
+            );
         }
     }
 
@@ -213,6 +256,43 @@ impl TransactionRebase<'_> {
         };
         if let Some(error) = history.key_error.take() {
             return Err(error);
+        }
+        let pending = std::mem::take(&mut history.pending_uncached_changes);
+        if !pending.is_empty() {
+            let keys = match &self.transaction.operation {
+                Operation::Update {
+                    inserted_rows_filter,
+                    ..
+                } => inserted_rows_filter.as_ref(),
+                _ => None,
+            };
+            let mut pending_ids: Vec<u64> = pending.iter().map(|(id, _, _, _)| *id).collect();
+            pending_ids.sort_unstable();
+            pending_ids.dedup();
+            let resolved = history
+                .read
+                .view()
+                .resolve_fragments_by_ids(&pending_ids)
+                .await?;
+            let read_deletions: HashMap<u64, bool> = pending_ids
+                .into_iter()
+                .zip(resolved)
+                .filter_map(|(id, frag)| {
+                    frag.map(|fragment| (id, fragment.deletion_file.is_some()))
+                })
+                .collect();
+            for (id, version, deletion_file, touched) in pending {
+                let read_fragment_deletion = read_deletions.get(&id).copied();
+                history.record_fragment_change(
+                    id,
+                    version,
+                    deletion_file,
+                    touched,
+                    read_fragment_deletion,
+                    keys,
+                    self.affected_rows,
+                );
+            }
         }
         let parallelism = dataset.state.storage.io_parallelism();
         let conflict = |id, version| {
@@ -228,17 +308,40 @@ impl TransactionRebase<'_> {
             let parent_version = version.checked_sub(1).ok_or_else(|| {
                 Error::invalid_input("A committed fragment change must have a positive version")
             })?;
-            let (parent, _) = read_rebase_parent_manifest(dataset, parent_version)
-                .await
-                .map_err(|error| {
-                    Error::retryable_commit_conflict_source(
-                        version,
-                        format!("Cannot verify retained row versions at parent {parent_version}: {error}").into(),
+            let propagate_or_conflict = |error| match error {
+                Error::CorruptFile { .. }
+                | Error::InvalidInput { .. }
+                | Error::NotFound { .. }
+                | Error::IO { .. } => error,
+                other => Error::retryable_commit_conflict_source(
+                    version,
+                    format!(
+                        "Cannot verify retained row versions at parent {parent_version}: {other}"
                     )
-                })?;
+                    .into(),
+                ),
+            };
+            let (parent, parent_location) = read_rebase_parent_manifest(dataset, parent_version)
+                .await
+                .map_err(propagate_or_conflict)?;
+            let mut ids: Vec<u64> = fragments.iter().map(|fragment| fragment.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut parent_table = dataset.clone();
+            parent_table.set_manifest(Arc::new(parent), parent_location);
+            let resolved = parent_table
+                .view()
+                .resolve_fragments_by_ids(&ids)
+                .await
+                .map_err(propagate_or_conflict)?;
+            let previous_by_id: HashMap<u64, Fragment> = ids
+                .into_iter()
+                .zip(resolved)
+                .filter_map(|(id, frag)| frag.map(|fragment| (id, fragment)))
+                .collect();
             for fragment in fragments {
-                if !parent
-                    .find_present_fragment(fragment.id)
+                if !previous_by_id
+                    .get(&fragment.id)
                     .is_some_and(|previous| is_deletion_only_post_image(&fragment, previous))
                 {
                     return Err(conflict(fragment.id, version));
@@ -277,8 +380,8 @@ impl TransactionRebase<'_> {
             // actual mask preceding this change. A delete from newly
             // written rows only shrinks the visible key domain.
             let original = baseline
-                .view()
-                .find_fragment(id)
+                .resolve_fragment(id)
+                .await?
                 .ok_or_else(|| conflict(id, version))?;
             if deletion_mask_shrank(
                 original.deletion_file.as_ref(),

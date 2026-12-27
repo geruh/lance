@@ -13,11 +13,12 @@ use lance_io::storage::{BackendIdentity, Path, Storage};
 use lance_table::feature_flags::{
     FLAG_DELETION_FILES, FLAG_MANIFEST_LSM, FLAG_UNSTABLE_DATA_OVERLAY_FILES,
 };
-use lance_table::format::{Fragment, IndexMetadata, LsmSuperblockLocation, Manifest};
-use lance_table::io::commit::ManifestLocation;
+use lance_table::format::{Fragment, IndexMetadata, LsmSuperblockLocation, Manifest, pb};
+use lance_table::io::commit::{CommitError, ManifestLocation};
 use roaring::RoaringBitmap;
 
-use super::{TableState, TableView};
+use super::{Table, TableState, TableView};
+use crate::commit::{CommitOutcome, verify_commit_outcome};
 use crate::fragment::FileFragment;
 use lance_core::utils::deletion::OffsetMapper;
 
@@ -1233,6 +1234,198 @@ impl<'a> TableView<'a> {
     }
 }
 
+impl Table {
+    /// Upgrade a Flat manifest snapshot in place to Manifest LSM (`v -> v + 1`),
+    /// preserving the table's existing manifest naming scheme and committing via its
+    /// configured [`CommitHandler`].
+    ///
+    /// Returns `Ok(())` without writing if the table is already in LSM format.
+    pub async fn upgrade_manifest_to_lsm(
+        &mut self,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<()> {
+        if self.manifest.is_lsm() {
+            return Ok(());
+        }
+        let cfg = config.unwrap_or_default();
+        let indices = self.load_index_metadata().await?;
+        let now_nanos = chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .and_then(|n| u128::try_from(n).ok())
+            .unwrap_or(0);
+        let mut next_manifest = lance_table::io::manifest_lsm::cutover_flat_to_lsm(
+            &self.state.storage,
+            &self.state.base,
+            &self.manifest,
+            indices.as_ref(),
+            self.manifest.version + 1,
+            now_nanos,
+            &cfg,
+        )
+        .await?;
+        let naming_scheme = self.state.manifest_location.naming_scheme;
+        let committed_loc = self
+            .state
+            .commit_handler
+            .commit(
+                &mut next_manifest,
+                None,
+                &self.state.base,
+                &self.state.storage,
+                lance_table::io::commit::write_manifest_file_to_path,
+                naming_scheme,
+                None,
+            )
+            .await
+            .map_err(|e| match e {
+                CommitError::CommitConflict => Error::commit_conflict_source(
+                    next_manifest.version,
+                    "concurrent commit conflicted with flat-to-LSM cutover".into(),
+                ),
+                CommitError::OtherError(err) => err,
+            })?;
+        self.state
+            .set_manifest(&mut self.manifest, Arc::new(next_manifest), committed_loc);
+        Ok(())
+    }
+
+    /// Run single-domain Watermark Compaction (`Frag` or `Idx`) on a Manifest LSM table,
+    /// retrying CAS publication against concurrent appends/deletes without recomputing SSTs
+    /// and preserving post-watermark `l0_tail` deltas.
+    ///
+    /// Returns `Ok(true)` if a compaction commit was published, or `Ok(false)` if there was
+    /// nothing to compact or a concurrent compactor/reset invalidated preconditions.
+    pub async fn compact_metadata(
+        &mut self,
+        domain: lance_table::format::LsmDomain,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<bool> {
+        const MAX_COMPACT_CAS_RETRIES: usize = 16;
+        if !self.manifest.is_lsm() {
+            return Err(Error::invalid_input(
+                "compact_metadata requires a Manifest LSM table (FLAG_MANIFEST_LSM)",
+            ));
+        }
+        let cfg = config.unwrap_or_default();
+        let reader = self.lsm_reader();
+        let Some(plan) = lance_table::io::manifest_lsm::plan_domain_compaction(
+            &self.state.storage,
+            &self.state.base,
+            &reader,
+            &self.manifest,
+            domain,
+            &cfg,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+
+        let tx_uuid = uuid::Uuid::new_v4().to_string();
+        for attempt in 0..MAX_COMPACT_CAS_RETRIES {
+            let now_nanos = chrono::Utc::now()
+                .timestamp_nanos_opt()
+                .and_then(|n| u128::try_from(n).ok())
+                .unwrap_or(0);
+            let latest_sb = reader.load_superblock(&self.manifest).await?;
+            let Some(mut compacted) = lance_table::io::manifest_lsm::build_compacted_manifest(
+                &self.state.storage,
+                &self.state.base,
+                &self.manifest,
+                &latest_sb,
+                &plan,
+                now_nanos,
+            )
+            .await?
+            else {
+                return Ok(false);
+            };
+
+            let mut tx = lance_table::transaction::Transaction::new(
+                plan.read_version,
+                plan.to_operation(),
+                None,
+            );
+            tx.uuid.clone_from(&tx_uuid);
+            let pb_tx = pb::Transaction::try_from(&tx)?;
+            let naming_scheme = self.state.manifest_location.naming_scheme;
+            self.view().ensure_branch_exists().await?;
+            let error = match self
+                .state
+                .commit_handler
+                .commit(
+                    &mut compacted,
+                    None,
+                    &self.state.base,
+                    &self.state.storage,
+                    lance_table::io::commit::write_manifest_file_to_path,
+                    naming_scheme,
+                    Some(pb_tx.into()),
+                )
+                .await
+            {
+                Ok(committed_loc) => {
+                    self.view().ensure_branch_exists().await?;
+                    self.state
+                        .set_manifest(&mut self.manifest, Arc::new(compacted), committed_loc);
+                    return Ok(true);
+                }
+                Err(error) => error,
+            };
+            let outcome = verify_commit_outcome(
+                &self.state.storage,
+                self.state.commit_handler.as_ref(),
+                &self.state.base,
+                compacted.version,
+                Some(naming_scheme),
+                &tx,
+                None,
+            )
+            .await;
+            self.view().ensure_branch_exists().await?;
+            match outcome {
+                CommitOutcome::Ours { manifest, location } => {
+                    self.state
+                        .set_manifest(&mut self.manifest, Arc::from(manifest), location);
+                    if let CommitError::OtherError(err) = error
+                        && self
+                            .state
+                            .commit_handler
+                            .propagate_commit_error_after_success()
+                    {
+                        return Err(err);
+                    }
+                    return Ok(true);
+                }
+                CommitOutcome::Unknown | CommitOutcome::Absent => {
+                    return Err(Error::commit_status_unknown_source(
+                        compacted.version,
+                        Box::new(Error::from(error)),
+                    ));
+                }
+                CommitOutcome::Foreign { .. } => {}
+            }
+            match error {
+                CommitError::CommitConflict if attempt + 1 < MAX_COMPACT_CAS_RETRIES => {
+                    self.checkout_latest().await?;
+                }
+                CommitError::CommitConflict => {
+                    return Err(Error::commit_conflict_source(
+                        compacted.version,
+                        format!(
+                            "CompactMetadata exceeded {MAX_COMPACT_CAS_RETRIES} CAS retry attempts"
+                        )
+                        .into(),
+                    ));
+                }
+                CommitError::OtherError(err) => return Err(err),
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
 #[cfg(test)]
 mod lsm_cache_tests {
     use super::*;

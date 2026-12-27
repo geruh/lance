@@ -119,7 +119,7 @@ pub(super) async fn cleanup_spilled_clone_files(storage: &Storage, spilled_files
 
 /// Who owns the manifest at a version, checked after a failed commit attempt.
 #[derive(Debug)]
-pub(super) enum CommitOutcome {
+pub enum CommitOutcome {
     /// The manifest at the version is the one this attempt wrote: the commit
     /// actually landed even though the store reported a failure (e.g. the
     /// response to a successful conditional PUT was lost and an internal
@@ -154,7 +154,7 @@ const COMMIT_VERIFICATION_ATTEMPTS: u32 = 3;
 ///
 /// Never returns an error. Read failures and non-definitive not-found results
 /// are retried briefly, then collapse to [`CommitOutcome::Unknown`].
-pub(super) async fn verify_commit_outcome(
+pub async fn verify_commit_outcome(
     storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
@@ -203,6 +203,11 @@ pub(super) async fn verify_commit_outcome(
                                 manifest: Box::new(manifest),
                                 location,
                             }
+                        } else if manifest.is_lsm()
+                            && !transaction.uuid.is_empty()
+                            && committed_transaction.uuid == transaction.uuid
+                        {
+                            CommitOutcome::Unknown
                         } else {
                             let duplicate_append = keyed_append.is_some_and(|(key, _)| {
                                 matches!(
@@ -611,6 +616,8 @@ async fn publish_manifest(
     );
 
     manifest.update_max_fragment_id();
+
+    let indices = if manifest.is_lsm() { None } else { indices };
 
     match attempted {
         Some((attempted, submitted, Some(initial_publication))) => {

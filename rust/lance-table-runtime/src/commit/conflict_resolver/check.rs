@@ -8,6 +8,11 @@ use super::*;
 use lance_table::transaction::action::{Footprint, Verdict, Window};
 
 impl<'a> TransactionRebase<'a> {
+    #[allow(dead_code)]
+    pub(crate) fn operation(&self) -> &Operation {
+        &self.transaction.operation
+    }
+
     pub fn check_txn(&mut self, other_transaction: &Transaction, other_version: u64) -> Result<()> {
         // Either order: the claim was checked without the write's data.
         let ours = &self.transaction.operation;
@@ -121,11 +126,34 @@ impl<'a> TransactionRebase<'a> {
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
     ) -> Result<()> {
+        self.check_txns_with_fragments(since, latest, committed, None, None)
+    }
+
+    /// Like [`Self::check_txns`], supplying preloaded fragment lookups for
+    /// externalized manifests (such as Manifest LSM) whose `Manifest.fragments`
+    /// is empty.
+    pub fn check_txns_with_fragments(
+        &mut self,
+        since: &Manifest,
+        latest: &Manifest,
+        committed: &[(u64, &Transaction)],
+        since_fragments: Option<HashMap<u64, Fragment>>,
+        latest_fragments: Option<HashMap<u64, Fragment>>,
+    ) -> Result<()> {
         // On a retry `since` is newer than what this transaction read, but it
         // was already checked against what came before.
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
-            let pending = Footprint::of(&self.transaction, since);
-            return self.check_window(&pending, since, latest, committed, |_| true);
+            let pending =
+                Footprint::of_with_fragments(&self.transaction, since, since_fragments.as_ref());
+            return self.check_window(
+                &pending,
+                since,
+                latest,
+                committed,
+                |_| true,
+                since_fragments,
+                latest_fragments,
+            );
         }
         if let Operation::Append { fragments } = &self.transaction.operation
             && let Some((version, readded_by)) =
@@ -143,10 +171,19 @@ impl<'a> TransactionRebase<'a> {
         // most named commits skip building it.
         let mut windowed = false;
         if (0..committed.len()).any(is_action_set) {
-            let pending = Footprint::of(&self.transaction, since);
+            let pending =
+                Footprint::of_with_fragments(&self.transaction, since, since_fragments.as_ref());
             windowed = !pending.is_opaque();
             if windowed {
-                self.check_window(&pending, since, latest, committed, is_action_set)?;
+                self.check_window(
+                    &pending,
+                    since,
+                    latest,
+                    committed,
+                    is_action_set,
+                    since_fragments,
+                    latest_fragments,
+                )?;
             }
         }
         for (index, &(version, transaction)) in committed.iter().enumerate() {
@@ -164,6 +201,7 @@ impl<'a> TransactionRebase<'a> {
     /// `stated` picks did. The rest count toward the window but state nothing,
     /// so a change is never blamed on one commit while others could have made
     /// it. A compatible action set is adapted here as the verdict says.
+    #[allow(clippy::too_many_arguments)]
     fn check_window(
         &mut self,
         pending: &Footprint,
@@ -171,6 +209,8 @@ impl<'a> TransactionRebase<'a> {
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
         stated: impl Fn(usize) -> bool,
+        since_fragments: Option<HashMap<u64, Fragment>>,
+        latest_fragments: Option<HashMap<u64, Fragment>>,
     ) -> Result<()> {
         let Some(&(latest_version, _)) = committed.last() else {
             return Ok(());
@@ -183,13 +223,20 @@ impl<'a> TransactionRebase<'a> {
             .enumerate()
             .map(|(index, (_, transaction))| {
                 if stated(index) {
-                    Footprint::of(transaction, since)
+                    Footprint::of_with_fragments(transaction, since, since_fragments.as_ref())
                 } else {
                     Footprint::default()
                 }
             })
             .collect();
-        match pending.check(&Window::new(since, latest, footprints)) {
+        let window = Window::with_external_fragments(
+            since,
+            latest,
+            footprints,
+            since_fragments,
+            latest_fragments,
+        );
+        match pending.check(&window) {
             Verdict::Compatible(rebase) => {
                 if let Operation::CompositeOperation(composite_operation) =
                     &mut self.transaction.operation
@@ -1527,6 +1574,7 @@ impl<'a> TransactionRebase<'a> {
             return Err(wrong_operation_err(&self.transaction.operation));
         };
         match &other_transaction.operation {
+            // Another compaction of the same domain or a base-reset invalidates our parent root.
             Operation::CompactMetadata {
                 domain: their_domain,
                 ..
@@ -1539,6 +1587,9 @@ impl<'a> TransactionRebase<'a> {
             Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
+            // Normal delta operations and compactions of the other domain never conflict
+            // logically; the compactor re-validates its 3-way parent-state precondition
+            // against the latest Commit Pointer before publishing.
             _ => Ok(()),
         }
     }

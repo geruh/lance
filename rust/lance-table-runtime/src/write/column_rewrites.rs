@@ -41,14 +41,22 @@ pub async fn materialize_column_rewrites(
         return Ok(Vec::new());
     }
 
-    let needed_ids: HashSet<u64> = rewrites.iter().map(|r| r.fragment_id).collect();
-    let existing_fragments: HashMap<u64, &Fragment> = view
-        .manifest
-        .fragments
-        .iter()
-        .filter(|fragment| needed_ids.contains(&fragment.id))
-        .map(|fragment| (fragment.id, fragment))
-        .collect();
+    let mut needed_ids: Vec<u64> = rewrites.iter().map(|r| r.fragment_id).collect();
+    needed_ids.sort_unstable();
+    needed_ids.dedup();
+    let resolved = view.resolve_fragments_by_ids(&needed_ids).await?;
+    let mut existing_fragments: HashMap<u64, Fragment> = HashMap::with_capacity(resolved.len());
+    for (id, found) in needed_ids.into_iter().zip(resolved) {
+        if let Some(fragment) = found {
+            if fragment.id != id {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!("Expected fragment {id}, resolved {}", fragment.id),
+                ));
+            }
+            existing_fragments.insert(id, fragment);
+        }
+    }
 
     let stable_row_ids = view.manifest.uses_stable_row_ids();
     let spilled_lineage = if stable_row_ids {
@@ -67,7 +75,7 @@ pub async fn materialize_column_rewrites(
                     rewrite.fragment_id, view.manifest.version
                 ))
             })?;
-        let mut fragment = (*original).clone();
+        let mut fragment = original.clone();
         rewrite.apply_to_fragment(
             &mut fragment,
             current_version,

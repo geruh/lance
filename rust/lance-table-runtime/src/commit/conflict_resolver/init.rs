@@ -84,12 +84,23 @@ impl<'a> TransactionRebase<'a> {
             // settled by checking its footprint against the manifests, not
             // from collected rebase state.
             | Operation::CompositeOperation(_) => {
-                let is_create_index =
-                    matches!(transaction.operation, Operation::CreateIndex { .. });
-                let read_fragments = is_create_index.then(|| ReadFragments {
-                    fragments: dataset.fragments().clone(),
-                    moved_files: None,
-                });
+                let is_create_index = matches!(
+                    &transaction.operation,
+                    Operation::CreateIndex { new_indices, .. } if !new_indices.is_empty()
+                );
+                // Avoid eagerly hydrating all fragment L2 packs on uncontended LSM commits
+                // or DropIndex (`new_indices` is empty). `with_read_version_dataset` supplies
+                // `read_fragments` when concurrent transactions actually require rebasing.
+                let read_fragments = if is_create_index
+                    && (dataset.view().cached_fragments().is_some() || row_read.is_some())
+                {
+                    Some(ReadFragments {
+                        fragments: dataset.resolve_fragments().await?,
+                        moved_files: None,
+                    })
+                } else {
+                    None
+                };
                 let read_schema = is_create_index.then(|| dataset.schema().clone());
                 let frag_reuse_base = match &transaction.operation {
                     Operation::CreateIndex { new_indices, .. }
@@ -342,11 +353,11 @@ impl<'a> TransactionRebase<'a> {
     /// checks, and to name the fields an action set's conflict message
     /// mentions. The submitting handle may already be newer, hiding rewritten
     /// columns or removed fields when compared with the latest version.
-    pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
-        match self.transaction.operation {
-            Operation::CreateIndex { .. } => {
+    pub(crate) async fn with_read_version_dataset(mut self, dataset: &Table) -> Result<Self> {
+        match &self.transaction.operation {
+            Operation::CreateIndex { new_indices, .. } if !new_indices.is_empty() => {
                 self.read_fragments = Some(ReadFragments {
-                    fragments: dataset.fragments().clone(),
+                    fragments: dataset.resolve_fragments().await?,
                     moved_files: None,
                 });
                 self.read_schema = Some(dataset.schema().clone());
@@ -356,7 +367,7 @@ impl<'a> TransactionRebase<'a> {
             }
             _ => {}
         }
-        self
+        Ok(self)
     }
 
     pub async fn load_current_lineage(&mut self, dataset: &Table) -> Result<()> {
@@ -373,7 +384,7 @@ impl<'a> TransactionRebase<'a> {
         };
         let ledger = crate::frag_reuse::decode_frag_reuse_ledger(dataset, entry).await?;
         self.current_lineage = Some(TaggedLineage::new(entry, Some(Arc::new(ledger))));
-        self.current_live = Some(dataset.fragment_bitmap().as_ref().clone());
+        self.current_live = Some(dataset.resolve_fragment_bitmap().await?.as_ref().clone());
         self.current_schema = Some(dataset.schema().clone());
         Ok(())
     }
@@ -795,13 +806,17 @@ async fn initial_fragments_for_rebase(
         Cow::Borrowed(dataset)
     };
 
-    Ok(dataset
-        .fragments()
-        .iter()
-        .filter(|fragment| {
-            // Check if the fragment is modified by the transaction.
-            modified_fragment_ids.contains(&fragment.id)
+    if modified_fragment_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = modified_fragment_ids.iter().copied().collect::<Vec<_>>();
+    let loaded = dataset.view().load_fragments(&ids).await?;
+    Ok(loaded
+        .into_iter()
+        .flatten()
+        .map(|fragment| {
+            let fragment = fragment.into_owned();
+            (fragment.id, (fragment, false))
         })
-        .map(|fragment| (fragment.id, (fragment.clone(), false)))
         .collect())
 }
