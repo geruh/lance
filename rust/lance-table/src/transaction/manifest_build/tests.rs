@@ -2179,6 +2179,46 @@ fn dropping_the_last_independent_entry_clears_its_bit(
     assert_eq!(final_indices.len(), usize::from(keep_remaining));
 }
 
+#[rstest]
+#[case::future_id(2, Some(1), Some(vec![0, 1, 2]), false)]
+#[case::never_allocated(0, None, Some(vec![0]), false)]
+#[case::legacy_inferred_max(2, None, Some(vec![1]), true)]
+#[case::reserved_or_retired(1, Some(3), Some(vec![0, 2, 3]), true)]
+#[case::empty(0, None, Some(vec![]), true)]
+#[case::legacy_no_bitmap(1, None, None, true)]
+fn create_index_bounds_coverage_by_allocated_fragment_ids(
+    #[case] live: u64,
+    #[case] max_fragment_id: Option<u32>,
+    #[case] coverage: Option<Vec<u32>>,
+    #[case] accepted: bool,
+) {
+    let mut parent = sample_manifest_with_fragments(0..live);
+    parent.max_fragment_id = max_fragment_id;
+    let mut index = sample_index_metadata("id_idx");
+    index.fragment_bitmap = coverage.map(RoaringBitmap::from_iter);
+    let tx = Transaction::new(
+        parent.version,
+        Operation::CreateIndex {
+            new_indices: vec![index.clone()],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let result = tx.build_manifest(Some(&parent), vec![], "index", &default_build_config());
+    if accepted {
+        let (_, indices) = result.unwrap();
+        assert_eq!(indices[0].fragment_bitmap, index.fragment_bitmap);
+    } else {
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string().contains("cannot cover fragment id"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("max_fragment_id"), "{err}");
+    }
+}
+
 #[test]
 fn test_create_index_build_manifest_keeps_unremoved_same_name_indices() {
     let manifest = sample_manifest();

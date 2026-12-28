@@ -1253,10 +1253,8 @@ impl Transaction {
         // must never name two different sets of rows, or per-fragment state keyed
         // by id (caches, deletion files, row addresses) can be attributed to the
         // wrong rows.
-        let mut fragment_id = current_manifest
-            .and_then(|m| m.max_fragment_id())
-            .map(|id| id + 1)
-            .unwrap_or(0);
+        let max_fragment_id = current_manifest.and_then(Manifest::max_fragment_id);
+        let mut fragment_id = max_fragment_id.map_or(0, |id| id + 1);
         let mut final_fragments = Vec::new();
         // Only the labels this operation introduces or changes; fragments and
         // segments carried over from the current manifest are already valid,
@@ -1360,6 +1358,19 @@ impl Transaction {
                 });
                 for new_index in new_indices {
                     new_index.validate_covering_fields()?;
+                    // Retired IDs can remain covered. An unallocated ID would silently
+                    // make a later append look indexed without ever indexing its rows.
+                    if let Some(id) = new_index
+                        .fragment_bitmap
+                        .as_ref()
+                        .and_then(RoaringBitmap::max)
+                        && max_fragment_id.is_none_or(|max| u64::from(id) > max)
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "Index '{}' cannot cover fragment id {id} with max_fragment_id {max_fragment_id:?}",
+                            new_index.name
+                        )));
+                    }
                 }
                 // Every entry is a segment this commit publishes, whether a new
                 // build, a delta, a merge or a remap carrying its source's

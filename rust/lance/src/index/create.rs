@@ -491,6 +491,18 @@ fn execute_segment<'a>(
         )
         .await?;
 
+        // Preprocessed training skips the fragment scan. Check the selection
+        // against the build snapshot before a concurrent append can claim an ID.
+        if train
+            && options.preprocessed_data.is_some()
+            && let Some(ids) = &options.fragments
+        {
+            let live = dataset.fragment_bitmap();
+            if let Some(id) = ids.iter().find(|&&id| !live.contains(id)) {
+                return Err(Error::invalid_input(format!("No fragment with id {id}")));
+            }
+        }
+
         // A definition does not record supplied centroids, so deferring would
         // silently train a different model later.
         if !train
@@ -3932,6 +3944,96 @@ mod tests {
             reopened.count_rows(Some(predicate.into())).await.unwrap(),
             1
         );
+    }
+
+    #[rstest]
+    #[case::future_id(false, true)]
+    #[case::future_id_after_append(true, true)]
+    #[case::valid_after_append(true, false)]
+    #[tokio::test]
+    async fn preprocessed_index_cannot_claim_future_fragment(
+        #[values(false, true)] staged: bool,
+        #[case] concurrent_append: bool,
+        #[case] claim_future: bool,
+    ) {
+        let batch = create_text_batch(0, 8);
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema.clone()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.manifest().max_fragment_id(), Some(1));
+        let before = dataset.version_id();
+        let mut scan = dataset.scan();
+        scan.with_row_address();
+        scan.project_with_transform(&[("value", "id")]).unwrap();
+        let training = scan.try_into_batch().await.unwrap();
+        let training_schema = training.schema();
+        let reader = RecordBatchIterator::new([Ok(training)], training_schema);
+
+        // The new fragment may exist at commit time, but the training rows
+        // came from a snapshot that only had fragments 0 and 1.
+        let mut writer = dataset.clone();
+        if concurrent_append {
+            writer
+                .append(
+                    RecordBatchIterator::new([Ok(create_text_batch(8, 12))], schema),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
+        let fragments = if claim_future {
+            vec![0, 1, 2]
+        } else {
+            vec![0, 1]
+        };
+        let mut builder =
+            CreateIndexBuilder::new(&mut dataset, &["id"], IndexType::Bitmap, &params)
+                .fragments(fragments)
+                .preprocessed_data(Box::new(reader));
+        let result = if staged {
+            builder.execute_uncommitted().await
+        } else {
+            builder.await
+        };
+        if !claim_future {
+            let segment = result.unwrap();
+            if staged {
+                dataset
+                    .commit_existing_index_segments("id_idx", "id", vec![segment])
+                    .await
+                    .unwrap();
+            }
+            let indices = dataset.load_indices().await.unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(
+                indices[0].fragment_bitmap,
+                Some(RoaringBitmap::from_iter([0, 1]))
+            );
+            assert_eq!(dataset.version_id(), before + 2);
+            assert_eq!(dataset.count_rows(Some("id = 8".into())).await.unwrap(), 1);
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("No fragment with id 2"),
+            "{error}"
+        );
+        writer.checkout_latest().await.unwrap();
+        assert_eq!(writer.version_id(), before + u64::from(concurrent_append));
+        assert!(writer.load_indices().await.unwrap().is_empty());
+        if concurrent_append {
+            assert_eq!(writer.count_rows(Some("id = 8".into())).await.unwrap(), 1);
+        }
     }
 
     /// B-tree training rows handed to an index that trains from another shape
