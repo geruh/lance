@@ -1570,6 +1570,33 @@ fn an_append_reports_only_the_fragments_it_adds() {
 }
 
 #[test]
+fn fragment_reservations_preserve_empty_ranges_and_reject_overflow() {
+    let reserve = |parent: &Manifest, num_fragments| {
+        Transaction::new_from_version(
+            parent.version,
+            Operation::ReserveFragments { num_fragments },
+        )
+        .build_manifest(Some(parent), vec![], "reserve", &default_build_config())
+    };
+
+    let empty = sample_manifest_with_fragments(0..0);
+    let (unchanged, _) = reserve(&empty, 0).unwrap();
+    assert_eq!(unchanged.max_fragment_id, None);
+
+    let (first, _) = reserve(&unchanged, 1).unwrap();
+    assert_eq!(first.max_fragment_id, Some(1));
+    let (full, _) = reserve(&first, u32::MAX - 1).unwrap();
+    assert_eq!(full.max_fragment_id, Some(u32::MAX));
+
+    let err = reserve(&full, 1).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(
+        err.to_string()
+            .contains("Fragment id 4294967296 exceeds the row address limit")
+    );
+}
+
+#[test]
 fn test_assign_fragment_id_deletion_path() {
     use crate::feature_flags::FLAG_DELETION_FILE_PATHS;
 

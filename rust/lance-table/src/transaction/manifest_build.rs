@@ -417,6 +417,20 @@ impl<'a> ParentFragmentLookup<'a> {
 }
 
 impl Transaction {
+    fn reserve_fragment_ids(current: Option<u32>, num_fragments: u32) -> Result<Option<u32>> {
+        if num_fragments == 0 {
+            return Ok(current);
+        }
+        // Append and Rewrite treat ID 0 as a request for automatic assignment,
+        // so even an empty table must start an explicit reservation at 1.
+        let last_id = u64::from(current.unwrap_or(0)) + u64::from(num_fragments);
+        u32::try_from(last_id).map(Some).map_err(|_| {
+            Error::invalid_input(format!(
+                "Fragment id {last_id} exceeds the row address limit"
+            ))
+        })
+    }
+
     fn set_fragment_id(fragment: &mut Fragment, new_id: u64) -> Result<()> {
         if new_id != fragment.id
             && let Some(deletion_file) = &fragment.deletion_file
@@ -2179,7 +2193,8 @@ impl Transaction {
         }
 
         if let Operation::ReserveFragments { num_fragments } = self.operation {
-            manifest.max_fragment_id = Some(manifest.max_fragment_id.unwrap_or(0) + num_fragments);
+            manifest.max_fragment_id =
+                Self::reserve_fragment_ids(manifest.max_fragment_id, num_fragments)?;
         }
 
         manifest.transaction_file =
