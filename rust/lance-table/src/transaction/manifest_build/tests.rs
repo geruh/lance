@@ -439,6 +439,36 @@ fn legacy_fragment_claim_rejects_stale_index_coverage(#[case] kind: &str) {
     }
 }
 
+#[test]
+fn merge_checks_the_assigned_id_on_an_unsorted_parent() {
+    let mut parent = sample_manifest_with_fragments(0..3);
+    parent.max_fragment_id = None;
+    Arc::make_mut(&mut parent.fragments).reverse();
+    let mut index = sample_index_metadata("id_idx");
+    index.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, 2, 3]));
+    let mut fragments = parent.fragments.as_ref().clone();
+    // The first zero names the live fragment. The second requests a new ID.
+    fragments.push(Fragment::new(0));
+    let tx = Transaction::new(
+        parent.version,
+        Operation::Merge {
+            fragments,
+            schema: parent.schema.clone(),
+            preserves_nullability: true,
+        },
+        None,
+    );
+    let err = tx
+        .build_manifest(Some(&parent), vec![index], "merge", &default_build_config())
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(
+        err.to_string()
+            .contains("Cannot claim fragment id 3: index id_idx"),
+        "{err}"
+    );
+}
+
 /// An in-place rewrite of a column that a translating segment indexes,
 /// on a fragment the segment reaches only through the history, is
 /// admitted; the segment cannot withdraw that fragment from its bitmap,
@@ -1672,6 +1702,23 @@ fn an_append_reports_only_the_fragments_it_adds() {
 }
 
 #[test]
+fn fragment_reservations_preserve_empty_ranges_and_reject_overflow() {
+    assert_eq!(Transaction::reserve_fragment_ids(None, 0).unwrap(), None);
+
+    let first = Transaction::reserve_fragment_ids(None, 1).unwrap();
+    assert_eq!(first, Some(1));
+    let full = Transaction::reserve_fragment_ids(first, u32::MAX - 1).unwrap();
+    assert_eq!(full, Some(u32::MAX));
+
+    let err = Transaction::reserve_fragment_ids(full, 1).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(
+        err.to_string()
+            .contains("Fragment id 4294967296 exceeds the row address limit")
+    );
+}
+
+#[test]
 fn test_assign_fragment_id_deletion_path() {
     use crate::feature_flags::FLAG_DELETION_FILE_PATHS;
 
@@ -2310,6 +2357,69 @@ fn dropping_the_last_independent_entry_clears_its_bit(
     assert_eq!(final_indices.len(), usize::from(keep_remaining));
 }
 
+#[rstest]
+#[case::clustering(default_build_config().with_clustering_definitions(vec![]))]
+#[case::row_ids(default_build_config().with_use_stable_row_ids(true))]
+fn index_only_commits_check_build_options_before_writing(#[case] config: ManifestBuildConfig) {
+    let manifest = sample_manifest_with_fragments(0..2);
+    let tx = Transaction::new(
+        manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let flat = tx
+        .build_manifest(Some(&manifest), vec![], "index", &config)
+        .unwrap_err();
+    let delta = tx
+        .prepare_lsm_index_changes(
+            &manifest,
+            &[],
+            FragReuseUpdate::None,
+            &config,
+            manifest.version + 1,
+        )
+        .unwrap_err();
+    assert_eq!(flat.to_string(), delta.to_string());
+}
+
+#[test]
+fn create_index_rejects_the_same_invalid_coverage_on_both_paths() {
+    let manifest = sample_manifest_with_fragments(0..2);
+    let mut index = sample_index_metadata("id_idx");
+    index.covering_fields = vec![1, 1];
+    let tx = Transaction::new(
+        manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![index],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let flat = tx
+        .build_manifest(Some(&manifest), vec![], "index", &default_build_config())
+        .unwrap_err();
+    let lsm = tx
+        .prepare_lsm_index_changes(
+            &manifest,
+            &[],
+            FragReuseUpdate::None,
+            &default_build_config(),
+            manifest.version + 1,
+        )
+        .unwrap_err();
+    for err in [flat, lsm] {
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains("declares covering field 1 more than once"),
+            "{err}"
+        );
+    }
+}
+
 #[test]
 fn test_create_index_build_manifest_keeps_unremoved_same_name_indices() {
     let manifest = sample_manifest();
@@ -2368,6 +2478,16 @@ fn create_index_replaces_relisted_segments_by_uuid_in_request_order() {
     );
     let parent = vec![original, removed, retained.clone()];
     let expected = vec![retained, replacement, added];
+    let (prepared, _, _) = transaction
+        .prepare_lsm_index_changes(
+            &manifest,
+            &parent,
+            FragReuseUpdate::None,
+            &default_build_config(),
+            manifest.version + 1,
+        )
+        .unwrap();
+    assert_eq!(prepared, expected);
     let (_, final_indices) = transaction
         .build_manifest(Some(&manifest), parent, "txn", &default_build_config())
         .unwrap();

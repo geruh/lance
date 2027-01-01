@@ -2759,6 +2759,7 @@ impl Transaction {
     }
 }
 
+mod lsm_delta;
 mod lsm_helpers;
 
 #[cfg(test)]
