@@ -1087,7 +1087,7 @@ async fn byte_aware_l0_admission() -> Result<()> {
     );
 
     // Pre-flight 0-orphan check: saturate L1 to MAX_PENDING_RUNS=8, then send a commit whose
-    // incoming bytes trigger byte-aware L0 flush -> MUST reject with 0 leaked SSTs!
+    // incoming bytes trigger a flush but the backlog cannot fit in the decoded budget.
     let cap_cfg = LsmConfig {
         max_l0_entries: 16,
         max_l0_bytes: 4 * 1024,
@@ -1122,9 +1122,19 @@ async fn byte_aware_l0_admission() -> Result<()> {
     let objs_before = list_meta_objects(&s2, &b2).await?;
     let mut huge = empty_delta(h2.version + 1, "huge-reject");
     huge.push_upsert(None, &make_oversized_frag(99, 10, 4, 24 * 1024))?;
-    let err = build_lsm_commit_manifest(&s2, &b2, &r2, &h2, huge, &cap_cfg)
-        .await
-        .unwrap_err();
+    let err = build_lsm_commit_manifest(
+        &s2,
+        &b2,
+        &r2,
+        &h2,
+        huge,
+        &LsmConfig {
+            max_decoded_compaction_bytes: 1,
+            ..cap_cfg
+        },
+    )
+    .await
+    .unwrap_err();
     let objs_after = list_meta_objects(&s2, &b2).await?;
     let leaked = objs_after.difference(&objs_before).count();
     assert!(is_maintenance_required_error(&err), "{err}");
@@ -1384,6 +1394,204 @@ async fn resumable_and_interrupted_publication() -> Result<()> {
     let (actual, _, _) = measure_cold_full_scan(&store, &base, &head).await?;
     assert_matches_oracle(&actual, &oracle, "post_resume");
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn nine_full_backfills_without_a_compactor() -> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+    let (store, base) = Storage::from_uri("memory://nine-backfills").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = LsmConfig::default();
+    let file = |id: u64, round: i32| {
+        let fields = if round == 0 {
+            (0..100).collect()
+        } else {
+            vec![99 + round]
+        };
+        let digest = uuid::Uuid::new_v4().simple();
+        let mut file = DataFile::new(
+            format!("{digest}_{id:016x}.lance"),
+            fields.clone(),
+            (0..fields.len() as i32).collect(),
+            ConcreteFileVersion::V2_2,
+            std::num::NonZero::new(if round == 0 { 14_357 } else { 202 }),
+            None,
+        );
+        file.file_metadata_size_bytes = file.file_size_bytes.get();
+        file
+    };
+    let mut fragments: Vec<_> = (0..20_000)
+        .map(|id| {
+            let mut frag = Fragment::new(id);
+            frag.physical_rows = Some(1);
+            frag.files.push(file(id, 0));
+            frag
+        })
+        .collect();
+    let schema = |n: i32| {
+        Schema::try_from(&arrow_schema::Schema::new(
+            (0..n)
+                .map(|i| {
+                    arrow_schema::Field::new(format!("c{i}"), arrow_schema::DataType::Int64, true)
+                })
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let mut flat = make_flat_manifest(1, fragments.clone());
+    flat.schema = schema(100)?;
+    flat.update_max_fragment_id();
+    let mut head = cutover_flat_to_lsm(&store, &base, &flat, &[], 2, 2, &cfg).await?;
+    for round in 1..=9 {
+        let mut delta = empty_delta(head.version + 1, "backfill");
+        delta.updated_schema = Some(schema(100 + round)?);
+        for frag in &mut fragments {
+            let before = frag.clone();
+            frag.files.push(file(frag.id, round));
+            delta.push_upsert(Some(&before), frag)?;
+        }
+        let next = build_lsm_commit_manifest(&store, &base, &reader, &head, delta, &cfg).await?;
+        assert_eq!(next.version, head.version + 1);
+        let st = inspect_domain_status(&reader, &next, LsmDomain::Frag, &cfg).await?;
+        assert_eq!(st.l1_runs, if round == 9 { 1 } else { round as usize });
+        if round == 9 {
+            let cold = LsmManifestReader::new(store.clone(), base.clone());
+            let previous = cold.resolve_all_fragments(&head).await?;
+            assert_eq!(previous.len(), fragments.len());
+            for (mut old, current) in previous.into_iter().zip(&fragments) {
+                old.files.push(current.files.last().unwrap().clone());
+                assert_eq!(&old, current);
+            }
+            let latest = cold.resolve_all_fragments(&next).await?;
+            assert_eq!(latest.len(), fragments.len());
+            for (actual, expected) in latest.iter().zip(&fragments) {
+                assert_eq!(actual, expected);
+            }
+        }
+        head = next;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_writers_drain_the_same_eight_runs() -> Result<()> {
+    let (store, base) = Storage::from_uri("memory://pressure-race").await?;
+    let cfg = LsmConfig {
+        inline_superblock_bytes: LsmConfig::default().inline_superblock_bytes,
+        max_l0_entries: 1,
+        ..prod_cfg()
+    };
+    let uncached = LsmManifestReader::new(store.clone(), base.clone());
+    let pinned = uncached.clone().with_snapshot_cache(
+        store.backend_identity(),
+        base.clone(),
+        9,
+        None,
+        Arc::default(),
+        Arc::default(),
+    );
+    let publish = async |m: &mut Manifest| {
+        ConditionalPutCommitHandler
+            .commit(
+                m,
+                None,
+                &base,
+                &store,
+                write_manifest_file_to_path,
+                ManifestNamingScheme::V2,
+                None,
+            )
+            .await
+            .map(|_| ())
+    };
+    let add = async |parent: &Manifest, id: u64| -> Result<Manifest> {
+        let reader = if parent.version == 9 {
+            &pinned
+        } else {
+            &uncached
+        };
+        let mut delta = empty_delta(parent.version + 1, "append");
+        delta.push_upsert(None, &make_frag(id, 1, None))?;
+        delta.next_max_fragment_id = Some(id as u32);
+        delta.idx_actions.push(make_idx_upsert_action(
+            &format!("i{id}"),
+            parent.version + 1,
+        )?);
+        build_lsm_commit_manifest(&store, &base, reader, parent, delta, &cfg).await
+    };
+    let mut head = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &make_flat_manifest(1, vec![make_frag(0, 1, None)]),
+        &[],
+        1,
+        1,
+        &cfg,
+    )
+    .await?;
+    publish(&mut head).await?;
+    for id in 1..=8 {
+        head = add(&head, id).await?;
+        publish(&mut head).await?;
+    }
+    assert!(matches!(
+        head.manifest_lsm.as_ref().unwrap().superblock,
+        LsmSuperblockLocation::Inline(_)
+    ));
+    let (mut a, mut b) = tokio::try_join!(add(&head, 9), add(&head, 10))?;
+    assert_eq!(
+        pinned
+            .load_superblock(&head)
+            .await?
+            .superblock
+            .fragment_root
+            .unwrap()
+            .l1_runs
+            .len(),
+        8
+    );
+    let (winner, loser) = match tokio::join!(publish(&mut a), publish(&mut b)) {
+        (Ok(()), Err(CommitError::CommitConflict)) => (9, 10),
+        (Err(CommitError::CommitConflict), Ok(())) => (10, 9),
+        results => panic!("expected one conditional create and one conflict, got {results:?}"),
+    };
+    let reopen = async |version| {
+        read_manifest(
+            &store,
+            &ManifestNamingScheme::V2.manifest_path(&base, version),
+            None,
+        )
+        .await
+    };
+    let mut retry = add(&reopen(10).await?, loser).await?;
+    publish(&mut retry).await?;
+    for (version, runs) in [(9, 8), (10, 1), (11, 2)] {
+        let snap = reopen(version).await?;
+        let cold = LsmManifestReader::new(store.clone(), base.clone());
+        for domain in [LsmDomain::Frag, LsmDomain::Idx] {
+            assert_eq!(
+                inspect_domain_status(&cold, &snap, domain, &cfg)
+                    .await?
+                    .l1_runs,
+                runs
+            );
+        }
+        let expected: Vec<_> = (0..=10)
+            .filter(|id| *id <= 8 || (*id == winner && version >= 10) || version == 11)
+            .collect();
+        assert_eq!(
+            cold.resolve_all_fragments(&snap).await?,
+            expected
+                .iter()
+                .map(|id| make_frag(*id, 1, None))
+                .collect::<Vec<_>>()
+        );
+        let indices = cold.resolve_all_indices(&snap).await?;
+        assert_eq!(indices.len(), expected.len() - 1);
+        for id in &expected[1..] {
+            assert!(indices.iter().any(|idx| idx.name == format!("i{id}")));
+        }
+    }
     Ok(())
 }
 
@@ -1669,7 +1877,7 @@ async fn sustained_arrival_rates_no_daemon() -> Result<()> {
     for (regime, maint_every, max_step_bytes) in [
         ("below_cap", 4usize, 0u64),
         ("near_cap", 16, 48 * 1024),
-        ("above_cap_no_inline_maint", usize::MAX, 0),
+        ("above_cap_no_compactor", usize::MAX, 0),
     ] {
         let (store, base) = Storage::from_uri(&format!("memory://pg5-rate-{regime}")).await?;
         let store = Arc::new(store);
@@ -1732,16 +1940,10 @@ async fn sustained_arrival_rates_no_daemon() -> Result<()> {
         let (actual, _, _) = measure_cold_full_scan(&store, &base, &head).await?;
         assert_matches_oracle(&actual, &oracle, regime);
 
-        match regime {
-            "below_cap" => assert_eq!(rejected, 0, "below-cap rate must accept 100% of commits"),
-            "above_cap_no_inline_maint" => {
-                assert!(
-                    rejected > 0,
-                    "above-cap rate without maintenance must hit backpressure"
-                );
-            }
-            _ => {}
-        }
+        assert_eq!(
+            rejected, 0,
+            "{regime} must accept all commits within budget"
+        );
     }
     Ok(())
 }

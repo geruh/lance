@@ -21,14 +21,14 @@ use crate::format::{Fragment, IndexMetadata, Manifest, pb};
 use super::compaction::{
     FragmentMembership, MAX_L1_BYTES, MAX_L1_PARTITIONS, MAX_PENDING_RUNS,
     apply_compaction_in_place, check_frag_run_budget, check_idx_run_budget,
-    compute_root_live_fragment_ids, count_frag_l1_buckets, plan_l0_flush_to_l1,
-    prepare_partitioned_frag_l1,
+    compute_root_live_fragment_ids, count_frag_l1_buckets, plan_domain_compaction,
+    plan_l0_flush_to_l1, prepare_partitioned_frag_l1,
 };
 use super::{
-    LsmCommitDelta, LsmConfig, MAINTENANCE_REQUIRED_PREFIX, frag_l0_tail_bytes,
-    frag_l1_partition_count, idx_l0_tail_bytes, idx_l1_partition_count, maintenance_required_error,
-    place_superblock, read_frag_l0_actions_with_budget, read_idx_l0_actions_with_budget,
-    validate_superblock_base_id,
+    CompactionPolicy, LsmCommitDelta, LsmConfig, MAINTENANCE_REQUIRED_PREFIX, frag_l0_tail_bytes,
+    frag_l1_partition_count, idx_l0_tail_bytes, idx_l1_partition_count,
+    is_maintenance_required_error, maintenance_required_error, place_superblock,
+    read_frag_l0_actions_with_budget, read_idx_l0_actions_with_budget, validate_superblock_base_id,
 };
 use crate::io::manifest_lsm::arrow_leaf::PrefixBudget;
 use crate::io::manifest_lsm::codec::{
@@ -508,34 +508,42 @@ impl PreparedIdxL0Payload {
     }
 }
 
+fn fragment_action_bytes(actions: &[pb::FragmentDeltaAction]) -> usize {
+    actions
+        .iter()
+        .map(|a| std::mem::size_of_val(a) + a.encoded_len())
+        .sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn preflight_l0_flush_admission(
     reader: &LsmManifestReader,
     parent_manifest: &Manifest,
-    parent_lsm: &ManifestLsmMetadata,
+    sb: &pb::LsmSuperblock,
     version: u64,
     frag_payload_plan: Option<&PreparedFragL0Payload>,
     idx_payload_plan: Option<&PreparedIdxL0Payload>,
-    will_flush_frag: bool,
-    will_flush_idx: bool,
+    domain: LsmDomain,
     config: &LsmConfig,
-) -> Result<()> {
-    let loaded_sb = reader.load_superblock(parent_manifest).await?;
-    let sb = &loaded_sb.superblock;
+) -> Result<Option<Error>> {
+    let parent_lsm = parent_manifest
+        .manifest_lsm
+        .as_ref()
+        .ok_or_else(|| Error::internal("missing LSM parent"))?;
     let decoded_limit = config.effective_decoded_budget();
     let in_full_drain = config.is_full_drain();
 
-    if will_flush_frag {
+    if domain == LsmDomain::Frag {
         let runs = sb
             .fragment_root
             .as_ref()
             .map_or(&[][..], |r| r.l1_runs.as_slice());
         if runs.len() >= MAX_PENDING_RUNS {
-            return Err(maintenance_required_error(format!(
+            return Ok(Some(maintenance_required_error(format!(
                 "{MAINTENANCE_REQUIRED_PREFIX} for {:?} before another flush ({} pending runs). Drain with compact_metadata (CompactionPolicy::FullDrain).",
                 LsmDomain::Frag,
                 runs.len()
-            )));
+            ))));
         }
         check_frag_run_budget(runs, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
         if !parent_lsm.fragment_l0_tail.is_empty() || frag_payload_plan.is_some() {
@@ -589,17 +597,17 @@ async fn preflight_l0_flush_admission(
             super::compaction::drop_cancelled_removals(&mut coalesced, &live_before);
             if !coalesced.is_empty() {
                 // Account for the Arrow IPC leaf buffer built alongside `coalesced` during L1 pack encoding.
-                let encode_work_bytes: usize = coalesced
-                    .iter()
-                    .map(|a| std::mem::size_of_val(a) + a.encoded_len())
-                    .sum();
-                budget.charge(encode_work_bytes)?;
+                budget.charge(fragment_action_bytes(&coalesced))?;
                 let existing_parts = frag_l1_partition_count(runs);
                 let new_parts = count_frag_l1_buckets(&coalesced, &l2_packs);
                 if existing_parts.saturating_add(new_parts) > MAX_L1_PARTITIONS {
-                    return Err(maintenance_required_error(format!(
+                    let refusal = maintenance_required_error(format!(
                         "{MAINTENANCE_REQUIRED_PREFIX}, flush of {new_parts} partitions onto {existing_parts} existing exceeds budget {MAX_L1_PARTITIONS}. Drain with compact_metadata (CompactionPolicy::FullDrain)."
-                    )));
+                    ));
+                    if new_parts > MAX_L1_PARTITIONS {
+                        return Err(refusal);
+                    }
+                    return Ok(Some(refusal));
                 }
                 let min_l0_seq = parent_lsm
                     .fragment_l0_tail
@@ -618,23 +626,33 @@ async fn preflight_l0_flush_admission(
                         max_seq: version,
                         partitions: prepared_l0_l1.iter().map(|p| p.pack_ref.clone()).collect(),
                     });
-                    check_frag_run_budget(&candidate_l1, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
+                    if let Err(err) =
+                        check_frag_run_budget(&candidate_l1, MAX_L1_PARTITIONS, MAX_L1_BYTES)
+                    {
+                        if !is_maintenance_required_error(&err) || runs.is_empty() {
+                            return Err(err);
+                        }
+                        check_frag_run_budget(
+                            &candidate_l1[runs.len()..],
+                            MAX_L1_PARTITIONS,
+                            MAX_L1_BYTES,
+                        )?;
+                        return Ok(Some(err));
+                    }
                 }
             }
         }
-    }
-
-    if will_flush_idx {
+    } else {
         let runs = sb
             .index_root
             .as_ref()
             .map_or(&[][..], |r| r.l1_runs.as_slice());
         if runs.len() >= MAX_PENDING_RUNS {
-            return Err(maintenance_required_error(format!(
+            return Ok(Some(maintenance_required_error(format!(
                 "{MAINTENANCE_REQUIRED_PREFIX} for {:?} before another flush ({} pending runs). Drain with compact_metadata (CompactionPolicy::FullDrain).",
                 LsmDomain::Idx,
                 runs.len()
-            )));
+            ))));
         }
         check_idx_run_budget(runs, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
         let idx_root = sb.index_root.as_ref();
@@ -666,11 +684,11 @@ async fn preflight_l0_flush_admission(
             }
             if !by_key.is_empty() {
                 let existing_parts = idx_l1_partition_count(runs);
-                if runs.len() >= MAX_PENDING_RUNS || existing_parts >= MAX_L1_PARTITIONS {
-                    return Err(maintenance_required_error(format!(
+                if existing_parts >= MAX_L1_PARTITIONS {
+                    return Ok(Some(maintenance_required_error(format!(
                         "{MAINTENANCE_REQUIRED_PREFIX}, index L1 flush exceeds run/partition budget ({}/{existing_parts} vs {MAX_PENDING_RUNS}/{MAX_L1_PARTITIONS}). Drain with compact_metadata (CompactionPolicy::FullDrain).",
                         runs.len()
-                    )));
+                    ))));
                 }
                 let coalesced: Vec<pb::IndexDeltaAction> = by_key.into_values().collect();
                 let min_seq = parent_lsm.index_l0_tail.first().map_or(version, |e| e.seq);
@@ -681,12 +699,24 @@ async fn preflight_l0_flush_admission(
                     max_seq: version,
                     partitions: vec![prepared_idx_l1.pack_ref],
                 });
-                check_idx_run_budget(&candidate_l1, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
+                if let Err(err) =
+                    check_idx_run_budget(&candidate_l1, MAX_L1_PARTITIONS, MAX_L1_BYTES)
+                {
+                    if !is_maintenance_required_error(&err) || runs.is_empty() {
+                        return Err(err);
+                    }
+                    check_idx_run_budget(
+                        &candidate_l1[runs.len()..],
+                        MAX_L1_PARTITIONS,
+                        MAX_L1_BYTES,
+                    )?;
+                    return Ok(Some(err));
+                }
             }
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 async fn flush_domain_l0_if_needed(
@@ -735,8 +765,9 @@ async fn flush_domain_l0_if_needed(
 ///
 /// Small commits (`<= config.inline_l0_bytes`) embed an inline L0 delta directly with zero
 /// SST writes; larger commits spill a single immutable delta pack (with required Roaring
-/// filter for fragments). When a domain's L0 tail reaches its entry or byte limit, only a
-/// bounded `O(tail)` `L0 -> L1` flush runs.
+/// filter for fragments). When a domain's L0 tail reaches its entry or byte limit, an
+/// `L0 -> L1` flush runs; if the L1 backlog is already saturated, the blocked commit drains
+/// it before publishing.
 pub async fn build_lsm_commit_manifest(
     object_store: &Storage,
     base_path: &Path,
@@ -751,19 +782,30 @@ pub async fn build_lsm_commit_manifest(
         .ok_or_else(|| Error::invalid_input("Parent manifest is not in LSM format"))?;
     validate_superblock_base_id(parent_lsm, &parent_manifest.base_paths)?;
 
-    // Prepare incoming L0 payloads in memory first so admission checks use exact sizes
-    // before writing any spilled pack.
+    let mut visible_delta: i128 = 0;
+    for act in &delta.frag_actions {
+        visible_delta += i128::from(action_visible_rows_delta(act));
+    }
+
+    // A spilled batch has to fit twice during a flush: decoded actions and the
+    // L1 encoder's workspace. Draining older runs cannot shrink this commit.
+    // Keep the usual refusal for a single indivisible oversized record.
+    let mut rebuild = false;
     let frag_payload_plan = if !delta.frag_actions.is_empty() {
-        let inline_delta = pb::FragmentL0InlineDelta {
-            actions: delta.frag_actions.clone(),
+        let mut inline_delta = pb::FragmentL0InlineDelta {
+            actions: delta.frag_actions,
         };
-        if inline_delta.encoded_len() <= config.inline_l0_bytes {
+        let fits_inline = inline_delta.encoded_len() <= config.inline_l0_bytes;
+        if !fits_inline && inline_delta.actions.len() > 1 {
+            rebuild = fragment_action_bytes(&inline_delta.actions)
+                > config.effective_decoded_budget() / 2;
+        }
+        if fits_inline || rebuild {
             Some(PreparedFragL0Payload::Inline(inline_delta))
         } else {
-            let mut sorted_actions = delta.frag_actions.clone();
-            sorted_actions.sort_by_key(|a| a.fragment_id);
+            inline_delta.actions.sort_by_key(|a| a.fragment_id);
             Some(PreparedFragL0Payload::Spilled(prepare_frag_delta_pack(
-                &sorted_actions,
+                &inline_delta.actions,
                 delta.frag_count_delta,
                 config.leaf_entries,
             )?))
@@ -776,7 +818,7 @@ pub async fn build_lsm_commit_manifest(
         let inline_delta = pb::IndexL0InlineDelta {
             actions: delta.idx_actions.clone(),
         };
-        if inline_delta.encoded_len() <= config.inline_l0_bytes {
+        if rebuild || inline_delta.encoded_len() <= config.inline_l0_bytes {
             Some(PreparedIdxL0Payload::Inline(inline_delta))
         } else {
             let mut sorted = delta.idx_actions.clone();
@@ -803,25 +845,114 @@ pub async fn build_lsm_commit_manifest(
         projected_idx_l0,
         idx_l0_tail_bytes(&parent_lsm.index_l0_tail).saturating_add(idx_incoming_bytes),
     );
-    if will_flush_frag || will_flush_idx {
-        preflight_l0_flush_admission(
-            reader,
-            parent_manifest,
-            parent_lsm,
-            delta.version,
-            frag_payload_plan.as_ref(),
-            idx_payload_plan.as_ref(),
-            will_flush_frag,
-            will_flush_idx,
-            config,
+    // Drain only a backlog that would reject this flush. Fold it into the
+    // unpublished parent so the entire change still has one publication CAS.
+    let mut drained = None;
+    for (domain, flush) in [
+        (LsmDomain::Frag, will_flush_frag),
+        (LsmDomain::Idx, will_flush_idx),
+    ] {
+        if rebuild || !flush {
+            continue;
+        }
+        let (parent, reader) = drained
+            .as_ref()
+            .map_or((parent_manifest, reader), |(manifest, reader)| {
+                (manifest, reader)
+            });
+        let loaded = reader.load_superblock(parent).await?;
+        let check = async |candidate: &Manifest, sb: &pb::LsmSuperblock| {
+            preflight_l0_flush_admission(
+                reader,
+                candidate,
+                sb,
+                delta.version,
+                frag_payload_plan.as_ref(),
+                idx_payload_plan.as_ref(),
+                domain,
+                config,
+            )
+            .await
+        };
+        let refusal = match check(parent, &loaded.superblock).await {
+            Ok(None) => continue,
+            Ok(Some(refusal)) => refusal,
+            // The incoming batch fits alone, but the combined tail may not.
+            Err(err)
+                if domain == LsmDomain::Frag
+                    && !parent_lsm.fragment_l0_tail.is_empty()
+                    && config.can_rebuild_fragments(&err) =>
+            {
+                err
+            }
+            Err(err) => return Err(err),
+        };
+        let drain = LsmConfig {
+            compaction_policy: CompactionPolicy::FullDrain,
+            max_decoded_compaction_bytes: config
+                .effective_decoded_budget()
+                .min(super::DEFAULT_MAX_DECODED_COMPACTION_BYTES),
+            ..config.clone()
+        };
+        // Index compaction materializes the whole domain. Don't attempt an
+        // unbounded read or replay an aliased partition on the writer path.
+        if domain == LsmDomain::Idx
+            && let Some(root) = &loaded.superblock.index_root
+        {
+            let mut seen = std::collections::HashSet::new();
+            let mut bytes = 0u64;
+            for object in root
+                .l1_runs
+                .iter()
+                .flat_map(|run| &run.partitions)
+                .filter_map(|p| p.object.as_ref())
+            {
+                bytes = bytes.saturating_add(object.file_size_bytes);
+                if bytes >= drain.max_decoded_compaction_bytes as u64
+                    || !seen.insert((object.base_id, &object.relative_path))
+                {
+                    return Err(refusal);
+                }
+            }
+        }
+        let plan =
+            match plan_domain_compaction(object_store, base_path, reader, parent, domain, &drain)
+                .await
+            {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return Err(refusal),
+                Err(err) if is_maintenance_required_error(&err) => return Err(refusal),
+                Err(err) => return Err(err),
+            };
+        let Some(updated) = apply_compaction_in_place(
+            object_store,
+            base_path,
+            parent,
+            &loaded,
+            &plan,
+            Some(reader.cache()),
         )
-        .await?;
+        .await?
+        else {
+            return Err(Error::internal(
+                "Drain preconditions changed on its own parent",
+            ));
+        };
+        // Repartitioning can change both the number of buckets and their size.
+        let staged_reader = reader.for_unpublished_manifest();
+        let fresh = staged_reader.load_superblock(&updated).await?;
+        match check(&updated, &fresh.superblock).await {
+            Ok(None) => drained = Some((updated, staged_reader)),
+            Ok(Some(_)) => return Err(refusal),
+            Err(err) if is_maintenance_required_error(&err) => return Err(refusal),
+            Err(err) => return Err(err),
+        }
     }
-
-    let mut visible_delta: i128 = 0;
-    for act in &delta.frag_actions {
-        visible_delta += i128::from(action_visible_rows_delta(act));
-    }
+    let parent_manifest = drained.as_ref().map_or(parent_manifest, |(m, _)| m);
+    let parent_lsm = parent_manifest
+        .manifest_lsm
+        .as_ref()
+        .ok_or_else(|| Error::internal("missing LSM after drain"))?;
 
     let new_total_fragments = i128::from(parent_lsm.total_fragments)
         .checked_add(i128::from(delta.frag_count_delta))
@@ -961,6 +1092,17 @@ pub async fn build_lsm_commit_manifest(
         index_l0_tail: next_idx_l0,
     }));
 
+    if rebuild {
+        return Box::pin(rebuild_fragment_base(
+            object_store,
+            base_path,
+            reader,
+            next_manifest,
+            config,
+        ))
+        .await;
+    }
+
     next_manifest = flush_domain_l0_if_needed(
         object_store,
         base_path,
@@ -977,6 +1119,45 @@ pub async fn build_lsm_commit_manifest(
         next_manifest,
         LsmDomain::Idx,
         config,
+    )
+    .await
+}
+
+async fn rebuild_fragment_base(
+    object_store: &Storage,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    mut next_manifest: Manifest,
+    config: &LsmConfig,
+) -> Result<Manifest> {
+    // The oversized inline tail exists only in memory. Replay both domains
+    // with the normal reader so inherited files, prior runs and counters
+    // are checked before writing the same clean base as Overwrite.
+    let staged = reader.for_unpublished_manifest();
+    // Resolving indices loads the superblock and validates both tails.
+    let indices = staged.resolve_all_indices(&next_manifest).await?;
+    let Some(pb::fragment_l0_entry::Payload::InlineDelta(incoming)) = next_manifest
+        .manifest_lsm
+        .as_mut()
+        .and_then(|m| m.fragment_l0_tail.pop())
+        .and_then(|entry| entry.payload)
+    else {
+        return Err(Error::internal(
+            "Missing fragment batch for LSM base rebuild",
+        ));
+    };
+    let fragments = staged
+        .resolve_fragments_with_changes(&next_manifest, incoming.actions)
+        .await?;
+    next_manifest.manifest_lsm = None;
+    materialize_clean_lsm_manifest(
+        object_store,
+        base_path,
+        next_manifest,
+        &fragments,
+        &indices,
+        config,
+        Some(reader.cache()),
     )
     .await
 }

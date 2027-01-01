@@ -114,6 +114,16 @@ impl LsmManifestReader {
         self
     }
 
+    // A drain can replace an inline directory without changing the parent
+    // version. Its immutable SSTs are cacheable, but the published snapshot's
+    // superblock cell must never serve or retain the unpublished directory.
+    pub(in crate::io::manifest_lsm) fn for_unpublished_manifest(&self) -> Self {
+        Self {
+            snapshot_sb: None,
+            ..self.clone()
+        }
+    }
+
     fn read_caches(&self) -> SstReadCaches<'_> {
         SstReadCaches::new(Some(self.cache.as_ref()), self.snapshot_cache.as_deref())
     }

@@ -28,6 +28,16 @@ use super::LsmManifestReader;
 impl LsmManifestReader {
     /// Resolve all live fragments in ascending `fragment_id` order.
     pub async fn resolve_all_fragments(&self, manifest: &Manifest) -> Result<Vec<Fragment>> {
+        self.resolve_fragments_with_changes(manifest, Vec::new())
+            .await
+    }
+
+    /// Consume an unpublished final batch without cloning its file lists.
+    pub(in crate::io::manifest_lsm) async fn resolve_fragments_with_changes(
+        &self,
+        manifest: &Manifest,
+        incoming: Vec<pb::FragmentDeltaAction>,
+    ) -> Result<Vec<Fragment>> {
         let Some(lsm) = &manifest.manifest_lsm else {
             return Ok(manifest.fragments.as_ref().clone());
         };
@@ -133,7 +143,7 @@ impl LsmManifestReader {
             .try_collect()
             .await?;
 
-        for batch in delta_batches {
+        for batch in delta_batches.into_iter().chain([incoming]) {
             for act in batch {
                 let fid = act.fragment_id;
                 let prev = by_id.remove(&fid);

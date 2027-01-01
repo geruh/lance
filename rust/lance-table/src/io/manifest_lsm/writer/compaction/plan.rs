@@ -884,13 +884,14 @@ async fn plan_domain_compaction_impl(
             } else {
                 let contract = CoveringContract::of(snapshot_manifest);
                 let track_minor = tracks_index_minor_versions(snapshot_manifest);
+                // Do not impose the 64 MiB decoded prefix budget on index merges so
+                // index maintenance can always drain and finish.
                 let all_indices = reader.resolve_all_indices(snapshot_manifest).await?;
                 let mut ordered: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(all_indices.len());
                 for idx in &all_indices {
-                    ordered.push((
-                        index_sort_key(&idx.name, &idx.uuid),
-                        encode_index_metadata(idx, contract, track_minor)?,
-                    ));
+                    let key = index_sort_key(&idx.name, &idx.uuid);
+                    let bytes = encode_index_metadata(idx, contract, track_minor)?;
+                    ordered.push((key, bytes));
                 }
                 ordered.sort_by(|a, b| a.0.cmp(&b.0));
 

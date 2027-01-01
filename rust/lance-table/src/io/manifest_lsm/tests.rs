@@ -271,6 +271,46 @@ fn append_test_fragment(delta: &mut LsmCommitDelta, parent: &Manifest, id: u64) 
     delta.push_upsert(None, &make_frag(id, 10, None)).unwrap();
 }
 
+#[tokio::test]
+async fn backfill_larger_than_flush_budget_rebuilds_the_base() -> lance_core::Result<()> {
+    let (store, base) = Storage::from_uri("memory://").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = LsmConfig {
+        max_decoded_compaction_bytes: 4096,
+        inline_l0_bytes: 0,
+        max_l0_entries: 1,
+        ..external_lsm_config()
+    };
+    let mut fragments: Vec<_> = (0..17).map(|id| make_frag(id, 10, None)).collect();
+    for f in &mut fragments {
+        f.files[0].fields = Arc::from([0]);
+        f.files[0].column_indices = Arc::from([0]);
+    }
+    let flat = make_flat_manifest(1, fragments.clone());
+    let index = sample_index_metadata("before");
+    let parent = cutover_flat_to_lsm(&store, &base, &flat, &[index], 2, 2, &cfg).await?;
+    let mut delta = empty_commit_delta(3);
+    delta.idx_actions.push(add_test_index("after"));
+    for f in &mut fragments[..16] {
+        let mut file = f.files[0].clone();
+        file.path = format!("{}-backfill.lance", f.id);
+        file.fields = Arc::from([1]);
+        f.files.push(file);
+        delta.push_upsert(Some(&flat.fragments[f.id as usize]), f)?;
+    }
+    let next = build_lsm_commit_manifest(&store, &base, &reader, &parent, delta, &cfg).await?;
+    let root = next.manifest_lsm.as_ref().unwrap();
+    assert!(root.fragment_l0_tail.is_empty() && root.index_l0_tail.is_empty());
+    assert_eq!(reader.resolve_all_indices(&next).await?.len(), 2);
+    assert_eq!(reader.resolve_all_indices(&parent).await?.len(), 1);
+    assert_eq!(reader.resolve_all_fragments(&next).await?, fragments);
+    assert_eq!(
+        reader.resolve_all_fragments(&parent).await?,
+        *flat.fragments
+    );
+    Ok(())
+}
+
 fn add_test_index(name: &str) -> pb::IndexDeltaAction {
     let idx = sample_index_metadata(name);
     make_upsert_idx_action(&idx, crate::feature_flags::CoveringContract::Suffix, false).unwrap()
@@ -2073,7 +2113,7 @@ async fn forced_drain_keeps_clean_packs_and_consumes_short_inserts() -> lance_co
 }
 
 #[tokio::test]
-async fn hard_stop_at_max_pending_runs_allows_default_and_full_drain() -> lance_core::Result<()> {
+async fn max_pending_runs_allows_writer_default_and_full_drain() -> lance_core::Result<()> {
     let (store, base) = Storage::from_uri("memory://").await?;
     let reader = LsmManifestReader::new(store.clone(), base.clone());
     let mut cfg = LsmConfig {
@@ -2089,15 +2129,10 @@ async fn hard_stop_at_max_pending_runs_allows_default_and_full_drain() -> lance_
         append_test_fragment(&mut delta, &head, id);
         head = build_lsm_commit_manifest(&store, &base, &reader, &head, delta, &cfg).await?;
     }
-    let mut blocked = empty_commit_delta(head.version + 1);
-    append_test_fragment(&mut blocked, &head, 9);
-    let err = build_lsm_commit_manifest(&store, &base, &reader, &head, blocked, &cfg)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("Metadata maintenance required"),
-        "{err}"
-    );
+    let mut ninth = empty_commit_delta(head.version + 1);
+    append_test_fragment(&mut ninth, &head, 9);
+    let assisted = build_lsm_commit_manifest(&store, &base, &reader, &head, ninth, &cfg).await?;
+    assert_eq!(assisted.version, head.version + 1);
     let sb = reader.load_superblock(&head).await?;
     let before = sb.superblock.fragment_root.as_ref().unwrap();
     assert_eq!(before.l1_runs.len(), 8);
@@ -2131,6 +2166,10 @@ async fn hard_stop_at_max_pending_runs_allows_default_and_full_drain() -> lance_
     let mut delta = empty_commit_delta(head.version + 1);
     append_test_fragment(&mut delta, &head, 9);
     let resumed = build_lsm_commit_manifest(&store, &base, &reader, &head, delta, &cfg).await?;
+    assert_eq!(
+        reader.resolve_all_fragments(&assisted).await?,
+        reader.resolve_all_fragments(&resumed).await?
+    );
     assert_eq!(
         reader.resolve_all_fragments(&resumed).await?,
         (0..10)
