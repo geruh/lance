@@ -58,7 +58,7 @@ use crate::system_index::mem_wal::{
 use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
 use crate::transaction::logical::{
     FragmentChanges, ParentHeader, PreparedFragmentChanges, check_build_preconditions,
-    contested_claimed_fragment_ids, resolve_row_id_and_migration,
+    contested_claimed_fragment_ids, resolve_row_id_and_migration, validate_fragment_claim,
 };
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::rewrite::rewrite_source_fragment_ids;
@@ -305,34 +305,47 @@ fn parent_header_from_files<'a, 'b>(
     manifest: &'a Manifest,
     incoming_files: impl IntoIterator<Item = &'b DataFile>,
 ) -> ParentHeader<'a> {
-    let field_high_water = match manifest.max_allocated_field_id {
-        Some(id) => id,
-        None => {
-            let needs_promotion_watermark = manifest
-                .schema
-                .fields_pre_order()
-                .any(|field| field.is_blob() && !field.is_blob_v2())
-                && incoming_files.into_iter().any(|file| {
-                    matches!(
-                        file.file_version(),
-                        Ok(ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3)
-                    )
-                });
-            if needs_promotion_watermark {
-                manifest.max_field_id()
-            } else {
-                manifest.schema.max_field_id().unwrap_or(-1)
-            }
-        }
-    };
+    let mut header = parent_header(
+        manifest,
+        manifest.fragments.len(),
+        manifest.max_fragment_id(),
+    );
+    // A legacy Blob promotion allocates fields above IDs still referenced
+    // by old files. Only that case needs the full fragment inventory.
+    if manifest.max_allocated_field_id.is_none()
+        && manifest
+            .schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() && !field.is_blob_v2())
+        && incoming_files.into_iter().any(|file| {
+            matches!(
+                file.file_version(),
+                Ok(ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3)
+            )
+        })
+    {
+        header.field_high_water = manifest.max_field_id();
+    }
+    header
+}
+
+/// Build a [`ParentHeader`] from a manifest header and explicit fragment
+/// inventory metadata.
+fn parent_header(
+    manifest: &Manifest,
+    fragment_count: usize,
+    max_fragment_id: Option<u64>,
+) -> ParentHeader<'_> {
     ParentHeader {
         version: manifest.version,
         schema: &manifest.schema,
         data_storage_format: &manifest.data_storage_format,
-        fragment_count: manifest.fragments.len(),
-        max_fragment_id: manifest.max_fragment_id(),
+        fragment_count,
+        max_fragment_id,
         next_row_id: manifest.next_row_id,
-        field_high_water,
+        field_high_water: manifest
+            .max_allocated_field_id
+            .unwrap_or_else(|| manifest.schema.max_field_id().unwrap_or(-1)),
         uses_stable_row_ids: manifest.uses_stable_row_ids(),
         uses_tagged_frag_reuse: manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX != 0,
         clustering: &manifest.clustering,
@@ -417,6 +430,20 @@ impl<'a> ParentFragmentLookup<'a> {
 }
 
 impl Transaction {
+    fn reserve_fragment_ids(current: Option<u32>, num_fragments: u32) -> Result<Option<u32>> {
+        if num_fragments == 0 {
+            return Ok(current);
+        }
+        // Append and Rewrite treat ID 0 as a request for automatic assignment,
+        // so even an empty table must start an explicit reservation at 1.
+        let last_id = u64::from(current.unwrap_or(0)) + u64::from(num_fragments);
+        u32::try_from(last_id).map(Some).map_err(|_| {
+            Error::invalid_input(format!(
+                "Fragment id {last_id} exceeds the row address limit"
+            ))
+        })
+    }
+
     fn set_fragment_id(fragment: &mut Fragment, new_id: u64) -> Result<()> {
         if new_id != fragment.id
             && let Some(deletion_file) = &fragment.deletion_file
@@ -544,7 +571,8 @@ impl Transaction {
     }
 
     // Reject the source before fetching any indices from the current version.
-    fn validate_restore_source(
+    #[doc(hidden)]
+    pub fn validate_restore_source(
         target_manifest: &Manifest,
         target_indices: &[IndexMetadata],
         current_manifest: &Manifest,
@@ -589,7 +617,8 @@ impl Transaction {
         Ok(())
     }
 
-    fn validate_restore_parent(
+    #[doc(hidden)]
+    pub fn validate_restore_parent(
         target: &Manifest,
         current: &Manifest,
         current_indices: &[IndexMetadata],
@@ -613,27 +642,48 @@ impl Transaction {
         Ok(())
     }
 
-    /// Apply the current version's invariants to a validated snapshot. A detached
-    /// restore can select a newer snapshot, so either side can own the higher ID.
-    fn prepare_restore(
+    /// Apply monotonic counter invariants, `table_uuid`, and sticky writer/paired
+    /// feature flags from `current_manifest` onto a restored destination manifest.
+    pub fn apply_restore_manifest_invariants(
+        dest: &mut Manifest,
+        current_manifest: &Manifest,
+    ) -> Result<()> {
+        // A detached restore can target a snapshot newer than the handle.
+        // Keep the greater watermark in either direction to avoid reusing IDs.
+        dest.max_fragment_id = dest.max_fragment_id.max(current_manifest.max_fragment_id);
+        if current_manifest.uses_non_reusable_field_ids() {
+            // A high-water mark alone cannot disambiguate field IDs reused before activation.
+            let Some(restored_max_field_id) = dest.max_allocated_field_id else {
+                return Err(Error::invalid_input(format!(
+                    "Cannot restore version {}: non-reusable field IDs were activated after that version",
+                    dest.version
+                )));
+            };
+            dest.max_allocated_field_id =
+                Some(restored_max_field_id.max(current_manifest.max_field_id()));
+            dest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        }
+        // Keep the target's definitions and labels, including labels whose
+        // definition has since been dropped. Only the counters move forward.
+        dest.next_row_id = dest.next_row_id.max(current_manifest.next_row_id);
+        dest.max_clustering_id = dest
+            .max_clustering_id
+            .max(current_manifest.max_clustering_id);
+        dest.table_uuid = current_manifest.table_uuid;
+        inherit_sticky_feature_flags(dest, current_manifest)?;
+        Ok(())
+    }
+
+    /// Apply the current version's invariants to a validated snapshot. The
+    /// reader must finish resolving the source using its original watermarks.
+    #[doc(hidden)]
+    pub fn prepare_restore(
         mut target: Manifest,
         current: &Manifest,
         config: &ManifestBuildConfig,
         tx_path: &str,
     ) -> Result<Manifest> {
-        if current.uses_non_reusable_field_ids() {
-            target.max_allocated_field_id = target
-                .max_allocated_field_id
-                .max(current.max_allocated_field_id);
-            target.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
-        }
-        // Keep the target's definitions and labels, including labels whose
-        // definition has since been dropped. Only the counters move forward.
-        target.max_fragment_id = target.max_fragment_id.max(current.max_fragment_id);
-        target.next_row_id = target.next_row_id.max(current.next_row_id);
-        target.max_clustering_id = target.max_clustering_id.max(current.max_clustering_id);
-        target.table_uuid = current.table_uuid;
-        inherit_sticky_feature_flags(&mut target, current)?;
+        Self::apply_restore_manifest_invariants(&mut target, current)?;
         target.set_timestamp(config.timestamp_nanos().unwrap_or(0));
         target.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
         Ok(target)
@@ -659,6 +709,17 @@ impl Transaction {
             segments.sort_unstable_by_key(|segment| segment.uuid);
         }
         by_name
+    }
+
+    fn apply_mem_wal_update(
+        indices: &mut [IndexMetadata],
+        dir_id: &str,
+        compacted_sstables: &[crate::system_index::mem_wal::CompactedSsTable],
+        version: u64,
+    ) -> Result<()> {
+        // An empty update is a fence that proves the original MemWAL still exists.
+        check_mem_wal_dir_id(indices, dir_id)?;
+        update_mem_wal_index_compacted_sstables(indices, version, compacted_sstables.to_vec())
     }
 
     /// Prepare the next segment list on this attempt's parent. Relisting a UUID
@@ -788,15 +849,96 @@ impl Transaction {
         )
     }
 
+    /// Apply MemWAL index-coverage rules using an explicit live-fragment bitmap
+    /// for the transaction's read version (used by Manifest LSM commits where
+    /// `read_manifest.fragments` is empty).
+    #[doc(hidden)]
+    pub fn apply_mem_wal_index_coverage_with_read_fragments(
+        final_indices: &mut [IndexMetadata],
+        segments_before: &LogicalIndexSegments,
+        read_version_state: Option<ReadVersionState<'_>>,
+        read_fragments: Option<RoaringBitmap>,
+        new_version: u64,
+    ) -> Result<()> {
+        let Some(pos) = final_indices
+            .iter()
+            .position(|idx| idx.name == MEM_WAL_INDEX_NAME)
+        else {
+            // The system index went away with this transaction (MemWAL disable,
+            // or an overwrite). There is no coverage left to maintain.
+            return Ok(());
+        };
+
+        let details = load_mem_wal_index_details(final_indices[pos].clone())?;
+        if !details.tracks_coverage() {
+            return Ok(());
+        }
+        let read_details = read_version_state
+            .map(|state| {
+                state
+                    .indices
+                    .iter()
+                    .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+                    .cloned()
+                    .map(load_mem_wal_index_details)
+                    .transpose()
+            })
+            .transpose()?
+            .flatten();
+        Self::rederive_mem_wal_coverage_with_fragments(
+            final_indices,
+            pos,
+            details,
+            segments_before,
+            read_fragments,
+            read_details,
+            new_version,
+        )
+    }
+
     /// The rest of [`Self::apply_mem_wal_index_coverage`], given decoded MemWAL
     /// details that [track coverage](MemWalIndexDetails::tracks_coverage).
-    /// Fails only encoding the rewritten details.
+    /// Fails closed on an unhydrated Manifest LSM `read_manifest` or when
+    /// encoding the rewritten details.
     pub(super) fn rederive_mem_wal_coverage(
+        final_indices: &mut [IndexMetadata],
+        pos: usize,
+        details: MemWalIndexDetails,
+        segments_before: &LogicalIndexSegments,
+        read_manifest: Option<&Manifest>,
+        read_details: Option<MemWalIndexDetails>,
+        new_version: u64,
+    ) -> Result<()> {
+        if read_manifest.is_some_and(Manifest::is_lsm) {
+            return Err(Error::internal(
+                "apply_mem_wal_index_coverage requires a hydrated manifest or \
+                 apply_lsm_mem_wal_index_coverage for Manifest LSM",
+            ));
+        }
+        let read_fragments: Option<RoaringBitmap> = read_manifest.map(|manifest| {
+            manifest
+                .fragments
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .collect()
+        });
+        Self::rederive_mem_wal_coverage_with_fragments(
+            final_indices,
+            pos,
+            details,
+            segments_before,
+            read_fragments,
+            read_details,
+            new_version,
+        )
+    }
+
+    fn rederive_mem_wal_coverage_with_fragments(
         final_indices: &mut [IndexMetadata],
         pos: usize,
         mut details: MemWalIndexDetails,
         segments_before: &LogicalIndexSegments,
-        read_manifest: Option<&Manifest>,
+        read_fragments: Option<RoaringBitmap>,
         read_details: Option<MemWalIndexDetails>,
         new_version: u64,
     ) -> Result<()> {
@@ -832,14 +974,6 @@ impl Transaction {
         // Every fragment live when the transaction read the table. An index
         // spanning all of them holds every row compacted by then. An empty
         // table is trivially covered: every compacted row has been deleted.
-        let read_fragments: Option<RoaringBitmap> = read_manifest.map(|manifest| {
-            manifest
-                .fragments
-                .iter()
-                .map(|fragment| fragment.id as u32)
-                .collect()
-        });
-
         let covers_read_version = |segments: &[CoverageIdentity]| -> bool {
             let Some(required) = read_fragments.as_ref() else {
                 return false;
@@ -1297,10 +1431,8 @@ impl Transaction {
         // must never name two different sets of rows, or per-fragment state keyed
         // by id (caches, deletion files, row addresses) can be attributed to the
         // wrong rows.
-        let mut fragment_id = current_manifest
-            .and_then(|m| m.max_fragment_id())
-            .map(|id| id + 1)
-            .unwrap_or(0);
+        let max_fragment_id = current_manifest.and_then(Manifest::max_fragment_id);
+        let mut fragment_id = max_fragment_id.map_or(0, |id| id + 1);
         let mut final_fragments = Vec::new();
         // Only the labels this operation introduces or changes; fragments and
         // segments carried over from the current manifest are already valid,
@@ -1451,6 +1583,15 @@ impl Transaction {
                 // and keeps the label it already had.
                 for (fragment, is_new) in merged_fragments.iter().zip(is_new.iter()) {
                     if *is_new {
+                        // Only Merge can introduce IDs while retaining indices
+                        // on this path. Check the assigned ID against the parent
+                        // as a legacy manifest can have a stale high-water mark.
+                        if !original_indices.is_empty()
+                            && !prev_by_id.contains_key(&fragment.id)
+                            && let Ok(id) = u32::try_from(fragment.id)
+                        {
+                            validate_fragment_claim(id, &original_indices)?;
+                        }
                         changed_clustering_references.fragment(fragment);
                     }
                 }
@@ -1496,16 +1637,13 @@ impl Transaction {
                 compacted_sstables,
                 dir_id,
             } => {
-                // Checked even when empty: an empty update is the fence that
-                // proves the MemWAL is still present.
-                check_mem_wal_dir_id(&final_indices, dir_id)?;
-                // Updates the MemWAL index only; the fragments are unchanged.
-                final_fragments.extend(maybe_existing_fragments?.clone());
-                update_mem_wal_index_compacted_sstables(
+                Self::apply_mem_wal_update(
                     &mut final_indices,
+                    dir_id,
+                    compacted_sstables,
                     new_version,
-                    compacted_sstables.clone(),
                 )?;
+                final_fragments.extend(maybe_existing_fragments?.clone());
             }
             Operation::UpdateBases { .. } | Operation::CompactMetadata { .. } => {
                 // UpdateBases and CompactMetadata do not modify logical fragments or indices.
@@ -1519,52 +1657,17 @@ impl Transaction {
             }
         };
 
-        // A removed fragment can remain in a stored index bitmap. Reusing its
-        // reserved id would make unrelated new rows appear indexed. Overwrite
-        // discards all indices and assigns fresh ids, so it has no such claim.
-        if !matches!(self.operation, Operation::Overwrite { .. }) && !original_indices.is_empty() {
-            let existing: RoaringBitmap = current_manifest
-                .into_iter()
-                .flat_map(|manifest| manifest.fragments.iter())
-                .filter_map(|fragment| u32::try_from(fragment.id).ok())
-                .collect();
-            for fragment in &final_fragments {
-                let Ok(id) = u32::try_from(fragment.id) else {
-                    continue;
-                };
-                if !existing.contains(id)
-                    && let Some(index) = original_indices.iter().find(|index| {
-                        index
-                            .fragment_bitmap
-                            .as_ref()
-                            .is_some_and(|bitmap| bitmap.contains(id))
-                    })
-                {
-                    return Err(Error::invalid_input(format!(
-                        "Cannot claim fragment id {id}: index {} (segment {}) still records \
-                         coverage for that id. Reserve a fresh fragment id",
-                        index.name, index.uuid
-                    )));
-                }
-            }
-        }
         drop(original_indices);
 
-        let cleaned_fragment_ids = Self::normalize_fragments(&mut final_fragments)?;
-        Self::check_row_lineage_carriers(&final_fragments).map_err(|(_, error)| error)?;
+        let cleaned_fragment_ids = Self::normalize_and_promote_fragments(
+            &mut final_fragments,
+            &mut schema,
+            current_manifest,
+        )?;
         let changed_fragment_ids = self.changed_fragment_ids().map(|mut ids| {
             ids.extend(cleaned_fragment_ids);
             ids
         });
-
-        let blob_v2_fields = Self::legacy_blobs_written_as_v2(&schema, &final_fragments)?;
-        if !blob_v2_fields.is_empty() {
-            Self::promote_blobs_to_v2(
-                &mut schema,
-                blob_v2_fields,
-                current_manifest.map(Manifest::max_field_id).unwrap_or(-1),
-            )?;
-        }
 
         let prepared_manifest = PreparedManifest {
             schema,
@@ -1872,6 +1975,68 @@ impl Transaction {
         })
     }
 
+    fn normalize_and_promote_fragments(
+        fragments: &mut [Fragment],
+        schema: &mut Schema,
+        current_manifest: Option<&Manifest>,
+    ) -> Result<Vec<u64>> {
+        let cleaned = Self::normalize_fragments(fragments)?;
+        Self::check_row_lineage_carriers(fragments).map_err(|(_, error)| error)?;
+        let blob_v2_fields = Self::legacy_blobs_written_as_v2(schema, fragments)?;
+        if !blob_v2_fields.is_empty() {
+            Self::promote_blobs_to_v2(
+                schema,
+                blob_v2_fields,
+                current_manifest.map(Manifest::max_field_id).unwrap_or(-1),
+            )?;
+        }
+        Ok(cleaned)
+    }
+
+    fn validate_config_changes(
+        &self,
+        manifest: &Manifest,
+        current_manifest: Option<&Manifest>,
+        auto_cleanup_interval_written: bool,
+    ) -> Result<()> {
+        if changes_auto_cleanup_config(&self.operation) {
+            validate_auto_cleanup_config(manifest)?;
+        }
+        let previous_zone_write_seeds = current_manifest
+            .map(|m| settings_with_prefix(&m.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX))
+            .unwrap_or_default();
+        if previous_zone_write_seeds
+            != settings_with_prefix(&manifest.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX)
+        {
+            validate_zone_write_seeds_config(manifest)?;
+        }
+        validate_written_auto_cleanup_interval(manifest, auto_cleanup_interval_written)
+    }
+
+    fn apply_table_and_index_flags(
+        &self,
+        manifest: &mut Manifest,
+        indices: &mut [IndexMetadata],
+    ) -> Result<()> {
+        if managed_blobs_enabled(&manifest.schema)? {
+            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
+            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
+        }
+
+        apply_zone_write_seeds_version_config(
+            manifest,
+            writes_zone_write_seeds_version_config(&self.operation),
+        )?;
+
+        apply_index_object_metadata_flag(manifest, indices);
+        apply_index_minor_versions(
+            manifest,
+            indices,
+            writes_config_key(&self.operation, INDEX_MINOR_VERSIONS_KEY),
+        );
+        Ok(())
+    }
+
     /// Single shared manifest finalization pipeline used by all operations.
     fn finalize_manifest(
         &self,
@@ -2122,18 +2287,7 @@ impl Transaction {
         }
         decoding_check?;
 
-        if changes_auto_cleanup_config(&self.operation) {
-            validate_auto_cleanup_config(&manifest)?;
-        }
-        let previous_zone_write_seeds = current_manifest
-            .map(|m| settings_with_prefix(&m.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX))
-            .unwrap_or_default();
-        if previous_zone_write_seeds
-            != settings_with_prefix(&manifest.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX)
-        {
-            validate_zone_write_seeds_config(&manifest)?;
-        }
-        validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
+        self.validate_config_changes(&manifest, current_manifest, auto_cleanup_interval_written)?;
 
         // For Append, Delete, and Rewrite, pure logical preparation already
         // re-encoded added fragments when range segments are enabled, and
@@ -2201,22 +2355,7 @@ impl Transaction {
             enable_managed_blobs_for_new_table(&mut manifest.schema, version)?;
         }
 
-        if managed_blobs_enabled(&manifest.schema)? {
-            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
-        }
-
-        apply_zone_write_seeds_version_config(
-            &mut manifest,
-            writes_zone_write_seeds_version_config(&self.operation),
-        )?;
-
-        apply_index_object_metadata_flag(&mut manifest, &final_indices);
-        apply_index_minor_versions(
-            &mut manifest,
-            &mut final_indices,
-            writes_config_key(&self.operation, INDEX_MINOR_VERSIONS_KEY),
-        );
+        self.apply_table_and_index_flags(&mut manifest, &mut final_indices)?;
         if let FinalizationScope::Full(changed_clustering_references) = &scope {
             #[cfg(test)]
             record_clustering_visits(changed_clustering_references.visits());
@@ -2619,6 +2758,8 @@ impl Transaction {
         new_bitmap
     }
 }
+
+mod lsm_helpers;
 
 #[cfg(test)]
 mod tests;

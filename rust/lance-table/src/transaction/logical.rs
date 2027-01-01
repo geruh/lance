@@ -217,24 +217,28 @@ fn validate_claimed_fragment_ids(
         // against `original_indices` bitmaps. Pre-reserved non-zero IDs consult
         // the caller's scoped existence bitmap for those claimed IDs.
         let exists_in_parent = !was_auto_id && existing_claimed_ids.contains(id);
-        if !exists_in_parent && let Some(index) = covering_index(original_indices, id) {
-            return Err(Error::invalid_input(format!(
-                "Cannot claim fragment id {id}: index {} (segment {}) still records \
-                 coverage for that id. Reserve a fresh fragment id",
-                index.name, index.uuid
-            )));
+        if !exists_in_parent {
+            validate_fragment_claim(id, original_indices)?;
         }
     }
     Ok(())
 }
 
-/// Shared commit preconditions and tagged-table write gate run by both pure
-/// logical preparation and the general manifest builder.
-pub(super) fn check_build_preconditions(
+/// A removed fragment can still have coverage in a stored index bitmap.
+/// Reusing its ID would make unrelated new rows appear indexed.
+pub(super) fn validate_fragment_claim(id: u32, original_indices: &[IndexMetadata]) -> Result<()> {
+    if let Some(index) = covering_index(original_indices, id) {
+        return Err(Error::invalid_input(format!(
+            "Cannot claim fragment id {id}: index {} (segment {}) still records \
+             coverage for that id. Reserve a fresh fragment id",
+            index.name, index.uuid
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn check_clustering_operation(
     operation: &Operation,
-    parent_version: Option<u64>,
-    uses_tagged_frag_reuse: bool,
-    prepared: &PreparedIndices,
     config: &ManifestBuildConfig,
 ) -> Result<()> {
     // The production commit loop calls this path directly, so the only
@@ -248,6 +252,19 @@ pub(super) fn check_build_preconditions(
             "a complete clustering definitions list can only be committed with UpdateConfig",
         ));
     }
+    Ok(())
+}
+
+/// Shared commit preconditions and tagged-table write gate run by both pure
+/// logical preparation and the general manifest builder.
+pub(super) fn check_build_preconditions(
+    operation: &Operation,
+    parent_version: Option<u64>,
+    uses_tagged_frag_reuse: bool,
+    prepared: &PreparedIndices,
+    config: &ManifestBuildConfig,
+) -> Result<()> {
+    check_clustering_operation(operation, config)?;
     if prepared.manifest_version() != parent_version {
         return Err(Error::invalid_input(format!(
             "the index list was prepared against manifest version {:?} but the manifest \

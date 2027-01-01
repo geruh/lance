@@ -689,12 +689,6 @@ pub fn validate_non_reusable_field_id_transition(
             "Non-reusable field-ID high-water mark decreases from {parent_max_field_id} to {successor_max_field_id}"
         )));
     }
-    let successor_schema_ids = successor
-        .schema
-        .fields_pre_order()
-        .map(|field| field.id)
-        .collect::<HashSet<_>>();
-
     if !matches!(operation, Operation::Restore { .. }) {
         validate_new_field_ids(
             parent,
@@ -705,8 +699,27 @@ pub fn validate_non_reusable_field_id_transition(
         )?;
     }
 
-    for field_id in successor
-        .fragments
+    validate_written_field_ids(
+        parent_max_field_id,
+        &successor.schema,
+        &successor.fragments,
+        operation,
+    )
+}
+
+/// Check only files supplied by the caller. Unchanged files already satisfied
+/// the parent schema and may legitimately reference fields since dropped.
+pub(super) fn validate_written_field_ids(
+    parent_max_field_id: i32,
+    schema: &Schema,
+    fragments: &[Fragment],
+    operation: &Operation,
+) -> Result<()> {
+    let successor_schema_ids = schema
+        .fields_pre_order()
+        .map(|field| field.id)
+        .collect::<HashSet<_>>();
+    for field_id in fragments
         .iter()
         .flat_map(|fragment| fragment.referenced_lance_files())
         .flat_map(|file| file.fields.iter())

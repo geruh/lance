@@ -3,10 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lance_core::{Error, Result, datatypes::Field};
+use lance_core::{
+    Error, Result,
+    datatypes::{Field, Schema},
+};
 use lance_file::version::ConcreteFileVersion;
 
-use super::{DataFile, DataStorageFormat, Manifest};
+use super::{DataFile, DataStorageFormat, Fragment, Manifest};
 use crate::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
 
 /// Validate the file versions and column mappings of an opened manifest.
@@ -24,6 +27,44 @@ pub fn finalize_manifest_storage_version(manifest: &mut Manifest) -> Result<()> 
     check_manifest_storage_contract(manifest, StorageContractMode::Finalize)
 }
 
+/// Fragment-scoped commit check for incremental writers that validate only
+/// newly written fragments without building a full [`Manifest`].
+pub(crate) fn check_fragments_storage_version_for_commit(
+    schema: &Schema,
+    data_storage_format: &mut DataStorageFormat,
+    reader_feature_flags: &mut u64,
+    writer_feature_flags: &mut u64,
+    fragments: &[Fragment],
+) -> Result<()> {
+    check_storage_contract_parts(
+        schema,
+        data_storage_format,
+        reader_feature_flags,
+        writer_feature_flags,
+        fragments,
+        StorageContractMode::Commit,
+    )
+}
+
+/// Fragment-scoped finalization for incremental writers that validate only
+/// newly written fragments without building a full [`Manifest`].
+pub(crate) fn finalize_fragments_storage_version(
+    schema: &Schema,
+    data_storage_format: &mut DataStorageFormat,
+    reader_feature_flags: &mut u64,
+    writer_feature_flags: &mut u64,
+    fragments: &[Fragment],
+) -> Result<()> {
+    check_storage_contract_parts(
+        schema,
+        data_storage_format,
+        reader_feature_flags,
+        writer_feature_flags,
+        fragments,
+        StorageContractMode::Finalize,
+    )
+}
+
 #[derive(Clone, Copy)]
 enum StorageContractMode {
     Read,
@@ -35,9 +76,27 @@ fn check_manifest_storage_contract(
     manifest: &mut Manifest,
     mode: StorageContractMode,
 ) -> Result<()> {
-    let default_version = manifest.data_storage_format.lance_file_format();
-    let mixed_enabled = manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0
-        && manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0;
+    check_storage_contract_parts(
+        &manifest.schema,
+        &mut manifest.data_storage_format,
+        &mut manifest.reader_feature_flags,
+        &mut manifest.writer_feature_flags,
+        &manifest.fragments,
+        mode,
+    )
+}
+
+fn check_storage_contract_parts(
+    schema: &Schema,
+    data_storage_format: &mut DataStorageFormat,
+    reader_feature_flags: &mut u64,
+    writer_feature_flags: &mut u64,
+    fragments: &[Fragment],
+    mode: StorageContractMode,
+) -> Result<()> {
+    let default_version = data_storage_format.lance_file_format();
+    let mixed_enabled = *reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0
+        && *writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0;
 
     if mixed_enabled && default_version == ConcreteFileVersion::V1 {
         return Err(Error::invalid_input(
@@ -50,10 +109,10 @@ fn check_manifest_storage_contract(
     let mut first_file_version = None;
     let mut first_mismatch = None;
     let mut first_non_default = None;
-    let fields_by_id = field_column_requirements(manifest);
+    let fields_by_id = field_column_requirements_for_schema(schema);
     let mut validated_lists = HashSet::new();
 
-    for fragment in manifest.fragments.iter() {
+    for fragment in fragments.iter() {
         for data_file in fragment.referenced_lance_files() {
             let file_version = data_file.file_version()?;
             match file_version {
@@ -118,7 +177,7 @@ fn check_manifest_storage_contract(
                     default_version,
                     actual
                 );
-                manifest.data_storage_format = DataStorageFormat::new(actual);
+                *data_storage_format = DataStorageFormat::new(actual);
             }
         }
     }
@@ -148,8 +207,8 @@ fn check_manifest_storage_contract(
             }
             StorageContractMode::Commit => {}
             StorageContractMode::Finalize => {
-                manifest.reader_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
-                manifest.writer_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
+                *reader_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
+                *writer_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
             }
         }
     }
@@ -159,7 +218,7 @@ fn check_manifest_storage_contract(
 
 /// Validate data-file column mappings independently of the manifest default version.
 pub fn validate_column_indices(manifest: &Manifest) -> Result<()> {
-    let fields_by_id = field_column_requirements(manifest);
+    let fields_by_id = field_column_requirements_for_schema(&manifest.schema);
     let mut validated_lists = HashSet::new();
     for fragment in manifest.fragments.iter() {
         for data_file in fragment.referenced_lance_files() {
@@ -175,9 +234,9 @@ pub fn validate_column_indices(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-fn field_column_requirements(manifest: &Manifest) -> HashMap<i32, (&Field, bool)> {
+fn field_column_requirements_for_schema(schema: &Schema) -> HashMap<i32, (&Field, bool)> {
     let mut fields_by_id = HashMap::new();
-    for field in manifest.schema.fields_pre_order() {
+    for field in schema.fields_pre_order() {
         let needs_column = field.is_leaf() || field.is_packed_struct() || field.is_blob();
         fields_by_id
             .entry(field.id)

@@ -825,7 +825,7 @@ impl WorkingManifest {
     ) -> ApplyResult<(Manifest, Vec<IndexMetadata>)> {
         let current_manifest = Arc::clone(&self.current_manifest);
         let current_manifest = current_manifest.as_ref();
-        let new_version = current_manifest.version + 1;
+        let new_version = self.new_version();
 
         self.check_spilled_lineage_is_bound()?;
         self.check_reencodes_are_rebound()?;

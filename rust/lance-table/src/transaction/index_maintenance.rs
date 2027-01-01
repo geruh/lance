@@ -796,6 +796,16 @@ impl Transaction {
         }
     }
 
+    pub(super) fn index_survives_schema(index: &IndexMetadata, field_ids: &HashSet<i32>) -> bool {
+        // Reserved fields never belong to the user schema, so their absence
+        // does not mean a column was dropped.
+        index
+            .dependency_fields()
+            .iter()
+            .all(|field_id| *field_id < 0 || field_ids.contains(field_id))
+            || is_system_index(index)
+    }
+
     pub(crate) fn retain_relevant_indices(
         indices: &mut Vec<IndexMetadata>,
         schema: &Schema,
@@ -832,15 +842,7 @@ impl Transaction {
             .map(|f| f.id)
             .collect::<HashSet<_>>();
 
-        // Reserved fields never belong to the user schema, so their absence
-        // does not mean a column was dropped.
-        indices.retain(|existing_index| {
-            existing_index
-                .dependency_fields()
-                .iter()
-                .all(|field_id| *field_id < 0 || field_ids.contains(field_id))
-                || is_system_index(existing_index)
-        });
+        indices.retain(|existing_index| Self::index_survives_schema(existing_index, &field_ids));
 
         let mut indices_by_name: std::collections::HashMap<String, Vec<&IndexMetadata>> =
             std::collections::HashMap::new();
@@ -2542,6 +2544,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn retain_relevant_indices_with_matches_flat_rules() {
+        let schema = create_test_schema(&[1, 2]);
+        let mut unknown = create_test_index("mixed", 1, 1, None, false);
+        unknown.uuid = Uuid::from_u128(1);
+        let mut empty_oldest =
+            create_test_index("all_empty", 1, 5, Some(RoaringBitmap::from([10])), false);
+        empty_oldest.uuid = Uuid::from_u128(2);
+        empty_oldest.created_at = Some(chrono::DateTime::from_timestamp(100, 0).unwrap());
+        let mut empty_newer =
+            create_test_index("all_empty", 1, 1, Some(RoaringBitmap::from([11])), false);
+        empty_newer.uuid = Uuid::from_u128(3);
+        empty_newer.created_at = Some(chrono::DateTime::from_timestamp(200, 0).unwrap());
+        let mut empty_no_ts =
+            create_test_index("all_empty", 1, 0, Some(RoaringBitmap::from([12])), false);
+        empty_no_ts.uuid = Uuid::from_u128(4);
+        empty_no_ts.created_at = None;
+        let mut live_seg = create_test_index("mixed", 1, 1, Some(RoaringBitmap::from([1])), false);
+        live_seg.uuid = Uuid::from_u128(5);
+        let mut dead_seg = create_test_index("mixed", 1, 1, Some(RoaringBitmap::from([2])), false);
+        dead_seg.uuid = Uuid::from_u128(6);
+        let mut single_empty =
+            create_test_index("solo", 1, 1, Some(RoaringBitmap::from([9])), false);
+        single_empty.uuid = Uuid::from_u128(7);
+
+        let mut with_live_check = vec![
+            unknown.clone(),
+            empty_oldest.clone(),
+            empty_newer,
+            empty_no_ts,
+            live_seg.clone(),
+            dead_seg,
+            single_empty.clone(),
+        ];
+        let mut flat = with_live_check.clone();
+
+        let live_uuids = HashSet::from([live_seg.uuid]);
+        let mut checked = Vec::new();
+        Transaction::retain_relevant_indices_with(&mut with_live_check, &schema, |index| {
+            checked.push(index.uuid);
+            live_uuids.contains(&index.uuid)
+        });
+        Transaction::retain_relevant_indices(&mut flat, &schema, &[Fragment::new(1)]);
+
+        let uuids = |list: &[IndexMetadata]| {
+            let mut ids = list.iter().map(|i| i.uuid).collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        assert_eq!(uuids(&with_live_check), uuids(&flat));
+        assert_eq!(
+            uuids(&with_live_check),
+            vec![
+                unknown.uuid,
+                empty_oldest.uuid,
+                live_seg.uuid,
+                single_empty.uuid
+            ]
+        );
+        assert!(
+            !checked.contains(&unknown.uuid) && !checked.contains(&single_empty.uuid),
+            "unknown-coverage and single-segment indices need no live probe"
+        );
     }
 }
 

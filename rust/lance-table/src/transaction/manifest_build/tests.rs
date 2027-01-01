@@ -5286,6 +5286,69 @@ mod mem_wal_index_coverage {
         apply(&mut second, &read, &[0, 1], &read).unwrap();
         assert_eq!(coverage_for(&first, "idx"), coverage_for(&second, "idx"));
     }
+
+    /// Unhydrated Manifest LSM manifests have empty `manifest.fragments`; sync
+    /// `apply_mem_wal_index_coverage` must fail closed when coverage tracking is
+    /// active instead of treating the table as empty, while staying a no-op
+    /// before touching `read_version_state` when `!tracks_coverage()`.
+    #[test]
+    fn unhydrated_lsm_read_manifest_fails_closed_when_tracking_coverage() {
+        use crate::feature_flags::FLAG_MANIFEST_LSM;
+        use crate::format::{
+            LsmSuperblockLocation, MANIFEST_LSM_FORMAT_VERSION, ManifestLsmMetadata,
+        };
+
+        let mut lsm_manifest = manifest_with(&[]);
+        lsm_manifest.reader_feature_flags |= FLAG_MANIFEST_LSM;
+        lsm_manifest.writer_feature_flags |= FLAG_MANIFEST_LSM;
+        lsm_manifest.manifest_lsm = Some(Box::new(ManifestLsmMetadata {
+            format_version: MANIFEST_LSM_FORMAT_VERSION,
+            total_fragments: 2,
+            total_rows: 10,
+            visible_rows: 10,
+            total_data_files: 0,
+            total_data_file_bytes: 0,
+            total_deletion_files: 0,
+            superblock: LsmSuperblockLocation::Inline(Box::default()),
+            fragment_l0_tail: vec![],
+            index_l0_tail: vec![],
+        }));
+
+        // Legacy MemWAL (compacted_sstables empty -> !tracks_coverage()) exits early without error.
+        let legacy = table(&[0], Uuid::new_v4(), MemWalIndexDetails::default());
+        let mut legacy_after = legacy.clone();
+        let legacy_before = Transaction::logical_index_segments(&legacy);
+        Transaction::apply_mem_wal_index_coverage(
+            &mut legacy_after,
+            &legacy_before,
+            Some(ReadVersionState {
+                manifest: &lsm_manifest,
+                indices: &legacy,
+            }),
+            2,
+        )
+        .unwrap();
+
+        // Active coverage tracking on an unhydrated LSM manifest must fail closed.
+        let shard = Uuid::new_v4();
+        let tracked = table(&[0], Uuid::new_v4(), progress(shard, 5));
+        let mut tracked_after = tracked.clone();
+        let tracked_before = Transaction::logical_index_segments(&tracked);
+        let err = Transaction::apply_mem_wal_index_coverage(
+            &mut tracked_after,
+            &tracked_before,
+            Some(ReadVersionState {
+                manifest: &lsm_manifest,
+                indices: &tracked,
+            }),
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("apply_lsm_mem_wal_index_coverage"),
+            "unexpected error: {err:?}"
+        );
+    }
 }
 
 /// Object metadata on fragment 0 of `sample_manifest`: a clustering
