@@ -5,6 +5,7 @@
 
 use lance_core::Error;
 
+pub mod arrow_leaf;
 pub mod codec;
 pub mod store;
 
