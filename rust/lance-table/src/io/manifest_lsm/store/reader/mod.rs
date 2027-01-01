@@ -5,6 +5,7 @@
 //! O(log N) visible-row offset routing, pack-streamed scans, prefix-pruned index lookups,
 //! and GC reachability tracing.
 
+mod lookup;
 mod resolve;
 
 use std::sync::Arc;

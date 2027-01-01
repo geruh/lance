@@ -387,12 +387,34 @@ pub struct ManifestIndex {
     pub metadata: Option<IndexMetadata>,
 }
 
-#[instrument(level = "debug", skip(storage, manifest))]
-pub async fn read_manifest_indexes(
+fn dataset_base_from_manifest_path(manifest_path: &Path) -> Path {
+    let parts: Vec<_> = manifest_path.parts().collect();
+    if parts.len() >= 2 && parts[parts.len() - 2].as_ref() == super::commit::VERSIONS_DIR {
+        let mut base = Path::default();
+        for part in &parts[..parts.len() - 2] {
+            base = base.join(part.as_ref());
+        }
+        base
+    } else {
+        Path::default()
+    }
+}
+
+async fn read_manifest_indexes_with_resolver(
     storage: &Storage,
     location: &ManifestLocation,
     manifest: &Manifest,
+    base_resolver: Option<Arc<dyn super::manifest_lsm::LsmBaseResolver>>,
 ) -> Result<Vec<IndexMetadata>> {
+    if manifest.is_lsm() {
+        let base = dataset_base_from_manifest_path(&location.path);
+        let mut reader =
+            super::manifest_lsm::LsmManifestReader::new(Arc::new(storage.clone()), base);
+        if let Some(resolver) = base_resolver {
+            reader = reader.with_base_resolver(resolver);
+        }
+        return reader.resolve_all_indices(manifest).await;
+    }
     let Some(section) = read_manifest_index_section(storage, location, manifest).await? else {
         return Ok(vec![]);
     };
@@ -404,19 +426,38 @@ pub async fn read_manifest_indexes(
         .collect()
 }
 
-/// Reads the index section, fully decoding only the entries selected by `full`.
-///
-/// Every entry gets an [`IndexSummary`]. Entries that `full` rejects skip
-/// [`IndexMetadata::from_manifest_proto`], including its covering-contract
-/// validation; callers that need validation must select them or use
-/// [`read_manifest_indexes`].
-#[instrument(level = "debug", skip(storage, manifest, full))]
-pub async fn read_manifest_indexes_selective(
+#[instrument(level = "debug", skip(storage, manifest))]
+pub async fn read_manifest_indexes(
     storage: &Storage,
     location: &ManifestLocation,
     manifest: &Manifest,
+) -> Result<Vec<IndexMetadata>> {
+    read_manifest_indexes_with_resolver(storage, location, manifest, None).await
+}
+
+async fn read_manifest_indexes_selective_with_resolver(
+    storage: &Storage,
+    location: &ManifestLocation,
+    manifest: &Manifest,
+    base_resolver: Option<Arc<dyn super::manifest_lsm::LsmBaseResolver>>,
     full: impl Fn(&IndexSummary) -> bool,
 ) -> Result<Vec<ManifestIndex>> {
+    if manifest.is_lsm() {
+        let indices =
+            read_manifest_indexes_with_resolver(storage, location, manifest, base_resolver).await?;
+        let mut entries = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let summary = IndexSummary {
+                uuid: idx.uuid,
+                name: idx.name.clone(),
+                index_version: idx.index_version,
+                base_id: idx.base_id,
+            };
+            let metadata = full(&summary).then_some(idx);
+            entries.push(ManifestIndex { summary, metadata });
+        }
+        return Ok(entries);
+    }
     let Some(section) = read_manifest_index_section(storage, location, manifest).await? else {
         return Ok(vec![]);
     };
@@ -444,6 +485,155 @@ pub async fn read_manifest_indexes_selective(
         entries.push(ManifestIndex { summary, metadata });
     }
     Ok(entries)
+}
+
+/// Reads the index section, fully decoding only the entries selected by `full`.
+///
+/// Every entry gets an [`IndexSummary`]. Entries that `full` rejects skip
+/// [`IndexMetadata::from_manifest_proto`], including its covering-contract
+/// validation; callers that need validation must select them or use
+/// [`read_manifest_indexes`].
+#[instrument(level = "debug", skip(storage, manifest, full))]
+pub async fn read_manifest_indexes_selective(
+    storage: &Storage,
+    location: &ManifestLocation,
+    manifest: &Manifest,
+    full: impl Fn(&IndexSummary) -> bool,
+) -> Result<Vec<ManifestIndex>> {
+    read_manifest_indexes_selective_with_resolver(storage, location, manifest, None, full).await
+}
+
+/// Top-level table directory containing externalized manifest metadata objects.
+pub const EXTERNAL_METADATA_DIR: &str = super::manifest_lsm::META_DIR;
+
+/// Returns `true` if `relative_path` names a valid externalized metadata object
+/// under [`EXTERNAL_METADATA_DIR`].
+pub fn is_external_metadata_object(relative_path: &Path) -> bool {
+    let mut parts = relative_path.parts();
+    let Some(top_dir) = parts.next() else {
+        return false;
+    };
+    if top_dir.as_ref() != EXTERNAL_METADATA_DIR {
+        return false;
+    }
+    let Some(subdir) = parts.next() else {
+        return false;
+    };
+    matches!(
+        (subdir.as_ref(), relative_path.extension()),
+        ("sb", Some("sb")) | ("sst", Some("sst"))
+    )
+}
+
+/// Shared bounded cache for externalized manifest metadata reads during cleanup
+/// and multi-version inspection.
+#[derive(Clone, Default)]
+pub struct ManifestInspectionCache(Arc<super::manifest_lsm::SstCache>);
+
+impl ManifestInspectionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for ManifestInspectionCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ManifestInspectionCache")
+            .field(&self.0.stats())
+            .finish()
+    }
+}
+
+/// Resolved fragment inventory and externalized metadata objects reachable from
+/// a single manifest snapshot.
+pub struct ManifestCleanupReferences {
+    pub fragments: Arc<Vec<Fragment>>,
+    pub meta_objects: std::collections::HashSet<(Option<u32>, String)>,
+}
+
+/// Collect all fragments and externalized metadata objects reachable from `manifest`.
+///
+/// For flat manifests this performs zero I/O and clones the inline `Arc<Vec<Fragment>>`.
+/// For externalized manifests this walks the snapshot's metadata objects via `cache`.
+pub async fn collect_manifest_cleanup_references(
+    storage: &Arc<Storage>,
+    base: &Path,
+    manifest: &Manifest,
+    cache: &ManifestInspectionCache,
+    base_resolver: Option<Arc<dyn super::manifest_lsm::LsmBaseResolver>>,
+) -> Result<ManifestCleanupReferences> {
+    if manifest.is_lsm() {
+        let mut reader = super::manifest_lsm::LsmManifestReader::with_cache(
+            Arc::clone(storage),
+            base.clone(),
+            Arc::clone(&cache.0),
+        );
+        if let Some(resolver) = base_resolver {
+            reader = reader.with_base_resolver(resolver);
+        }
+        let reachable = reader.collect_reachable_files(manifest).await?;
+        Ok(ManifestCleanupReferences {
+            fragments: Arc::new(reachable.fragments),
+            meta_objects: reachable.meta_objects,
+        })
+    } else {
+        Ok(ManifestCleanupReferences {
+            fragments: Arc::clone(&manifest.fragments),
+            meta_objects: std::collections::HashSet::new(),
+        })
+    }
+}
+
+/// Resolve all live fragments for `manifest`, using `cache` if metadata is externalized.
+pub async fn resolve_manifest_fragments_with_cache(
+    storage: &Arc<Storage>,
+    base: &Path,
+    manifest: &Manifest,
+    cache: &ManifestInspectionCache,
+    base_resolver: Option<Arc<dyn super::manifest_lsm::LsmBaseResolver>>,
+) -> Result<Arc<Vec<Fragment>>> {
+    if manifest.is_lsm() {
+        let mut reader = super::manifest_lsm::LsmManifestReader::with_cache(
+            Arc::clone(storage),
+            base.clone(),
+            Arc::clone(&cache.0),
+        );
+        if let Some(resolver) = base_resolver {
+            reader = reader.with_base_resolver(resolver);
+        }
+        Ok(Arc::new(reader.resolve_all_fragments(manifest).await?))
+    } else {
+        Ok(Arc::clone(&manifest.fragments))
+    }
+}
+
+/// Variant of [`read_manifest_indexes_selective`] for cleanup inspection: once a
+/// manifest with externalized index metadata has been decoded, a missing external
+/// metadata object is treated as corruption rather than a concurrently removed
+/// manifest so cleanup cannot skip it and delete live data.
+#[instrument(level = "debug", skip(storage, manifest, base_resolver, full))]
+pub async fn read_manifest_indexes_selective_for_cleanup(
+    storage: &Storage,
+    location: &ManifestLocation,
+    manifest: &Manifest,
+    base_resolver: Option<Arc<dyn super::manifest_lsm::LsmBaseResolver>>,
+    full: impl Fn(&IndexSummary) -> bool,
+) -> Result<Vec<ManifestIndex>> {
+    read_manifest_indexes_selective_with_resolver(storage, location, manifest, base_resolver, full)
+        .await
+        .map_err(|err| {
+            if manifest.is_lsm() && err.is_not_found() {
+                Error::corrupt_file(
+                    location.path.clone(),
+                    format!(
+                        "Incomplete metadata reachability for version {}: {err}",
+                        manifest.version
+                    ),
+                )
+            } else {
+                err
+            }
+        })
 }
 
 /// Reads the index section message, retrying once without the listed size when
@@ -1838,5 +2028,199 @@ mod test {
         append_varint_field(&mut flat, 999, 1);
         let decoded = decode_manifest_proto(Bytes::from(flat)).unwrap();
         assert!(decoded.manifest_lsm.is_none());
+    }
+
+    #[tokio::test]
+    async fn collect_manifest_cleanup_references_includes_meta_packs_and_resolves_fragments() {
+        use roaring::RoaringBitmap;
+
+        use crate::format::manifest_lsm::LsmSuperblockLocation;
+        use crate::io::manifest_lsm::codec::{encode_roaring_bitmap, make_upsert_frag_action};
+        use crate::io::manifest_lsm::sst::test_util::{
+            build_lsm_manifest, sample_fragment, write_raw_external_superblock,
+            write_raw_frag_base_pack, write_raw_frag_delta_pack,
+        };
+
+        assert!(is_external_metadata_object(&Path::from("_meta/sb/a.sb")));
+        assert!(is_external_metadata_object(&Path::from("_meta/sst/b.sst")));
+        assert!(!is_external_metadata_object(&Path::from("data/0000.lance")));
+        assert!(!is_external_metadata_object(&Path::from(
+            "_meta/other/x.bin"
+        )));
+
+        let (store, base) = Storage::from_uri("memory://cleanup-refs-unit")
+            .await
+            .unwrap();
+        let f0 = sample_fragment(0, 50, None);
+        let (p0, leaves) = write_raw_frag_base_pack(
+            &store,
+            &base,
+            "_meta/sst/c_l2.sst",
+            0,
+            std::slice::from_ref(&f0),
+            1,
+        )
+        .await;
+        let sb = pb::LsmSuperblock {
+            fragment_root: Some(pb::FragmentDomainRoot {
+                materialized_seq: 1,
+                l2_packs: vec![p0],
+                l2_leaves: leaves,
+                live_fragment_ids: encode_roaring_bitmap(&RoaringBitmap::from_iter([0u32]))
+                    .unwrap(),
+                ..Default::default()
+            }),
+            index_root: None,
+        };
+        let sb_ref = write_raw_external_superblock(&store, &base, "_meta/sb/c.sb", &sb).await;
+        let f1 = sample_fragment(1, 30, None);
+        let l0_pack = write_raw_frag_delta_pack(
+            &store,
+            &base,
+            "_meta/sst/c_l0.sst",
+            &[make_upsert_frag_action(None, &f1).unwrap()],
+            1,
+            1,
+        )
+        .await;
+        let manifest = build_lsm_manifest(
+            2,
+            Some(1),
+            LsmSuperblockLocation::External(sb_ref),
+            2,
+            80,
+            80,
+            2,
+            2 * 4096,
+            0,
+            vec![pb::FragmentL0Entry {
+                seq: 2,
+                payload: Some(pb::fragment_l0_entry::Payload::SpilledPack(l0_pack)),
+            }],
+            vec![],
+        );
+
+        let cache = ManifestInspectionCache::new();
+        let refs = collect_manifest_cleanup_references(&store, &base, &manifest, &cache, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            refs.fragments.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(
+            refs.meta_objects
+                .contains(&(None, "_meta/sb/c.sb".to_string()))
+        );
+        assert!(
+            refs.meta_objects
+                .contains(&(None, "_meta/sst/c_l2.sst".to_string()))
+        );
+        assert!(
+            refs.meta_objects
+                .contains(&(None, "_meta/sst/c_l0.sst".to_string()))
+        );
+        assert_eq!(refs.meta_objects.len(), 3);
+
+        let resolved =
+            resolve_manifest_fragments_with_cache(&store, &base, &manifest, &cache, None)
+                .await
+                .unwrap();
+        assert_eq!(resolved.as_ref(), refs.fragments.as_ref());
+    }
+
+    #[tokio::test]
+    async fn read_manifest_indexes_and_cleanup_selective_support_lsm_and_missing_meta_fails_closed()
+    {
+        use crate::format::manifest_lsm::LsmSuperblockLocation;
+        use crate::io::commit::ManifestNamingScheme;
+        use crate::io::manifest_lsm::codec::make_upsert_idx_action;
+        use crate::io::manifest_lsm::sst::test_util::{
+            build_lsm_manifest, sample_index, write_raw_external_superblock,
+            write_raw_idx_base_pack,
+        };
+
+        let (store, base) = Storage::from_uri("memory://manifest-idx-lsm-unit")
+            .await
+            .unwrap();
+        let idx_a = sample_index("idx_a", 1, &[0]);
+        let idx_b = sample_index("idx_b", 2, &[0, 1]);
+        let base_pack = write_raw_idx_base_pack(
+            &store,
+            &base,
+            "_meta/sst/idx_base.sst",
+            std::slice::from_ref(&idx_a),
+            1,
+        )
+        .await;
+        let sb = pb::LsmSuperblock {
+            fragment_root: None,
+            index_root: Some(pb::IndexDomainRoot {
+                materialized_seq: 1,
+                l2_packs: vec![base_pack],
+                ..Default::default()
+            }),
+        };
+        let sb_ref = write_raw_external_superblock(&store, &base, "_meta/sb/idx.sb", &sb).await;
+        let manifest = build_lsm_manifest(
+            2,
+            None,
+            LsmSuperblockLocation::External(sb_ref),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            vec![],
+            vec![pb::IndexL0Entry {
+                seq: 2,
+                payload: Some(pb::index_l0_entry::Payload::InlineDelta(
+                    pb::IndexL0InlineDelta {
+                        actions: vec![
+                            make_upsert_idx_action(&idx_b, CoveringContract::Suffix, false)
+                                .unwrap(),
+                        ],
+                    },
+                )),
+            }],
+        );
+        let location = ManifestLocation {
+            version: 2,
+            path: ManifestNamingScheme::V2.manifest_path(&base, 2),
+            size: None,
+            naming_scheme: ManifestNamingScheme::V2,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        };
+
+        let all = read_manifest_indexes(&store, &location, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(all, vec![idx_a.clone(), idx_b.clone()]);
+
+        let selective =
+            read_manifest_indexes_selective_for_cleanup(&store, &location, &manifest, None, |s| {
+                s.name == "idx_b"
+            })
+            .await
+            .unwrap();
+        assert_eq!(selective.len(), 2);
+        assert!(selective[0].metadata.is_none());
+        assert_eq!(selective[1].metadata.as_ref(), Some(&idx_b));
+
+        // Removing the external index pack must surface as CorruptFile during cleanup, not NotFound.
+        store
+            .delete(&base.child("_meta").child("sst").child("idx_base.sst"))
+            .await
+            .unwrap();
+        let err =
+            read_manifest_indexes_selective_for_cleanup(&store, &location, &manifest, None, |_| {
+                true
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
     }
 }
