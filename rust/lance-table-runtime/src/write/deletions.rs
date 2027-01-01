@@ -104,6 +104,8 @@ pub struct DeletionArtifacts {
     /// Source slice positions in the originating `TableView::fragments()`,
     /// parallel to [`Self::updated`] when produced by [`write_deletions`].
     updated_fragment_indices: Vec<usize>,
+    /// Touched fragments resolved on demand for Manifest LSM tables (empty for Flat tables).
+    resolved_fragments: HashMap<u64, Fragment>,
 }
 
 impl PartialEq for DeletionArtifacts {
@@ -121,6 +123,7 @@ impl DeletionArtifacts {
             updated,
             removed_fragment_ids,
             updated_fragment_indices: Vec::new(),
+            resolved_fragments: HashMap::new(),
         }
     }
 
@@ -146,6 +149,25 @@ impl DeletionArtifacts {
         if self.updated.is_empty() {
             return Ok(AppliedDeletions {
                 updated_fragments: Vec::new(),
+                removed_fragment_ids: self.removed_fragment_ids,
+            });
+        }
+
+        if !self.resolved_fragments.is_empty() {
+            let mut resolved = self.resolved_fragments;
+            let mut updated_fragments = Vec::with_capacity(self.updated.len());
+            for entry in self.updated {
+                let mut updated = resolved.remove(&entry.fragment_id).ok_or_else(|| {
+                    Error::internal(format!(
+                        "Fragment {} missing from resolved LSM deletion artifacts",
+                        entry.fragment_id
+                    ))
+                })?;
+                updated.deletion_file = entry.deletion_file;
+                updated_fragments.push(updated);
+            }
+            return Ok(AppliedDeletions {
+                updated_fragments,
                 removed_fragment_ids: self.removed_fragment_ids,
             });
         }
@@ -310,19 +332,54 @@ async fn write_deletions_raw(
     view: TableView<'_>,
     row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
-) -> Result<Vec<(usize, u64, FragmentDeletion)>> {
+) -> Result<(Vec<(usize, u64, FragmentDeletion)>, HashMap<u64, Fragment>)> {
     let by_fragment: HashMap<u64, _> = row_addrs
         .bitmaps()
         .filter(|(_, offsets)| !offsets.is_empty())
         .map(|(id, offsets)| (u64::from(id), offsets))
         .collect();
     if by_fragment.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
 
     let legacy_table = OnceLock::new();
-    let fragments = view.load_all_fragments().await?;
-    let fragments = fragments.as_slice();
+    let Some(fragments) = view.cached_fragments() else {
+        let mut target_ids: Vec<u64> = by_fragment.keys().copied().collect();
+        target_ids.sort_unstable();
+        let resolved = view.load_fragments(&target_ids).await?;
+        let mut resolved_map: HashMap<u64, Fragment> = HashMap::with_capacity(resolved.len());
+        let mut present: Vec<Fragment> = Vec::with_capacity(resolved.len());
+        for frag in resolved.into_iter().flatten() {
+            let f = frag.into_owned();
+            resolved_map.insert(f.id, f.clone());
+            present.push(f);
+        }
+        let writes = (0..present.len()).filter_map(|index| {
+            let fragment = &present[index];
+            let offsets = *by_fragment.get(&fragment.id)?;
+            let legacy_table = &legacy_table;
+            Some(async move {
+                let deletion_vector = merge_fragment_deletions(view, fragment, offsets).await?;
+                let physical_rows = fragment_physical_rows(view, fragment, legacy_table).await?;
+                let outcome = write_fragment_deletions_with_options(
+                    view,
+                    fragment.id,
+                    physical_rows,
+                    &deletion_vector,
+                    options,
+                )
+                .await?;
+                Ok::<_, Error>((index, fragment.id, outcome))
+            })
+        });
+        let mut outcomes: Vec<(usize, u64, FragmentDeletion)> = stream::iter(writes)
+            .buffer_unordered(view.state.storage.io_parallelism())
+            .try_collect()
+            .await?;
+        outcomes.sort_by_key(|(index, fragment_id, _)| (*fragment_id, *index));
+        return Ok((outcomes, resolved_map));
+    };
+
     // Index the slice so the async stream stays Send across DataFusion plans.
     let writes = (0..fragments.len()).filter_map(|index| {
         let fragment = &fragments[index];
@@ -347,7 +404,7 @@ async fn write_deletions_raw(
         .try_collect()
         .await?;
     outcomes.sort_by_key(|(index, fragment_id, _)| (*fragment_id, *index));
-    Ok(outcomes)
+    Ok((outcomes, HashMap::new()))
 }
 
 /// Write deletion artifacts for physical row addresses against `view` using `options`,
@@ -357,8 +414,11 @@ pub async fn write_deletions(
     row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<DeletionArtifacts> {
-    let outcomes = write_deletions_raw(view, row_addrs, options).await?;
-    let mut artifacts = DeletionArtifacts::default();
+    let (outcomes, resolved_fragments) = write_deletions_raw(view, row_addrs, options).await?;
+    let mut artifacts = DeletionArtifacts {
+        resolved_fragments,
+        ..Default::default()
+    };
     for (index, fragment_id, outcome) in outcomes {
         match outcome {
             FragmentDeletion::Updated(deletion_file) => {
@@ -380,13 +440,25 @@ pub async fn apply_deletions_with_options(
     row_addrs: &RoaringTreemap,
     options: &DeletionWriteOptions,
 ) -> Result<AppliedDeletions> {
-    let outcomes = write_deletions_raw(view, row_addrs, options).await?;
-    let fragments = view.load_all_fragments().await?;
+    let (outcomes, mut resolved_fragments) = write_deletions_raw(view, row_addrs, options).await?;
+    let fragments = if resolved_fragments.is_empty() && !outcomes.is_empty() {
+        Some(view.load_all_fragments().await?)
+    } else {
+        None
+    };
     let mut applied = AppliedDeletions::default();
     for (index, fragment_id, outcome) in outcomes {
         match outcome {
             FragmentDeletion::Updated(deletion_file) => {
-                let mut updated = fragments[index].clone();
+                let mut updated = if !resolved_fragments.is_empty() {
+                    resolved_fragments.remove(&fragment_id).ok_or_else(|| {
+                        Error::internal(format!(
+                            "Fragment {fragment_id} missing from resolved LSM deletions"
+                        ))
+                    })?
+                } else {
+                    fragments.as_ref().expect("resolved for flat deletions")[index].clone()
+                };
                 updated.deletion_file = deletion_file;
                 applied.updated_fragments.push(updated);
             }

@@ -11,7 +11,6 @@ use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
-use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
 };
@@ -40,7 +39,8 @@ impl TableState {
         } else if let Some(snapshot) = self.catch_up_snapshot(manifest) {
             Ok(snapshot.indices.as_deref().cloned().unwrap_or_default())
         } else {
-            read_manifest_indexes(&self.storage, &self.manifest_location, manifest).await
+            self.resolve_manifest_indexes(&self.manifest_location, manifest)
+                .await
         }
     }
 
@@ -48,6 +48,10 @@ impl TableState {
         &self,
         manifest: &Arc<Manifest>,
     ) -> Result<(Vec<IndexMetadata>, bool)> {
+        if manifest.is_lsm() {
+            let indices = self.lsm_reader().resolve_all_indices(manifest).await?;
+            return Ok((indices, true));
+        }
         let Some(pos) = manifest.index_section else {
             return Ok((vec![], true));
         };

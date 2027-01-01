@@ -661,11 +661,10 @@ async fn validate_non_stable_v0_trim(
     let indices = if published.is_none() {
         // Removing the whole v0 entry safely loses coverage on retired
         // sources. A projected claim on a live fragment would survive.
-        let live: RoaringBitmap = proposed_manifest
-            .fragments
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect();
+        let live: RoaringBitmap = base
+            .state
+            .resolve_live_fragment_ids_for(proposed_manifest)
+            .await?;
         live_claims = proposed_indices
             .iter()
             .filter(|index| !is_system_index(index))
@@ -1015,14 +1014,20 @@ async fn validate_appended_version(
                 ),
             ));
         }
+        let mut new_ids: Vec<u64> = group.new_fragments.iter().map(|new| new.id).collect();
+        new_ids.sort_unstable();
+        new_ids.dedup();
+        let resolved_dest = base
+            .state
+            .load_fragments_for(proposed_manifest, &new_ids)
+            .await?;
         let destinations = group
             .new_fragments
             .iter()
             .map(|new| {
-                proposed_manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == new.id && fragment.physical_rows.is_some())
+                resolved_dest
+                    .get(&new.id)
+                    .filter(|fragment| fragment.physical_rows.is_some())
                     .cloned()
                     .ok_or_else(|| {
                         mismatch(

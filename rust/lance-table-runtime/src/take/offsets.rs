@@ -89,7 +89,7 @@ where
     }
 }
 
-async fn map_row_offsets_to_row_addresses<'a>(
+pub async fn map_row_offsets_to_row_addresses<'a>(
     fragments: impl IntoIterator<Item = (&'a Fragment, &'a FragmentReadContext)>,
     row_indices: &[u64],
     io_parallelism: usize,
@@ -199,21 +199,6 @@ impl TableView<'_> {
             offsets: HashMap::new(),
             pending: RoaringBitmap::new(),
         }
-    }
-
-    pub(super) async fn row_offsets_to_row_addresses(
-        &self,
-        row_indices: &[u64],
-        io_parallelism: usize,
-    ) -> Result<Vec<u64>> {
-        let ctx = self.read_context();
-        let fragments = self.load_all_fragments().await?;
-        map_row_offsets_to_row_addresses(
-            fragments.iter().zip(std::iter::repeat(&ctx)),
-            row_indices,
-            io_parallelism,
-        )
-        .await
     }
 
     /// Load offsets for every fragment; when given, only `fragment_ids` need deletion vectors.

@@ -65,8 +65,11 @@ impl CacheKey for InlineRowIdRangesKey<'_> {
 }
 
 fn inline_row_id_ranges(view: TableView<'_>) -> Result<Option<Vec<InlineRowIdRange>>> {
+    if !view.has_inline_manifest_fragments() {
+        return Ok(None);
+    }
     let mut ranges = Vec::new();
-    for (slot, fragment) in view.iter_fragments().enumerate() {
+    for (slot, fragment) in view.manifest.fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             return Ok(None);
         };
@@ -159,8 +162,11 @@ impl CacheKey for InlineRowIdSpansKey<'_> {
 }
 
 fn inline_row_id_spans(view: TableView<'_>) -> Result<Option<Vec<InlineRowIdSpanEntry>>> {
+    if !view.has_inline_manifest_fragments() {
+        return Ok(None);
+    }
     let mut spans = Vec::new();
-    for (slot, fragment) in view.iter_fragments().enumerate() {
+    for (slot, fragment) in view.manifest.fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             return Ok(None);
         };
@@ -895,5 +901,473 @@ mod tests {
                 .unwrap(),
             vec![Some(RowAddress::new_from_parts(16, 0))]
         );
+    }
+
+    async fn load_cold_lsm_table(uri: &str, lsm_manifest: Manifest) -> crate::Table {
+        let mut table = TableBuilder::from_uri(uri)
+            .with_session(Arc::new(crate::TableSession::default()))
+            .load()
+            .await
+            .unwrap();
+        table.manifest = Arc::new(lsm_manifest);
+        table
+    }
+
+    async fn ensure_fragment_file_sizes(
+        store: &Storage,
+        base: &Path,
+        manifest: &Manifest,
+    ) -> Manifest {
+        let mut out = manifest.clone();
+        for frag in Arc::make_mut(&mut out.fragments).iter_mut() {
+            for df in &mut frag.files {
+                if df.file_size_bytes.get().is_none() {
+                    let path = base.child("data").child(df.path.as_str());
+                    let sz = store.size(&path).await.unwrap();
+                    df.file_size_bytes = std::num::NonZero::new(sz).into();
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn lsm_manifest_skips_inline_range_and_span_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::from_absolute_path(dir.path()).unwrap();
+        let store = Storage::local();
+        let version = ConcreteFileVersion::V2_1;
+
+        let schema_batch = record_batch!(("i", Int32, [0])).unwrap();
+        let mut flat = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(vec![]),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        flat.next_row_id = 100;
+        flat.max_fragment_id = Some(3);
+        publish_manifest(&store, &base, &mut flat).await;
+
+        let mut lsm = flat.clone();
+        lsm.version = 2;
+        lsm.writer_feature_flags |= lance_table::feature_flags::FLAG_MANIFEST_LSM;
+        lsm.reader_feature_flags |= lance_table::feature_flags::FLAG_MANIFEST_LSM;
+        lsm.manifest_lsm = Some(Box::new(lance_table::format::ManifestLsmMetadata {
+            format_version: lance_table::format::MANIFEST_LSM_FORMAT_VERSION,
+            total_fragments: 4,
+            total_rows: 16,
+            visible_rows: 16,
+            total_data_files: 0,
+            total_data_file_bytes: 0,
+            total_deletion_files: 0,
+            superblock: lance_table::format::LsmSuperblockLocation::Inline(Box::default()),
+            fragment_l0_tail: vec![],
+            index_l0_tail: vec![],
+        }));
+
+        let table = load_cold_lsm_table(dir.path().to_str().unwrap(), lsm).await;
+
+        assert!(table.is_manifest_lsm());
+        assert!(inline_row_id_ranges(table.view()).unwrap().is_none());
+        assert!(inline_row_id_spans(table.view()).unwrap().is_none());
+        assert!(
+            cached_inline_row_id_spans(table.view())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            try_resolve_point_take_row_id(table.view(), 0, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn lsm_fragment_bitmap_reads_zero_fragment_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::from_absolute_path(dir.path()).unwrap();
+        let store = Storage::local();
+        let version = ConcreteFileVersion::V2_1;
+
+        let schema_batch = record_batch!(("i", Int32, [0])).unwrap();
+        let mut fragments = Vec::new();
+        for fid in 0..24u64 {
+            let b = record_batch!(("i", Int32, [fid as i32, (fid + 100) as i32])).unwrap();
+            let df = write_file(&store, &base, &format!("f-{fid}.lance"), &b, version).await;
+            let frag = Fragment {
+                files: vec![df],
+                physical_rows: Some(2),
+                row_id_meta: Some(RowIdMeta::Inline(
+                    write_row_ids(&RowIdSequence::from((fid * 2)..(fid * 2 + 2))).into(),
+                )),
+                ..Fragment::new(fid)
+            };
+            fragments.push(frag);
+        }
+
+        let mut manifest = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(fragments),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        manifest.next_row_id = 100;
+        manifest.max_fragment_id = Some(23);
+        manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+        publish_manifest(&store, &base, &mut manifest).await;
+
+        let uri = dir.path().to_str().unwrap();
+        let lsm_cfg = lance_table::io::manifest_lsm::LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            leaf_entries: 4,
+            sst_leaves: 2,
+            ..Default::default()
+        };
+        let sized_flat = ensure_fragment_file_sizes(&store, &base, &manifest).await;
+        let lsm_v2 = lance_table::io::manifest_lsm::cutover_flat_to_lsm(
+            &store,
+            &base,
+            &sized_flat,
+            &[],
+            sized_flat.version + 1,
+            1_000,
+            &lsm_cfg,
+        )
+        .await
+        .unwrap();
+
+        let cold_clean = load_cold_lsm_table(uri, lsm_v2.clone()).await;
+        cold_clean.lsm_reader().cache().reset_stats();
+        let bm_clean = cold_clean.view().load_fragment_bitmap().await.unwrap();
+        assert_eq!(
+            bm_clean.as_ref(),
+            &roaring::RoaringBitmap::from_iter(0..24u32)
+        );
+        assert_eq!(
+            cold_clean.view().fragment_bitmap().as_ref(),
+            bm_clean.as_ref()
+        );
+        let diag_clean = cold_clean.lsm_reader().cache().diagnostics().snapshot();
+        assert_eq!(
+            diag_clean.leaf_misses, 0,
+            "clean L2 resolve_fragment_bitmap() must read 0 fragment leaves"
+        );
+        assert_eq!(diag_clean.ipc_decodes, 0);
+
+        let b24 = record_batch!(("i", Int32, [24, 124])).unwrap();
+        let mut df24 = write_file(&store, &base, "f-24.lance", &b24, version).await;
+        if df24.file_size_bytes.get().is_none() {
+            let sz = store
+                .size(&base.child("data").child("f-24.lance"))
+                .await
+                .unwrap();
+            df24.file_size_bytes = std::num::NonZero::new(sz).into();
+        }
+        let f24 = Fragment {
+            files: vec![df24],
+            physical_rows: Some(2),
+            row_id_meta: Some(RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(48u64..50u64)).into(),
+            )),
+            ..Fragment::new(24)
+        };
+        let f5 = cold_clean.view().load_fragment(5).await.unwrap().unwrap();
+        let mut delta = lance_table::io::manifest_lsm::LsmCommitDelta {
+            version: lsm_v2.version + 1,
+            timestamp_nanos: 2_000,
+            frag_actions: vec![],
+            frag_count_delta: 0,
+            total_rows_delta: 0,
+            data_files_delta: 0,
+            data_file_bytes_delta: 0,
+            deletion_files_delta: 0,
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(24),
+            next_row_id: 100,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        };
+        lsm_delta_push_remove(&mut delta, &f5);
+        lsm_delta_push_upsert(&mut delta, None, &f24);
+        let dirty_manifest = lance_table::io::manifest_lsm::build_lsm_commit_manifest(
+            &store,
+            &base,
+            &cold_clean.lsm_reader(),
+            &lsm_v2,
+            delta,
+            &lsm_cfg,
+        )
+        .await
+        .unwrap();
+
+        let cold_dirty = load_cold_lsm_table(uri, dirty_manifest.clone()).await;
+        cold_dirty.lsm_reader().cache().reset_stats();
+        let bm_dirty = cold_dirty.view().load_fragment_bitmap().await.unwrap();
+        let mut expected = roaring::RoaringBitmap::from_iter(0..25u32);
+        expected.remove(5);
+        assert_eq!(bm_dirty.as_ref(), &expected);
+        assert_eq!(cold_dirty.view().fragment_bitmap().as_ref(), &expected);
+        let diag_dirty = cold_dirty.lsm_reader().cache().diagnostics().snapshot();
+        assert_eq!(
+            diag_dirty.leaf_misses, 0,
+            "spilled-L0 resolve_fragment_bitmap() must read 0 fragment leaves"
+        );
+        assert_eq!(diag_dirty.ipc_decodes, 0);
+
+        let cold_async = load_cold_lsm_table(uri, dirty_manifest).await;
+        cold_async.lsm_reader().cache().reset_stats();
+        let bm_async = cold_async.view().load_fragment_bitmap().await.unwrap();
+        assert_eq!(bm_async.as_ref(), &expected);
+        assert_eq!(
+            cold_async
+                .lsm_reader()
+                .cache()
+                .diagnostics()
+                .snapshot()
+                .leaf_misses,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn lsm_row_id_take_returns_live_updated_copy_over_older_soft_deleted_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::from_absolute_path(dir.path()).unwrap();
+        let store = Storage::local();
+        let version = ConcreteFileVersion::V2_1;
+
+        let schema_batch = record_batch!(("i", Int32, [0])).unwrap();
+        let mut fragments = Vec::new();
+        for fid in 0..24u64 {
+            let start = (fid * 4) as i32;
+            let b = record_batch!(("i", Int32, [start, start + 1, start + 2, start + 3])).unwrap();
+            let df = write_file(&store, &base, &format!("u-{fid}.lance"), &b, version).await;
+            let r0 = fid * 4;
+            let frag = Fragment {
+                files: vec![df],
+                physical_rows: Some(4),
+                row_id_meta: Some(RowIdMeta::Inline(
+                    write_row_ids(&RowIdSequence::from(r0..(r0 + 4))).into(),
+                )),
+                ..Fragment::new(fid)
+            };
+            fragments.push(frag);
+        }
+
+        let mut manifest = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(fragments),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        manifest.next_row_id = 200;
+        manifest.max_fragment_id = Some(23);
+        manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+        publish_manifest(&store, &base, &mut manifest).await;
+
+        let uri = dir.path().to_str().unwrap();
+        let lsm_cfg = lance_table::io::manifest_lsm::LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            leaf_entries: 4,
+            sst_leaves: 2,
+            ..Default::default()
+        };
+        let sized_flat = ensure_fragment_file_sizes(&store, &base, &manifest).await;
+        let lsm_v2 = lance_table::io::manifest_lsm::cutover_flat_to_lsm(
+            &store,
+            &base,
+            &sized_flat,
+            &[],
+            sized_flat.version + 1,
+            1_000,
+            &lsm_cfg,
+        )
+        .await
+        .unwrap();
+        let table = load_cold_lsm_table(uri, lsm_v2.clone()).await;
+
+        let del_vec = DeletionVector::from_iter([1u32]);
+        let next_ver = lsm_v2.version + 1;
+        let del_file = write_deletion_file(&base, 1, next_ver, &del_vec, &store, 0)
+            .await
+            .unwrap()
+            .expect("deletion file");
+        let f1_old = table.view().load_fragment(1).await.unwrap().unwrap();
+
+        let b24 = record_batch!(("i", Int32, [9999])).unwrap();
+        let mut df24 = write_file(&store, &base, "u-24.lance", &b24, version).await;
+        if df24.file_size_bytes.get().is_none() {
+            let sz = store
+                .size(&base.child("data").child("u-24.lance"))
+                .await
+                .unwrap();
+            df24.file_size_bytes = std::num::NonZero::new(sz).into();
+        }
+        let f24 = Fragment {
+            files: vec![df24],
+            physical_rows: Some(1),
+            row_id_meta: Some(RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(5u64..6u64)).into(),
+            )),
+            ..Fragment::new(24)
+        };
+
+        let mut delta = lance_table::io::manifest_lsm::LsmCommitDelta {
+            version: next_ver,
+            timestamp_nanos: 2_000,
+            frag_actions: vec![],
+            frag_count_delta: 0,
+            total_rows_delta: 0,
+            data_files_delta: 0,
+            data_file_bytes_delta: 0,
+            deletion_files_delta: 0,
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(24),
+            next_row_id: 200,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: lance_table::feature_flags::FLAG_DELETION_FILES,
+            extra_writer_flags: lance_table::feature_flags::FLAG_DELETION_FILES,
+        };
+        lsm_delta_push_replace_deletion(&mut delta, &f1_old, Some(&del_file));
+        lsm_delta_push_upsert(&mut delta, None, &f24);
+        let updated_manifest = lance_table::io::manifest_lsm::build_lsm_commit_manifest(
+            &store,
+            &base,
+            &table.lsm_reader(),
+            &lsm_v2,
+            delta,
+            &lsm_cfg,
+        )
+        .await
+        .unwrap();
+
+        let drain_cfg = lance_table::io::manifest_lsm::LsmConfig {
+            compaction_policy: lance_table::io::manifest_lsm::CompactionPolicy::FullDrain,
+            ..lsm_cfg.clone()
+        };
+        let drain_plan = lance_table::io::manifest_lsm::plan_domain_compaction(
+            &store,
+            &base,
+            &table.lsm_reader(),
+            &updated_manifest,
+            lance_table::format::LsmDomain::Frag,
+            &drain_cfg,
+        )
+        .await
+        .unwrap()
+        .expect("full drain plan");
+        let sb_updated = table
+            .lsm_reader()
+            .load_superblock(&updated_manifest)
+            .await
+            .unwrap();
+        let drained_manifest = lance_table::io::manifest_lsm::build_compacted_manifest(
+            &store,
+            &base,
+            &updated_manifest,
+            &sb_updated,
+            &drain_plan,
+            3_000,
+        )
+        .await
+        .unwrap()
+        .expect("drained manifest");
+
+        for (phase, candidate_manifest) in [
+            ("spilled_l0", updated_manifest),
+            ("full_drain_l2", drained_manifest),
+        ] {
+            let cold = load_cold_lsm_table(uri, candidate_manifest).await;
+            cold.lsm_reader().cache().reset_stats();
+            let addrs = crate::rowids::resolve::resolve_take_row_ids(
+                cold.view(),
+                &[5],
+                true,
+                RowIdLookup::CompleteIndex,
+            )
+            .await
+            .unwrap()
+            .expect("stable row ids enabled");
+            assert_eq!(
+                addrs,
+                vec![Some(RowAddress::new_from_parts(24, 0))],
+                "[{phase}] must return live updated copy in frag 24, NOT soft-deleted copy in frag 1"
+            );
+        }
+    }
+
+    fn lsm_delta_push_upsert(
+        delta: &mut lance_table::io::manifest_lsm::LsmCommitDelta,
+        prev: Option<&Fragment>,
+        next: &Fragment,
+    ) {
+        use lance_table::io::manifest_lsm::{fragment_lsm_counts, make_upsert_frag_action};
+        let next_counts = fragment_lsm_counts(next).unwrap();
+        let action = make_upsert_frag_action(prev, next).unwrap();
+        match prev {
+            Some(p) => {
+                let prev_counts = fragment_lsm_counts(p).unwrap();
+                delta.total_rows_delta +=
+                    next_counts.physical_rows as i64 - prev_counts.physical_rows as i64;
+                delta.data_files_delta +=
+                    next_counts.data_files as i64 - prev_counts.data_files as i64;
+                delta.data_file_bytes_delta += i128::from(next_counts.data_file_bytes)
+                    - i128::from(prev_counts.data_file_bytes);
+                delta.deletion_files_delta +=
+                    next_counts.deletion_files as i64 - prev_counts.deletion_files as i64;
+            }
+            None => {
+                delta.frag_count_delta += 1;
+                delta.total_rows_delta += next_counts.physical_rows as i64;
+                delta.data_files_delta += next_counts.data_files as i64;
+                delta.data_file_bytes_delta += i128::from(next_counts.data_file_bytes);
+                delta.deletion_files_delta += next_counts.deletion_files as i64;
+            }
+        }
+        delta.frag_actions.push(action);
+    }
+
+    fn lsm_delta_push_replace_deletion(
+        delta: &mut lance_table::io::manifest_lsm::LsmCommitDelta,
+        prev: &Fragment,
+        new_deletion: Option<&DeletionFile>,
+    ) {
+        use lance_table::io::manifest_lsm::make_replace_deletion_action;
+        let action = make_replace_deletion_action(prev, new_deletion).unwrap();
+        let prev_del = i64::from(prev.deletion_file.as_ref().is_some_and(|d| !d.is_inline()));
+        let next_del = i64::from(new_deletion.is_some_and(|d| !d.is_inline()));
+        delta.deletion_files_delta += next_del - prev_del;
+        delta.frag_actions.push(action);
+    }
+
+    fn lsm_delta_push_remove(
+        delta: &mut lance_table::io::manifest_lsm::LsmCommitDelta,
+        prev: &Fragment,
+    ) {
+        use lance_table::io::manifest_lsm::{fragment_lsm_counts, make_remove_frag_action};
+        let prev_counts = fragment_lsm_counts(prev).unwrap();
+        let action = make_remove_frag_action(prev).unwrap();
+        delta.frag_count_delta -= 1;
+        delta.total_rows_delta -= prev_counts.physical_rows as i64;
+        delta.data_files_delta -= prev_counts.data_files as i64;
+        delta.data_file_bytes_delta -= i128::from(prev_counts.data_file_bytes);
+        delta.deletion_files_delta -= prev_counts.deletion_files as i64;
+        delta.frag_actions.push(action);
     }
 }

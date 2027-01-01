@@ -449,6 +449,25 @@ impl TableStorage {
     }
 }
 
+#[async_trait::async_trait]
+impl lance_table::io::manifest_lsm::LsmBaseResolver for TableStorage {
+    async fn resolve_base(
+        &self,
+        base_id: u32,
+        base_paths: &HashMap<u32, BasePath>,
+    ) -> Result<(Arc<Storage>, Path)> {
+        let base_path = base_paths.get(&base_id).ok_or_else(|| {
+            Error::corrupt_file_named(
+                "manifest_lsm",
+                format!("Unknown base_id {base_id} not in Manifest.base_paths"),
+            )
+        })?;
+        let store = self.storage(Some(base_id), base_paths).await?;
+        let root = base_path.extract_path(self.store_registry.clone())?;
+        Ok((store, root))
+    }
+}
+
 pub(crate) fn deletion_base<'a>(
     base_paths: &'a HashMap<u32, BasePath>,
     deletion_file: &DeletionFile,

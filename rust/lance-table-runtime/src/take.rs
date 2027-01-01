@@ -3,7 +3,7 @@
 
 //! Point reads over a table snapshot using offsets, row IDs, or physical addresses.
 
-mod offsets;
+pub(crate) mod offsets;
 mod projection;
 
 use std::borrow::Cow;
@@ -294,12 +294,13 @@ impl<'a> TableView<'a> {
             .map_or(store_io_parallelism, |limit| {
                 store_io_parallelism.min(limit.get() as usize)
             });
-        let row_addrs = match selection {
+        let (row_addrs, preloaded_fragments) = match selection {
             TakeSelection::Indices(indices) => {
-                let row_addrs = self
-                    .row_offsets_to_row_addresses(indices, fragment_concurrency)
+                let resolved = self
+                    .row_offsets_to_row_addresses_for_take(indices, fragment_concurrency)
                     .await?;
-                if let Some(position) = row_addrs
+                if let Some(position) = resolved
+                    .addresses
                     .iter()
                     .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
                 {
@@ -309,10 +310,10 @@ impl<'a> TableView<'a> {
                         self.count_rows().await?
                     )));
                 }
-                Cow::Owned(row_addrs)
+                (Cow::Owned(resolved.addresses), resolved.preloaded_fragments)
             }
-            TakeSelection::RowIds(row_ids) => self.resolve_row_ids(row_ids, options).await?,
-            TakeSelection::RowAddresses(row_addrs) => Cow::Borrowed(row_addrs),
+            TakeSelection::RowIds(row_ids) => (self.resolve_row_ids(row_ids, options).await?, None),
+            TakeSelection::RowAddresses(row_addrs) => (Cow::Borrowed(row_addrs), None),
         };
         if row_addrs.is_empty() {
             return Ok(None);
@@ -386,6 +387,7 @@ impl<'a> TableView<'a> {
                 read_config,
                 fragment_concurrency,
                 io_stats,
+                preloaded_fragments.as_ref(),
             )
             .await?;
 
@@ -458,6 +460,7 @@ impl<'a> TableView<'a> {
         config: FragReadConfig,
         concurrency: usize,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        preloaded_fragments: Option<&HashMap<u32, Fragment>>,
     ) -> Result<RecordBatch> {
         let first = RowAddress::from(row_addrs[0]);
         let last = RowAddress::from(row_addrs[row_addrs.len() - 1]);
@@ -469,15 +472,18 @@ impl<'a> TableView<'a> {
         }
         if contiguous {
             let fragment_id = first.fragment_id();
-            let metadata = self
-                .load_fragment(u64::from(fragment_id))
-                .await?
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
-                        row_addrs[0]
-                    ))
-                })?;
+            let metadata = match preloaded_fragments.and_then(|map| map.get(&fragment_id)) {
+                Some(fragment) => Cow::Borrowed(fragment),
+                None => self
+                    .load_fragment(u64::from(fragment_id))
+                    .await?
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
+                            row_addrs[0]
+                        ))
+                    })?,
+            };
             if let Some(io_stats) = io_stats.as_ref() {
                 io_stats.record_fragments_selected(1);
             }
@@ -502,7 +508,15 @@ impl<'a> TableView<'a> {
 
         if sorted {
             return self
-                .take_fragment_groups(row_addrs, schema, config, concurrency, false, io_stats)
+                .take_fragment_groups(
+                    row_addrs,
+                    schema,
+                    config,
+                    concurrency,
+                    false,
+                    io_stats,
+                    preloaded_fragments,
+                )
                 .await;
         }
 
@@ -521,6 +535,7 @@ impl<'a> TableView<'a> {
                 concurrency,
                 true,
                 io_stats,
+                preloaded_fragments,
             )
             .await?;
 
@@ -558,6 +573,7 @@ impl<'a> TableView<'a> {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn take_fragment_groups(
         &self,
         sorted_addrs: &[u64],
@@ -566,6 +582,7 @@ impl<'a> TableView<'a> {
         concurrency: usize,
         reorder: bool,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        preloaded_fragments: Option<&HashMap<u32, Fragment>>,
     ) -> Result<RecordBatch> {
         if sorted_addrs.is_empty() {
             return Err(Error::internal("No fragments resolved for a nonempty take"));
@@ -577,12 +594,15 @@ impl<'a> TableView<'a> {
         let first_fragment_id = RowAddress::from(sorted_addrs[0]).fragment_id();
         let last_fragment_id = RowAddress::from(sorted_addrs[sorted_addrs.len() - 1]).fragment_id();
         if first_fragment_id == last_fragment_id {
-            let metadata = self
-                .load_fragment(u64::from(first_fragment_id))
-                .await?
-                .ok_or_else(|| {
-                    missing_fragment_error(sorted_addrs[0], first_fragment_id, reorder)
-                })?;
+            let metadata = match preloaded_fragments.and_then(|map| map.get(&first_fragment_id)) {
+                Some(fragment) => Cow::Borrowed(fragment),
+                None => self
+                    .load_fragment(u64::from(first_fragment_id))
+                    .await?
+                    .ok_or_else(|| {
+                        missing_fragment_error(sorted_addrs[0], first_fragment_id, reorder)
+                    })?,
+            };
             if let Some(io_stats) = io_stats.as_ref() {
                 io_stats.record_fragments_selected(1);
             }
@@ -604,33 +624,82 @@ impl<'a> TableView<'a> {
         }
 
         let mut chunks = Vec::new();
-        let mut fragment_ids = Vec::new();
         for addresses in sorted_addrs.chunk_by(|a, b| {
             RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
         }) {
             chunks.push(addresses);
-            fragment_ids.push(u64::from(RowAddress::from(addresses[0]).fragment_id()));
-        }
-        let resolved = self.load_fragments(&fragment_ids).await?;
-        drop(fragment_ids);
-        if resolved.len() != chunks.len() {
-            return Err(Error::internal(format!(
-                "load_fragments returned {} entries for {} requested fragments",
-                resolved.len(),
-                chunks.len()
-            )));
         }
 
-        let fragments: Vec<&Fragment> = chunks
-            .iter()
-            .zip(&resolved)
-            .map(|(addresses, metadata)| {
-                let fragment_id = RowAddress::from(addresses[0]).fragment_id();
-                metadata
-                    .as_deref()
-                    .ok_or_else(|| missing_fragment_error(addresses[0], fragment_id, reorder))
-            })
-            .collect::<Result<_>>()?;
+        // Keep loaded `Cow`s alive for the duration of the borrowed reads below.
+        let loaded_missing: Vec<Option<Cow<'a, Fragment>>>;
+        let fragments: Vec<&Fragment> =
+            if let Some(preloaded) = preloaded_fragments {
+                let mut missing_positions = Vec::new();
+                let mut missing_ids = Vec::new();
+                for (idx, addresses) in chunks.iter().enumerate() {
+                    let fid = RowAddress::from(addresses[0]).fragment_id();
+                    if !preloaded.contains_key(&fid) {
+                        missing_positions.push(idx);
+                        missing_ids.push(u64::from(fid));
+                    }
+                }
+                loaded_missing = if missing_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let resolved = self.load_fragments(&missing_ids).await?;
+                    if resolved.len() != missing_ids.len() {
+                        return Err(Error::internal(format!(
+                            "load_fragments returned {} entries for {} requested fragments",
+                            resolved.len(),
+                            missing_ids.len()
+                        )));
+                    }
+                    resolved
+                };
+                let mut missing_iter = missing_positions
+                    .into_iter()
+                    .zip(&loaded_missing)
+                    .peekable();
+                let mut borrowed = Vec::with_capacity(chunks.len());
+                for (idx, addresses) in chunks.iter().enumerate() {
+                    let fragment_id = RowAddress::from(addresses[0]).fragment_id();
+                    let metadata = if let Some(fragment) = preloaded.get(&fragment_id) {
+                        Some(fragment)
+                    } else if let Some((_, loaded)) = missing_iter.next_if(|&(pos, _)| pos == idx) {
+                        loaded.as_deref()
+                    } else {
+                        None
+                    };
+                    borrowed.push(metadata.ok_or_else(|| {
+                        missing_fragment_error(addresses[0], fragment_id, reorder)
+                    })?);
+                }
+                borrowed
+            } else {
+                let fragment_ids: Vec<u64> = chunks
+                    .iter()
+                    .map(|addresses| u64::from(RowAddress::from(addresses[0]).fragment_id()))
+                    .collect();
+                loaded_missing = self.load_fragments(&fragment_ids).await?;
+                drop(fragment_ids);
+                if loaded_missing.len() != chunks.len() {
+                    return Err(Error::internal(format!(
+                        "load_fragments returned {} entries for {} requested fragments",
+                        loaded_missing.len(),
+                        chunks.len()
+                    )));
+                }
+                chunks
+                    .iter()
+                    .zip(&loaded_missing)
+                    .map(|(addresses, metadata)| {
+                        let fragment_id = RowAddress::from(addresses[0]).fragment_id();
+                        metadata.as_deref().ok_or_else(|| {
+                            missing_fragment_error(addresses[0], fragment_id, reorder)
+                        })
+                    })
+                    .collect::<Result<_>>()?
+            };
         if let Some(io_stats) = io_stats.as_ref() {
             io_stats.record_fragments_selected(fragments.len());
         }

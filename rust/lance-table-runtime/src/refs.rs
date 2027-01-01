@@ -9,6 +9,7 @@ use lance_io::storage::{Error as StorageError, Path, PathPart, UpdateVersion};
 use lance_table::format::is_detached_version;
 use lance_table::io::commit::{CommitHandler, VERSIONS_DIR};
 use lance_table::io::deletion::DELETIONS_DIR;
+use lance_table::io::manifest::EXTERNAL_METADATA_DIR;
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -2470,6 +2471,7 @@ const DATASET_DIRS: &[&str] = &[
     INDICES_DIR,
     BLOBS_DIR,
     FRAG_REUSE_DIR,
+    EXTERNAL_METADATA_DIR,
 ];
 
 fn is_dataset_dir(segment: &str) -> bool {

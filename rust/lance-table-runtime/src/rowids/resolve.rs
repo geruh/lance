@@ -134,6 +134,9 @@ pub async fn resolve_take_row_ids(
     if row_ids.is_empty() {
         return Ok(Some(Vec::new()));
     }
+    if with_deletions && row_ids.iter().all(|id| *id >= view.manifest.next_row_id) {
+        return Ok(Some(vec![None; row_ids.len()]));
+    }
     // One ID over plain inline ranges needs no index, however many ranges overlap.
     // `Fragments` with deletions skips this shortcut, which would not report
     // invalid metadata in other fragments.
@@ -154,6 +157,42 @@ pub async fn resolve_take_row_ids(
         }
         RowIdLookup::Fragments => resolve_row_ids(view, row_ids, with_deletions).await,
     }
+}
+
+async fn try_resolve_cached_row_id_index(
+    view: TableView<'_>,
+    row_ids: &[u64],
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    let (scoped_cache, e_tag) = view
+        .state
+        .row_visibility_cache(view.manifest, &view.state.index_cache);
+    let Some(index) = scoped_cache
+        .get_with_key(&RowIdIndexKey {
+            version: view.manifest.version,
+            with_deletions: true,
+            e_tag,
+        })
+        .await
+    else {
+        return Ok(None);
+    };
+    let next_row_id = view.manifest.next_row_id;
+    if row_ids.iter().all(|&id| id < next_row_id) {
+        return Ok(Some(index.get_many(row_ids)?));
+    }
+    let mut result = vec![None; row_ids.len()];
+    let in_bounds: Vec<(usize, u64)> = row_ids
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, id)| id < next_row_id)
+        .collect();
+    let in_bounds_ids: Vec<u64> = in_bounds.iter().map(|&(_, id)| id).collect();
+    let resolved = index.get_many(&in_bounds_ids)?;
+    for ((pos, _), addr) in in_bounds.into_iter().zip(resolved) {
+        result[pos] = addr;
+    }
+    Ok(Some(result))
 }
 
 async fn resolve_with_complete_index(
@@ -240,6 +279,12 @@ async fn try_resolve_inline_take_row_ids(
     // Step 2: Reuse an already-cached view-scoped `MergedSourceGroup` route.
     if let Some(addresses) = super::group::try_resolve_cached_group(view, row_ids).await? {
         return Ok(Some(addresses));
+    }
+
+    // Externalized manifests leave `manifest.fragments` empty; skip the direct
+    // inline-row-id-span fast path without async fragment resolution.
+    if !view.has_inline_manifest_fragments() {
+        return Ok(None);
     }
 
     // Step 3: Validate the metadata of every fragment (uncached so
@@ -424,6 +469,13 @@ pub async fn resolve_row_ids(
     if !with_deletions {
         return resolve_with_complete_index(view, row_ids, with_deletions).await;
     }
+    // Prefer an already-resident full RowIdIndex on unhydrated snapshots even for
+    // large requests (> 256 IDs) so warm sparse queries avoid resolving metadata.
+    if view.cached_fragments().is_none()
+        && let Some(addresses) = try_resolve_cached_row_id_index(view, row_ids).await?
+    {
+        return Ok(Some(addresses));
+    }
     if let Some(addresses) = super::group::try_resolve_with_group(view, row_ids).await? {
         return Ok(Some(addresses));
     }
@@ -440,7 +492,7 @@ pub async fn resolve_row_ids(
     ) = resolve_fragments(view, &fragments, batch.ids(), &mut matches).await?;
     tracing::debug!(
         event = "row_id_fragment_resolution",
-        total_fragments = loaded_fragments.len(),
+        total_fragments = fragments.len(),
         cached_fragments,
         loaded_fragments = loaded_fragments_count,
         prepared_fragments,

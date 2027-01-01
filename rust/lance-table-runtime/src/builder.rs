@@ -30,7 +30,6 @@ use lance_table::{
         CommitHandler, ManifestLocation, ManifestNamingScheme, commit_handler_from_url_and_store,
     },
 };
-use prost::Message;
 use tracing::{info, instrument};
 use url::Url;
 
@@ -235,7 +234,8 @@ impl TableBuilder {
     ///
     /// This is common when transferring a dataset across IPC boundaries.
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
-        let manifest = Manifest::try_from(lance_table::format::pb::Manifest::decode(manifest)?)?;
+        let manifest =
+            Manifest::try_from(lance_table::io::manifest::decode_manifest_proto(manifest)?)?;
         self.manifest = Some(manifest);
         self.manifest_naming_scheme = None;
         Ok(self)

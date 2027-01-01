@@ -530,11 +530,24 @@ pub async fn scan_fragments(
     }
 
     let fragment_offsets = if with_row_offset {
-        let offset_fragments = match ctx.metadata() {
+        let resolved_lsm_fragments;
+        let offset_fragments: &[Fragment] = match ctx.metadata() {
             ReadMetadata::Manifest(manifest) => {
+                let all_fragments: &[Fragment] = if manifest.is_lsm() {
+                    let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                        ctx.storage.storage.clone(),
+                        ctx.storage.base.clone(),
+                    )
+                    .with_base_resolver(Arc::clone(&ctx.storage)
+                        as Arc<dyn lance_table::io::manifest_lsm::LsmBaseResolver>);
+                    resolved_lsm_fragments = reader.resolve_all_fragments(manifest).await?;
+                    resolved_lsm_fragments.as_slice()
+                } else {
+                    manifest.fragments.as_slice()
+                };
                 let mut remaining: HashSet<u64> = fragments.iter().map(|f| f.id).collect();
                 let mut last_idx = 0;
-                for (idx, fragment) in manifest.fragments.iter().enumerate() {
+                for (idx, fragment) in all_fragments.iter().enumerate() {
                     if remaining.remove(&fragment.id) {
                         last_idx = idx;
                         if remaining.is_empty() {
@@ -547,7 +560,7 @@ pub async fn scan_fragments(
                         "Cannot compute _rowoffset for fragments not present in the manifest",
                     ));
                 }
-                &manifest.fragments[..=last_idx]
+                &all_fragments[..=last_idx]
             }
             ReadMetadata::Standalone { .. } => fragments.as_slice(),
         };

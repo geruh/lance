@@ -127,7 +127,7 @@ impl Table {
     /// # }
     /// ```
     pub fn column_layout_stats(&self) -> Vec<FragmentColumnLayoutStats> {
-        column_layout_stats(self.schema(), &self.manifest.fragments)
+        column_layout_stats(self.schema(), self.fragments())
     }
 }
 

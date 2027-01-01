@@ -11,9 +11,7 @@ use lance_core::{Error, Result};
 use lance_io::storage::Storage;
 use lance_io::storage::{Error as StorageError, GetOptions, Result as StorageResult};
 use lance_io::traits::Reader;
-use lance_io::utils::{
-    read_message, read_message_from_buf, read_metadata_offset, read_struct_from_buf,
-};
+use lance_io::utils::{read_message, read_message_from_buf, read_metadata_offset};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::{IndexMetadata, MAGIC, Manifest, pb};
 use lance_table::io::commit::{ManifestLocation, ManifestSuffixRead, read_manifest_suffix};
@@ -162,7 +160,7 @@ pub(super) async fn read_record_with_selection(
             continue;
         }
         let pos = (header - observed.start) as usize;
-        let manifest: Manifest = read_struct_from_buf(&tail.slice(pos..tail.len() - 16))?;
+        let manifest: Manifest = super::read_manifest_from_buf(&tail.slice(pos..tail.len() - 16))?;
         validate(&manifest, observed.end)?;
         let transaction = if let Some(offset) = manifest.transaction_section {
             let offset = offset as u64;
@@ -197,9 +195,9 @@ pub(super) async fn read_record_with_selection(
                     return Err(changed(location));
                 }
             }
-            Some(Transaction::try_from(read_message_from_buf::<
-                pb::Transaction,
-            >(&frame)?)?)
+            Some(Transaction::try_from(
+                super::read_transaction_proto_from_buf(&frame)?,
+            )?)
         } else if let Some(file) = &manifest.transaction_file {
             Some(state.read_transaction_file(file).await?)
         } else {
@@ -472,7 +470,7 @@ impl TaggedManifest {
                     return Err(changed(location));
                 }
                 let mut observed: Manifest =
-                    read_struct_from_buf(&suffix.slice(manifest_offset - keep_from..))?;
+                    super::read_manifest_from_buf(&suffix.slice(manifest_offset - keep_from..))?;
                 if observed.index_section != manifest.index_section
                     || observed.transaction_section != manifest.transaction_section
                     || observed.transaction_file != manifest.transaction_file

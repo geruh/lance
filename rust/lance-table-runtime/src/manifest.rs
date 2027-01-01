@@ -15,7 +15,7 @@ use lance_io::storage::{Storage, strong_etag};
 use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
     ChunkedBuf, METADATA_READ_CHUNK_SIZE, read_message, read_message_from_buf,
-    read_metadata_offset, read_range_in_chunks_u64, read_struct, read_struct_from_buf,
+    read_metadata_offset, read_range_in_chunks_u64,
 };
 use lance_table::feature_flags::{CoveringContract, ensure_can_read_manifest};
 use lance_table::format::{
@@ -26,6 +26,7 @@ use lance_table::io::commit::{
     ManifestLocation, ManifestNamingScheme, ManifestSuffixRead, PrefetchedManifestTail,
     read_manifest_suffix,
 };
+use lance_table::io::manifest::{decode_manifest_proto, decode_transaction_proto};
 use lance_table::transaction::Transaction;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -178,6 +179,94 @@ fn is_not_supported_error(err: &Error) -> bool {
 /// is configured larger, preventing over-reading large non-index prefixes.
 const MAX_COALESCED_PREFIX_BYTES: usize = 64 * 1024;
 
+enum FramedBytes {
+    Contiguous(Bytes),
+    Chunked(ChunkedBuf),
+}
+
+fn slice_framed_buf(buf: &Bytes) -> Result<Bytes> {
+    if buf.len() < 4 {
+        return Err(Error::io(format!(
+            "buffer too short for message length prefix: {}",
+            buf.len()
+        )));
+    }
+    let msg_len = LittleEndian::read_u32(buf) as usize;
+    if msg_len > buf.len() - 4 {
+        return Err(Error::io(format!(
+            "message length {} exceeds buffer length {}",
+            msg_len,
+            buf.len()
+        )));
+    }
+    Ok(buf.slice(4..4 + msg_len))
+}
+
+async fn read_framed_bytes(reader: &dyn Reader, pos: usize) -> Result<FramedBytes> {
+    let pos = pos as u64;
+    let file_size = reader.size_u64().await?;
+    let body_start = pos
+        .checked_add(4)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| Error::io("file size is too small"))?;
+    let range = pos..pos
+        .saturating_add(reader.block_size().max(4) as u64)
+        .min(file_size);
+    let buf = reader.get_range_u64(range).await?;
+    if buf.len() < 4 {
+        return Err(Error::io("file size is too small"));
+    }
+    let msg_len = LittleEndian::read_u32(&buf) as usize;
+    let body_end = body_start
+        .checked_add(msg_len as u64)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| Error::io("file size is too small"))?;
+    if msg_len > buf.len() - 4 {
+        let remaining_range = pos + buf.len() as u64..body_end;
+        let mut full = ChunkedBuf::default();
+        full.push(buf.slice(4..));
+        let mut chunks =
+            read_range_in_chunks_u64(reader, remaining_range, METADATA_READ_CHUNK_SIZE);
+        while let Some(chunk) = chunks.try_next().await? {
+            full.push(chunk);
+        }
+        if full.remaining() < msg_len {
+            return Err(Error::io("file size is too small".to_string()));
+        }
+        full.truncate(msg_len);
+        Ok(FramedBytes::Chunked(full))
+    } else {
+        Ok(FramedBytes::Contiguous(buf.slice(4..4 + msg_len)))
+    }
+}
+
+pub fn read_manifest_from_buf(buf: &Bytes) -> Result<Manifest> {
+    let slice = slice_framed_buf(buf)?;
+    Manifest::try_from(decode_manifest_proto(slice)?)
+}
+
+pub async fn read_manifest_from_reader(reader: &dyn Reader, pos: usize) -> Result<Manifest> {
+    let proto = match read_framed_bytes(reader, pos).await? {
+        FramedBytes::Contiguous(slice) => decode_manifest_proto(slice)?,
+        FramedBytes::Chunked(full) => decode_manifest_proto(full)?,
+    };
+    Manifest::try_from(proto)
+}
+
+pub fn read_transaction_proto_from_buf(buf: &Bytes) -> Result<pb::Transaction> {
+    decode_transaction_proto(slice_framed_buf(buf)?)
+}
+
+pub async fn read_transaction_proto_from_reader(
+    reader: &dyn Reader,
+    pos: usize,
+) -> Result<pb::Transaction> {
+    match read_framed_bytes(reader, pos).await? {
+        FramedBytes::Contiguous(slice) => decode_transaction_proto(slice),
+        FramedBytes::Chunked(full) => decode_transaction_proto(full),
+    }
+}
+
 /// Read a manifest struct at `offset`, optionally coalescing the small leading
 /// prefix (`0..offset`, bounded by `min(reader.block_size(), 64 KiB)`) into the
 /// first range read so a subsequent `index_section` prefetch requires no extra GET.
@@ -192,7 +281,7 @@ async fn read_manifest_with_optional_prefix(
 ) -> Result<(Manifest, Option<Bytes>)> {
     let max_prefix = reader.block_size().min(MAX_COALESCED_PREFIX_BYTES);
     if !prefetch_indices || offset == 0 || offset > max_prefix {
-        let manifest = read_struct::<pb::Manifest, Manifest>(reader, offset).await?;
+        let manifest = read_manifest_from_reader(reader, offset).await?;
         return Ok((manifest, None));
     }
 
@@ -234,9 +323,9 @@ async fn read_manifest_with_optional_prefix(
             return Err(Error::io("file size is too small".to_string()));
         }
         full.truncate(msg_len);
-        pb::Manifest::decode(full)?
+        decode_manifest_proto(full)?
     } else {
-        pb::Manifest::decode(buf.slice(body_offset_in_buf..body_offset_in_buf + msg_len))?
+        decode_manifest_proto(buf.slice(body_offset_in_buf..body_offset_in_buf + msg_len))?
     };
 
     Ok((Manifest::try_from(msg)?, Some(prefix)))
@@ -965,8 +1054,7 @@ impl Table {
         {
             let manifest_len = manifest_size - offset;
             let offset_in_block = last_block.len() - manifest_len;
-            read_struct_from_buf::<pb::Manifest, Manifest>(&last_block.slice(offset_in_block..))
-                .map(|m| (m, None))
+            read_manifest_from_buf(&last_block.slice(offset_in_block..)).map(|m| (m, None))
         } else if generation_bound_tail {
             // Large manifest with a generation-bound tail (either from a fused
             // suffix GET or from an ordinary conditional tail GET bound to the
@@ -989,7 +1077,7 @@ impl Table {
                             let manifest_len = manifest_size - offset;
                             let offset_in_block = last_block.len() - manifest_len;
                             let mut m: Manifest =
-                                read_struct_from_buf(&last_block.slice(offset_in_block..))?;
+                                read_manifest_from_buf(&last_block.slice(offset_in_block..))?;
                             m.detach_sparse_inline_row_ids(manifest_len);
                             break Ok((m, None));
                         }
@@ -1116,7 +1204,7 @@ impl Table {
                         let manifest_len = manifest_size - offset;
                         let offset_in_block = last_block.len() - manifest_len;
                         let mut m: Manifest =
-                            read_struct_from_buf(&last_block.slice(offset_in_block..))?;
+                            read_manifest_from_buf(&last_block.slice(offset_in_block..))?;
                         m.detach_sparse_inline_row_ids(manifest_len);
                         break Ok((m, None));
                     }
@@ -1138,7 +1226,7 @@ impl Table {
                     ),
                 });
             }
-            let mut manifest: Manifest = read_struct_from_buf(&frame)?;
+            let mut manifest: Manifest = read_manifest_from_buf(&frame)?;
             manifest.detach_sparse_inline_row_ids(manifest_size - offset);
             Ok((manifest, None))
         } else {
@@ -1637,7 +1725,8 @@ impl TableView<'_> {
             return match &snapshot.transaction {
                 SnapshotTransaction::Loaded(tx) => Ok(Some((**tx).clone())),
                 SnapshotTransaction::Inline { reader, position } => {
-                    let tx: pb::Transaction = read_message(reader.as_ref(), *position).await?;
+                    let tx: pb::Transaction =
+                        read_transaction_proto_from_reader(reader.as_ref(), *position).await?;
                     Transaction::try_from(tx).map(Some)
                 }
                 SnapshotTransaction::Sidecar(Some(file)) => {
@@ -1911,16 +2000,17 @@ impl TableState {
 
             // A concurrent overwrite can leave the listed size too small; retry
             // once with the true size.
-            let tx: pb::Transaction = match read_message(reader.as_ref(), pos).await {
-                Err(e)
-                    if manifest_location.size.is_some()
-                        && e.to_string().contains("file size is too small") =>
-                {
-                    let reader = self.storage.open(&manifest_location.path).await?;
-                    read_message(reader.as_ref(), pos).await?
-                }
-                other => other?,
-            };
+            let tx: pb::Transaction =
+                match read_transaction_proto_from_reader(reader.as_ref(), pos).await {
+                    Err(e)
+                        if manifest_location.size.is_some()
+                            && e.to_string().contains("file size is too small") =>
+                    {
+                        let reader = self.storage.open(&manifest_location.path).await?;
+                        read_transaction_proto_from_reader(reader.as_ref(), pos).await?
+                    }
+                    other => other?,
+                };
             Transaction::try_from(tx).map(Some)
         } else if let Some(path) = &manifest.transaction_file {
             // Fallback: read external transaction file if present
@@ -1933,7 +2023,7 @@ impl TableState {
     async fn read_transaction_file(&self, file: &str) -> Result<Transaction> {
         let path = self.transactions_dir().join(file);
         let data = self.storage.read_object(&path).await?.bytes().await?;
-        Transaction::try_from(pb::Transaction::decode(data)?)
+        Transaction::try_from(decode_transaction_proto(data)?)
     }
 }
 
@@ -1945,10 +2035,7 @@ impl TableState {
 /// opening the dataset. Paths that need the transaction contents surface the
 /// error at their call sites instead.
 fn decode_inline_transaction(message_data: &[u8], version: u64) -> Option<Transaction> {
-    match lance_table::format::pb::Transaction::decode(message_data)
-        .map_err(Error::from)
-        .and_then(Transaction::try_from)
-    {
+    match decode_transaction_proto(message_data).and_then(Transaction::try_from) {
         Ok(transaction) => Some(transaction),
         Err(err) => {
             log::warn!(
@@ -2344,5 +2431,95 @@ mod tests {
         // 6. CatchUp with prefetch_indices == false: skips prefetching.
         let s6 = run_case(build_manifest_bytes(0, Some(&idx), false, 2048), 256, false).await;
         assert!(s6.indices.is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_open_rejects_unknown_field_in_manifest_lsm_as_corrupt() {
+        use lance_table::feature_flags::FLAG_MANIFEST_LSM;
+        use lance_table::format::manifest_lsm::MANIFEST_LSM_FORMAT_VERSION;
+        use lance_table::format::{MAJOR_VERSION, MINOR_VERSION};
+
+        let mut lsm_bytes = pb::ManifestLsmMetadata {
+            format_version: MANIFEST_LSM_FORMAT_VERSION,
+            superblock: Some(pb::manifest_lsm_metadata::Superblock::InlineSuperblock(
+                pb::LsmSuperblock::default(),
+            )),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // Append unknown varint field tag 99 inside ManifestLsmMetadata.
+        prost::encoding::encode_key(99, prost::encoding::WireType::Varint, &mut lsm_bytes);
+        prost::encoding::encode_varint(1, &mut lsm_bytes);
+
+        let mut pb_bytes = pb::Manifest {
+            version: 1,
+            reader_feature_flags: FLAG_MANIFEST_LSM,
+            writer_feature_flags: FLAG_MANIFEST_LSM,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::encode_key(
+            22,
+            prost::encoding::WireType::LengthDelimited,
+            &mut pb_bytes,
+        );
+        prost::encoding::encode_varint(lsm_bytes.len() as u64, &mut pb_bytes);
+        pb_bytes.extend_from_slice(&lsm_bytes);
+
+        // 1. TableBuilder::with_serialized_manifest rejects unknown LSM field as CorruptFile.
+        let err = crate::TableBuilder::from_uri("memory://strict-lsm-serialized")
+            .with_serialized_manifest(&pb_bytes)
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+        // 2. Reading the framed manifest file through the runtime reader fails with CorruptFile.
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(pb_bytes.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&pb_bytes);
+        framed.extend_from_slice(&0u64.to_le_bytes());
+        framed.extend_from_slice(&MAJOR_VERSION.to_le_bytes());
+        framed.extend_from_slice(&MINOR_VERSION.to_le_bytes());
+        framed.extend_from_slice(MAGIC);
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let session = Arc::new(TableSession::default());
+        let (storage, base) = Storage::from_uri(&uri).await.unwrap();
+        let path = ManifestNamingScheme::V2.manifest_path(&base, 1);
+        storage.put(&path, &framed).await.unwrap();
+        let mut location = ManifestLocation {
+            version: 1,
+            path: path.clone(),
+            size: Some(framed.len() as u64),
+            naming_scheme: ManifestNamingScheme::V2,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        };
+        let reader = storage
+            .open_with_size_u64(&path, framed.len() as u64)
+            .await
+            .unwrap();
+        let Err(err) = Table::load_manifest_sections(
+            &storage,
+            &mut location,
+            &uri,
+            &session,
+            ManifestRead::CatchUp {
+                reader: reader.as_ref(),
+                prefetch_indices: false,
+            },
+        )
+        .await
+        else {
+            panic!("expected CorruptFile for unknown LSM manifest field");
+        };
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+        // 3. TableBuilder::load() on the same directory fails with CorruptFile.
+        let Err(err) = crate::TableBuilder::from_uri(&uri).load().await else {
+            panic!("expected CorruptFile from TableBuilder::load");
+        };
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
     }
 }
