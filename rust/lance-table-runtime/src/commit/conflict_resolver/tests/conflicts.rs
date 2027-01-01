@@ -2877,3 +2877,212 @@ async fn test_conflicts_data_replacement() {
         }
     }
 }
+
+#[test]
+fn test_compact_metadata_conflicts() {
+    use ConflictResult::*;
+    use lance_table::format::LsmDomain;
+    use lance_table::transaction::action::{
+        Action, CompositeOperation, Ref, RemoveFragment, ResetTable, UserStep,
+    };
+    use lance_table::transaction::{CompactFlush, CompactMerge};
+
+    let frag_flush = Operation::CompactMetadata {
+        domain: LsmDomain::Frag,
+        flush: Some(CompactFlush {
+            from_seq: 1,
+            to_seq: 3,
+        }),
+        merge: None,
+    };
+    let frag_merge = Operation::CompactMetadata {
+        domain: LsmDomain::Frag,
+        flush: None,
+        merge: Some(CompactMerge {
+            min_seq: 1,
+            max_seq: 2,
+        }),
+    };
+    let frag_both = Operation::CompactMetadata {
+        domain: LsmDomain::Frag,
+        flush: Some(CompactFlush {
+            from_seq: 1,
+            to_seq: 3,
+        }),
+        merge: Some(CompactMerge {
+            min_seq: 1,
+            max_seq: 3,
+        }),
+    };
+    let idx_flush = Operation::CompactMetadata {
+        domain: LsmDomain::Idx,
+        flush: Some(CompactFlush {
+            from_seq: 1,
+            to_seq: 3,
+        }),
+        merge: None,
+    };
+    let idx_merge = Operation::CompactMetadata {
+        domain: LsmDomain::Idx,
+        flush: None,
+        merge: Some(CompactMerge {
+            min_seq: 1,
+            max_seq: 2,
+        }),
+    };
+    let reset_composite =
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "reset",
+            vec![Action::ResetTable(ResetTable)],
+        )]));
+    let remove_composite =
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "remove",
+            vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
+                0,
+            )))],
+        )]));
+    let overwrite = Operation::Overwrite {
+        fragments: vec![],
+        schema: lance_core::datatypes::Schema::default(),
+        config_upsert_values: None,
+        initial_bases: None,
+    };
+    let restore = Operation::Restore { version: 1 };
+    let unknown = Transaction::try_from(lance_table::format::pb::Transaction {
+        uuid: "unknown".to_string(),
+        ..Default::default()
+    })
+    .unwrap()
+    .operation;
+
+    let cases = [
+        (
+            "flush vs merge same domain",
+            &frag_flush,
+            &frag_merge,
+            Compatible,
+        ),
+        (
+            "merge vs flush same domain",
+            &frag_merge,
+            &frag_flush,
+            Compatible,
+        ),
+        (
+            "flush vs flush same domain",
+            &frag_flush,
+            &frag_flush,
+            Retryable,
+        ),
+        (
+            "merge vs merge same domain",
+            &frag_merge,
+            &frag_merge,
+            Retryable,
+        ),
+        (
+            "both vs flush same domain",
+            &frag_both,
+            &frag_flush,
+            Retryable,
+        ),
+        (
+            "both vs merge same domain",
+            &frag_both,
+            &frag_merge,
+            Retryable,
+        ),
+        (
+            "flush vs both same domain",
+            &frag_flush,
+            &frag_both,
+            Retryable,
+        ),
+        (
+            "merge vs both same domain",
+            &frag_merge,
+            &frag_both,
+            Retryable,
+        ),
+        (
+            "flush vs flush different domain",
+            &frag_flush,
+            &idx_flush,
+            Compatible,
+        ),
+        (
+            "merge vs merge different domain",
+            &frag_merge,
+            &idx_merge,
+            Compatible,
+        ),
+        (
+            "compact vs ResetTable",
+            &frag_flush,
+            &reset_composite,
+            Retryable,
+        ),
+        (
+            "merge vs ResetTable",
+            &frag_merge,
+            &reset_composite,
+            Retryable,
+        ),
+        (
+            "compact vs non-reset CompositeOperation",
+            &frag_flush,
+            &remove_composite,
+            Compatible,
+        ),
+        ("compact vs Overwrite", &frag_flush, &overwrite, Retryable),
+        ("compact vs Restore", &frag_flush, &restore, Retryable),
+        ("compact vs Unknown", &frag_flush, &unknown, NotCompatible),
+    ];
+
+    for (description, op1, op2, expected) in cases {
+        let txn1 = Transaction::new(3, op1.clone(), None);
+        let txn2 = Transaction::new(3, op2.clone(), None);
+
+        let mut rebase = TransactionRebase {
+            row_history: None,
+            transaction: txn1,
+            initial_fragments: HashMap::new(),
+            modified_fragment_ids: HashSet::new(),
+            affected_rows: None,
+            frag_reuse_base: None,
+            conflicting_mem_wal_compacted_sstables: Vec::new(),
+            current_lineage: None,
+            untagged_reuse: None,
+            current_live: None,
+            current_schema: None,
+            read_fragments: None,
+            read_schema: None,
+            reuse: Default::default(),
+            staged_replay: false,
+            delete_row_overlap_requires_retry: false,
+        };
+
+        let result = rebase.check_txn(&txn2, 4);
+        match expected {
+            Compatible => {
+                assert!(
+                    result.is_ok(),
+                    "{description}: expected Compatible but got {result:?}"
+                );
+            }
+            NotCompatible => {
+                assert!(
+                    matches!(result, Err(Error::IncompatibleTransaction { .. })),
+                    "{description}: expected NotCompatible but got {result:?}"
+                );
+            }
+            Retryable => {
+                assert!(
+                    matches!(result, Err(Error::RetryableCommitConflict { .. })),
+                    "{description}: expected Retryable but got {result:?}"
+                );
+            }
+        }
+    }
+}

@@ -209,6 +209,8 @@ impl Footprint {
                 footprint.tightenings(&read.schema, schema);
                 footprint.schema_installed(&read.schema, schema);
             }
+            // Metadata-storage compaction never changes logical data, schema, or indices.
+            Operation::CompactMetadata { .. } => {}
             // The MemWAL state is checked against the data it compacted, which
             // no part describes yet. An unknown operation may touch anything.
             Operation::UpdateMemWalState { .. } | Operation::Unknown { .. } => {

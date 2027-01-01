@@ -633,6 +633,32 @@ pub fn apply_feature_flags(
     let index_minor_versions = manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS;
     let sticky_paired_flags = validated_sticky_paired_flags(manifest)?;
     let local_fragment_aliases = manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES;
+    let is_lsm = manifest.manifest_lsm.is_some();
+    // For LSM manifests, `manifest.fragments` is intentionally empty because
+    // fragment records live under `_meta/`. Preserve fragment-derived feature
+    // bits already established by the LSM commit builder.
+    let lsm_preserved_reader_flags = if is_lsm {
+        manifest.reader_feature_flags
+            & (FLAG_DELETION_FILES
+                | FLAG_INLINE_DELETIONS
+                | FLAG_DELETION_FILE_PATHS
+                | FLAG_STABLE_ROW_IDS
+                | FLAG_UNSTABLE_DATA_OVERLAY_FILES
+                | FLAG_SPILLED_ROW_LINEAGE)
+    } else {
+        0
+    };
+    let lsm_preserved_writer_flags = if is_lsm {
+        manifest.writer_feature_flags
+            & (FLAG_DELETION_FILES
+                | FLAG_INLINE_DELETIONS
+                | FLAG_DELETION_FILE_PATHS
+                | FLAG_STABLE_ROW_IDS
+                | FLAG_UNSTABLE_DATA_OVERLAY_FILES
+                | FLAG_SPILLED_ROW_LINEAGE)
+    } else {
+        0
+    };
     let non_reusable_field_ids = manifest.max_allocated_field_id.is_some();
     if non_reusable_field_ids {
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
@@ -641,6 +667,13 @@ pub fn apply_feature_flags(
     // Reset flags
     manifest.reader_feature_flags = 0;
     manifest.writer_feature_flags = 0;
+
+    manifest.reader_feature_flags |= lsm_preserved_reader_flags;
+    manifest.writer_feature_flags |= lsm_preserved_writer_flags;
+    if is_lsm {
+        manifest.reader_feature_flags |= FLAG_MANIFEST_LSM;
+        manifest.writer_feature_flags |= FLAG_MANIFEST_LSM;
+    }
 
     let has_deletion_files = manifest
         .fragments

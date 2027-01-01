@@ -464,7 +464,8 @@ async fn is_step4_history_commit_clean(
         | Operation::ReserveFragments { .. }
         | Operation::Clone { .. }
         | Operation::UpdateBases { .. }
-        | Operation::UpdateMemWalState { .. } => Ok(true),
+        | Operation::UpdateMemWalState { .. }
+        | Operation::CompactMetadata { .. } => Ok(true),
         Operation::DataReplacement {
             data_change: false, ..
         } => Ok(true),

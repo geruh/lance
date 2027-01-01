@@ -1368,6 +1368,9 @@ fn convert_to_java_operation_inner<'local>(
         Operation::CompositeOperation(_) => Err(Error::unsupported_error(
             "CompositeOperation transactions are not exposed to the Java bindings".to_string(),
         )),
+        Operation::CompactMetadata { .. } => Err(Error::unsupported_error(
+            "CompactMetadata transactions are not exposed to the Java bindings".to_string(),
+        )),
     }
 }
 

@@ -11,13 +11,15 @@
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::pb;
 use crate::format::pb_actions;
-use crate::format::{BasePath, Fragment, IndexFile, IndexMetadata, overlay::DataOverlayFile};
+use crate::format::{
+    BasePath, Fragment, IndexFile, IndexMetadata, LsmDomain, overlay::DataOverlayFile,
+};
 use crate::system_index::mem_wal::CompactedSsTable;
 use crate::transaction::action::{Action, CompositeOperation};
 use crate::transaction::{
-    DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
-    UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets, translate_config_updates,
-    translate_schema_metadata_updates,
+    CompactFlush, CompactMerge, DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup,
+    RewrittenIndex, Transaction, UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
+    translate_config_updates, translate_schema_metadata_updates,
 };
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
@@ -422,10 +424,57 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // than being silently treated as a no-op. Do NOT make this lenient.
                 Operation::CompositeOperation(CompositeOperation::try_from(composite_operation)?)
             }
-            Some(pb::transaction::Operation::CompactMetadata(_)) => {
-                return Err(Error::not_supported(
-                    "CompactMetadata transaction is not yet supported",
-                ));
+            Some(pb::transaction::Operation::CompactMetadata(pb::CompactMetadata {
+                domain,
+                flush,
+                merge,
+            })) => {
+                let domain = LsmDomain::try_from(domain)?;
+                let flush = flush
+                    .map(|pb::compact_metadata::Flush { from_seq, to_seq }| {
+                        if from_seq >= to_seq {
+                            return Err(Error::invalid_input(format!(
+                                "CompactMetadata.flush requires from_seq ({from_seq}) < to_seq ({to_seq})"
+                            )));
+                        }
+                        if to_seq > message.read_version {
+                            return Err(Error::invalid_input(format!(
+                                "CompactMetadata.flush to_seq ({to_seq}) exceeds read_version ({})",
+                                message.read_version
+                            )));
+                        }
+                        Ok(CompactFlush { from_seq, to_seq })
+                    })
+                    .transpose()?;
+                let merge = merge
+                    .map(|pb::compact_metadata::Merge { min_seq, max_seq }| {
+                        if (min_seq == 0) != (max_seq == 0) || min_seq > max_seq {
+                            return Err(Error::invalid_input(format!(
+                                "CompactMetadata.merge has invalid range [{min_seq}, {max_seq}]"
+                            )));
+                        }
+                        Ok(CompactMerge { min_seq, max_seq })
+                    })
+                    .transpose()?;
+                if flush.is_none() && merge.is_none() {
+                    return Err(Error::invalid_input(
+                        "CompactMetadata must set at least one of flush or merge",
+                    ));
+                }
+                if let (Some(flush), Some(merge)) = (flush, merge)
+                    && merge.max_seq > 0
+                    && merge.max_seq > flush.to_seq
+                {
+                    return Err(Error::invalid_input(format!(
+                        "CompactMetadata.merge.max_seq ({}) exceeds flush.to_seq ({})",
+                        merge.max_seq, flush.to_seq
+                    )));
+                }
+                Operation::CompactMetadata {
+                    domain,
+                    flush,
+                    merge,
+                }
             }
             // prost drops unrecognized oneof fields, so an operation from a
             // newer writer is indistinguishable from a missing one.
@@ -777,6 +826,21 @@ impl TryFrom<&Transaction> for pb::Transaction {
                     composite_operation,
                 )?)
             }
+            Operation::CompactMetadata {
+                domain,
+                flush,
+                merge,
+            } => pb::transaction::Operation::CompactMetadata(pb::CompactMetadata {
+                domain: (*domain).into(),
+                flush: flush.map(|f| pb::compact_metadata::Flush {
+                    from_seq: f.from_seq,
+                    to_seq: f.to_seq,
+                }),
+                merge: merge.map(|m| pb::compact_metadata::Merge {
+                    min_seq: m.min_seq,
+                    max_seq: m.max_seq,
+                }),
+            }),
         };
 
         let transaction_properties = value

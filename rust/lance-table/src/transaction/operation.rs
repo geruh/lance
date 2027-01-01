@@ -11,7 +11,7 @@
 
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::overlay::DataOverlayFile;
-use crate::format::{BasePath, DataFile, Fragment, IndexFile, IndexMetadata};
+use crate::format::{BasePath, DataFile, Fragment, IndexFile, IndexMetadata, LsmDomain};
 use crate::rowids::version::{
     DEFAULT_ROW_VERSION, SpilledRowLineage,
     refresh_row_latest_update_meta_for_full_frag_rewrite_cols,
@@ -41,6 +41,20 @@ pub struct DataReplacementGroup(pub u64, pub DataFile);
 pub struct DataOverlayGroup {
     pub fragment_id: u64,
     pub overlays: Vec<DataOverlayFile>,
+}
+
+/// Flush step recorded by [`Operation::CompactMetadata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, DeepSizeOf)]
+pub struct CompactFlush {
+    pub from_seq: u64,
+    pub to_seq: u64,
+}
+
+/// Merge step recorded by [`Operation::CompactMetadata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, DeepSizeOf)]
+pub struct CompactMerge {
+    pub min_seq: u64,
+    pub max_seq: u64,
 }
 
 /// An operation on a dataset.
@@ -266,6 +280,16 @@ pub enum Operation {
         new_bases: Vec<BasePath>,
     },
 
+    /// Pure metadata-storage compaction for Manifest LSM tables.
+    ///
+    /// Compacts L0/L1/L2 metadata for a single domain without modifying logical
+    /// table data, schema, indices, or monotonic lineage high-water marks.
+    CompactMetadata {
+        domain: LsmDomain,
+        flush: Option<CompactFlush>,
+        merge: Option<CompactMerge>,
+    },
+
     /// An operation written by a newer version of Lance that this version does
     /// not recognize. It can be read but never re-encoded or committed, and it
     /// is assumed to conflict with everything.
@@ -403,6 +427,7 @@ impl std::fmt::Display for Operation {
             Self::Clone { .. } => write!(f, "Clone"),
             Self::UpdateMemWalState { .. } => write!(f, "UpdateMemWalState"),
             Self::UpdateBases { .. } => write!(f, "UpdateBases"),
+            Self::CompactMetadata { domain, .. } => write!(f, "CompactMetadata({domain})"),
             Self::CompositeOperation(_) => write!(f, "CompositeOperation"),
         }
     }
@@ -539,6 +564,7 @@ impl Operation {
             Self::UpdateMemWalState { .. } => "UpdateMemWalState",
             Self::Clone { .. } => "Clone",
             Self::UpdateBases { .. } => "UpdateBases",
+            Self::CompactMetadata { .. } => "CompactMetadata",
             Self::CompositeOperation(_) => "CompositeOperation",
         }
     }

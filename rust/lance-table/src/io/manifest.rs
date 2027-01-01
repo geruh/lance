@@ -28,7 +28,8 @@ use lance_io::{
 
 use crate::feature_flags::{CoveringContract, FLAG_MANIFEST_LSM, can_read_dataset};
 use crate::format::manifest_lsm::{
-    MANIFEST_LSM_FORMAT_VERSION, MANIFEST_LSM_METADATA_SPEC, validate_strict_proto_field,
+    COMPACT_METADATA_SPEC, MANIFEST_LSM_FORMAT_VERSION, MANIFEST_LSM_METADATA_SPEC,
+    validate_strict_proto_field,
 };
 use crate::format::{
     DataStorageFormat, Fragment, IndexMetadata, MAGIC, Manifest, Transaction, pb,
@@ -265,6 +266,30 @@ pub async fn read_encoded_manifest(
 
 /// Field number of `Manifest.manifest_lsm` in `protos/table.proto`.
 const MANIFEST_LSM_PROTO_TAG: u32 = 22;
+
+/// Field number of `Transaction.compact_metadata` in `protos/transaction/transaction.proto`.
+const TRANSACTION_COMPACT_METADATA_PROTO_TAG: u32 = 117;
+
+/// Decode a `pb::Transaction` from `buf`, enforcing strict unknown-field
+/// rejection on `Transaction.compact_metadata` (field 117) when present while
+/// preserving forward compatibility for unknown top-level `Transaction` fields
+/// or operations.
+pub fn decode_transaction_proto(buf: impl Buf + Clone) -> Result<pb::Transaction> {
+    let tx = pb::Transaction::decode(buf.clone())?;
+    if !matches!(
+        tx.operation,
+        Some(pb::transaction::Operation::CompactMetadata(_))
+    ) {
+        return Ok(tx);
+    }
+    validate_strict_proto_field(
+        buf,
+        "Transaction",
+        TRANSACTION_COMPACT_METADATA_PROTO_TAG,
+        &COMPACT_METADATA_SPEC,
+    )?;
+    Ok(tx)
+}
 
 /// Decode a `pb::Manifest` from `buf`, enforcing strict unknown-field rejection
 /// on `Manifest.manifest_lsm` (field 22) and all nested `manifest_lsm.proto`
@@ -2222,5 +2247,118 @@ mod test {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn decode_transaction_proto_rejects_unknown_compact_metadata_fields() {
+        // Valid CompactMetadata with flush and merge passes.
+        let valid_tx = pb::Transaction {
+            read_version: 2,
+            uuid: "tx-valid".to_string(),
+            operation: Some(pb::transaction::Operation::CompactMetadata(
+                pb::CompactMetadata {
+                    domain: pb::LsmDomain::Fragment as i32,
+                    flush: Some(pb::compact_metadata::Flush {
+                        from_seq: 1,
+                        to_seq: 2,
+                    }),
+                    merge: Some(pb::compact_metadata::Merge {
+                        min_seq: 1,
+                        max_seq: 2,
+                    }),
+                },
+            )),
+            ..Default::default()
+        };
+        let valid_bytes = valid_tx.encode_to_vec();
+        let decoded = decode_transaction_proto(Bytes::from(valid_bytes)).unwrap();
+        assert_eq!(decoded, valid_tx);
+
+        // Unknown field inside Transaction.compact_metadata (tag 117) -> CorruptFile.
+        let mut bad_compact = pb::CompactMetadata {
+            domain: pb::LsmDomain::Fragment as i32,
+            flush: Some(pb::compact_metadata::Flush {
+                from_seq: 1,
+                to_seq: 2,
+            }),
+            merge: None,
+        }
+        .encode_to_vec();
+        append_varint_field(&mut bad_compact, 99, 1);
+        let mut bad_tx = pb::Transaction {
+            read_version: 2,
+            uuid: "tx-bad".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        append_bytes_field(
+            &mut bad_tx,
+            TRANSACTION_COMPACT_METADATA_PROTO_TAG,
+            &bad_compact,
+        );
+        let err = decode_transaction_proto(Bytes::from(bad_tx)).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        assert!(err.to_string().contains("CompactMetadata"), "{err}");
+
+        // Unknown field inside CompactMetadata.Flush -> CorruptFile.
+        let mut bad_flush = pb::compact_metadata::Flush {
+            from_seq: 1,
+            to_seq: 2,
+        }
+        .encode_to_vec();
+        append_varint_field(&mut bad_flush, 99, 1);
+        let mut bad_flush_compact = Vec::new();
+        append_varint_field(&mut bad_flush_compact, 1, pb::LsmDomain::Fragment as u64);
+        append_bytes_field(&mut bad_flush_compact, 2, &bad_flush);
+        let mut bad_flush_tx = pb::Transaction {
+            read_version: 2,
+            uuid: "tx-bad-flush".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        append_bytes_field(
+            &mut bad_flush_tx,
+            TRANSACTION_COMPACT_METADATA_PROTO_TAG,
+            &bad_flush_compact,
+        );
+        let err = decode_transaction_proto(Bytes::from(bad_flush_tx)).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        assert!(err.to_string().contains("CompactMetadata.Flush"), "{err}");
+
+        // Unknown field inside CompactMetadata.Merge -> CorruptFile.
+        let mut bad_merge = pb::compact_metadata::Merge {
+            min_seq: 1,
+            max_seq: 2,
+        }
+        .encode_to_vec();
+        append_varint_field(&mut bad_merge, 99, 1);
+        let mut bad_merge_compact = Vec::new();
+        append_varint_field(&mut bad_merge_compact, 1, pb::LsmDomain::Fragment as u64);
+        append_bytes_field(&mut bad_merge_compact, 3, &bad_merge);
+        let mut bad_merge_tx = pb::Transaction {
+            read_version: 2,
+            uuid: "tx-bad-merge".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        append_bytes_field(
+            &mut bad_merge_tx,
+            TRANSACTION_COMPACT_METADATA_PROTO_TAG,
+            &bad_merge_compact,
+        );
+        let err = decode_transaction_proto(Bytes::from(bad_merge_tx)).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        assert!(err.to_string().contains("CompactMetadata.Merge"), "{err}");
+
+        // Unknown top-level Transaction field on a non-CompactMetadata op remains accepted.
+        let mut other_tx = pb::Transaction {
+            read_version: 2,
+            uuid: "tx-other".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        append_varint_field(&mut other_tx, 999, 42);
+        let decoded = decode_transaction_proto(Bytes::from(other_tx)).unwrap();
+        assert_eq!(decoded.uuid, "tx-other");
     }
 }
