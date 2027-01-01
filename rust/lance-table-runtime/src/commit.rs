@@ -7,6 +7,7 @@ mod artifacts;
 mod builder;
 mod create;
 mod detached;
+mod encoding;
 mod hooks;
 pub(crate) mod index;
 mod lineage;

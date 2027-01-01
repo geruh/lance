@@ -18,6 +18,7 @@ use lance_io::utils::read_message;
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{Fragment, IndexMetadata, Manifest, ManifestBuildConfig, pb};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
+use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
@@ -246,9 +247,9 @@ async fn load_transaction_input(
             .as_ref()
             .and_then(|_| cached.indices.as_ref().and_then(Weak::upgrade));
         if !is_latest
-            || manifest
-                .as_ref()
-                .is_some_and(|manifest| manifest.index_section.is_none() || indices.is_some())
+            || manifest.as_ref().is_some_and(|manifest| {
+                indices.is_some() || (!manifest.is_lsm() && manifest.index_section.is_none())
+            })
         {
             if let Some(manifest) = &manifest {
                 ensure_can_read_manifest(manifest)?;
@@ -304,7 +305,8 @@ async fn read_bound_transaction(
     }
     let manifest = &sections.manifest;
     if let Some(position) = manifest.transaction_section {
-        let transaction: pb::Transaction = read_message(reader, position).await?;
+        let transaction: pb::Transaction =
+            crate::manifest::read_transaction_proto_from_reader(reader, position).await?;
         return Transaction::try_from(transaction).map(Arc::new).map(Some);
     }
     dataset
@@ -347,37 +349,42 @@ pub(super) async fn restore_manifest(
     tx_path: &str,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
     let base = &current.state.base;
-    if held.version_id() != version {
-        // A standalone Restore can name a version the caller never opened.
-        return Transaction::restore_old_manifest(
-            storage,
-            handler,
-            base,
-            version,
-            config,
-            tx_path,
-            &current.manifest,
-        )
-        .await;
-    }
-
     let location = handler
         .resolve_version_location(base, version, storage)
         .await?;
-    // Use the publication store even when a writer overrides the read store.
-    let mut source = held.clone();
-    source.state.storage = Arc::new(storage.clone());
-    let snapshot = load_checked_snapshot(&source, location).await?;
-    Transaction::restore_loaded_manifest(
-        storage,
-        handler,
-        base,
-        snapshot,
-        config,
-        tx_path,
-        &current.manifest,
-    )
-    .await
+    let snapshot = if held.version_id() == version {
+        // Use the publication store even when a writer overrides the read store.
+        let mut source = held.clone();
+        source.state.storage = Arc::new(storage.clone());
+        load_checked_snapshot(&source, location).await?
+    } else {
+        // A standalone Restore can name a version the caller never opened.
+        let target = read_manifest(storage, &location.path, location.size).await?;
+        ensure_can_read_manifest(&target)?;
+        lance_table::feature_flags::ensure_can_write_manifest(&target)?;
+        let indices = if target.is_lsm() {
+            current.lsm_reader().resolve_all_indices(&target).await?
+        } else {
+            read_manifest_indexes(storage, &location, &target).await?
+        };
+        (target, indices)
+    };
+    let (mut target, indices) = snapshot;
+    Transaction::validate_restore_source(&target, &indices, &current.manifest, config)?;
+    let current_indices = current.load_index_metadata().await?;
+    Transaction::validate_restore_parent(&target, &current.manifest, &current_indices)?;
+    if target.is_lsm() {
+        let reader = current.lsm_reader();
+        target.schema = reader.load_schema(&target).await?;
+        let fragments = reader.resolve_all_fragments(&target).await?;
+        target = super::encoding::logical_manifest(&target, Arc::new(fragments));
+    }
+    if current.manifest.is_lsm() && !target.fragments.is_sorted_by_key(|f| f.id) {
+        Arc::make_mut(&mut target.fragments).sort_by_key(|f| f.id);
+    }
+    let mut target = Transaction::prepare_restore(target, &current.manifest, config, tx_path)?;
+    target.transaction_section = None;
+    Ok((target, indices))
 }
 
 // A cache hit by version could return the very snapshot we are checking.
@@ -425,10 +432,17 @@ pub(super) async fn load_checked_snapshot(
             ),
         });
     }
-    let indices = read_bound_indices(&mut sections, reader.as_ref(), true)
-        .await?
-        .map(Arc::unwrap_or_clone)
-        .unwrap_or_default();
+    let indices = if sections.manifest.is_lsm() {
+        source
+            .lsm_reader()
+            .resolve_all_indices(&sections.manifest)
+            .await?
+    } else {
+        read_bound_indices(&mut sections, reader.as_ref(), true)
+            .await?
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
+    };
     source.view().ensure_branch_exists().await?;
     Ok((sections.manifest, indices))
 }
@@ -473,7 +487,7 @@ async fn finish_transaction(
         TransactionInput::GenerationFallback => None,
     };
     let is_verified = verified.is_some();
-    let (sections, transaction, location, indices, reader) = match verified {
+    let (sections, transaction, location, mut indices, reader) = match verified {
         Some((sections, transaction, indices, reader)) => (
             sections,
             transaction,
@@ -501,12 +515,20 @@ async fn finish_transaction(
         }
     };
     let version = sections.manifest.version;
-    if let Some(indices) = &indices {
-        state
-            .session
-            .observe_index_metadata(&sections.manifest, indices);
-    }
     let manifest = is_latest.then(|| Arc::new(sections.manifest));
+    if let Some(manifest) = &manifest {
+        // An LSM manifest has no inline index section. Bind the index domain
+        // to the same verified publication before rebasing on its coverage.
+        if manifest.is_lsm() {
+            let (resolved, _) = state
+                .read_index_metadata_generation_verified(manifest)
+                .await?;
+            indices = Some(Arc::new(resolved));
+        }
+        if let Some(indices) = &indices {
+            state.session.observe_index_metadata(manifest, indices);
+        }
+    }
     if is_verified
         && matches!(source, TransactionReadSource::SessionCache)
         && let Some(transaction) = &transaction

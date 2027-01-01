@@ -1723,7 +1723,7 @@ async fn read_stored_indices(table: &Table) -> Vec<IndexMetadata> {
 #[case::with_v0_fragment_reuse(true)]
 #[tokio::test]
 async fn standalone_append_preserves_unknown_index_entries(#[case] has_v0_fri: bool) {
-    let table = test_commit_table(4, 2).await;
+    let mut table = test_commit_table(4, 2).await;
     let indexed_fragment = if has_v0_fri { 7 } else { 0 };
     let unknown = opaque_segment(
         "opaque",
@@ -1731,6 +1731,17 @@ async fn standalone_append_preserves_unknown_index_entries(#[case] has_v0_fri: b
     );
     let mut stored = vec![unknown.clone()];
     if has_v0_fri {
+        // The synthetic reuse history below retires ID 7. Allocate through
+        // that ID so the next append cannot reuse it.
+        let reserve = Transaction::new_from_version(
+            table.version_id(),
+            Operation::ReserveFragments { num_fragments: 6 },
+        );
+        table = CommitBuilder::new(Arc::new(table))
+            .execute(reserve)
+            .await
+            .unwrap();
+        assert_eq!(table.manifest().max_fragment_id(), Some(7));
         let old_rows = RoaringTreemap::from_iter(
             (0..2).map(|offset| u64::from(RowAddress::new_from_parts(indexed_fragment, offset))),
         );
@@ -1762,9 +1773,10 @@ async fn standalone_append_preserves_unknown_index_entries(#[case] has_v0_fri: b
         fri.created_at = chrono::DateTime::from_timestamp_millis(1);
         stored.push(fri);
     }
+    let version = table.version_id();
     let indexed = CommitBuilder::new(Arc::new(table))
         .execute(Transaction::new(
-            1,
+            version,
             Operation::CreateIndex {
                 new_indices: stored.clone(),
                 removed_indices: vec![],
@@ -1793,7 +1805,11 @@ async fn standalone_append_preserves_unknown_index_entries(#[case] has_v0_fri: b
         .execute(append)
         .await
         .unwrap();
-    assert_eq!(committed.version_id(), 3);
+    assert_eq!(committed.version_id(), version + 2);
+    assert_eq!(
+        committed.manifest().max_fragment_id(),
+        Some(if has_v0_fri { 8 } else { 2 })
+    );
     assert_eq!(committed.count_rows().await.unwrap(), 6);
     assert_eq!(read_stored_indices(&committed).await, stored);
 }
@@ -2685,6 +2701,49 @@ async fn standalone_action_set_without_a_read_version_is_rejected(
         "{error}"
     );
     assert_eq!(table.latest_version_id().await.unwrap(), 1);
+}
+
+#[rstest::rstest]
+#[case::flat(false)]
+#[tokio::test]
+async fn overwrite_rejects_v1_files_under_a_v2_default(
+    #[case] lsm: bool,
+    #[values(false, true)] detached: bool,
+) {
+    let mut table = test_commit_table(4, 2).await;
+    if lsm {
+        table.upgrade_manifest_to_lsm(None).await.unwrap();
+    }
+    // Supply complete file statistics so validation needs no file I/O.
+    let file = lance_table::format::DataFile::new(
+        "legacy.lance",
+        table.schema().field_ids(),
+        vec![],
+        ConcreteFileVersion::V1,
+        std::num::NonZero::new(100),
+        None,
+    );
+    let tx = Transaction::new_from_version(
+        table.version_id(),
+        Operation::Overwrite {
+            schema: table.schema().clone(),
+            fragments: vec![Fragment {
+                files: vec![file],
+                physical_rows: Some(2),
+                ..Fragment::new(0)
+            }],
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+    );
+    let err = CommitBuilder::new(&table)
+        .with_detached(detached)
+        .execute(tx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("cannot be mixed"), "{err}");
+    assert_eq!(table.latest_version_id().await.unwrap(), table.version_id());
 }
 
 /// Overwrite keeps the legacy convention: read version 0 commits onto the

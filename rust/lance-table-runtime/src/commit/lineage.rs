@@ -17,10 +17,10 @@ use lance_table::transaction::{
     DataOverlayGroup, FragmentColumnRewrite, Operation, UpdateMode, has_writer_placed_lineage,
 };
 
+use crate::TableView;
 use crate::rowids::{
     RowVersionKind, load_row_id_sequence_from_context, load_row_version_sequence_from_context,
 };
-use crate::{Table, TableView};
 
 fn overlays_have_rows(overlays: &[DataOverlayFile]) -> bool {
     overlays.iter().any(|overlay| match &overlay.coverage {
@@ -37,7 +37,7 @@ pub(super) fn overlay_group_has_rows(group: &DataOverlayGroup) -> bool {
 /// the parent of this attempt. Its fragment metadata also identifies the files
 /// to use if a retry changes the target or its lineage placement.
 pub(super) async fn load_attempt_lineage(
-    table: &Table,
+    table: TableView<'_>,
     operation: &Operation,
 ) -> Result<Option<Arc<SpilledRowLineage>>> {
     if table.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
@@ -71,14 +71,7 @@ pub(super) async fn load_attempt_lineage(
                 .collect();
             let removed: HashSet<_> = removed_fragment_ids.iter().copied().collect();
             if has_carried_ids {
-                load_update_sources(
-                    table.view(),
-                    new_fragments,
-                    &updated,
-                    &removed,
-                    &mut spilled,
-                )
-                .await?;
+                load_update_sources(table, new_fragments, &updated, &removed, &mut spilled).await?;
             }
 
             if let Some(offsets) = offsets_to_stamp {
@@ -129,7 +122,7 @@ pub(super) async fn load_attempt_lineage(
     };
 
     if !targets.is_empty() {
-        load_last_updated_at(table.view(), &targets, &mut spilled).await?;
+        load_last_updated_at(table, &targets, &mut spilled).await?;
     }
     Ok(Some(Arc::new(spilled)))
 }

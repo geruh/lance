@@ -11,6 +11,7 @@ use lance_core::{Error, Result};
 use lance_io::storage::{Storage, strong_etag};
 use lance_select::RowAddrTreeMap;
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
+use lance_table::format::storage_contract::finalize_manifest_storage_version;
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, is_detached_version, operation_may_change_schema,
     pb,
@@ -20,26 +21,30 @@ use lance_table::io::commit::{
     uses_version_hint,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest_lsm::{LsmCommitDelta, LsmConfig, cutover_flat_to_lsm};
 use lance_table::transaction::action::{Action, ApplyError, Footprint};
 use lance_table::transaction::{
-    FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
-    seal_manifest_after_migration, validate_operation,
+    FragReuseUpdate, Operation, PreparedIndices, ReadVersionState, Transaction,
+    canonicalize_non_reusable_field_ids, seal_manifest_after_migration, validate_operation,
 };
 use prost::Message;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::manifest::etags_match;
+use crate::{Table, TableView};
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
+use super::encoding;
 use super::index::{
     finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
 };
 use super::lineage::load_attempt_lineage;
-use super::migration::migrate_manifest;
+use super::migration::{
+    migrate_fragment_stats, migrate_manifest, populate_missing_data_file_sizes,
+};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
     verify_commit_outcome, write_manifest_file_for_transaction_with_barrier,
@@ -59,7 +64,7 @@ const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
 /// Resolves the commit timestamp and loads
 /// spilled row lineage when the operation needs existing lineage sequences.
 pub(super) async fn build_config_for_attempt(
-    dataset: &Table,
+    dataset: TableView<'_>,
     transaction: &Transaction,
     build_config: &ManifestBuildConfig,
     hooks: CommitHooks<'_>,
@@ -110,12 +115,18 @@ async fn replay_at_read_version(
     submitted: &Transaction,
     build_config: &ManifestBuildConfig,
     transaction_file: &str,
-    read_version_state: Option<lance_table::transaction::ReadVersionState<'_>>,
+    read_manifest: &Arc<Manifest>,
+    read_indices: &[IndexMetadata],
     hooks: CommitHooks<'_>,
 ) -> Result<std::result::Result<(), ApplyError>> {
-    let build_config = build_config_for_attempt(read, submitted, build_config, hooks).await?;
+    let parent = TableView {
+        manifest: read_manifest,
+        ..read.view()
+    };
+    let build_config = build_config_for_attempt(parent, submitted, build_config, hooks).await?;
     let prepared = prepare_attempt(
         read,
+        parent.manifest,
         submitted,
         &build_config,
         FragReuseUpdate::None,
@@ -123,11 +134,14 @@ async fn replay_at_read_version(
     )
     .await?;
     let replayed = submitted.build_manifest_prepared_or_apply_error(
-        Some(read.manifest.as_ref()),
+        Some(parent.manifest),
         prepared,
         transaction_file,
         &build_config,
-        read_version_state,
+        Some(ReadVersionState {
+            manifest: read_manifest,
+            indices: read_indices,
+        }),
     )?;
     Ok(replayed.map(|_| ()))
 }
@@ -196,7 +210,7 @@ async fn composite_frag_reuse_update(
 /// The IO a freshly built manifest still needs: an action-based history that
 /// outgrew the inline limit moves to an external file. Keeping this behind one
 /// await point keeps the commit loop's future under the `large_futures` limit.
-pub(super) async fn finish_built_manifest(
+async fn finish_built_manifest(
     dataset: &Table,
     transaction: &Transaction,
     indices: &mut [IndexMetadata],
@@ -207,45 +221,49 @@ pub(super) async fn finish_built_manifest(
     Ok(())
 }
 
-/// Prepare a freshly built manifest for publication in both regular and
-/// detached commit loops.
-///
-/// The step order is observable because it decides which error is reported
-/// first and later steps inspect mutations made by earlier ones.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn prepare_manifest_for_commit(
-    dataset: &Table,
-    manifest: &mut Manifest,
-    indices: &mut [IndexMetadata],
-    version: u64,
-    recompute_stats: bool,
-    attempt_operation: &Operation,
-    frag_reuse_operation: &Operation,
-    read_snapshot: ReadSnapshot<'_>,
-    index_hook: Option<&dyn CommitIndexHook>,
-) -> Result<()> {
-    manifest.version = version;
-
-    migrate_manifest(dataset, manifest, recompute_stats).await?;
-    seal_manifest_after_migration(&dataset.manifest, manifest, attempt_operation)?;
-
-    // Runs after the coverage derivation and can replace a fragment bitmap
-    // while keeping its UUID, so anything it narrowed loses its position.
-    Box::pin(async {
-        let recovered =
-            finalize_index_coverage(dataset, attempt_operation, indices, index_hook).await?;
-        Transaction::withdraw_coverage_invalidated_after_build(indices, &recovered, version)?;
-        validate_frag_reuse_history(
-            frag_reuse_operation,
-            dataset,
-            read_snapshot,
-            manifest,
-            indices,
+fn manifest_inline_lsm_has_mem_wal(manifest: &Manifest) -> bool {
+    let Some(lsm) = manifest.manifest_lsm.as_deref() else {
+        return false;
+    };
+    if let lance_table::format::manifest_lsm::LsmSuperblockLocation::Inline(sb) = &lsm.superblock
+        && sb.index_root.as_ref().is_some_and(|root| {
+            root.inline_index_metadata
+                .iter()
+                .any(|idx| idx.name == lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME)
+        })
+    {
+        return true;
+    }
+    lsm.index_l0_tail.iter().any(|entry| {
+        matches!(
+            &entry.payload,
+            Some(pb::index_l0_entry::Payload::InlineDelta(delta))
+                if delta.actions.iter().any(|action| {
+                    action.index_key.starts_with(
+                        lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME.as_bytes(),
+                    )
+                })
         )
-        .await?;
-        validate_new_segments(index_hook, dataset, attempt_operation, manifest, indices).await
     })
-    .await
+}
+
+fn is_plain_lsm_auto_id_append(
+    manifest: &Manifest,
+    operation: &Operation,
+    build_config: &ManifestBuildConfig,
+) -> bool {
+    manifest.is_lsm()
+        && !manifest_inline_lsm_has_mem_wal(manifest)
+        && (manifest.reader_feature_flags
+            & (lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX
+                | lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS))
+            == 0
+        && build_config.migration_next_row_id().is_none()
+        && !build_config.activate_non_reusable_field_ids()
+        && matches!(
+            operation,
+            Operation::Append { fragments } if fragments.iter().all(|f| f.id == 0)
+        )
 }
 
 /// Step one of a commit attempt (`Transaction::prepare_indices`): the index
@@ -259,13 +277,23 @@ pub(super) async fn prepare_manifest_for_commit(
 /// the rebase settled about the entry for this attempt; for an action-based
 /// transaction, which settles nothing beforehand, it is derived here. Nothing
 /// flows back into `transaction`.
-pub(super) async fn prepare_attempt(
+async fn prepare_attempt(
     dataset: &Table,
+    prepare_manifest: &Manifest,
     transaction: &Transaction,
-    build_config: &lance_table::format::ManifestBuildConfig,
+    build_config: &ManifestBuildConfig,
     frag_reuse: FragReuseUpdate,
     index_hook: Option<&dyn CommitIndexHook>,
 ) -> Result<PreparedIndices> {
+    if is_plain_lsm_auto_id_append(prepare_manifest, &transaction.operation, build_config) {
+        return transaction.prepare_indices(
+            Some(prepare_manifest),
+            Vec::new(),
+            build_config,
+            None,
+            FragReuseUpdate::None,
+        );
+    }
     let frag_reuse = match frag_reuse {
         FragReuseUpdate::None => composite_frag_reuse_update(dataset, transaction, index_hook)
             .await?
@@ -274,12 +302,12 @@ pub(super) async fn prepare_attempt(
     };
     let indices = load_attempt_indices(dataset, &transaction.operation, index_hook).await?;
     // Same rewrite set the preparation withdraws from; nothing else interprets the entry.
-    let rewrites_in_place = !Transaction::rewritten_physical_columns(
+    let rewrites = Transaction::rewritten_physical_columns(
         &transaction.operation,
-        &dataset.manifest.schema,
-        &dataset.manifest.fragments,
-    )
-    .is_empty();
+        &prepare_manifest.schema,
+        &prepare_manifest.fragments,
+    );
+    let rewrites_in_place = !rewrites.is_empty();
     // A deferred rewrite withdrawing an undeferrable segment's coverage walks
     // the history too, to find the retired sources that reach the rewritten
     // fragments.
@@ -287,21 +315,76 @@ pub(super) async fn prepare_attempt(
         &frag_reuse,
         FragReuseUpdate::Rewrite(assembly) if !assembly.undeferrable_segments.is_empty()
     );
+    let mut prepared_manifest = None;
     let ledger = if rewrites_in_place || withdraws_undeferrable {
         match indices
             .iter()
             .find(|index| lance_table::system_index::frag_reuse::metadata::is_tagged(index))
         {
-            Some(entry) => Some(Arc::new(
-                crate::frag_reuse::decode_frag_reuse_ledger(dataset, entry).await?,
-            )),
+            Some(entry) => {
+                let ledger =
+                    Arc::new(crate::frag_reuse::decode_frag_reuse_ledger(dataset, entry).await?);
+                if prepare_manifest.is_lsm() && prepare_manifest.fragments.is_empty() {
+                    let live_fragments = if let Some(cached) = dataset.view().cached_fragments() {
+                        cached
+                            .iter()
+                            .map(|found| lance_table::format::Fragment::new(found.id))
+                            .collect()
+                    } else {
+                        let undeferrable = match &frag_reuse {
+                            FragReuseUpdate::Rewrite(assembly) => {
+                                assembly.undeferrable_segments.as_slice()
+                            }
+                            _ => &[],
+                        };
+                        let rewritten_fields: HashSet<i64> = rewrites
+                            .into_iter()
+                            .flat_map(|(_, fields)| {
+                                Transaction::with_descendants(&prepare_manifest.schema, fields)
+                            })
+                            .map(i64::from)
+                            .collect();
+                        let mut candidate_ids: Vec<u64> = indices
+                            .iter()
+                            .filter(|index| {
+                                !lance_table::system_index::is_system_index(index)
+                                    && (undeferrable.contains(&index.uuid)
+                                        || index.dependency_fields().iter().any(|field| {
+                                            rewritten_fields.contains(&i64::from(*field))
+                                        }))
+                            })
+                            .filter_map(|index| index.fragment_bitmap.as_ref())
+                            .flat_map(|bitmap| bitmap.iter().map(u64::from))
+                            .collect();
+                        candidate_ids.sort_unstable();
+                        candidate_ids.dedup();
+                        if candidate_ids.is_empty() {
+                            Vec::new()
+                        } else {
+                            dataset
+                                .view()
+                                .load_fragments(&candidate_ids)
+                                .await?
+                                .into_iter()
+                                .flatten()
+                                .map(|found| lance_table::format::Fragment::new(found.id))
+                                .collect()
+                        }
+                    };
+                    let mut manifest = (*dataset.manifest).clone();
+                    manifest.fragments = Arc::new(live_fragments);
+                    prepared_manifest = Some(manifest);
+                }
+                Some(ledger)
+            }
             None => None,
         }
     } else {
         None
     };
+    let prepare_manifest = prepared_manifest.as_ref().unwrap_or(prepare_manifest);
     transaction.prepare_indices(
-        Some(dataset.manifest.as_ref()),
+        Some(prepare_manifest),
         indices.as_ref().clone(),
         build_config,
         ledger,
@@ -310,9 +393,9 @@ pub(super) async fn prepare_attempt(
 }
 
 pub(super) struct CachedCommit {
-    pub(super) transaction: Arc<Transaction>,
+    transaction: Arc<Transaction>,
     pub(super) manifest: Arc<Manifest>,
-    pub(super) indices: Option<Arc<Vec<IndexMetadata>>>,
+    indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
 /// Map a branch check error after a manifest write was submitted.
@@ -739,6 +822,25 @@ pub(super) fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<
     )
 }
 
+/// Refuse a commit that read one table and would write to another. Each side is
+/// a version and the table UUID it carries.
+pub(super) fn ensure_same_table_uuid(
+    uri: &str,
+    (expected_version, expected): (u64, Option<Uuid>),
+    (observed_version, observed): (u64, Option<Uuid>),
+) -> Result<()> {
+    if expected != observed {
+        let message = format!(
+            "Cannot commit across a change in table identity: version {expected_version} has table_uuid {expected:?}, version {observed_version} has table_uuid {observed:?}"
+        );
+        if expected.is_some() && observed.is_some() {
+            return Err(Error::dataset_not_found(uri, message.into()));
+        }
+        return Err(Error::RefConflict { message });
+    }
+    Ok(())
+}
+
 pub(super) fn validate_commit_progress(dataset: &Table, location: &ManifestLocation) -> Result<()> {
     let base = dataset.manifest_location();
     // Both the attached version and the V1 to V2 migration are monotonic.
@@ -760,48 +862,14 @@ pub(super) fn validate_commit_progress(dataset: &Table, location: &ManifestLocat
     Ok(())
 }
 
-/// Refuse a commit that read one table and would write to another. Each side is
-/// a version and the table UUID it carries.
-pub(super) fn ensure_same_table_uuid(
-    uri: &str,
-    (expected_version, expected): (u64, Option<Uuid>),
-    (observed_version, observed): (u64, Option<Uuid>),
-) -> Result<()> {
-    if expected != observed {
-        let message = format!(
-            "Cannot commit across a change in table identity: version {expected_version} has table_uuid {expected:?}, version {observed_version} has table_uuid {observed:?}"
-        );
-        if expected.is_some() && observed.is_some() {
-            return Err(Error::dataset_not_found(uri, message.into()));
-        }
-        return Err(Error::RefConflict { message });
-    }
-    Ok(())
-}
-
 /// Validate a head that we did not already load during rebase.
 async fn validate_commit_location(
     dataset: &Table,
     storage: &Storage,
     location: &ManifestLocation,
 ) -> Result<()> {
+    validate_commit_progress(dataset, location)?;
     let base = dataset.manifest_location();
-    // Both the attached version and the V1 to V2 migration are monotonic.
-    let version_regressed =
-        !is_detached_version(dataset.version_id()) && location.version < dataset.version_id();
-    let scheme_regressed = base.naming_scheme == ManifestNamingScheme::V2
-        && location.naming_scheme == ManifestNamingScheme::V1;
-    if version_regressed || scheme_regressed {
-        return Err(Error::RefConflict {
-            message: format!(
-                "Cannot verify table identity: manifest regressed from {:?} version {} to {:?} version {}",
-                base.naming_scheme,
-                dataset.version_id(),
-                location.naming_scheme,
-                location.version
-            ),
-        });
-    }
     // ETags are comparable only for the same object. A rewrite can change
     // the ETag without changing the table, so confirm against the stored UUID.
     if location.version == dataset.version_id()
@@ -892,9 +960,12 @@ async fn check_commit_window<'a>(
         (!other_transactions.is_empty()).then_some(read_version_dataset),
         inserted_row_count,
     )
-    .await?
-    .with_read_version_dataset(read_version_dataset)
     .await?;
+    if !other_transactions.is_empty() {
+        rebase = rebase
+            .with_read_version_dataset(read_version_dataset)
+            .await?;
+    }
     rebase.load_current_lineage(&dataset).await?;
     let seen = other_transactions
         .iter()
@@ -991,13 +1062,56 @@ async fn check_commit_window<'a>(
         }
         None => {}
     }
+    // The cutover records a step for history but makes no logical edits.
+    // Including it in a named operation's conflict checks would turn disjoint
+    // row and overlay changes into a whole-window conflict. Keep the complete
+    // history for version checks, idempotency and pending action sets.
+    let named_across_upgrade = !checked_since.is_lsm()
+        && dataset.manifest.is_lsm()
+        && !matches!(rebase.operation(), Operation::CompositeOperation(_));
     let committed: Vec<(u64, &Transaction)> = other_transactions
         .iter()
+        .filter(|(_, tx)| {
+            !named_across_upgrade
+                || !matches!(&tx.operation, Operation::CompositeOperation(op) if op.iter_actions().next().is_none())
+        })
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.
-    rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
+    let needs_lsm_window_fragments = (checked_since.is_lsm() || dataset.manifest.is_lsm())
+        && (matches!(rebase.operation(), Operation::CompositeOperation(_))
+            || committed
+                .iter()
+                .any(|(_, tx)| matches!(tx.operation, Operation::CompositeOperation(_))));
+    if needs_lsm_window_fragments {
+        let mut frag_ids = Footprint::operation_fragment_ids(rebase.operation());
+        for (_, tx) in &committed {
+            frag_ids.extend(Footprint::operation_fragment_ids(&tx.operation));
+        }
+        frag_ids.sort_unstable();
+        frag_ids.dedup();
+        let reader = dataset.lsm_reader();
+        let load = async |manifest: &Manifest| {
+            if !manifest.is_lsm() {
+                return Ok::<_, Error>(None);
+            }
+            encoding::lookup_fragments(&reader, manifest, &frag_ids)
+                .await
+                .map(Some)
+        };
+        let (since_fragments, latest_fragments) =
+            futures::try_join!(load(&checked_since), load(&dataset.manifest))?;
+        rebase.check_txns_with_fragments(
+            &checked_since,
+            &dataset.manifest,
+            &committed,
+            since_fragments,
+            latest_fragments,
+        )?;
+    } else {
+        rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
+    }
     // After the pairwise checks, so that a conflict with a transaction that
     // can still be read keeps its own error.
     rebase.check_missing_config_changes(
@@ -1165,6 +1279,469 @@ pub(super) fn ensure_prepared_on_published(transaction: &Transaction) -> Result<
     Ok(())
 }
 
+/// Inputs needed for a single attempt. A plan is bound to one parent only.
+pub(super) enum CommitPlan {
+    Flat,
+    Sparse,
+    Schema(Arc<Manifest>),
+    Composite(Arc<Manifest>),
+    FullRewrite(Arc<Manifest>),
+    IndexChanges,
+    Header,
+    Restore(u64),
+}
+
+impl CommitPlan {
+    pub(super) async fn for_attempt(
+        table: &Table,
+        operation: &Operation,
+        build_config: &ManifestBuildConfig,
+    ) -> Result<Self> {
+        if let Operation::Restore { version } = operation {
+            return Ok(Self::Restore(*version));
+        }
+        if !table.manifest.is_lsm() {
+            return Ok(Self::Flat);
+        }
+        if build_config.migration_next_row_id().is_some()
+            || build_config.activate_non_reusable_field_ids()
+        {
+            return Ok(Self::FullRewrite(
+                encoding::hydrate_logical_manifest(table).await?,
+            ));
+        }
+        Ok(match operation {
+            Operation::Append { .. }
+            | Operation::Delete { .. }
+            | Operation::DataOverlay { .. }
+            | Operation::DataReplacement { .. }
+            | Operation::Update { .. }
+            | Operation::Rewrite { .. }
+            | Operation::ReserveFragments { .. } => {
+                if Transaction::operation_promotes_blob_v2(&table.manifest.schema, operation)? {
+                    Self::FullRewrite(encoding::hydrate_logical_manifest(table).await?)
+                } else {
+                    Self::Sparse
+                }
+            }
+            Operation::Project { .. } | Operation::Merge { .. } => {
+                Self::Schema(encoding::hydrate_logical_manifest(table).await?)
+            }
+            Operation::CompositeOperation(_) => {
+                Self::Composite(encoding::hydrate_logical_manifest(table).await?)
+            }
+            Operation::CreateIndex { new_indices, .. } => {
+                if CoveringContract::of(&table.manifest) == CoveringContract::Suffix
+                    && new_indices
+                        .iter()
+                        .any(IndexMetadata::requires_independent_contract)
+                {
+                    Self::FullRewrite(encoding::hydrate_logical_manifest(table).await?)
+                } else {
+                    Self::IndexChanges
+                }
+            }
+            Operation::UpdateMemWalState { .. } => Self::IndexChanges,
+            Operation::UpdateConfig { config_updates, .. } => {
+                if encoding::update_config_requires_full_inventory(
+                    &table.manifest,
+                    config_updates.as_ref(),
+                    build_config,
+                ) {
+                    Self::FullRewrite(encoding::hydrate_logical_manifest(table).await?)
+                } else {
+                    Self::Header
+                }
+            }
+            Operation::UpdateBases { .. } => Self::Header,
+            // The replacement contains every output file. Only the parent's
+            // schema and watermarks are needed to prepare it.
+            Operation::Overwrite { .. } => Self::FullRewrite(Arc::new(encoding::logical_manifest(
+                &table.manifest,
+                Arc::default(),
+            ))),
+            Operation::Restore { .. } => unreachable!(),
+            Operation::Clone { .. } => {
+                return Err(Error::internal(
+                    "Clone operation should not enter build_manifest.".to_string(),
+                ));
+            }
+            Operation::CompactMetadata { .. } | Operation::Unknown { .. } => {
+                return Err(Error::not_supported(format!(
+                    "Operation '{}' is not yet supported on Manifest LSM tables",
+                    operation.name()
+                )));
+            }
+        })
+    }
+
+    pub(super) fn parent<'a>(&'a self, dataset: &'a Table) -> TableView<'a> {
+        match self {
+            Self::Schema(manifest) | Self::Composite(manifest) | Self::FullRewrite(manifest) => {
+                TableView {
+                    manifest,
+                    ..dataset.view()
+                }
+            }
+            _ => dataset.view(),
+        }
+    }
+
+    pub(super) async fn for_detached_version(
+        &self,
+        dataset: &Table,
+        version: u64,
+    ) -> Result<Option<Self>> {
+        // A detached child can draw a lower sequence number than its parent.
+        // It needs a standalone root because L0 entries must increase.
+        if version > dataset.version_id()
+            || matches!(self, Self::Flat | Self::Restore(_) | Self::FullRewrite(_))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self::FullRewrite(match self {
+            Self::Schema(parent) | Self::Composite(parent) => Arc::clone(parent),
+            _ => encoding::hydrate_logical_manifest(dataset).await?,
+        })))
+    }
+}
+
+pub(super) struct RebaseContext<'a> {
+    read: &'a Table,
+    indices: &'a [IndexMetadata],
+    submitted: &'a Transaction,
+    build_config: &'a ManifestBuildConfig,
+    committed: &'a [(u64, Arc<Transaction>)],
+    operation: &'a Operation,
+    restore_source: &'a Table,
+}
+
+pub(super) struct CommitAttempt<'a> {
+    pub(super) dataset: &'a Table,
+    pub(super) storage: &'a Storage,
+    pub(super) commit_handler: &'a dyn CommitHandler,
+    pub(super) transaction: &'a Transaction,
+    pub(super) target_version: u64,
+    pub(super) transaction_file: &'a str,
+    pub(super) config: &'a ManifestBuildConfig,
+    pub(super) hooks: CommitHooks<'a>,
+    pub(super) rebase: Option<RebaseContext<'a>>,
+}
+
+/// Full manifests and deltas have different sealing obligations. An LSM root
+/// with no inline fragments is never a complete manifest for validation.
+enum PreparedLayout {
+    Full(Box<Manifest>),
+    Delta(Box<LsmCommitDelta>, Option<Box<Manifest>>),
+}
+
+impl CommitAttempt<'_> {
+    async fn apply(
+        &self,
+        plan: &CommitPlan,
+        frag_reuse: FragReuseUpdate,
+        read: Option<ReadVersionState<'_>>,
+    ) -> Result<(PreparedLayout, Vec<IndexMetadata>)> {
+        let parent = plan.parent(self.dataset);
+        let prepared = prepare_attempt(
+            self.dataset,
+            parent.manifest,
+            self.transaction,
+            self.config,
+            frag_reuse,
+            self.hooks.index,
+        )
+        .await?;
+        let recompute = self.rebase.is_some() && self.dataset.manifest.writer_version.is_none();
+        if matches!(plan, CommitPlan::Sparse) {
+            let (mut delta, indices) = Box::pin(self.transaction.build_lsm_delta(
+                &self.dataset.manifest,
+                &self.dataset.lsm_reader(),
+                prepared,
+                self.transaction_file,
+                self.config,
+                read,
+                |fragments| migrate_fragment_stats(self.dataset, fragments, recompute),
+            ))
+            .await?;
+            if self.rebase.is_none() {
+                delta.version = self.target_version;
+            }
+            return Ok((PreparedLayout::Delta(Box::new(delta), None), indices));
+        }
+
+        // Rebased actions must validate against the original read snapshot.
+        // Preserve it for replay if applying against the landing parent fails.
+        let rebased = self
+            .rebase
+            .as_ref()
+            .filter(|ctx| ctx.read.version_id() != parent.version_id());
+        let read_manifest = if matches!(self.transaction.operation, Operation::Overwrite { .. }) {
+            // Replacement discards the old indices and files, even on retry.
+            Arc::clone(parent.manifest)
+        } else if let Some(ctx) = rebased {
+            encoding::hydrate_logical_manifest(ctx.read).await?
+        } else {
+            Arc::clone(parent.manifest)
+        };
+        let read = read.map(|state| ReadVersionState {
+            manifest: &read_manifest,
+            indices: state.indices,
+        });
+        let built = self.transaction.build_manifest_prepared_or_apply_error(
+            Some(parent.manifest),
+            prepared,
+            self.transaction_file,
+            self.config,
+            read,
+        )?;
+        let (mut checked, mut indices) = match (built, rebased) {
+            (Err(ApplyError::Rejected { error, step }), Some(ctx)) => {
+                let replay = Box::pin(replay_at_read_version(
+                    ctx.read,
+                    ctx.submitted,
+                    ctx.build_config,
+                    self.transaction_file,
+                    &read_manifest,
+                    ctx.indices,
+                    self.hooks,
+                ))
+                .await;
+                return Err(classify_failed_apply(
+                    error,
+                    step,
+                    replay,
+                    ctx.submitted,
+                    ctx.committed,
+                    parent.version_id(),
+                ));
+            }
+            (built, _) => built.map_err(Error::from)?,
+        };
+        finish_built_manifest(self.dataset, self.transaction, &mut indices).await?;
+        if matches!(plan, CommitPlan::Flat | CommitPlan::FullRewrite(_)) {
+            if self.dataset.manifest.is_lsm() {
+                checked.fragments =
+                    populate_missing_data_file_sizes(self.dataset, checked.fragments).await?;
+            }
+            return Ok((PreparedLayout::Full(Box::new(checked)), indices));
+        }
+        if matches!(plan, CommitPlan::Composite(_)) {
+            let migrated =
+                migrate_fragment_stats(self.dataset, Arc::clone(&checked.fragments), recompute)
+                    .await?;
+            if !Arc::ptr_eq(&checked.fragments, &migrated)
+                && !checked
+                    .fragments
+                    .iter()
+                    .map(|f| f.id)
+                    .eq(migrated.iter().map(|f| f.id))
+            {
+                return Err(Error::internal(
+                    "Migration changed the composite fragment write set",
+                ));
+            }
+            checked.fragments = migrated;
+            let has_explicit_schema_change = matches!(
+                &self.transaction.operation,
+                Operation::CompositeOperation(op) if Footprint::from(op).changes_schema()
+            );
+            let only_supported_header = checked.data_storage_format
+                == self.dataset.manifest.data_storage_format
+                && checked.config == self.dataset.manifest.config
+                && checked.table_metadata == self.dataset.manifest.table_metadata
+                && checked.base_paths == self.dataset.manifest.base_paths
+                && checked.clustering == self.dataset.manifest.clustering
+                && checked.branch == self.dataset.manifest.branch
+                && checked.table_uuid == self.dataset.manifest.table_uuid
+                && !has_explicit_schema_change;
+            let implicit_blob_promotion = only_supported_header
+                && (checked.schema != parent.manifest.schema
+                    || checked.schema.metadata != parent.manifest.schema.metadata);
+            let covering_contract_transition = only_supported_header
+                && CoveringContract::of(&checked) != CoveringContract::of(&self.dataset.manifest);
+            if implicit_blob_promotion || covering_contract_transition {
+                checked.fragments =
+                    populate_missing_data_file_sizes(self.dataset, checked.fragments).await?;
+                return Ok((PreparedLayout::Full(Box::new(checked)), indices));
+            }
+        } else if matches!(plan, CommitPlan::Schema(_)) {
+            checked.fragments =
+                populate_missing_data_file_sizes(self.dataset, checked.fragments).await?;
+        }
+        let mut delta = self.transaction.build_lsm_delta_from_checked(
+            &self.dataset.manifest,
+            &parent.manifest.fragments,
+            checked,
+            self.config,
+            matches!(plan, CommitPlan::Schema(_)),
+        )?;
+        if self.rebase.is_none() {
+            delta.version = self.target_version;
+        }
+        Ok((PreparedLayout::Delta(Box::new(delta), None), indices))
+    }
+
+    pub(super) async fn stage(
+        &self,
+        plan: &CommitPlan,
+        frag_reuse: FragReuseUpdate,
+    ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        let dataset = self.dataset;
+        let tx = self.transaction;
+        let version = self.target_version;
+        let skip_indices = matches!(plan, CommitPlan::Sparse)
+            && is_plain_lsm_auto_id_append(&dataset.manifest, &tx.operation, self.config);
+        // Only a rebasing commit has a read snapshot that can prove index coverage.
+        let read = self.rebase.as_ref().map(|ctx| ReadVersionState {
+            manifest: &ctx.read.manifest,
+            indices: ctx.indices,
+        });
+        let timestamp = self
+            .config
+            .timestamp_nanos()
+            .unwrap_or_else(|| self.hooks.timestamp_nanos());
+        let (mut result, mut indices) = match plan {
+            CommitPlan::Flat
+            | CommitPlan::Sparse
+            | CommitPlan::Schema(_)
+            | CommitPlan::Composite(_)
+            | CommitPlan::FullRewrite(_) => Box::pin(self.apply(plan, frag_reuse, read)).await?,
+            CommitPlan::IndexChanges => {
+                let (delta, indices) = encoding::prepare_index_changes(
+                    dataset,
+                    tx,
+                    version,
+                    self.transaction_file,
+                    self.config,
+                    frag_reuse,
+                    read,
+                    timestamp,
+                )
+                .await?;
+                (PreparedLayout::Delta(Box::new(delta), None), indices)
+            }
+            CommitPlan::Header => {
+                let (delta, header) = encoding::prepare_header(
+                    dataset,
+                    tx,
+                    version,
+                    self.transaction_file,
+                    self.config,
+                    read,
+                    timestamp,
+                )?;
+                (
+                    PreparedLayout::Delta(Box::new(delta), Some(Box::new(header))),
+                    dataset.load_index_metadata().await?.as_ref().clone(),
+                )
+            }
+            CommitPlan::Restore(target) => {
+                let held = self
+                    .rebase
+                    .as_ref()
+                    .map_or(dataset, |ctx| ctx.restore_source);
+                let (manifest, indices) = super::transactions::restore_manifest(
+                    held,
+                    dataset,
+                    self.storage,
+                    self.commit_handler,
+                    *target,
+                    self.config,
+                    self.transaction_file,
+                )
+                .await?;
+                (PreparedLayout::Full(Box::new(manifest)), indices)
+            }
+        };
+        if let PreparedLayout::Full(manifest) = &mut result {
+            manifest.version = version;
+            let recompute = self.rebase.is_some() && dataset.manifest.writer_version.is_none();
+            migrate_manifest(dataset, manifest, recompute).await?;
+            seal_manifest_after_migration(plan.parent(dataset).manifest, manifest, &tx.operation)?;
+        }
+
+        // Coverage recovery can change a segment while retaining its UUID.
+        // Finish it before deriving any index delta from the final entries.
+        if !skip_indices {
+            let recovered =
+                finalize_index_coverage(dataset, &tx.operation, &mut indices, self.hooks.index)
+                    .await?;
+            Transaction::withdraw_coverage_invalidated_after_build(
+                &mut indices,
+                &recovered,
+                version,
+            )?;
+        }
+        let manifest = match result {
+            PreparedLayout::Full(mut manifest) if dataset.manifest.is_lsm() => {
+                // Derive mixed-version flags while the actual files are in scope.
+                lance_table::feature_flags::validate_data_overlay_files(&manifest)?;
+                finalize_manifest_storage_version(&mut manifest)?;
+                Box::pin(cutover_flat_to_lsm(
+                    self.storage,
+                    &dataset.state.base,
+                    &manifest,
+                    &indices,
+                    version,
+                    manifest
+                        .timestamp_nanos
+                        .max(dataset.manifest.timestamp_nanos),
+                    &LsmConfig::default(),
+                ))
+                .await?
+            }
+            PreparedLayout::Full(manifest) => *manifest,
+            PreparedLayout::Delta(delta, header) => {
+                let mut manifest = Box::pin(encoding::encode_changes(
+                    dataset,
+                    self.storage,
+                    *delta,
+                    (!skip_indices).then_some(indices.as_slice()),
+                    tx.tag.clone(),
+                    version,
+                ))
+                .await?;
+                if let Some(header) = header {
+                    manifest.config = header.config;
+                    manifest.table_metadata = header.table_metadata;
+                    manifest.clustering = header.clustering;
+                    manifest.base_paths = header.base_paths;
+                }
+                manifest
+            }
+        };
+        if !skip_indices {
+            let (operation, snapshot) = match &self.rebase {
+                Some(ctx) => (
+                    ctx.operation,
+                    ReadSnapshot::Loaded {
+                        dataset: ctx.read,
+                        indices: ctx.indices,
+                    },
+                ),
+                None => (
+                    &tx.operation,
+                    ReadSnapshot::Version {
+                        base: dataset,
+                        version: tx.read_version,
+                    },
+                ),
+            };
+            validate_frag_reuse_history(operation, dataset, snapshot, &manifest, &indices).await?;
+            validate_new_segments(
+                self.hooks.index,
+                dataset,
+                &tx.operation,
+                &manifest,
+                &indices,
+            )
+            .await?;
+        }
+        Ok((manifest, indices))
+    }
+}
+
 async fn commit_transaction_inner(
     dataset: &Table,
     storage: &Storage,
@@ -1276,18 +1853,21 @@ async fn commit_transaction_inner(
     // The Arc is kept rather than cloned out: `load_all_indices` returns shared
     // cached data, so the common case is a cache hit rather than a read.
     let read_version_dataset = dataset.clone();
-    let read_version_indices =
-        load_attempt_indices(&read_version_dataset, &transaction.operation, hooks.index).await?;
-    let read_version_state = Some(lance_table::transaction::ReadVersionState {
-        manifest: read_version_dataset.manifest.as_ref(),
-        indices: read_version_indices.as_slice(),
-    });
+    let skip_read_version_indices = is_plain_lsm_auto_id_append(
+        &read_version_dataset.manifest,
+        &transaction.operation,
+        build_config,
+    );
+    let read_version_indices = if skip_read_version_indices {
+        Arc::new(Vec::new())
+    } else {
+        load_attempt_indices(&read_version_dataset, &transaction.operation, hooks.index).await?
+    };
     if let Some(index_hook) = hooks.index {
         index_hook
             .prepare_new_segments(&read_version_dataset, transaction)
             .await;
     }
-
     let submitted_transaction = transaction;
     let row_write = affected_rows.is_some()
         && matches!(
@@ -1458,12 +2038,16 @@ async fn commit_transaction_inner(
         // introduced by a concurrent commit.
         // Keep the per-attempt copy out of the commit future's inline state.
         let mut attempt_transaction = Box::new(transaction.clone());
+        let plan = CommitPlan::for_attempt(&dataset, &transaction.operation, build_config).await?;
+        // Canonicalization, validation and apply must agree on the live files.
+        // Keep the physical snapshot for index I/O, delta encoding and publication.
+        let parent = plan.parent(&dataset);
         canonicalize_non_reusable_field_ids(
-            Some(&dataset.manifest),
+            Some(parent.manifest),
             &mut attempt_transaction.operation,
             Some(read_version_dataset.schema()),
         )?;
-        validate_operation(Some(&dataset.manifest), &attempt_transaction.operation)?;
+        validate_operation(Some(parent.manifest), &attempt_transaction.operation)?;
 
         // Recomputed every attempt: the rebase above may have rewritten the
         // transaction.
@@ -1497,7 +2081,7 @@ async fn commit_transaction_inner(
         // manifest: prepare the index list against this attempt's manifest
         // first, then build from the prepared result.
         let mut attempt_build_config =
-            build_config_for_attempt(&dataset, &attempt_transaction, build_config, hooks).await?;
+            build_config_for_attempt(parent, &attempt_transaction, build_config, hooks).await?;
         if matches!(identity_fence, Some(ClusteringIdentityFence::Actions))
             && expected_latest_version.is_none()
             && !strict_overwrite
@@ -1507,105 +2091,31 @@ async fn commit_transaction_inner(
             attempt_build_config = attempt_build_config
                 .with_verified_clustering_schema(read_version, dataset.manifest.version);
         }
-        let (mut manifest, mut indices) = match attempt_transaction.operation {
-            Operation::Restore { version } => {
-                // A restore reinstates its snapshot's index list and entry
-                // whole; nothing is prepared or withdrawn a second time.
-                super::transactions::restore_manifest(
-                    restore_source,
-                    &dataset,
-                    storage,
-                    commit_handler,
-                    version,
-                    &attempt_build_config,
-                    transaction_file,
-                )
-                .await?
-            }
-            _ => {
-                let frag_reuse = match tagged_rewrite.take() {
-                    Some(assembly) => FragReuseUpdate::Rewrite(assembly),
-                    None if tagged_frag_reuse_trim => FragReuseUpdate::Trim,
-                    None => FragReuseUpdate::None,
-                };
-                let prepared = prepare_attempt(
-                    &dataset,
-                    &attempt_transaction,
-                    &attempt_build_config,
-                    frag_reuse,
-                    hooks.index,
-                )
-                .await?;
-                let built = attempt_transaction.build_manifest_prepared_or_apply_error(
-                    Some(dataset.manifest.as_ref()),
-                    prepared,
-                    transaction_file,
-                    &attempt_build_config,
-                    read_version_state,
-                )?;
-                // Only a rejection can come from a concurrent commit; Unsupported
-                // and Internal would recur on retry. At the read version the
-                // replay would repeat this apply.
-                //
-                // Boxed with the failed build's error so neither is held in the
-                // commit future across the await.
-                let built = match built {
-                    Err(ApplyError::Rejected { error, step })
-                        if dataset.manifest.version != read_version_dataset.manifest.version =>
-                    {
-                        Err(Box::pin(async {
-                            let replay = replay_at_read_version(
-                                &read_version_dataset,
-                                // Judge the set as written, not as rebased
-                                // for this attempt.
-                                submitted_transaction,
-                                build_config,
-                                transaction_file,
-                                read_version_state,
-                                hooks,
-                            )
-                            .await;
-                            classify_failed_apply(
-                                error,
-                                step,
-                                replay,
-                                submitted_transaction,
-                                &committed_since_read,
-                                dataset.manifest.version,
-                            )
-                        })
-                        .await)
-                    }
-                    built => built.map_err(Error::from),
-                };
-                let (manifest, mut indices) = built?;
-                finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
-                (manifest, indices)
-            }
+        let frag_reuse = match tagged_rewrite.take() {
+            Some(assembly) => FragReuseUpdate::Rewrite(assembly),
+            None if tagged_frag_reuse_trim => FragReuseUpdate::Trim,
+            None => FragReuseUpdate::None,
         };
-
-        let previous_writer_version = &dataset.manifest.writer_version;
-        // The versions of Lance prior to when we started writing the writer version
-        // sometimes wrote incorrect `Fragment.physical_rows` values, so we should
-        // make sure to recompute them.
-        // See: https://github.com/lance-format/lance/issues/1531
-        let recompute_stats = previous_writer_version.is_none();
-
-        prepare_manifest_for_commit(
-            &dataset,
-            &mut manifest,
-            &mut indices,
+        let staged = CommitAttempt {
+            dataset: &dataset,
+            storage,
+            commit_handler,
+            transaction: &attempt_transaction,
             target_version,
-            recompute_stats,
-            &attempt_transaction.operation,
-            &transaction.operation,
-            ReadSnapshot::Loaded {
-                dataset: &read_version_dataset,
-                indices: read_version_indices.as_slice(),
-            },
-            hooks.index,
-        )
-        .await?;
+            transaction_file,
+            config: &attempt_build_config,
+            hooks,
+            rebase: Some(RebaseContext {
+                read: &read_version_dataset,
+                indices: &read_version_indices,
+                submitted: submitted_transaction,
+                build_config,
+                committed: &committed_since_read,
+                operation: &transaction.operation,
+                restore_source,
+            }),
+        };
+        let (mut manifest, indices) = Box::pin(staged.stage(&plan, frag_reuse)).await?;
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
@@ -1638,11 +2148,7 @@ async fn commit_transaction_inner(
             &dataset.state.base,
             &mut manifest,
             Some(&dataset.manifest),
-            if indices.is_empty() {
-                None
-            } else {
-                Some(indices.clone())
-            },
+            (!indices.is_empty()).then(|| indices.clone()),
             &attempt_build_config,
             manifest_naming_scheme,
             inline_transaction.then(|| pb_transaction.into()),
@@ -2129,5 +2635,205 @@ mod tests {
                 && classified.to_string().contains(reported),
             "{classified:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn commit_plan_schema_populates_missing_data_file_sizes_on_lsm() {
+        use std::num::NonZero;
+
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_core::datatypes::Schema as LanceSchema;
+        use lance_file::version::ConcreteFileVersion;
+        use lance_table::format::{DataFile, pb};
+        use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+        )
+        .unwrap();
+        let flat_table = crate::InsertBuilder::new(dir.as_str())
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let mut flat = (*flat_table.manifest).clone();
+        for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+            for df in &mut frag.files {
+                if df.file_size_bytes.get().is_none() {
+                    let path = flat_table.state.base.child("data").child(df.path.as_str());
+                    let sz = flat_table.state.storage.size(&path).await.unwrap();
+                    df.file_size_bytes = NonZero::new(sz).into();
+                }
+            }
+        }
+        let cfg = LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            ..Default::default()
+        };
+        let lsm = cutover_flat_to_lsm(
+            &flat_table.state.storage,
+            &flat_table.state.base,
+            &flat,
+            &[],
+            flat.version + 1,
+            1_000,
+            &cfg,
+        )
+        .await
+        .unwrap();
+
+        let mut lsm_table = flat_table.clone();
+        lsm_table.manifest = Arc::new(lsm);
+
+        // Write a dummy column file on disk and build an Operation::Merge fragment with file_size_bytes = None.
+        let extra_bytes = vec![42u8; 321];
+        let extra_path = lsm_table.state.base.child("data").child("extra_col.lance");
+        lsm_table
+            .state
+            .storage
+            .put(&extra_path, &extra_bytes)
+            .await
+            .unwrap();
+
+        let mut merged_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("extra", DataType::Int32, true),
+        ]))
+        .unwrap();
+        merged_schema.set_field_id(Some(-1));
+
+        let mut merged_frag = flat.fragments[0].clone();
+        merged_frag.files.push(DataFile::new(
+            "extra_col.lance",
+            vec![1],
+            vec![0],
+            ConcreteFileVersion::V2_2,
+            None,
+            None,
+        ));
+
+        let tx = Transaction::new(
+            lsm_table.version_id(),
+            Operation::Merge {
+                fragments: vec![merged_frag],
+                schema: merged_schema,
+                preserves_nullability: true,
+            },
+            None,
+        );
+        let logical = encoding::hydrate_logical_manifest(&lsm_table)
+            .await
+            .unwrap();
+        let build_cfg = ManifestBuildConfig::default();
+        let attempt = CommitAttempt {
+            dataset: &lsm_table,
+            storage: &lsm_table.state.storage,
+            commit_handler: lsm_table.state.commit_handler.as_ref(),
+            transaction: &tx,
+            target_version: lsm_table.version_id() + 1,
+            transaction_file: "merge.txn",
+            config: &build_cfg,
+            hooks: CommitHooks::default(),
+            rebase: None,
+        };
+        let (prepared, _indices) = attempt
+            .apply(&CommitPlan::Schema(logical), FragReuseUpdate::None, None)
+            .await
+            .unwrap();
+        let PreparedLayout::Delta(delta, _) = prepared else {
+            panic!("expected PreparedLayout::Delta for CommitPlan::Schema");
+        };
+        assert_eq!(delta.frag_actions.len(), 1);
+        let Some(pb::fragment_delta_action::Action::UpsertFragment(pb_frag)) =
+            &delta.frag_actions[0].action
+        else {
+            panic!("expected UpsertFragment action");
+        };
+        let extra_file = pb_frag
+            .files
+            .iter()
+            .find(|f| f.path == "extra_col.lance")
+            .expect("extra_col.lance must be present");
+        assert_eq!(extra_file.file_size_bytes, extra_bytes.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn lsm_commit_builder_respects_flag_gate() {
+        use std::num::NonZero;
+
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
+        use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(arrow_schema, vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let flat_table = crate::InsertBuilder::new(dir.as_str())
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let mut flat = (*flat_table.manifest).clone();
+        for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+            for df in &mut frag.files {
+                if df.file_size_bytes.get().is_none() {
+                    let path = flat_table.state.base.child("data").child(df.path.as_str());
+                    let sz = flat_table.state.storage.size(&path).await.unwrap();
+                    df.file_size_bytes = NonZero::new(sz).into();
+                }
+            }
+        }
+        let mut lsm = cutover_flat_to_lsm(
+            &flat_table.state.storage,
+            &flat_table.state.base,
+            &flat,
+            &[],
+            flat.version + 1,
+            1_000,
+            &LsmConfig::default(),
+        )
+        .await
+        .unwrap();
+        let v2_path = ManifestNamingScheme::V2.manifest_path(&flat_table.state.base, lsm.version);
+        write_manifest_file_to_path(&flat_table.state.storage, &mut lsm, None, &v2_path, None)
+            .await
+            .unwrap();
+
+        let mut lsm_table = flat_table.clone();
+        lsm_table.manifest = Arc::new(lsm);
+
+        let tx = Transaction::new(
+            lsm_table.version_id(),
+            Operation::Append { fragments: vec![] },
+            None,
+        );
+        let res = crate::CommitBuilder::new(Arc::new(lsm_table))
+            .execute(tx)
+            .await;
+        if lance_table::feature_flags::can_write_dataset(
+            lance_table::feature_flags::FLAG_MANIFEST_LSM,
+        ) {
+            let committed = res.unwrap();
+            assert!(committed.is_manifest_lsm());
+            assert_eq!(committed.version_id(), 3);
+        } else {
+            let err = res.unwrap_err();
+            assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+        }
     }
 }
