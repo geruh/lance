@@ -21,6 +21,7 @@ pub use read::{
     parse_frag_delta_footer, parse_idx_footer, parse_trailer, read_whole_frag_base_pack,
     read_whole_frag_delta_pack, read_whole_idx_pack,
 };
+pub(super) use read::{decode_leaf_from_whole_pack_cached, get_whole_checked};
 #[cfg(test)]
 pub use write::write_frag_delta_pack;
 pub use write::{
@@ -489,5 +490,23 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(decoded_actions, actions);
+
+        let mut stale = delta_ref.clone();
+        stale.max_fragment_id += 1;
+        for cache in [Some(&cache), None] {
+            let err = read_whole_frag_delta_pack(&store, &delta_path, &stale, true, cache)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("bounds or visible_rows_delta"));
+        }
+
+        // A retry can find every leaf in cache after a failed footer check.
+        let mut invalid = (*meta).clone();
+        invalid.removed_fragment_ids.clear();
+        cache.insert_frag_delta_meta(cache.scope_key(&store, &delta_path), Arc::new(invalid));
+        let err = read_whole_frag_delta_pack(&store, &delta_path, &delta_ref, true, Some(&cache))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("removed_fragment_ids"));
     }
 }

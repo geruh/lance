@@ -28,9 +28,10 @@ use super::super::arrow_leaf::{
 };
 use super::super::codec::{LayoutDictResolver, decode_roaring_bitmap_strict};
 use super::super::sst::{
-    SstCache, SstPackRole, SstReadCaches, fetch_frag_base_pack_dict_cached,
-    fetch_frag_delta_meta_cached, fetch_idx_meta_cached, fetch_leaf_batch_cached,
-    read_whole_frag_base_pack, read_whole_frag_delta_pack, read_whole_idx_pack,
+    SstCache, SstPackRole, SstReadCaches, decode_leaf_from_whole_pack_cached,
+    fetch_frag_base_pack_dict_cached, fetch_frag_delta_meta_cached, fetch_idx_meta_cached,
+    fetch_leaf_batch_cached, get_whole_checked, parse_frag_base_footer, read_whole_frag_base_pack,
+    read_whole_frag_delta_pack, read_whole_idx_pack,
 };
 use super::objects::{
     LoadedSuperblock, LsmBaseResolver, ResolvedMetaObject, inherit_fragment_base_id,
@@ -530,22 +531,58 @@ impl LsmManifestReader {
         pack: &pb::FragmentBasePackRef,
         expected_leaf_count: usize,
     ) -> Result<(FragBasePackLeafReader, Option<u32>)> {
+        self.open_base_reader(manifest, parent_base_id, pack, expected_leaf_count, None)
+            .await
+    }
+
+    /// A rewrite consumes every leaf. Keep at most one bounded, compressed object
+    /// per worker and decode just the current leaf against its normal budget.
+    pub(crate) async fn open_base_reader(
+        &self,
+        manifest: &Manifest,
+        parent_base_id: Option<u32>,
+        pack: &pb::FragmentBasePackRef,
+        expected_leaf_count: usize,
+        rewrite: Option<(&[pb::FragmentLeafPointer], usize)>,
+    ) -> Result<(FragBasePackLeafReader, Option<u32>)> {
         let obj = pack.object.as_ref().ok_or_else(|| {
             Error::corrupt_file_named("manifest_lsm", "FragmentBasePackRef missing object")
         })?;
         let (resolved, store, path) = self
             .resolve_meta_store_and_path(manifest, parent_base_id, obj)
             .await?;
-        let dict = fetch_frag_base_pack_dict_cached(
-            &store,
-            &path,
-            pack,
-            expected_leaf_count,
-            self.read_caches(),
-        )
-        .await?;
+        let caches = self.read_caches();
+        let prefetch = rewrite.is_some_and(|(leaves, budget)| {
+            !leaves.is_empty()
+                && resolved.file_size_bytes <= (budget / 8).min(8 * 1024 * 1024) as u64
+                && !leaves.iter().any(|leaf| {
+                    caches
+                        .get_leaf(&store, &path, leaf.offset, leaf.length)
+                        .is_some()
+                })
+        });
+        let (dict, raw) = if prefetch {
+            let raw = get_whole_checked(&store, &path, resolved.file_size_bytes, caches).await?;
+            let offset = raw
+                .len()
+                .checked_sub(pack.footer_size_bytes as usize)
+                .ok_or_else(|| {
+                    Error::corrupt_file(path.clone(), "footer exceeds base pack size")
+                })?;
+            let (_, dict) =
+                parse_frag_base_footer(&raw[offset..], pack, expected_leaf_count, &path)?;
+            caches.insert_pack_dict(&store, &path, Arc::clone(&dict));
+            (dict, Some(raw))
+        } else {
+            (
+                fetch_frag_base_pack_dict_cached(&store, &path, pack, expected_leaf_count, caches)
+                    .await?,
+                None,
+            )
+        };
         Ok((
             FragBasePackLeafReader {
+                raw,
                 store,
                 path,
                 file_size: Some(resolved.file_size_bytes),
@@ -670,6 +707,7 @@ impl LsmManifestReader {
 
 /// Leaf-by-leaf reader for an L2 `fragment_base` pack with pre-fetched `LayoutDictionary`.
 pub struct FragBasePackLeafReader {
+    raw: Option<bytes::Bytes>,
     store: Arc<Storage>,
     path: Path,
     file_size: Option<u64>,
@@ -684,16 +722,25 @@ impl FragBasePackLeafReader {
         leaf: &pb::FragmentLeafPointer,
         budget: &PrefixBudget,
     ) -> Result<Vec<Fragment>> {
-        let batch = fetch_leaf_batch_cached(
-            &self.store,
-            &self.path,
-            leaf.offset,
-            leaf.length,
-            self.file_size,
-            LeafSchemaKind::FragmentBase,
-            SstReadCaches::new(Some(self.cache.as_ref()), self.snapshot_cache.as_deref()),
-        )
-        .await?;
+        let caches = SstReadCaches::new(Some(self.cache.as_ref()), self.snapshot_cache.as_deref());
+        let batch = if let Some(raw) = &self.raw {
+            decode_leaf_from_whole_pack_cached(raw, &self.store, &self.path, leaf, caches)?
+        } else {
+            let batch = fetch_leaf_batch_cached(
+                &self.store,
+                &self.path,
+                leaf.offset,
+                leaf.length,
+                self.file_size,
+                LeafSchemaKind::FragmentBase,
+                caches,
+            )
+            .await?;
+            crate::io::manifest_lsm::arrow_leaf::validate_frag_base_batch_against_ptr(
+                &batch, leaf,
+            )?;
+            batch
+        };
         let batch_bytes = batch_decoded_bytes(&batch);
         budget.charge(batch_bytes)?;
         let frags = materialize_frag_base_batch(&batch, &self.resolver)?;

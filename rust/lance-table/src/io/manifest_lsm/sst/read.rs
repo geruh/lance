@@ -544,7 +544,7 @@ async fn get_range_checked(
     Ok(bytes)
 }
 
-async fn get_whole_checked(
+pub async fn get_whole_checked(
     store: &Storage,
     path: &Path,
     expected_size: u64,
@@ -662,7 +662,7 @@ pub async fn fetch_leaf_batch_cached<'a>(
     Ok(batch)
 }
 
-fn decode_leaf_from_whole_pack_cached(
+pub fn decode_leaf_from_whole_pack_cached(
     raw: &[u8],
     store: &Storage,
     path: &Path,
@@ -1178,6 +1178,7 @@ fn try_read_cached_frag_delta_pack(
     if require_filter && meta.frag_filter.is_none() {
         return Ok(None);
     }
+    check_cached_delta(path, pack, &meta)?;
     let mut cached = Vec::with_capacity(meta.entries.len());
     for entry in &meta.entries {
         let Some(batch) = caches.get_leaf(store, path, entry.offset, entry.length) else {
@@ -1186,24 +1187,175 @@ fn try_read_cached_frag_delta_pack(
         cached.push(batch);
     }
     let mut out = Vec::with_capacity(pack.num_entries as usize);
-    for batch in cached {
-        out.extend(materialize_frag_delta_batch(
-            &batch,
-            &meta.layout_dict,
-            meta.has_dictionary,
-        )?);
+    let mut validation = DeltaValidation::default();
+    for (entry, batch) in meta.entries.iter().zip(cached) {
+        let actions = materialize_frag_delta_batch(&batch, &meta.layout_dict, meta.has_dictionary)?;
+        validation.observe(path, entry, &meta, &actions)?;
+        out.extend(actions);
     }
-    if out.len() as u64 != pack.num_entries {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            format!(
-                "FragmentDelta pack decoded {} actions != pack.num_entries {}",
-                out.len(),
-                pack.num_entries
-            ),
-        ));
-    }
+    validation.finish(path, pack.num_entries, &meta)?;
     Ok(Some(out))
+}
+
+/// Shared checks for whole-pack reads and incremental L1 rewrites.
+#[derive(Default)]
+pub struct DeltaValidation {
+    count: u64,
+    removes: u64,
+    last: Option<u64>,
+    leaf_delta: i64,
+}
+impl DeltaValidation {
+    fn observe(
+        &mut self,
+        path: &Path,
+        entry: &pb::FragmentDeltaLeafEntry,
+        meta: &CachedFragmentDeltaMeta,
+        actions: &[pb::FragmentDeltaAction],
+    ) -> Result<()> {
+        for (row, action) in actions.iter().enumerate() {
+            self.row(path, entry, meta, action, row, actions.len())?;
+        }
+        Ok(())
+    }
+
+    // Strict ordering plus cardinality proves exact bitmap equality without
+    // accumulating another copy of each input's filter during the merge.
+    pub fn row(
+        &mut self,
+        path: &Path,
+        entry: &pb::FragmentDeltaLeafEntry,
+        meta: &CachedFragmentDeltaMeta,
+        act: &pb::FragmentDeltaAction,
+        row: usize,
+        len: usize,
+    ) -> Result<()> {
+        if self.last.is_some_and(|prev| prev >= act.fragment_id) {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                "fragment_delta leaf fragment_id column is not strictly increasing",
+            ));
+        }
+        self.last = Some(act.fragment_id);
+        if (row == 0 && act.fragment_id != entry.min_fragment_id)
+            || (row + 1 == len && act.fragment_id != entry.max_fragment_id)
+        {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                "FragmentDelta leaf min/max fragment_id disagrees with FragmentDeltaLeafEntry",
+            ));
+        }
+        self.leaf_delta = self
+            .leaf_delta
+            .checked_add(act.visible_rows_delta)
+            .ok_or_else(|| Error::corrupt_file(path.clone(), "leaf visible_rows_delta overflow"))?;
+        if row + 1 == len && std::mem::take(&mut self.leaf_delta) != entry.visible_rows_delta {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                "FragmentDelta leaf visible_rows_delta sum disagrees with directory",
+            ));
+        }
+        let id = u32::try_from(act.fragment_id)
+            .map_err(|_| Error::corrupt_file(path.clone(), "fragment_id exceeds u32::MAX"))?;
+        if meta.frag_filter.as_ref().is_some_and(|f| !f.contains(id)) {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                "FragmentDelta Roaring filter disagrees with exact touched fragment IDs",
+            ));
+        }
+        if matches!(
+            act.action,
+            Some(pb::fragment_delta_action::Action::RemoveFragment(_))
+        ) {
+            if !meta.removed_fragment_ids.contains(id) {
+                return Err(Error::corrupt_file(
+                    path.clone(),
+                    "FragmentDeltaLeafDirectory.removed_fragment_ids disagrees with exact remove_fragment actions",
+                ));
+            }
+            self.removes += 1;
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn finish(
+        &self,
+        path: &Path,
+        num_entries: u64,
+        meta: &CachedFragmentDeltaMeta,
+    ) -> Result<()> {
+        if self.count != num_entries {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!(
+                    "FragmentDelta pack decoded {} actions != pack.num_entries {}",
+                    self.count, num_entries
+                ),
+            ));
+        }
+        if let Some(filter) = &meta.frag_filter
+            && filter.len() != self.count
+        {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                "FragmentDelta Roaring filter disagrees with exact touched fragment IDs"
+                    .to_string(),
+            ));
+        }
+        if meta.removed_fragment_ids.len() != self.removes {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                "FragmentDeltaLeafDirectory.removed_fragment_ids disagrees with exact remove_fragment actions",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub async fn load_delta_pack(
+    store: &Storage,
+    path: &Path,
+    pack: &pb::FragmentDeltaPackRef,
+    require_filter: bool,
+    caches: SstReadCaches<'_>,
+) -> Result<(bytes::Bytes, Arc<CachedFragmentDeltaMeta>)> {
+    let obj = pack
+        .object
+        .as_ref()
+        .ok_or_else(|| Error::corrupt_file(path.clone(), "FragmentDeltaPackRef missing object"))?;
+    let raw = get_whole_checked(store, path, obj.file_size_bytes, caches).await?;
+    let footer_start = raw
+        .len()
+        .checked_sub(pack.footer_size_bytes as usize)
+        .ok_or_else(|| Error::corrupt_file(path.clone(), "footer exceeds delta pack size"))?;
+    let (_, meta) = parse_frag_delta_footer(&raw[footer_start..], pack, require_filter, path)?;
+    caches.insert_frag_delta_meta(store, path, Arc::clone(&meta));
+
+    Ok((raw, meta))
+}
+
+pub fn decode_delta_leaf(
+    raw: &[u8],
+    store: &Storage,
+    path: &Path,
+    entry: &pb::FragmentDeltaLeafEntry,
+    caches: SstReadCaches<'_>,
+    admit: bool,
+) -> Result<Arc<RecordBatch>> {
+    let start = entry.offset as usize;
+    let end = start + entry.length as usize;
+    let batch = Arc::new(decode_leaf_ipc_batch(
+        &raw[start..end],
+        LeafSchemaKind::FragmentDelta,
+    )?);
+    if let Some(diag) = caches.diagnostics() {
+        LsmReadDiagnostics::inc(&diag.ipc_decodes);
+    }
+    if admit {
+        caches.insert_leaf(store, path, entry.offset, entry.length, Arc::clone(&batch));
+    }
+    Ok(batch)
 }
 
 /// Read an entire `fragment_delta` pack (reusing `SstCache` with 0 GETs when footer metadata
@@ -1233,94 +1385,17 @@ pub async fn read_whole_frag_delta_pack<'a>(
     } else {
         None
     };
-    let obj = pack.object.as_ref().ok_or_else(|| {
-        Error::corrupt_file(
-            path.clone(),
-            "FragmentDeltaPackRef missing object".to_string(),
-        )
-    })?;
-    let raw = get_whole_checked(store, path, obj.file_size_bytes, caches).await?;
-    let footer_start = raw.len() - pack.footer_size_bytes as usize;
-    let (_, meta) = parse_frag_delta_footer(&raw[footer_start..], pack, require_filter, path)?;
-    caches.insert_frag_delta_meta(store, path, Arc::clone(&meta));
-
+    let (raw, meta) = load_delta_pack(store, path, pack, require_filter, caches).await?;
     let mut out = Vec::with_capacity(pack.num_entries as usize);
-    let mut actual_touched = RoaringBitmap::new();
-    let mut actual_removed = RoaringBitmap::new();
-
+    let mut validation = DeltaValidation::default();
     for entry in &meta.entries {
-        let start = entry.offset as usize;
-        let end = start + entry.length as usize;
-        let batch = Arc::new(decode_leaf_ipc_batch(
-            &raw[start..end],
-            LeafSchemaKind::FragmentDelta,
-        )?);
-        if let Some(diag) = caches.diagnostics() {
-            LsmReadDiagnostics::inc(&diag.ipc_decodes);
-        }
-        caches.insert_leaf(store, path, entry.offset, entry.length, Arc::clone(&batch));
+        let batch = decode_delta_leaf(&raw, store, path, entry, caches, true)?;
         let actions = materialize_frag_delta_batch(&batch, &meta.layout_dict, meta.has_dictionary)?;
-        if actions.first().map(|a| a.fragment_id) != Some(entry.min_fragment_id)
-            || actions.last().map(|a| a.fragment_id) != Some(entry.max_fragment_id)
-        {
-            return Err(Error::corrupt_file(
-                path.clone(),
-                "FragmentDelta leaf min/max fragment_id disagrees with FragmentDeltaLeafEntry"
-                    .to_string(),
-            ));
-        }
-        let leaf_delta: i64 = actions
-            .iter()
-            .try_fold(0i64, |acc, a| acc.checked_add(a.visible_rows_delta))
-            .ok_or_else(|| {
-                Error::corrupt_file(path.clone(), "leaf visible_rows_delta overflow".to_string())
-            })?;
-        if leaf_delta != entry.visible_rows_delta {
-            return Err(Error::corrupt_file(
-                path.clone(),
-                "FragmentDelta leaf visible_rows_delta sum disagrees with directory".to_string(),
-            ));
-        }
-        for act in &actions {
-            let id_u32 = u32::try_from(act.fragment_id).map_err(|_| {
-                Error::corrupt_file(path.clone(), "fragment_id exceeds u32::MAX".to_string())
-            })?;
-            actual_touched.insert(id_u32);
-            if matches!(
-                act.action,
-                Some(pb::fragment_delta_action::Action::RemoveFragment(_))
-            ) {
-                actual_removed.insert(id_u32);
-            }
-        }
+        validation.observe(path, entry, &meta, &actions)?;
         out.extend(actions);
     }
 
-    if out.len() as u64 != pack.num_entries {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            format!(
-                "FragmentDelta pack decoded {} actions != pack.num_entries {}",
-                out.len(),
-                pack.num_entries
-            ),
-        ));
-    }
-    if let Some(filter) = &meta.frag_filter
-        && *filter != actual_touched
-    {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            "FragmentDelta Roaring filter disagrees with exact touched fragment IDs".to_string(),
-        ));
-    }
-    if meta.removed_fragment_ids != actual_removed {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            "FragmentDeltaLeafDirectory.removed_fragment_ids disagrees with exact remove_fragment actions"
-                .to_string(),
-        ));
-    }
+    validation.finish(path, pack.num_entries, &meta)?;
     Ok(out)
 }
 

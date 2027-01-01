@@ -14,11 +14,12 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::{Path, Storage};
 use roaring::RoaringBitmap;
 use rstest::rstest;
+use uuid::Uuid;
 
 use crate::feature_flags::{FLAG_MANIFEST_LSM, ensure_can_read_manifest};
 use crate::format::{
-    BasePath, DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment, LsmDomain,
-    LsmSuperblockLocation, Manifest, pb,
+    BasePath, DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment, IndexMetadata,
+    LsmDomain, LsmSuperblockLocation, Manifest, pb,
 };
 use crate::io::commit::write_manifest_file_to_path;
 use crate::io::manifest::read_manifest;
@@ -1214,4 +1215,393 @@ async fn test_inline_micro_table_budget_measures_whole_manifest() {
         ),
         "manifest whose outer fields push total size past 64 KiB must spill to external superblock"
     );
+}
+
+/// Regression: `Idx` domain compaction uses incremental L1 runs until `max_l1_runs`,
+/// avoiding full L2 rewrite on every small index delta.
+#[tokio::test]
+async fn test_idx_domain_incremental_l1_runs() {
+    let (store, base) = Storage::from_uri("memory://lsm-idx-l1").await.unwrap();
+    let store = Arc::new(store);
+    let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+    let mut cfg = external_lsm_config();
+    cfg.max_l1_runs = 3;
+
+    let mk_idx = |name: &str, ver: u64| IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: name.to_string(),
+        fields: vec![0],
+        dataset_version: ver,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+        index_details: None,
+        index_version: 1,
+        created_at: None,
+        base_id: None,
+        files: None,
+        covering_fields: vec![],
+        minor_version: 0,
+        clustering_id: None,
+        metadata: HashMap::new(),
+        local_fragment_aliases: std::collections::BTreeMap::new(),
+    };
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let idx0 = mk_idx("idx_0", 1);
+    let v2 = cutover_flat_to_lsm(
+        &store,
+        &base,
+        &flat,
+        std::slice::from_ref(&idx0),
+        2,
+        2_000_000_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    let sb2 = reader.load_superblock(&v2).await.unwrap();
+    let initial_idx_l2 = sb2.superblock.index_root.as_ref().unwrap().l2_packs.clone();
+    assert_eq!(initial_idx_l2.len(), 1);
+
+    // Commit idx_1 and compact Idx -> should create 1 L1 run while leaving L2 untouched!
+    let idx1 = mk_idx("idx_1", 2);
+    let act1 = make_upsert_idx_action(
+        &idx1,
+        crate::feature_flags::CoveringContract::of(&v2),
+        false,
+    )
+    .unwrap();
+    let v3 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v2,
+        LsmCommitDelta {
+            version: 3,
+            timestamp_nanos: 3_000_000_000,
+            frag_actions: vec![],
+            frag_count_delta: 0,
+            total_rows_delta: 0,
+            data_files_delta: 0,
+            data_file_bytes_delta: 0,
+            deletion_files_delta: 0,
+            idx_actions: vec![act1],
+            updated_schema: None,
+            next_max_fragment_id: None,
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    let plan = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Idx, &cfg)
+        .await
+        .unwrap()
+        .expect("idx compaction plan");
+    let sb3 = reader.load_superblock(&v3).await.unwrap();
+    let v4 = build_compacted_manifest(&store, &base, &v3, &sb3, &plan, 4_000_000_000)
+        .await
+        .unwrap()
+        .expect("compacted idx manifest");
+
+    let sb4 = reader.load_superblock(&v4).await.unwrap();
+    let idx_root4 = sb4.superblock.index_root.as_ref().unwrap();
+    assert_eq!(
+        idx_root4.l1_runs.len(),
+        1,
+        "expected 1 incremental idx L1 run"
+    );
+    assert_eq!(
+        idx_root4.l2_packs[0].object.as_ref().unwrap().relative_path,
+        initial_idx_l2[0].object.as_ref().unwrap().relative_path,
+        "idx L2 base SST should not be rewritten on incremental L1 flush"
+    );
+    let resolved = reader.resolve_all_indices(&v4).await.unwrap();
+    assert_eq!(resolved.len(), 2);
+}
+
+#[rstest]
+#[case::fragment(LsmDomain::Frag)]
+#[case::index(LsmDomain::Idx)]
+#[tokio::test]
+async fn compaction_rejects_missing_delta_payload(
+    #[case] domain: LsmDomain,
+) -> lance_core::Result<()> {
+    let (store, base) = Storage::from_uri("memory://").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = external_lsm_config();
+    let flat = make_flat_manifest(1, vec![make_frag(0, 10, None)]);
+    let parent = cutover_flat_to_lsm(&store, &base, &flat, &[], 2, 2, &cfg).await?;
+    let mut delta = empty_commit_delta(3);
+    match domain {
+        LsmDomain::Frag => append_test_fragment(&mut delta, &parent, 1),
+        LsmDomain::Idx => delta.idx_actions.push(add_test_index("new")),
+    }
+    let mut current =
+        build_lsm_commit_manifest(&store, &base, &reader, &parent, delta, &cfg).await?;
+    let lsm = current.manifest_lsm.as_mut().unwrap();
+    match domain {
+        LsmDomain::Frag => lsm.fragment_l0_tail[0].payload = None,
+        LsmDomain::Idx => lsm.index_l0_tail[0].payload = None,
+    }
+    let error = plan_domain_compaction(&store, &base, &reader, &current, domain, &cfg)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("payload"),
+        "{error}"
+    );
+    assert!(reader.collect_reachable_files(&current).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_grouped_dirty_lookup_fragments_parity_and_single_sst_open() -> lance_core::Result<()>
+{
+    let (store, base) = Storage::from_uri("memory://grouped-dirty-lookup").await?;
+    let cfg = LsmConfig {
+        inline_superblock_bytes: 0,
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        max_l0_entries: 16,
+        max_l1_runs: 16,
+        leaf_entries: 8,
+        sst_leaves: 2,
+        ..LsmConfig::default()
+    };
+
+    let frags: Vec<Fragment> = (0..32u64).map(|id| make_frag(id, 100, None)).collect();
+    let flat = make_flat_manifest(1, frags.clone());
+    let v2 = cutover_flat_to_lsm(&store, &base, &flat, &[], 2, 2_000_000_000, &cfg).await?;
+
+    let mk_del = |id: u64, num_deleted: usize| DeletionFile {
+        read_version: 3,
+        id,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(num_deleted),
+        base_id: None,
+        path: None,
+        inline: None,
+    };
+
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    // Spilled L0 #1: delete on frag 5, remove frag 12, upsert new frag 32.
+    let v3 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v2,
+        LsmCommitDelta {
+            version: 3,
+            timestamp_nanos: 3_000_000_000,
+            frag_actions: vec![
+                make_replace_deletion_action(&frags[5], Some(&mk_del(1, 10)))?,
+                make_remove_frag_action(&frags[12])?,
+                make_upsert_frag_action(None, &make_frag(32, 50, None))?,
+            ],
+            frag_count_delta: 0,
+            total_rows_delta: -50,
+            data_files_delta: 0,
+            data_file_bytes_delta: 0,
+            deletion_files_delta: 1,
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(32),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await?;
+
+    // Flush v3 into L1 so we exercise L1 + spilled L0 + inline L0 + L2 simultaneously.
+    let flush_cfg = LsmConfig {
+        max_l0_entries: 1,
+        max_l1_runs: 16,
+        ..cfg.clone()
+    };
+    let l1_plan = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Frag, &flush_cfg)
+        .await?
+        .expect("L0 flush plan");
+    let sb3 = reader.load_superblock(&v3).await?;
+    let v4 = build_compacted_manifest(&store, &base, &v3, &sb3, &l1_plan, 4_000_000_000)
+        .await?
+        .expect("v4 compacted manifest");
+
+    // Spilled L0 #2 touching multiple fragments across packs.
+    let v5 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v4,
+        LsmCommitDelta {
+            version: 5,
+            timestamp_nanos: 5_000_000_000,
+            frag_actions: vec![
+                make_replace_deletion_action(&frags[2], Some(&mk_del(2, 5)))?,
+                make_replace_deletion_action(&frags[19], Some(&mk_del(3, 12)))?,
+                make_replace_deletion_action(&frags[29], Some(&mk_del(4, 20)))?,
+            ],
+            frag_count_delta: 0,
+            total_rows_delta: 0,
+            data_files_delta: 0,
+            data_file_bytes_delta: 0,
+            deletion_files_delta: 3,
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(32),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &cfg,
+    )
+    .await?;
+
+    // Inline L0 #3 on top of spilled L0 #2 and L1.
+    let inline_cfg = LsmConfig {
+        inline_l0_bytes: 64 * 1024,
+        ..cfg.clone()
+    };
+    let mut frags5_updated = frags[5].clone();
+    frags5_updated.deletion_file = Some(mk_del(1, 10));
+    let v6 = build_lsm_commit_manifest(
+        &store,
+        &base,
+        &reader,
+        &v5,
+        LsmCommitDelta {
+            version: 6,
+            timestamp_nanos: 6_000_000_000,
+            frag_actions: vec![make_replace_deletion_action(
+                &frags5_updated,
+                Some(&mk_del(5, 25)),
+            )?],
+            frag_count_delta: 0,
+            total_rows_delta: 0,
+            data_files_delta: 0,
+            data_file_bytes_delta: 0,
+            deletion_files_delta: 0,
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(32),
+            next_row_id: 0,
+            next_max_allocated_field_id: None,
+            next_max_clustering_id: 0,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        },
+        &inline_cfg,
+    )
+    .await?;
+
+    // Cold reader: unsorted query containing duplicates, absent IDs, L1, spilled L0, inline L0, L2.
+    let cold_reader = LsmManifestReader::new(store.clone(), base.clone());
+    let query = [32u64, 5, 999, 12, 2, 19, 29, 0, 5, 31, 12, 10];
+    let _ = store.io_stats_incremental();
+    let got = cold_reader.lookup_fragments(&v6, &query).await?;
+    let io = store.io_stats_incremental();
+    assert_eq!(got.len(), query.len());
+    // Spilled L0 #2 + L1 partition + L2 packs must each be opened at most once.
+    // A per-ID fallback would open spilled L0 #2 and L1 many times (>> 8 GETs).
+    assert!(
+        io.read_iops > 0 && io.read_iops <= 12,
+        "expected grouped cold dirty lookup, got {} GETs",
+        io.read_iops
+    );
+
+    let all_expected: HashMap<u64, Fragment> = cold_reader
+        .resolve_all_fragments(&v6)
+        .await?
+        .into_iter()
+        .map(|f| (f.id, f))
+        .collect();
+    for (&qid, &(rid, ref found)) in query.iter().zip(got.iter()) {
+        assert_eq!(qid, rid, "lookup_fragments must preserve input order");
+        assert_eq!(
+            found.as_ref(),
+            all_expected.get(&qid),
+            "mismatch for fragment {qid} in grouped dirty lookup"
+        );
+        let point = cold_reader.lookup_fragment(&v6, qid).await?;
+        assert_eq!(found, &point, "point vs grouped mismatch for {qid}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_l1_merge_checks_sparse_base_for_zero_row_removals() -> lance_core::Result<()> {
+    let (store, base) = Storage::from_uri("memory://").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let cfg = LsmConfig {
+        // Keep both rounds in L1 even though they overlap an L2 pack.
+        l2_rewrite_ratio: f64::MAX,
+        ..external_lsm_config()
+    };
+    let initial = vec![
+        make_frag(0, 10, None),
+        make_frag(1, 10, Some(10)),
+        make_frag(3, 10, None),
+        make_frag(4, 10, Some(10)),
+    ];
+    let flat = make_flat_manifest(1, initial.clone());
+    let mut current = cutover_flat_to_lsm(&store, &base, &flat, &[], 2, 2, &cfg).await?;
+
+    // Both IDs have zero visible rows at the start of the interval. Only
+    // fragment 1 exists, and both IDs are inside the same sparse leaf.
+    let replacement = make_frag(1, 10, None);
+    let inserted = make_frag(2, 10, None);
+    let mut first = empty_commit_delta(3);
+    first.push_upsert(Some(&initial[1]), &replacement)?;
+    first.push_upsert(None, &inserted)?;
+    let mut second = empty_commit_delta(5);
+    second.push_remove(&replacement)?;
+    second.push_remove(&inserted)?;
+    second.push_remove(&initial[2])?;
+
+    for delta in [first, second] {
+        let next = build_lsm_commit_manifest(&store, &base, &reader, &current, delta, &cfg).await?;
+        let plan = plan_domain_compaction(&store, &base, &reader, &next, LsmDomain::Frag, &cfg)
+            .await?
+            .unwrap();
+        let root = plan.new_frag_root.as_ref().unwrap();
+        assert_eq!(root.l1_runs.len(), 1);
+        assert_eq!(root.materialized_seq, next.version);
+        let partitions = &root.l1_runs[0].partitions;
+        assert_eq!(partitions.len(), 1);
+        // ID 2 was inserted and then removed. Only IDs 1 and 3
+        // disappeared relative to the base after merging the two runs.
+        let pack = &partitions[0];
+        assert_eq!(
+            (pack.added_fragments, pack.removed_fragments),
+            if next.version == 3 { (1, 0) } else { (0, 2) }
+        );
+        let sb = reader.load_superblock(&next).await?;
+        current = build_compacted_manifest(&store, &base, &next, &sb, &plan, next.timestamp_nanos)
+            .await?
+            .unwrap();
+    }
+
+    let cold = LsmManifestReader::new(store, base);
+    assert_eq!(
+        cold.resolve_all_fragments(&current).await?,
+        [initial[0].clone(), initial[3].clone()]
+    );
+    assert_eq!(
+        cold.resolve_live_fragment_ids(&current).await?,
+        RoaringBitmap::from_iter([0, 4])
+    );
+    Ok(())
 }

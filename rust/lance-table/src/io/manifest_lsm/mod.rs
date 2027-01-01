@@ -57,6 +57,6 @@ pub use store::{
 pub use writer::{
     CompactionPolicy, LsmCommitDelta, LsmConfig, PlannedCompaction, build_compacted_manifest,
     build_compacted_manifest_with_cache, build_lsm_commit_manifest, cutover_flat_to_lsm,
-    cutover_flat_to_lsm_with_cache, frag_l0_tail_bytes, idx_l0_tail_bytes,
+    cutover_flat_to_lsm_with_cache, frag_l0_tail_bytes, idx_l0_tail_bytes, plan_domain_compaction,
     rewrite_lsm_shallow_clone_indices, validate_compaction_preconditions,
 };

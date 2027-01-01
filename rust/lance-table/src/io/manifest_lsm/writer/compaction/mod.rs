@@ -5,6 +5,7 @@
 //! partitioned L1 preparation, and atomic superblock application.
 
 mod plan;
+mod select;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -25,7 +26,7 @@ use crate::io::manifest_lsm::codec::decode_roaring_bitmap_strict;
 use crate::io::manifest_lsm::sst::{PreparedFragDeltaPack, SstCache, prepare_frag_delta_pack};
 use crate::io::manifest_lsm::store::LoadedSuperblock;
 
-pub use plan::plan_l0_flush_to_l1;
+pub use plan::{plan_domain_compaction, plan_l0_flush_to_l1};
 
 pub const MAX_PENDING_RUNS: usize = 8;
 pub const MAX_L1_PARTITIONS: usize = 256;
@@ -270,7 +271,6 @@ pub(super) fn drop_cancelled_removals(
 
 pub(super) enum FragmentMembership<'a> {
     BeforeFlush(&'a RoaringBitmap),
-    #[allow(dead_code)]
     AfterMerge(&'a RoaringBitmap),
 }
 

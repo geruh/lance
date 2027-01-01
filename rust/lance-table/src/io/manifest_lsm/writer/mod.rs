@@ -35,7 +35,7 @@ pub use commit::{
 };
 pub use compaction::{
     PlannedCompaction, build_compacted_manifest, build_compacted_manifest_with_cache,
-    plan_l0_flush_to_l1, validate_compaction_preconditions,
+    plan_domain_compaction, plan_l0_flush_to_l1, validate_compaction_preconditions,
 };
 
 /// Compaction strategy for L1/L2 maintenance on a Manifest LSM domain.
