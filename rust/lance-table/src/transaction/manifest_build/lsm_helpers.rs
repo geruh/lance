@@ -153,13 +153,15 @@ pub(super) async fn resolve_multi_segment_live_coverage(
 
 /// A missing entry means the lookup was never completed. An explicit `None`
 /// proves absence on this exact landing snapshot, including a reserved ID.
-pub(super) struct ResolvedFragments<'a> {
+#[doc(hidden)]
+pub struct ResolvedFragments<'a> {
     pub(super) parent: &'a Manifest,
     pub(super) entries: Vec<(u64, Option<Fragment>)>,
 }
 
 impl<'a> ResolvedFragments<'a> {
-    pub(super) async fn resolve(
+    /// Load candidate preimages while checking for intervening commits.
+    pub async fn resolve(
         reader: &LsmManifestReader,
         parent: &'a Manifest,
         ids: &[u64],

@@ -2761,6 +2761,7 @@ impl Transaction {
 
 mod lsm_delta;
 mod lsm_helpers;
+pub use lsm_helpers::ResolvedFragments;
 
 #[cfg(test)]
 mod tests;

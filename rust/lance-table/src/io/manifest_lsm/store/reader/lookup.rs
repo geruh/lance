@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use futures::future::{Either, ready};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 
@@ -509,37 +510,40 @@ impl LsmManifestReader {
         in_range: Vec<(usize, u64)>,
         mut results: Vec<Option<(Fragment, u64)>>,
     ) -> Result<Vec<Option<(Fragment, u64)>>> {
-        // Load all L1 + L0 actions (small compared to L2; L2 leaves remain unread unless hit!).
-        let mut delta_by_id: BTreeMap<u64, Vec<pb::FragmentDeltaAction>> = BTreeMap::new();
+        // Overlap pack reads, but replay L1 runs and the interleaved inline
+        // and spilled L0 entries in sequence order, including repeated IDs.
+        let mut reads = Vec::new();
         for run in &frag_root.l1_runs {
             for part in &run.partitions {
-                let acts = self
-                    .read_all_frag_delta_sst(manifest, loaded.effective_base_id, part, false)
-                    .await?;
-                for a in acts {
-                    delta_by_id.entry(a.fragment_id).or_default().push(a);
-                }
+                reads.push(Either::Left(self.read_all_frag_delta_sst(
+                    manifest,
+                    loaded.effective_base_id,
+                    part,
+                    false,
+                )));
             }
         }
         for entry in &lsm.fragment_l0_tail {
             match &entry.payload {
                 Some(pb::fragment_l0_entry::Payload::InlineDelta(delta)) => {
-                    for a in &delta.actions {
-                        delta_by_id
-                            .entry(a.fragment_id)
-                            .or_default()
-                            .push(a.clone());
-                    }
+                    reads.push(Either::Right(ready(Ok(delta.actions.clone()))));
                 }
                 Some(pb::fragment_l0_entry::Payload::SpilledPack(pack)) => {
-                    let acts = self
-                        .read_all_frag_delta_sst(manifest, None, pack, true)
-                        .await?;
-                    for a in acts {
-                        delta_by_id.entry(a.fragment_id).or_default().push(a);
-                    }
+                    reads.push(Either::Left(
+                        self.read_all_frag_delta_sst(manifest, None, pack, true),
+                    ));
                 }
                 None => {}
+            }
+        }
+        let mut pending = stream::iter(reads).buffered(LSM_READ_CONCURRENCY);
+        let mut delta_by_id: BTreeMap<u64, Vec<pb::FragmentDeltaAction>> = BTreeMap::new();
+        while let Some(actions) = pending.try_next().await? {
+            for action in actions {
+                delta_by_id
+                    .entry(action.fragment_id)
+                    .or_default()
+                    .push(action);
             }
         }
 
@@ -1159,5 +1163,204 @@ mod tests {
         );
         assert_eq!(reader.lookup_fragment(&manifest, 1).await.unwrap(), None);
         assert_eq!(reader.lookup_fragment(&manifest, 42).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn lookup_fragments_overlaps_reads_across_multiple_l2_packs() {
+        use std::sync::Mutex;
+
+        use futures::stream::BoxStream;
+        use lance_io::storage::{
+            BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+            ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
+            PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult, StorageBackend,
+            StorageParams, StorageRegistry,
+        };
+
+        use crate::io::manifest_lsm::codec::encode_roaring_bitmap;
+        use crate::io::manifest_lsm::sst::test_util::{
+            build_lsm_manifest, sample_fragment, write_raw_external_superblock,
+            write_raw_frag_base_pack,
+        };
+
+        #[derive(Debug)]
+        struct ReadBarrierStore {
+            inner: Arc<dyn StorageBackend>,
+            barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+        }
+
+        impl std::fmt::Display for ReadBarrierStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "ReadBarrierStore({})", self.inner)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for ReadBarrierStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> OSResult<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> OSResult<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+                if location.as_ref().contains("_meta/sst/") {
+                    let barrier = self.barrier.lock().unwrap().clone();
+                    if let Some(b) = barrier {
+                        tokio::time::timeout(std::time::Duration::from_secs(3), b.wait())
+                            .await
+                            .expect("multi-pack L2 reads did not overlap concurrently");
+                    }
+                }
+                self.inner.get_opts(location, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> OSResult<Vec<bytes::Bytes>> {
+                if location.as_ref().contains("_meta/sst/") {
+                    let barrier = self.barrier.lock().unwrap().clone();
+                    if let Some(b) = barrier {
+                        tokio::time::timeout(std::time::Duration::from_secs(3), b.wait())
+                            .await
+                            .expect("multi-pack L2 range reads did not overlap concurrently");
+                    }
+                }
+                self.inner.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, OSResult<Path>>,
+            ) -> BoxStream<'static, OSResult<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            fn list_with_offset(
+                &self,
+                prefix: Option<&Path>,
+                offset: &Path,
+            ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+                self.inner.list_with_offset(prefix, offset)
+            }
+
+            async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn list_paginated(
+                &self,
+                prefix: Option<&str>,
+                options: PaginatedListOptions,
+            ) -> OSResult<PaginatedListResult> {
+                self.inner.list_paginated(prefix, options).await
+            }
+
+            async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+                self.inner.copy_opts(from, to, opts).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                opts: RenameOptions,
+            ) -> OSResult<()> {
+                self.inner.rename_opts(from, to, opts).await
+            }
+        }
+
+        #[derive(Debug)]
+        struct ReadBarrierWrapper(Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>);
+
+        impl BackendWrapper for ReadBarrierWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                Arc::new(ReadBarrierStore {
+                    inner: original,
+                    barrier: Arc::clone(&self.0),
+                })
+            }
+        }
+
+        let barrier_slot = Arc::new(Mutex::new(None));
+        let (store, base) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
+            "memory://lookup-overlap-packs",
+            &StorageParams {
+                backend_wrappers: vec![Arc::new(ReadBarrierWrapper(Arc::clone(&barrier_slot)))],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let frags: Vec<Fragment> = (0..4u64).map(|id| sample_fragment(id, 50, None)).collect();
+        let (p0, mut leaves) =
+            write_raw_frag_base_pack(&store, &base, "_meta/sst/ov_p0.sst", 0, &frags[0..2], 1)
+                .await;
+        let (p1, l1) =
+            write_raw_frag_base_pack(&store, &base, "_meta/sst/ov_p1.sst", 1, &frags[2..4], 1)
+                .await;
+        leaves.extend(l1);
+        let sb = pb::LsmSuperblock {
+            fragment_root: Some(pb::FragmentDomainRoot {
+                materialized_seq: 1,
+                l2_packs: vec![p0, p1],
+                l2_leaves: leaves,
+                live_fragment_ids: encode_roaring_bitmap(&RoaringBitmap::from_iter([
+                    0u32, 1, 2, 3,
+                ]))
+                .unwrap(),
+                ..Default::default()
+            }),
+            index_root: None,
+        };
+        let sb_ref = write_raw_external_superblock(&store, &base, "_meta/sb/ov.sb", &sb).await;
+        let manifest = build_lsm_manifest(
+            1,
+            Some(3),
+            LsmSuperblockLocation::External(sb_ref),
+            4,
+            200,
+            200,
+            4,
+            4 * 4096,
+            0,
+            vec![],
+            vec![],
+        );
+
+        let reader = LsmManifestReader::new(Arc::clone(&store), base);
+        let _ = reader.load_superblock(&manifest).await.unwrap();
+
+        // Arm a 2-party barrier across pack 0 and pack 1: lookup_fragments(&[3, 0])
+        // can only pass if both pack reads are in-flight concurrently.
+        *barrier_slot.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let found = reader.lookup_fragments(&manifest, &[3, 0]).await.unwrap();
+        assert_eq!(
+            found,
+            vec![(3, Some(frags[3].clone())), (0, Some(frags[0].clone()))]
+        );
     }
 }

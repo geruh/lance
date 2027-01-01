@@ -21,6 +21,8 @@ use lance_table::io::commit::{
     uses_version_hint,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest_lsm::sst::PreparedFragDeltaPack;
+use lance_table::io::manifest_lsm::store::join_relative_path;
 use lance_table::io::manifest_lsm::{LsmCommitDelta, LsmConfig, cutover_flat_to_lsm};
 use lance_table::transaction::action::{Action, ApplyError, Footprint};
 use lance_table::transaction::{
@@ -1586,7 +1588,7 @@ impl CommitAttempt<'_> {
         &self,
         plan: &CommitPlan,
         frag_reuse: FragReuseUpdate,
-    ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    ) -> Result<(Manifest, Vec<IndexMetadata>, Option<PreparedFragDeltaPack>)> {
         let dataset = self.dataset;
         let tx = self.transaction;
         let version = self.target_version;
@@ -1673,6 +1675,7 @@ impl CommitAttempt<'_> {
                 version,
             )?;
         }
+        let mut pending = None;
         let manifest = match result {
             PreparedLayout::Full(mut manifest) if dataset.manifest.is_lsm() => {
                 // Derive mixed-version flags while the actual files are in scope.
@@ -1693,7 +1696,7 @@ impl CommitAttempt<'_> {
             }
             PreparedLayout::Full(manifest) => *manifest,
             PreparedLayout::Delta(delta, header) => {
-                let mut manifest = Box::pin(encoding::encode_changes(
+                let (mut manifest, pack) = Box::pin(encoding::encode_changes(
                     dataset,
                     self.storage,
                     *delta,
@@ -1702,6 +1705,16 @@ impl CommitAttempt<'_> {
                     version,
                 ))
                 .await?;
+                if self.rebase.is_some() && !self.transaction_file.is_empty() {
+                    pending = pack;
+                } else if let Some(pack) = pack {
+                    pack.put(
+                        self.storage,
+                        &dataset.state.base,
+                        Some(dataset.lsm_reader().cache()),
+                    )
+                    .await?;
+                }
                 if let Some(header) = header {
                     manifest.config = header.config;
                     manifest.table_metadata = header.table_metadata;
@@ -1738,8 +1751,44 @@ impl CommitAttempt<'_> {
             )
             .await?;
         }
-        Ok((manifest, indices))
+        Ok((manifest, indices, pending))
     }
+}
+
+// Neither file makes the transaction visible. Wait for both PUTs, even on
+// failure, before deleting anything or attempting the manifest CAS.
+async fn write_commit_inputs(
+    dataset: &Table,
+    storage: &Storage,
+    file: &str,
+    transaction: &pb::Transaction,
+    pending: Option<PreparedFragDeltaPack>,
+) -> Result<()> {
+    let base = &dataset.state.base;
+    let txn = put_transaction_file(storage, base, file, transaction);
+    let Some(pack) = pending else {
+        return txn.await;
+    };
+    let path = join_relative_path(
+        base,
+        &pack
+            .pack_ref
+            .object
+            .as_ref()
+            .ok_or_else(|| Error::internal("Prepared fragment spill missing object"))?
+            .relative_path,
+    )?;
+    let reader = dataset.lsm_reader();
+    let (spill, sidecar) = futures::join!(pack.put(storage, base, Some(reader.cache())), txn);
+    if spill.is_err() || sidecar.is_err() {
+        // A failed PUT can still have created its uniquely named object.
+        cleanup_transaction_file(storage, base, file).await;
+        if let Err(err) = storage.delete(&path).await {
+            log::warn!("Failed to clean up unpublished fragment spill '{path}': {err}");
+        }
+    }
+    spill?;
+    sidecar
 }
 
 async fn commit_transaction_inner(
@@ -2115,16 +2164,17 @@ async fn commit_transaction_inner(
                 restore_source,
             }),
         };
-        let (mut manifest, indices) = Box::pin(staged.stage(&plan, frag_reuse)).await?;
+        let (mut manifest, indices, pending) = Box::pin(staged.stage(&plan, frag_reuse)).await?;
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
         if !current_transaction_file.is_empty() {
-            put_transaction_file(
+            write_commit_inputs(
+                &dataset,
                 storage,
-                &dataset.state.base,
                 &current_transaction_file,
                 &pb_transaction,
+                pending,
             )
             .await?;
         }
@@ -2835,5 +2885,310 @@ mod tests {
             let err = res.unwrap_err();
             assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
         }
+    }
+
+    #[rstest::rstest]
+    #[case::fragment_spill(".sst")]
+    #[case::transaction(".txn")]
+    #[tokio::test]
+    async fn failed_commit_input_never_publishes(#[case] suffix: &str) {
+        use std::num::NonZero;
+        use std::sync::Mutex;
+
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use futures::stream::{BoxStream, StreamExt};
+        use lance_io::storage::{
+            BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+            MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+            PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+            Result as OSResult, StorageBackend, StorageParams,
+        };
+        use lance_table::io::manifest_lsm::writer::prepare_lsm_commit_manifest;
+        use lance_table::io::manifest_lsm::{
+            LsmCommitDelta, LsmConfig, cutover_flat_to_lsm, make_upsert_frag_action,
+        };
+
+        #[derive(Debug)]
+        struct InputFaultState {
+            barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+            fail_suffix: Mutex<Option<String>>,
+            puts: Mutex<Vec<String>>,
+            deletes: Mutex<Vec<String>>,
+        }
+
+        #[derive(Debug)]
+        struct InputFaultStore {
+            inner: Arc<dyn StorageBackend>,
+            state: Arc<InputFaultState>,
+        }
+
+        impl std::fmt::Display for InputFaultStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "InputFaultStore({})", self.inner)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for InputFaultStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> OSResult<PutResult> {
+                let s = location.to_string();
+                let barrier = self.state.barrier.lock().unwrap().clone();
+                if let Some(b) = barrier {
+                    self.state.puts.lock().unwrap().push(s.clone());
+                    tokio::time::timeout(std::time::Duration::from_secs(3), b.wait())
+                        .await
+                        .expect("transaction and spill PUTs did not overlap");
+                }
+                if self
+                    .state
+                    .fail_suffix
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .is_some_and(|suf| s.ends_with(suf))
+                {
+                    return Err(StorageError::Generic {
+                        store: "InputFaultStore",
+                        source: format!("injected PUT failure on {s}").into(),
+                    });
+                }
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> OSResult<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> OSResult<Vec<bytes::Bytes>> {
+                self.inner.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, OSResult<Path>>,
+            ) -> BoxStream<'static, OSResult<Path>> {
+                let state = Arc::clone(&self.state);
+                let tracked = locations.map(move |item| {
+                    if let Ok(ref p) = item {
+                        state.deletes.lock().unwrap().push(p.to_string());
+                    }
+                    item
+                });
+                self.inner.delete_stream(Box::pin(tracked))
+            }
+
+            fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            fn list_with_offset(
+                &self,
+                prefix: Option<&Path>,
+                offset: &Path,
+            ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+                self.inner.list_with_offset(prefix, offset)
+            }
+
+            async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn list_paginated(
+                &self,
+                prefix: Option<&str>,
+                options: PaginatedListOptions,
+            ) -> OSResult<PaginatedListResult> {
+                self.inner.list_paginated(prefix, options).await
+            }
+
+            async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+                self.inner.copy_opts(from, to, opts).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                opts: RenameOptions,
+            ) -> OSResult<()> {
+                self.inner.rename_opts(from, to, opts).await
+            }
+        }
+
+        #[derive(Debug)]
+        struct InputFaultWrapper(Arc<InputFaultState>);
+
+        impl BackendWrapper for InputFaultWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                Arc::new(InputFaultStore {
+                    inner: original,
+                    state: Arc::clone(&self.0),
+                })
+            }
+        }
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let state = Arc::new(InputFaultState {
+            barrier: Mutex::new(None),
+            fail_suffix: Mutex::new(None),
+            puts: Mutex::new(Vec::new()),
+            deletes: Mutex::new(Vec::new()),
+        });
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
+        )
+        .unwrap();
+        let flat_table = crate::InsertBuilder::new(dir.as_str())
+            .with_params(&crate::WriteParams {
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![Arc::new(InputFaultWrapper(Arc::clone(&state)))],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let mut flat = (*flat_table.manifest).clone();
+        for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+            for df in &mut frag.files {
+                if df.file_size_bytes.get().is_none() {
+                    let path = flat_table.state.base.child("data").child(df.path.as_str());
+                    let sz = flat_table.state.storage.size(&path).await.unwrap();
+                    df.file_size_bytes = NonZero::new(sz).into();
+                }
+            }
+        }
+        let cfg = LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            ..Default::default()
+        };
+        let lsm = cutover_flat_to_lsm(
+            &flat_table.state.storage,
+            &flat_table.state.base,
+            &flat,
+            &[],
+            flat.version + 1,
+            1_000,
+            &cfg,
+        )
+        .await
+        .unwrap();
+
+        let mut lsm_table = flat_table.clone();
+        lsm_table.manifest = Arc::new(lsm);
+
+        // Prepare a spilling fragment L0 pack without uploading it yet.
+        let mut new_frag = flat.fragments[0].clone();
+        new_frag.id = 1;
+        let act = make_upsert_frag_action(None, &new_frag).unwrap();
+        let size_bytes = new_frag
+            .files
+            .iter()
+            .map(|f| f.file_size_bytes.get().unwrap().get() as i128)
+            .sum();
+        let delta = LsmCommitDelta {
+            version: lsm_table.version_id() + 1,
+            timestamp_nanos: 2_000,
+            frag_actions: vec![act],
+            frag_count_delta: 1,
+            total_rows_delta: 4,
+            data_files_delta: new_frag.files.len() as i64,
+            data_file_bytes_delta: size_bytes,
+            deletion_files_delta: 0,
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(1),
+            next_row_id: lsm_table.manifest.next_row_id,
+            next_max_allocated_field_id: lsm_table.manifest.max_allocated_field_id,
+            next_max_clustering_id: lsm_table.manifest.max_clustering_id,
+            transaction_file: Some("overlap-test.txn".to_string()),
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        };
+        let (_next_manifest, pending_pack) = prepare_lsm_commit_manifest(
+            &lsm_table.state.storage,
+            &lsm_table.state.base,
+            &lsm_table.lsm_reader(),
+            &lsm_table.manifest,
+            delta,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        let pack = pending_pack.expect("inline_l0_bytes=0 must produce deferred spill pack");
+        let spill_rel = pack.pack_ref.object.as_ref().unwrap().relative_path.clone();
+
+        // Arm a 2-party barrier so the test proves .sst and .txn PUTs overlap concurrently,
+        // and inject a failure on `suffix`.
+        *state.barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        *state.fail_suffix.lock().unwrap() = Some(suffix.to_string());
+        let pb_tx = lance_table::format::pb::Transaction {
+            read_version: lsm_table.version_id(),
+            uuid: "overlap-test".to_string(),
+            ..Default::default()
+        };
+        let err = write_commit_inputs(
+            &lsm_table,
+            &lsm_table.state.storage,
+            "overlap-test.txn",
+            &pb_tx,
+            Some(pack),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::IO { .. }), "{err:?}");
+        assert!(err.to_string().contains("injected PUT failure"), "{err}");
+
+        let puts = state.puts.lock().unwrap().clone();
+        assert_eq!(puts.len(), 2, "{puts:?}");
+        let deletes = state.deletes.lock().unwrap().clone();
+        for ext in [".sst", ".txn"] {
+            let key = puts.iter().find(|k| k.ends_with(ext)).unwrap();
+            assert!(
+                deletes.contains(key),
+                "expected failed commit cleanup to delete {key}, got {deletes:?}"
+            );
+        }
+        assert!(
+            !std::path::Path::new(dir.as_str()).join(&spill_rel).exists(),
+            "unpublished spill pack must be deleted"
+        );
+        assert!(
+            !std::path::Path::new(dir.as_str())
+                .join("_transactions/overlap-test.txn")
+                .exists(),
+            "unpublished transaction file must be deleted"
+        );
     }
 }

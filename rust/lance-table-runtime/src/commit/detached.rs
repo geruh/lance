@@ -154,7 +154,9 @@ async fn do_commit_detached_transaction(
                 hooks,
                 rebase: None,
             };
-            let (manifest, indices) = Box::pin(attempt.stage(plan, FragReuseUpdate::None)).await?;
+            let (manifest, indices, pending) =
+                Box::pin(attempt.stage(plan, FragReuseUpdate::None)).await?;
+            debug_assert!(pending.is_none());
             dataset.view().ensure_branch_exists().await?;
             Ok((attempt_build_config, manifest, indices))
         })

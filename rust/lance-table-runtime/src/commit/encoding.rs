@@ -16,9 +16,10 @@ use lance_table::feature_flags::{
 use lance_table::format::{
     Fragment, IndexMetadata, Manifest, ManifestBuildConfig, is_detached_version, pb,
 };
+use lance_table::io::manifest_lsm::sst::PreparedFragDeltaPack;
+use lance_table::io::manifest_lsm::writer::prepare_lsm_commit_manifest;
 use lance_table::io::manifest_lsm::{
-    LsmCommitDelta, LsmConfig, build_lsm_commit_manifest, make_remove_idx_action,
-    make_upsert_idx_action,
+    LsmCommitDelta, LsmConfig, make_remove_idx_action, make_upsert_idx_action,
 };
 use lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use lance_table::transaction::{
@@ -84,7 +85,7 @@ pub(super) async fn encode_changes(
     indices: Option<&[IndexMetadata]>,
     tag: Option<String>,
     target_version: u64,
-) -> Result<Manifest> {
+) -> Result<(Manifest, Option<PreparedFragDeltaPack>)> {
     let valid_version = if is_detached_version(target_version) {
         is_detached_version(delta.version) && delta.version > table.manifest.version
     } else {
@@ -106,7 +107,7 @@ pub(super) async fn encode_changes(
     }
 
     let config = LsmConfig::default();
-    let mut result = build_lsm_commit_manifest(
+    let (mut result, pack) = prepare_lsm_commit_manifest(
         storage,
         &table.state.base,
         &table.lsm_reader(),
@@ -117,7 +118,7 @@ pub(super) async fn encode_changes(
     .await?;
     result.tag = tag;
     result.writer_version = Some(Default::default());
-    Ok(result)
+    Ok((result, pack))
 }
 
 fn ensure_lsm_parent<'a>(dataset: &'a Table, caller: &str) -> Result<&'a Manifest> {
@@ -481,9 +482,10 @@ mod tests {
         let _ = cold.state.storage.io_stats_incremental();
         let target_ver = cold.version_id() + 1;
         let delta = base_lsm_delta(&cold.manifest, target_ver, "tx.txn", 2_000);
-        let next = encode_changes(&cold, &cold.state.storage, delta, None, None, target_ver)
-            .await
-            .unwrap();
+        let (next, _pack) =
+            encode_changes(&cold, &cold.state.storage, delta, None, None, target_ver)
+                .await
+                .unwrap();
         assert_eq!(next.version, target_ver);
         assert!(next.is_lsm());
         let io = cold.state.storage.io_stats_incremental();
@@ -514,7 +516,7 @@ mod tests {
         let detached_ver = (1u64 << 63) | 5;
         assert!(is_detached_version(detached_ver));
         let det_delta = base_lsm_delta(&cold.manifest, detached_ver, "det.txn", 3_000);
-        let det = encode_changes(
+        let (det, _pack) = encode_changes(
             &cold,
             &cold.state.storage,
             det_delta,

@@ -777,6 +777,33 @@ pub async fn build_lsm_commit_manifest(
     delta: LsmCommitDelta,
     config: &LsmConfig,
 ) -> Result<Manifest> {
+    let (manifest, pending) = prepare_lsm_commit_manifest(
+        object_store,
+        base_path,
+        reader,
+        parent_manifest,
+        delta,
+        config,
+    )
+    .await?;
+    if let Some(pack) = pending {
+        pack.put(object_store, base_path, Some(reader.cache()))
+            .await?;
+    }
+    Ok(manifest)
+}
+
+/// Prepare a commit, leaving an independent fragment spill for the publisher.
+/// The referenced pack must be durable before the manifest can be published.
+#[doc(hidden)]
+pub async fn prepare_lsm_commit_manifest(
+    object_store: &Storage,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    parent_manifest: &Manifest,
+    delta: LsmCommitDelta,
+    config: &LsmConfig,
+) -> Result<(Manifest, Option<PreparedFragDeltaPack>)> {
     let parent_lsm = parent_manifest
         .manifest_lsm
         .as_ref()
@@ -1038,10 +1065,23 @@ pub async fn build_lsm_commit_manifest(
     let mut next_frag_l0 = parent_lsm.fragment_l0_tail.clone();
     let mut next_idx_l0 = parent_lsm.index_l0_tail.clone();
 
+    let mut pending = None;
     if let Some(plan) = frag_payload_plan {
-        let payload = plan
-            .into_payload(object_store, base_path, Some(reader.cache()))
-            .await?;
+        // A flush reads the new spill. Preserve staging order for mixed-domain commits too.
+        let payload = match plan {
+            PreparedFragL0Payload::Spilled(pack)
+                if !will_flush_frag && idx_payload_plan.is_none() && !will_flush_idx =>
+            {
+                let reference = pack.pack_ref.clone();
+                pending = Some(pack);
+                pb::fragment_l0_entry::Payload::SpilledPack(reference)
+            }
+            other => {
+                other
+                    .into_payload(object_store, base_path, Some(reader.cache()))
+                    .await?
+            }
+        };
         next_frag_l0.push(pb::FragmentL0Entry {
             seq: delta.version,
             payload: Some(payload),
@@ -1095,14 +1135,15 @@ pub async fn build_lsm_commit_manifest(
     }));
 
     if rebuild {
-        return Box::pin(rebuild_fragment_base(
+        let rebuilt = Box::pin(rebuild_fragment_base(
             object_store,
             base_path,
             reader,
             next_manifest,
             config,
         ))
-        .await;
+        .await?;
+        return Ok((rebuilt, None));
     }
 
     next_manifest = flush_domain_l0_if_needed(
@@ -1114,7 +1155,7 @@ pub async fn build_lsm_commit_manifest(
         config,
     )
     .await?;
-    flush_domain_l0_if_needed(
+    let manifest = flush_domain_l0_if_needed(
         object_store,
         base_path,
         reader,
@@ -1122,7 +1163,8 @@ pub async fn build_lsm_commit_manifest(
         LsmDomain::Idx,
         config,
     )
-    .await
+    .await?;
+    Ok((manifest, pending))
 }
 
 async fn rebuild_fragment_base(
@@ -1537,6 +1579,48 @@ mod tests {
         let resolved3 = reader.resolve_all_fragments(&v3).await.unwrap();
         assert_eq!(
             resolved3.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_lsm_commit_manifest_defers_spill_upload_until_put() {
+        let (store, base) = Storage::from_uri("memory://lsm-deferred-spill")
+            .await
+            .unwrap();
+        let flat = sample_flat_manifest(vec![known_frag(0, 10), known_frag(1, 20)]);
+        let cfg = LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            max_l0_entries: 16,
+            ..Default::default()
+        };
+        let v2 = cutover_flat_to_lsm(&store, &base, &flat, &[], 2, 1_000, &cfg)
+            .await
+            .unwrap();
+        let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+        let delta = append_fragment_two(&v2);
+
+        store.io_stats_incremental();
+        let (v3, pending) = prepare_lsm_commit_manifest(&store, &base, &reader, &v2, delta, &cfg)
+            .await
+            .unwrap();
+        let io_before_put = store.io_stats_incremental();
+        assert_eq!(
+            io_before_put.write_iops, 0,
+            "prepare_lsm_commit_manifest must not upload the spilled L0 pack before put()"
+        );
+        let pack = pending.expect("inline_l0_bytes=0 must return a deferred PreparedFragDeltaPack");
+        let rel = pack.pack_ref.object.as_ref().unwrap().relative_path.clone();
+        let full_path = join_relative_path(&base, &rel).unwrap();
+        assert!(!store.exists(&full_path).await.unwrap());
+
+        pack.put(&store, &base, Some(reader.cache())).await.unwrap();
+        assert!(store.exists(&full_path).await.unwrap());
+        let resolved = reader.resolve_all_fragments(&v3).await.unwrap();
+        assert_eq!(
+            resolved.iter().map(|f| f.id).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
     }

@@ -6744,3 +6744,79 @@ fn shared_fresh_row_init_across_append_overwrite_and_merge(#[case] stable: bool)
         }
     }
 }
+
+#[tokio::test]
+async fn build_lsm_delta_with_lookup_reuses_prefetched_fragments() {
+    use lance_io::storage::{Path, Storage};
+
+    use crate::io::manifest_lsm::{LsmConfig, LsmManifestReader, cutover_flat_to_lsm};
+
+    let (store, base) = Storage::from_uri("memory://lsm-prefetched-lookup")
+        .await
+        .unwrap();
+    let mut flat = sample_manifest();
+    for (idx, frag) in Arc::make_mut(&mut flat.fragments).iter_mut().enumerate() {
+        frag.physical_rows = Some(10);
+        for df in &mut frag.files {
+            df.file_size_bytes = NonZero::new(512 + idx as u64).into();
+        }
+    }
+    let cfg = LsmConfig {
+        inline_superblock_bytes: 0,
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        leaf_entries: 1,
+        sst_leaves: 1,
+        ..Default::default()
+    };
+    let lsm = cutover_flat_to_lsm(&store, &base, &flat, &[], 2, 1_000, &cfg)
+        .await
+        .unwrap();
+
+    let tx = Transaction::new(
+        2,
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![0],
+            predicate: "id = 0".to_string(),
+        },
+        None,
+    );
+
+    let reader = LsmManifestReader::new(Arc::clone(&store), base);
+    let prefetched = ResolvedFragments::resolve(&reader, &lsm, &[0])
+        .await
+        .unwrap();
+
+    // Building the delta with the prefetched lookup must issue 0 SST reads.
+    let cold_reader = LsmManifestReader::new(Arc::clone(&store), Path::default());
+    let _ = store.io_stats_incremental();
+    let prepared = tx
+        .prepare_indices(
+            Some(&lsm),
+            vec![],
+            &default_build_config(),
+            None,
+            FragReuseUpdate::None,
+        )
+        .unwrap();
+    let (delta, _indices) = tx
+        .build_lsm_delta_with_lookup(
+            &lsm,
+            &cold_reader,
+            prepared,
+            "del.txn",
+            &default_build_config(),
+            None,
+            Some(Ok(prefetched)),
+            |frags| async move { Ok(frags) },
+        )
+        .await
+        .unwrap();
+    let io = store.io_stats_incremental();
+    assert_eq!(
+        io.read_iops, 0,
+        "build_lsm_delta_with_lookup must reuse prefetched ResolvedFragments with 0 reads"
+    );
+    assert_eq!(delta.frag_count_delta, -1);
+}

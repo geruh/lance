@@ -63,6 +63,8 @@ pub(crate) mod test_support;
 
 pub use builder::{EXACT_SOURCE_CAS_PROPERTY, Transaction, TransactionBuilder};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
+#[doc(hidden)]
+pub use manifest_build::ResolvedFragments;
 pub use manifest_seal::{check_fragment_ids, fix_schema, seal_manifest_after_migration};
 pub use operation::{
     CompactFlush, CompactMerge, DataOverlayGroup, DataReplacementGroup, FragmentColumnRewrite,

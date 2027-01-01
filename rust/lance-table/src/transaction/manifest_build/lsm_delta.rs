@@ -162,6 +162,36 @@ impl Transaction {
     where
         F: Future<Output = Result<Arc<Vec<Fragment>>>>,
     {
+        self.build_lsm_delta_with_lookup(
+            parent,
+            reader,
+            prepared,
+            transaction_file_path,
+            config,
+            read_version_state,
+            None,
+            migrate,
+        )
+        .await
+    }
+
+    /// Reuse a lookup only for the same snapshot and exact set of requested IDs.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_lsm_delta_with_lookup<F>(
+        &self,
+        parent: &Manifest,
+        reader: &LsmManifestReader,
+        prepared: PreparedIndices,
+        transaction_file_path: &str,
+        config: &ManifestBuildConfig,
+        read_version_state: Option<ReadVersionState<'_>>,
+        lookup: Option<Result<ResolvedFragments<'_>>>,
+        migrate: impl FnOnce(Arc<Vec<Fragment>>) -> F,
+    ) -> Result<(LsmCommitDelta, Vec<IndexMetadata>)>
+    where
+        F: Future<Output = Result<Arc<Vec<Fragment>>>>,
+    {
         let operation = &self.operation;
         if !parent.is_lsm()
             || config.migration_next_row_id().is_some()
@@ -186,6 +216,7 @@ impl Transaction {
                     transaction_file_path,
                     config,
                     read_version_state,
+                    lookup,
                     migrate,
                 )
                 .await
@@ -577,6 +608,7 @@ impl Transaction {
         transaction_file_path: &str,
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
+        lookup: Option<Result<ResolvedFragments<'_>>>,
         migrate: impl FnOnce(Arc<Vec<Fragment>>) -> F,
     ) -> Result<(LsmCommitDelta, Vec<IndexMetadata>)>
     where
@@ -663,9 +695,11 @@ impl Transaction {
         let mut before_by_id: HashMap<u64, Fragment> = HashMap::with_capacity(lookup_ids.len());
         let mut existing_claimed_ids = RoaringBitmap::new();
         if !lookup_ids.is_empty() {
-            let resolved = ResolvedFragments::resolve(reader, parent, &lookup_ids)
-                .await?
-                .into_preimages(parent, &lookup_ids, &self.operation, &optional_ids)?;
+            let resolved = match lookup {
+                Some(result) => result?,
+                None => ResolvedFragments::resolve(reader, parent, &lookup_ids).await?,
+            }
+            .into_preimages(parent, &lookup_ids, &self.operation, &optional_ids)?;
             for frag in resolved {
                 if let Ok(id_u32) = u32::try_from(frag.id) {
                     existing_claimed_ids.insert(id_u32);

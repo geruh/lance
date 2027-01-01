@@ -31,7 +31,7 @@ pub use super::{MAINTENANCE_REQUIRED_PREFIX, is_maintenance_required_error};
 
 pub use commit::{
     build_lsm_commit_manifest, cutover_flat_to_lsm, cutover_flat_to_lsm_with_cache,
-    rewrite_lsm_shallow_clone_indices,
+    prepare_lsm_commit_manifest, rewrite_lsm_shallow_clone_indices,
 };
 pub use compaction::{
     PlannedCompaction, build_compacted_manifest, build_compacted_manifest_with_cache,
