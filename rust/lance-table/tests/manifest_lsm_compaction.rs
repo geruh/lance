@@ -22,7 +22,7 @@ use lance_core::datatypes::Schema;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_table::feature_flags::FLAG_MANIFEST_LSM;
-use lance_table::format::manifest_lsm::{LsmDomain, LsmSuperblockLocation};
+use lance_table::format::manifest_lsm::{LsmDomain, LsmSuperblockLocation, validate_superblock};
 use lance_table::format::{DataFile, DeletionFile, DeletionFileType, Fragment, Manifest};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestNamingScheme,
@@ -39,6 +39,7 @@ use lance_table::io::manifest_lsm::{
     make_replace_deletion_action, make_upsert_frag_action, plan_domain_compaction,
     validate_compaction_preconditions,
 };
+use lance_table::transaction::{CompactFlush, CompactMerge};
 use prost::Message;
 use tokio::sync::Mutex;
 
@@ -1256,6 +1257,7 @@ async fn resumable_and_interrupted_publication() -> Result<()> {
         .collect();
     let mut oracle: BTreeMap<u64, Fragment> = frags.iter().map(|f| (f.id, f.clone())).collect();
     let base_cfg = LsmConfig {
+        inline_superblock_bytes: LsmConfig::default().inline_superblock_bytes,
         max_l0_entries: 1,
         max_l1_runs: 1,
         l2_rewrite_ratio: 0.01,
@@ -1335,7 +1337,8 @@ async fn resumable_and_interrupted_publication() -> Result<()> {
     let (pre_crash_frags, _, _) = measure_cold_full_scan(&store, &base, &head).await?;
     assert_matches_oracle(&pre_crash_frags, &oracle, "pre_crash");
 
-    // Racing writer advances head before crashed_plan publishes -> preconditions reject cleanly!
+    // The racing writer only appends a run. Even a bounded step can keep
+    // its staged pack and the new run without writing another object.
     let mut race = empty_delta(head.version + 1, "race-writer");
     let extra_f = make_frag(24, 10, None);
     race.push_upsert(None, &extra_f)?;
@@ -1345,7 +1348,7 @@ async fn resumable_and_interrupted_publication() -> Result<()> {
         build_lsm_commit_manifest(&store, &base, &reader, &head, race, &base_cfg).await?;
     let raced_sb = reader.load_superblock(&raced_head).await?;
     let _ = store.io_stats_incremental();
-    let stale_apply = build_compacted_manifest(
+    let rebased = build_compacted_manifest(
         &store,
         &base,
         &raced_head,
@@ -1354,9 +1357,16 @@ async fn resumable_and_interrupted_publication() -> Result<()> {
         (raced_head.version + 1) as u128,
     )
     .await?;
-    assert!(stale_apply.is_none(), "stale plan must fail preconditions");
+    head = rebased.expect("the flushed suffix should not invalidate the step");
     assert_eq!(store.io_stats_incremental().write_iops, 0);
-    head = raced_head;
+    let sb = reader.load_superblock(&head).await?;
+    assert!(!validate_compaction_preconditions(
+        &head,
+        &sb.superblock,
+        &crashed_plan
+    ));
+    let (actual, _, _) = measure_cold_full_scan(&store, &base, &head).await?;
+    assert_matches_oracle(&actual, &oracle, "rebased step");
 
     // Now step resumable compaction until convergence (must take >= 3 steps!).
     let mut steps = 0usize;
@@ -4316,5 +4326,568 @@ async fn overlapping_runs_fit_a_page_at_a_time(#[case] policy: CompactionPolicy)
     );
     assert_eq!(fresh.resolve_all_fragments(&result).await?, expected);
     assert_eq!(fresh.resolve_all_fragments(&head).await?, expected);
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::external(0)]
+#[case::inline(32 * 1024)]
+#[tokio::test]
+async fn rebase_l1_over_concurrent_flushes(#[case] inline_superblock_bytes: usize) -> Result<()> {
+    let (store, base) = Storage::from_uri("memory://rebase").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let writer = LsmConfig {
+        inline_superblock_bytes,
+        max_l0_entries: 1,
+        ..prod_cfg()
+    };
+    let merge = LsmConfig {
+        compaction_policy: CompactionPolicy::MergeL1,
+        leaf_entries: 2,
+        sst_leaves: 2,
+        ..writer.clone()
+    };
+    let drain = LsmConfig {
+        compaction_policy: CompactionPolicy::FullDrain,
+        ..merge.clone()
+    };
+    let flat = make_flat_manifest(1, (0..8).map(|id| make_frag(id, 2, None)).collect());
+    let base_version = cutover_flat_to_lsm(&store, &base, &flat, &[], 1, 1, &writer).await?;
+    let mut change = empty_delta(2, "first");
+    change.push_upsert(Some(&flat.fragments[0]), &make_frag(0, 3, None))?;
+    change.idx_actions.push(make_idx_upsert_action("first", 2)?);
+    let first =
+        build_lsm_commit_manifest(&store, &base, &reader, &base_version, change, &writer).await?;
+    let mut change = empty_delta(3, "second");
+    change.push_upsert(Some(&flat.fragments[1]), &make_frag(1, 5, None))?;
+    change
+        .idx_actions
+        .push(make_idx_upsert_action("second", 3)?);
+    let pinned =
+        build_lsm_commit_manifest(&store, &base, &reader, &first, change, &prod_cfg()).await?;
+    let plan = async |domain, cfg: &LsmConfig| {
+        plan_domain_compaction(&store, &base, &reader, &pinned, domain, cfg)
+            .await
+            .map(Option::unwrap)
+    };
+    let frag = plan(LsmDomain::Frag, &merge).await?;
+    let competing = plan(LsmDomain::Frag, &merge).await?;
+    let idx = plan(LsmDomain::Idx, &merge).await?;
+    let stale_drain = plan(LsmDomain::Frag, &drain).await?;
+    assert_eq!(frag.flush, None);
+    assert_eq!(
+        frag.merge,
+        Some(CompactMerge {
+            min_seq: 2,
+            max_seq: 2,
+        })
+    );
+    assert_eq!(idx.flush, None);
+    assert_eq!(
+        idx.merge,
+        Some(CompactMerge {
+            min_seq: 2,
+            max_seq: 2,
+        })
+    );
+    assert_eq!(
+        stale_drain.flush,
+        Some(CompactFlush {
+            from_seq: 2,
+            to_seq: 3,
+        })
+    );
+    assert_eq!(
+        stale_drain.merge,
+        Some(CompactMerge {
+            min_seq: 2,
+            max_seq: 3,
+        })
+    );
+    let packs = &frag.new_frag_root.as_ref().unwrap().l2_packs;
+    assert_eq!(packs.len(), 2);
+
+    // The writer sees one pack, but its removal and replacement now straddle
+    // the two packs produced by the in-flight compaction.
+    let mut change = empty_delta(4, "crossing");
+    change.push_remove(&flat.fragments[2])?;
+    change.push_upsert(Some(&flat.fragments[6]), &make_frag(6, 7, None))?;
+    change.idx_actions.push(make_idx_upsert_action("third", 4)?);
+    let flushed =
+        build_lsm_commit_manifest(&store, &base, &reader, &pinned, change, &writer).await?;
+    let mut change = empty_delta(5, "tail");
+    change.push_upsert(None, &make_frag(8, 4, None))?;
+    change.next_max_fragment_id = Some(8);
+    change
+        .idx_actions
+        .push(make_idx_upsert_action("fourth", 5)?);
+    let head =
+        build_lsm_commit_manifest(&store, &base, &reader, &flushed, change, &prod_cfg()).await?;
+    let apply = async |m: &Manifest, p: &lance_table::io::manifest_lsm::PlannedCompaction| {
+        let sb = reader.load_superblock(m).await?;
+        build_compacted_manifest(&store, &base, m, &sb, p, m.version as u128 + 1).await
+    };
+    // Equal watermarks alone don't establish that our inputs survived.
+    let sb = reader.load_superblock(&head).await?;
+    let mut changed = sb.superblock.clone();
+    changed.fragment_root.as_mut().unwrap().l2_packs[0]
+        .object
+        .as_mut()
+        .unwrap()
+        .relative_path
+        .push_str(".replaced");
+    assert!(!validate_compaction_preconditions(&head, &changed, &frag));
+    let mut changed = sb.superblock.clone();
+    changed.fragment_root.as_mut().unwrap().l1_runs[0]
+        .partitions
+        .clear();
+    changed.index_root.as_mut().unwrap().l1_runs[0]
+        .partitions
+        .clear();
+    assert!(!validate_compaction_preconditions(&head, &changed, &frag));
+    assert!(!validate_compaction_preconditions(&head, &changed, &idx));
+    assert!(apply(&head, &stale_drain).await?.is_none());
+    let a = apply(&head, &frag).await?.unwrap();
+    assert!(apply(&a, &competing).await?.is_none());
+    let b = apply(&a, &idx).await?.unwrap();
+    assert!(apply(&b, &idx).await?.is_none());
+    let old = head.manifest_lsm.as_ref().unwrap();
+    let new = b.manifest_lsm.as_ref().unwrap();
+    assert_eq!(new.fragment_l0_tail, old.fragment_l0_tail);
+    assert_eq!(new.index_l0_tail, old.index_l0_tail);
+    let sb = reader.load_superblock(&b).await?;
+    let f = sb.superblock.fragment_root.as_ref().unwrap();
+    let i = sb.superblock.index_root.as_ref().unwrap();
+    assert_eq!(f.l2_packs, *packs);
+    assert_eq!(i.l2_packs, idx.new_idx_root.as_ref().unwrap().l2_packs);
+    assert_eq!((f.materialized_seq, i.materialized_seq), (4, 4));
+    assert_eq!((f.l1_runs.len(), i.l1_runs.len()), (1, 1));
+    let parts = &f.l1_runs[0].partitions;
+    assert_eq!(
+        parts
+            .iter()
+            .map(|p| (p.added_fragments, p.removed_fragments))
+            .collect::<Vec<_>>(),
+        [(0, 1), (0, 0)]
+    );
+    let rebuild = async |m: &Manifest| -> Result<Manifest> {
+        let (m, _) = apply_compaction(&store, &base, &reader, m, LsmDomain::Frag, &drain, "frag")
+            .await?
+            .unwrap();
+        let (m, _) = apply_compaction(&store, &base, &reader, &m, LsmDomain::Idx, &drain, "idx")
+            .await?
+            .unwrap();
+        Ok(m)
+    };
+    let reference = rebuild(&head).await?;
+    let final_state = rebuild(&b).await?;
+    let cold = LsmManifestReader::new(store.clone(), base.clone());
+    let offsets = (0..27).collect::<Vec<_>>();
+    let expected = cold.resolve_all_fragments(&reference).await?;
+    let expected_indices = cold.resolve_all_indices(&reference).await?;
+    assert_eq!(expected_indices.len(), 4);
+    assert_eq!(
+        expected.iter().map(|f| f.id).collect::<Vec<_>>(),
+        [0, 1, 3, 4, 5, 6, 7, 8]
+    );
+    for m in [&head, &b, &final_state] {
+        assert_eq!(cold.resolve_all_fragments(m).await?, expected);
+        assert_eq!(cold.resolve_all_indices(m).await?, expected_indices);
+        assert_eq!(
+            cold.resolve_live_fragment_ids(m).await?,
+            cold.resolve_live_fragment_ids(&reference).await?
+        );
+        assert_eq!(
+            cold.lookup_fragments_by_row_offsets(m, &offsets).await?,
+            cold.lookup_fragments_by_row_offsets(&reference, &offsets)
+                .await?
+        );
+        assert_eq!(m.manifest_lsm.as_ref().unwrap().visible_rows, 27);
+    }
+    let old = cold.resolve_all_fragments(&pinned).await?;
+    assert_eq!(old[2], flat.fragments[2]);
+    assert_eq!(old[6], flat.fragments[6]);
+    assert_eq!(cold.resolve_all_indices(&pinned).await?.len(), 2);
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::external(0)]
+#[case::inline(32 * 1024)]
+#[tokio::test]
+async fn flush_lands_over_concurrent_merge_and_splits_partitions(
+    #[case] inline_superblock_bytes: usize,
+) -> Result<()> {
+    let (store, base) = Storage::from_uri("memory://flush-over-merge").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let writer = LsmConfig {
+        inline_superblock_bytes,
+        max_l0_entries: 1,
+        ..prod_cfg()
+    };
+    let pure_flush = LsmConfig {
+        inline_superblock_bytes,
+        compaction_policy: CompactionPolicy::Default,
+        max_l1_runs: 8,
+        l2_rewrite_ratio: 10.0,
+        max_pending_age_versions: 0,
+        min_l2_pack_fill_ratio: 0.0,
+        ..prod_cfg()
+    };
+    let merge = LsmConfig {
+        compaction_policy: CompactionPolicy::MergeL1,
+        leaf_entries: 2,
+        sst_leaves: 2,
+        ..writer.clone()
+    };
+
+    // v1: 1 L2 pack [0..7], plus v2 flushed into L1 run [2, 2].
+    let flat = make_flat_manifest(1, (0..8).map(|id| make_frag(id, 2, None)).collect());
+    let v1 = cutover_flat_to_lsm(&store, &base, &flat, &[], 1, 1, &writer).await?;
+    let mut change = empty_delta(2, "seed-l1");
+    change.push_upsert(Some(&flat.fragments[0]), &make_frag(0, 3, None))?;
+    change.idx_actions.push(make_idx_upsert_action("idx0", 2)?);
+    let v2 = build_lsm_commit_manifest(&store, &base, &reader, &v1, change, &writer).await?;
+
+    // v3 & v4 stay in L0 (touching frag 2 and frag 6, both inside the single L2 pack [0..7]).
+    let mut change = empty_delta(3, "l0-del");
+    change.push_remove(&flat.fragments[2])?;
+    change.idx_actions.push(make_idx_upsert_action("idx1", 3)?);
+    let v3 = build_lsm_commit_manifest(&store, &base, &reader, &v2, change, &prod_cfg()).await?;
+    let mut change = empty_delta(4, "l0-upd");
+    change.push_upsert(Some(&flat.fragments[6]), &make_frag(6, 7, None))?;
+    change.idx_actions.push(make_idx_upsert_action("idx2", 4)?);
+    let pinned =
+        build_lsm_commit_manifest(&store, &base, &reader, &v3, change, &prod_cfg()).await?;
+
+    let frag_flush = plan_domain_compaction(
+        &store,
+        &base,
+        &reader,
+        &pinned,
+        LsmDomain::Frag,
+        &pure_flush,
+    )
+    .await?
+    .unwrap();
+    let competing_flush = plan_domain_compaction(
+        &store,
+        &base,
+        &reader,
+        &pinned,
+        LsmDomain::Frag,
+        &pure_flush,
+    )
+    .await?
+    .unwrap();
+    let idx_flush =
+        plan_domain_compaction(&store, &base, &reader, &pinned, LsmDomain::Idx, &pure_flush)
+            .await?
+            .unwrap();
+    let frag_merge =
+        plan_domain_compaction(&store, &base, &reader, &pinned, LsmDomain::Frag, &merge)
+            .await?
+            .unwrap();
+    let idx_merge = plan_domain_compaction(&store, &base, &reader, &pinned, LsmDomain::Idx, &merge)
+        .await?
+        .unwrap();
+
+    assert_eq!(
+        frag_flush.flush,
+        Some(CompactFlush {
+            from_seq: 2,
+            to_seq: 4,
+        })
+    );
+    assert_eq!(frag_flush.merge, None);
+    // Planned against 1 L2 pack: single L1 partition spanning [2, 6].
+    assert_eq!(
+        frag_flush
+            .new_frag_root
+            .as_ref()
+            .unwrap()
+            .l1_runs
+            .last()
+            .unwrap()
+            .partitions
+            .len(),
+        1
+    );
+    assert_eq!(
+        idx_flush.flush,
+        Some(CompactFlush {
+            from_seq: 2,
+            to_seq: 4,
+        })
+    );
+    assert_eq!(idx_flush.merge, None);
+    assert_eq!(
+        frag_merge.merge,
+        Some(CompactMerge {
+            min_seq: 2,
+            max_seq: 2,
+        })
+    );
+    assert_eq!(frag_merge.flush, None);
+    let moved_packs = frag_merge.new_frag_root.as_ref().unwrap().l2_packs.clone();
+    assert_eq!(moved_packs.len(), 2);
+
+    let apply = async |m: &Manifest, p: &lance_table::io::manifest_lsm::PlannedCompaction| {
+        let sb = reader.load_superblock(m).await?;
+        build_compacted_manifest(&store, &base, m, &sb, p, m.version as u128 + 1).await
+    };
+
+    // Merges land first, splitting L2 packs while leaving materialized_seq = 2 and L0 intact.
+    let after_frag_merge = apply(&pinned, &frag_merge).await?.unwrap();
+    let after_both_merges = apply(&after_frag_merge, &idx_merge).await?.unwrap();
+
+    // Pure flushes now land on top of the post-merge superblock, splitting the crossing partition!
+    let after_frag_flush = apply(&after_both_merges, &frag_flush).await?.unwrap();
+    // A competing flush on the same domain must now be rejected.
+    assert!(apply(&after_frag_flush, &competing_flush).await?.is_none());
+    let after_both_flushes = apply(&after_frag_flush, &idx_flush).await?.unwrap();
+
+    let sb = reader.load_superblock(&after_both_flushes).await?;
+    validate_superblock(
+        &sb.superblock,
+        after_both_flushes.version,
+        after_both_flushes.max_fragment_id,
+    )?;
+    let f = sb.superblock.fragment_root.as_ref().unwrap();
+    let i = sb.superblock.index_root.as_ref().unwrap();
+    assert_eq!(f.l2_packs, moved_packs);
+    assert_eq!(
+        i.l2_packs,
+        idx_merge.new_idx_root.as_ref().unwrap().l2_packs
+    );
+    assert_eq!((f.materialized_seq, i.materialized_seq), (4, 4));
+    assert_eq!((f.l1_runs.len(), i.l1_runs.len()), (1, 1));
+    assert_eq!(f.l1_runs[0].partitions.len(), 2);
+    assert_eq!(
+        f.l1_runs[0]
+            .partitions
+            .iter()
+            .map(|p| (
+                p.min_fragment_id,
+                p.max_fragment_id,
+                p.added_fragments,
+                p.removed_fragments
+            ))
+            .collect::<Vec<_>>(),
+        [(2, 2, 0, 1), (6, 6, 0, 0)]
+    );
+    let lsm = after_both_flushes.manifest_lsm.as_ref().unwrap();
+    assert!(lsm.fragment_l0_tail.is_empty());
+    assert!(lsm.index_l0_tail.is_empty());
+
+    let cold = LsmManifestReader::new(store.clone(), base.clone());
+    assert_eq!(
+        cold.resolve_all_fragments(&after_both_flushes).await?,
+        cold.resolve_all_fragments(&pinned).await?
+    );
+    assert_eq!(
+        cold.resolve_all_indices(&after_both_flushes).await?,
+        cold.resolve_all_indices(&pinned).await?
+    );
+    assert_eq!(
+        cold.resolve_live_fragment_ids(&after_both_flushes).await?,
+        cold.resolve_live_fragment_ids(&pinned).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn l2_only_coalesce_merge_rebases_over_concurrent_flush() -> Result<()> {
+    let (store, base) = Storage::from_uri("memory://l2-only-merge-rebase").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let base_cfg = LsmConfig {
+        inline_superblock_bytes: 0,
+        inline_micro_table_bytes: 0,
+        leaf_entries: 2,
+        sst_leaves: 2,
+        min_l2_pack_fill_ratio: 0.0,
+        ..prod_cfg()
+    };
+    let flat = make_flat_manifest(1, (0..8).map(|id| make_frag(id, 2, None)).collect());
+    let v1 = cutover_flat_to_lsm(&store, &base, &flat, &[], 1, 1, &base_cfg).await?;
+
+    // Delete 2 fragments from each of the 2 packs and FullDrain without coalescing ->
+    // 2 underfilled L2 packs ([0, 1] and [4, 5]), empty L1, empty L0.
+    let mut del = empty_delta(2, "shrink");
+    for id in [2usize, 3, 6, 7] {
+        del.push_remove(&flat.fragments[id])?;
+    }
+    let v2 = build_lsm_commit_manifest(&store, &base, &reader, &v1, del, &base_cfg).await?;
+    let drain_no_coalesce = LsmConfig {
+        compaction_policy: CompactionPolicy::FullDrain,
+        ..base_cfg.clone()
+    };
+    let (v3, _) = apply_compaction(
+        &store,
+        &base,
+        &reader,
+        &v2,
+        LsmDomain::Frag,
+        &drain_no_coalesce,
+        "drain",
+    )
+    .await?
+    .unwrap();
+    let sb3 = reader.load_superblock(&v3).await?;
+    let f3 = sb3.superblock.fragment_root.as_ref().unwrap();
+    assert_eq!(f3.l2_packs.len(), 2);
+    assert!(f3.l1_runs.is_empty());
+
+    // Append an L0 change that stays in L0 while MergeL1 plans an L2-only coalesce!
+    let mut l0_delta = empty_delta(4, "l0-pending");
+    l0_delta.push_upsert(Some(&flat.fragments[0]), &make_frag(0, 5, None))?;
+    let v4 = build_lsm_commit_manifest(&store, &base, &reader, &v3, l0_delta, &base_cfg).await?;
+
+    let coalesce_merge_cfg = LsmConfig {
+        compaction_policy: CompactionPolicy::MergeL1,
+        min_l2_pack_fill_ratio: 0.5,
+        ..base_cfg.clone()
+    };
+    let l2_merge = plan_domain_compaction(
+        &store,
+        &base,
+        &reader,
+        &v4,
+        LsmDomain::Frag,
+        &coalesce_merge_cfg,
+    )
+    .await?
+    .expect("MergeL1 should plan L2-only coalesce even when L1 is empty");
+    assert_eq!(l2_merge.flush, None);
+    assert_eq!(
+        l2_merge.merge,
+        Some(CompactMerge {
+            min_seq: 0,
+            max_seq: 0,
+        })
+    );
+    assert_eq!(l2_merge.new_frag_root.as_ref().unwrap().l2_packs.len(), 1);
+
+    // Concurrently flush v4's L0 into a new L1 run!
+    let pure_flush_cfg = LsmConfig {
+        compaction_policy: CompactionPolicy::Default,
+        max_l1_runs: 8,
+        l2_rewrite_ratio: 10.0,
+        max_pending_age_versions: 0,
+        min_l2_pack_fill_ratio: 0.0,
+        ..base_cfg.clone()
+    };
+    let flush_plan = plan_domain_compaction(
+        &store,
+        &base,
+        &reader,
+        &v4,
+        LsmDomain::Frag,
+        &pure_flush_cfg,
+    )
+    .await?
+    .expect("pure flush should flush L0");
+    assert_eq!(
+        flush_plan.flush,
+        Some(CompactFlush {
+            from_seq: 2,
+            to_seq: 4,
+        })
+    );
+    assert_eq!(flush_plan.merge, None);
+    let sb4 = reader.load_superblock(&v4).await?;
+    let v5 = build_compacted_manifest(&store, &base, &v4, &sb4, &flush_plan, 5)
+        .await?
+        .expect("pure flush must apply");
+
+    // L2-only merge rebases cleanly over the concurrent flush!
+    let sb5 = reader.load_superblock(&v5).await?;
+    let v6 = build_compacted_manifest(&store, &base, &v5, &sb5, &l2_merge, 6)
+        .await?
+        .expect("L2-only merge must rebase over concurrent flush");
+    let sb6 = reader.load_superblock(&v6).await?;
+    validate_superblock(&sb6.superblock, v6.version, v6.max_fragment_id)?;
+    let f6 = sb6.superblock.fragment_root.as_ref().unwrap();
+    assert_eq!(f6.l2_packs.len(), 1);
+    assert_eq!(f6.materialized_seq, 4);
+    assert_eq!(f6.l1_runs.len(), 1);
+
+    let cold = LsmManifestReader::new(store.clone(), base.clone());
+    assert_eq!(
+        cold.resolve_all_fragments(&v6).await?,
+        cold.resolve_all_fragments(&v5).await?
+    );
+    assert_eq!(
+        cold.resolve_live_fragment_ids(&v6).await?,
+        cold.resolve_live_fragment_ids(&v5).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_flush_and_merge_plan_and_apply() -> Result<()> {
+    let (store, base) = Storage::from_uri("memory://combined-flush-merge").await?;
+    let reader = LsmManifestReader::new(store.clone(), base.clone());
+    let writer = LsmConfig {
+        inline_superblock_bytes: 0,
+        max_l0_entries: 1,
+        ..prod_cfg()
+    };
+    let flat = make_flat_manifest(1, (0..8).map(|id| make_frag(id, 2, None)).collect());
+    let v1 = cutover_flat_to_lsm(&store, &base, &flat, &[], 1, 1, &writer).await?;
+
+    // v2 flushes to L1 run [2, 2].
+    let mut d2 = empty_delta(2, "l1");
+    d2.push_upsert(Some(&flat.fragments[0]), &make_frag(0, 4, None))?;
+    let v2 = build_lsm_commit_manifest(&store, &base, &reader, &v1, d2, &writer).await?;
+
+    // v3 stays in L0.
+    let mut d3 = empty_delta(3, "l0");
+    d3.push_upsert(Some(&flat.fragments[1]), &make_frag(1, 6, None))?;
+    let v3 = build_lsm_commit_manifest(&store, &base, &reader, &v2, d3, &prod_cfg()).await?;
+
+    let full_drain = LsmConfig {
+        compaction_policy: CompactionPolicy::FullDrain,
+        ..writer.clone()
+    };
+    let plan = plan_domain_compaction(&store, &base, &reader, &v3, LsmDomain::Frag, &full_drain)
+        .await?
+        .expect("FullDrain should plan combined flush and merge");
+    assert_eq!(
+        plan.flush,
+        Some(CompactFlush {
+            from_seq: 2,
+            to_seq: 3,
+        })
+    );
+    assert_eq!(
+        plan.merge,
+        Some(CompactMerge {
+            min_seq: 2,
+            max_seq: 3,
+        })
+    );
+    let sb3 = reader.load_superblock(&v3).await?;
+    let v4 = build_compacted_manifest(&store, &base, &v3, &sb3, &plan, 4)
+        .await?
+        .expect("combined flush+merge must apply");
+    let sb4 = reader.load_superblock(&v4).await?;
+    validate_superblock(&sb4.superblock, v4.version, v4.max_fragment_id)?;
+    let f4 = sb4.superblock.fragment_root.as_ref().unwrap();
+    assert_eq!(f4.materialized_seq, 3);
+    assert!(f4.l1_runs.is_empty());
+    assert!(
+        v4.manifest_lsm
+            .as_ref()
+            .unwrap()
+            .fragment_l0_tail
+            .is_empty()
+    );
+
+    let cold = LsmManifestReader::new(store.clone(), base.clone());
+    assert_eq!(
+        cold.resolve_all_fragments(&v4).await?,
+        cold.resolve_all_fragments(&v3).await?
+    );
     Ok(())
 }

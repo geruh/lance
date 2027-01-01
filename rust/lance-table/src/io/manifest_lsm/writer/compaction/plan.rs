@@ -14,9 +14,9 @@ use crate::format::{Fragment, Manifest, pb};
 use crate::transaction::{CompactFlush, CompactMerge};
 
 use super::super::{
-    LsmConfig, MAINTENANCE_REQUIRED_PREFIX, frag_l1_partition_count, idx_l1_partition_count,
-    maintenance_required_error, read_frag_l0_actions, read_idx_l0_actions, rebind_frag_root,
-    rebind_idx_root, validate_superblock_base_id,
+    CompactionPolicy, LsmConfig, MAINTENANCE_REQUIRED_PREFIX, frag_l1_partition_count,
+    idx_l1_partition_count, maintenance_required_error, read_frag_l0_actions, read_idx_l0_actions,
+    rebind_frag_root, rebind_idx_root, validate_superblock_base_id,
 };
 use super::l2::{cleanup_staged_paths, selective_l2_frag_compaction};
 use super::select::{
@@ -192,8 +192,37 @@ async fn rebuild_fragment_base(
         min_seq: runs.first().map_or(0, |r| r.min_seq),
         max_seq: runs.last().map_or(0, |r| r.max_seq),
     };
-    let fragments = reader.resolve_all_fragments(manifest).await?;
-    let prefix = lsm.fragment_l0_tail.clone();
+    let (fragments, prefix) = if config.compaction_policy == CompactionPolicy::MergeL1
+        && !lsm.fragment_l0_tail.is_empty()
+    {
+        // The manifest totals include L0, but a merge-only plan must stop at
+        // the materialized watermark. Use the root's live IDs at that point.
+        let live = compute_root_live_fragment_ids(orig_root.expect("merge has work"))?;
+        let ids: Vec<_> = live.iter().map(u64::from).collect();
+        let mut frozen = manifest.clone();
+        frozen
+            .manifest_lsm
+            .as_mut()
+            .unwrap()
+            .fragment_l0_tail
+            .clear();
+        let fragments = reader
+            .lookup_fragments(&frozen, &ids)
+            .await?
+            .into_iter()
+            .map(|(id, f)| {
+                f.ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", format!("Missing live fragment {id}"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        (fragments, Vec::new())
+    } else {
+        (
+            reader.resolve_all_fragments(manifest).await?,
+            lsm.fragment_l0_tail.clone(),
+        )
+    };
     let flush = prefix.last().map(|e| CompactFlush {
         from_seq,
         to_seq: e.seq,
@@ -238,6 +267,8 @@ async fn rebuild_fragment_base(
         read_version: manifest.version,
         inline_superblock_bytes: config.inline_superblock_bytes,
         expected_sb_base_id: loaded.effective_base_id,
+        leaf_entries: config.leaf_entries,
+        decoded_limit: config.effective_decoded_budget(),
         expected_frag_root: orig_root.cloned(),
         expected_idx_root: None,
         expected_frag_l0_prefix: prefix,
@@ -265,6 +296,51 @@ async fn plan_domain_compaction_impl(
     let inherited_base = validate_superblock_base_id(lsm, &snapshot_manifest.base_paths)?;
     let loaded_sb = reader.load_superblock(snapshot_manifest).await?;
     let sb = &loaded_sb.superblock;
+
+    // A background job owns only the immutable runs (or underfilled L2 packs).
+    // In particular, the index reader below must not fold the current L0 into
+    // the new base.
+    let mut frozen;
+    let mut drain;
+    let (snapshot_manifest, config) =
+        if !l0_flush_only && config.compaction_policy == CompactionPolicy::MergeL1 {
+            let has_work = match domain {
+                LsmDomain::Frag => sb.fragment_root.as_ref().is_some_and(|r| {
+                    if !r.l1_runs.is_empty() {
+                        return true;
+                    }
+                    if config.min_l2_pack_fill_ratio > 0.0 {
+                        let (blocked, gap_blocked) =
+                            blocked_packs_for_coalesce(&r.l2_packs, &r.l1_runs);
+                        return !find_coalesce_groups(&r.l2_packs, &blocked, &gap_blocked, config)
+                            .is_empty();
+                    }
+                    false
+                }),
+                LsmDomain::Idx => sb
+                    .index_root
+                    .as_ref()
+                    .is_some_and(|r| !r.l1_runs.is_empty()),
+            };
+            if !has_work {
+                return Ok(None);
+            }
+            frozen = snapshot_manifest.clone();
+            let metadata = frozen.manifest_lsm.as_mut().expect("checked above");
+            match domain {
+                LsmDomain::Frag => metadata.fragment_l0_tail.clear(),
+                LsmDomain::Idx => metadata.index_l0_tail.clear(),
+            }
+            drain = config.clone();
+            drain.compaction_policy = CompactionPolicy::FullDrain;
+            (&frozen, &drain)
+        } else {
+            (snapshot_manifest, config)
+        };
+    let lsm = snapshot_manifest
+        .manifest_lsm
+        .as_ref()
+        .expect("checked above");
 
     if l0_flush_only {
         match domain {
@@ -774,6 +850,8 @@ async fn plan_domain_compaction_impl(
                 read_version: snapshot_manifest.version,
                 inline_superblock_bytes: config.inline_superblock_bytes,
                 expected_sb_base_id: inherited_base,
+                leaf_entries: config.leaf_entries,
+                decoded_limit: config.effective_decoded_budget(),
                 expected_frag_root: orig_root,
                 expected_idx_root: None,
                 expected_frag_l0_prefix: lsm.fragment_l0_tail.clone(),
@@ -940,6 +1018,8 @@ async fn plan_domain_compaction_impl(
                 read_version: snapshot_manifest.version,
                 inline_superblock_bytes: config.inline_superblock_bytes,
                 expected_sb_base_id: inherited_base,
+                leaf_entries: config.leaf_entries,
+                decoded_limit: config.effective_decoded_budget(),
                 expected_frag_root: None,
                 expected_idx_root: orig_root,
                 expected_frag_l0_prefix: Vec::new(),

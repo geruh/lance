@@ -9,6 +9,7 @@ mod plan;
 mod select;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
@@ -23,9 +24,10 @@ use super::{
     MAINTENANCE_REQUIRED_PREFIX, maintenance_required_error, rebind_frag_root, rebind_idx_root,
     validate_superblock_base_id,
 };
-use crate::io::manifest_lsm::codec::decode_roaring_bitmap_strict;
+use crate::io::manifest_lsm::arrow_leaf::PrefixBudget;
+use crate::io::manifest_lsm::codec::{decode_roaring_bitmap_strict, encode_roaring_bitmap};
 use crate::io::manifest_lsm::sst::{PreparedFragDeltaPack, SstCache, prepare_frag_delta_pack};
-use crate::io::manifest_lsm::store::LoadedSuperblock;
+use crate::io::manifest_lsm::store::{LoadedSuperblock, LsmBaseResolver, LsmManifestReader};
 
 pub use plan::{plan_domain_compaction, plan_l0_flush_to_l1};
 
@@ -41,6 +43,8 @@ pub struct PlannedCompaction {
     pub read_version: u64,
     /// Recheck placement after rebasing against the latest other-domain root.
     pub inline_superblock_bytes: usize,
+    leaf_entries: usize,
+    decoded_limit: usize,
     pub expected_sb_base_id: Option<u32>,
     pub expected_frag_root: Option<pb::FragmentDomainRoot>,
     pub expected_idx_root: Option<pb::IndexDomainRoot>,
@@ -63,9 +67,37 @@ impl PlannedCompaction {
     }
 }
 
-/// Validate compaction parent-state preconditions against `latest_manifest` and `latest_sb`:
-/// target domain root matches the snapshot the plan was built from, `flush`/`merge` bounds are
-/// valid, and any consumed L0 prefix matches identically.
+// A flush appends immutable runs (or advances materialized_seq with 0 new runs
+// when all flushed L0 actions cancel). A second merge replaces the base or
+// consumes the prefix, so matching just the sequence numbers is insufficient.
+fn flush_suffix<T: PartialEq>(
+    expected_seq: u64,
+    current_seq: u64,
+    original: &[T],
+    current: &[T],
+    interval: impl Fn(&T) -> (u64, u64),
+) -> bool {
+    if current_seq <= expected_seq || !current.starts_with(original) {
+        return false;
+    }
+    let mut end = expected_seq;
+    for run in &current[original.len()..] {
+        let (min, max) = interval(run);
+        if min <= end || min > max {
+            return false;
+        }
+        end = max;
+    }
+    end <= current_seq
+}
+
+/// Validate compaction parent-state preconditions against `latest_manifest` and `latest_sb`.
+///
+/// - A combined flush+merge requires the exact original root and L0 prefix.
+/// - A merge-only plan requires L2 and the original L1 prefix to be unchanged,
+///   and can retain subsequent flushes on the same base (including L2-only merges).
+/// - A flush-only plan requires `materialized_seq == flush.from_seq` and the exact
+///   L0 prefix, and can land after a concurrent merge replaced L2 or older L1 runs.
 pub fn validate_compaction_preconditions(
     latest_manifest: &Manifest,
     latest_sb: &pb::LsmSuperblock,
@@ -104,61 +136,138 @@ pub fn validate_compaction_preconditions(
 
     match plan.domain {
         LsmDomain::Frag => {
-            let actual_root = latest_sb.fragment_root.clone().unwrap_or_default();
+            let mut actual_root = latest_sb.fragment_root.clone().unwrap_or_default();
             let expected_root = plan.expected_frag_root.clone().unwrap_or_default();
-            if actual_root != expected_root {
-                return false;
-            }
             let Some(new_root) = &plan.new_frag_root else {
                 return false;
             };
             if plan.new_idx_root.is_some() {
                 return false;
             }
-            if let Some(flush) = plan.flush {
-                if actual_root.materialized_seq != flush.from_seq
-                    || new_root.materialized_seq != flush.to_seq
-                {
-                    return false;
+            match (plan.flush, plan.merge) {
+                (Some(flush), None) => {
+                    if actual_root.materialized_seq != flush.from_seq
+                        || expected_root.materialized_seq != flush.from_seq
+                        || new_root.materialized_seq != flush.to_seq
+                        || new_root.l1_runs.len() > expected_root.l1_runs.len() + 1
+                        || actual_root
+                            .l1_runs
+                            .last()
+                            .is_some_and(|r| r.max_seq > flush.from_seq)
+                    {
+                        return false;
+                    }
+                    if actual_root != expected_root {
+                        let Ok(actual_live) = compute_root_live_fragment_ids(&actual_root) else {
+                            return false;
+                        };
+                        let Ok(expected_live) = compute_root_live_fragment_ids(&expected_root)
+                        else {
+                            return false;
+                        };
+                        if actual_live != expected_live {
+                            return false;
+                        }
+                    }
+                    let cut = lsm
+                        .fragment_l0_tail
+                        .partition_point(|entry| entry.seq <= flush.to_seq);
+                    let prefix = &lsm.fragment_l0_tail[..cut];
+                    prefix.last().map(|e| e.seq) == Some(flush.to_seq)
+                        && prefix == plan.expected_frag_l0_prefix.as_slice()
                 }
-                let cut = lsm
-                    .fragment_l0_tail
-                    .partition_point(|entry| entry.seq <= flush.to_seq);
-                let prefix = &lsm.fragment_l0_tail[..cut];
-                prefix.last().map(|e| e.seq) == Some(flush.to_seq)
-                    && prefix == plan.expected_frag_l0_prefix.as_slice()
-            } else {
-                new_root.materialized_seq == actual_root.materialized_seq
-                    && plan.expected_frag_l0_prefix.is_empty()
+                (None, Some(_)) => {
+                    if flush_suffix(
+                        expected_root.materialized_seq,
+                        actual_root.materialized_seq,
+                        &expected_root.l1_runs,
+                        &actual_root.l1_runs,
+                        |r| (r.min_seq, r.max_seq),
+                    ) {
+                        actual_root.materialized_seq = expected_root.materialized_seq;
+                        actual_root.l1_runs.truncate(expected_root.l1_runs.len());
+                        actual_root.live_fragment_ids = expected_root.live_fragment_ids.clone();
+                    }
+                    actual_root == expected_root
+                        && new_root.materialized_seq == expected_root.materialized_seq
+                        && plan.expected_frag_l0_prefix.is_empty()
+                }
+                (Some(flush), Some(_)) => {
+                    if actual_root != expected_root
+                        || actual_root.materialized_seq != flush.from_seq
+                        || new_root.materialized_seq != flush.to_seq
+                    {
+                        return false;
+                    }
+                    let cut = lsm
+                        .fragment_l0_tail
+                        .partition_point(|entry| entry.seq <= flush.to_seq);
+                    let prefix = &lsm.fragment_l0_tail[..cut];
+                    prefix.last().map(|e| e.seq) == Some(flush.to_seq)
+                        && prefix == plan.expected_frag_l0_prefix.as_slice()
+                }
+                (None, None) => false,
             }
         }
         LsmDomain::Idx => {
-            let actual_root = latest_sb.index_root.clone().unwrap_or_default();
+            let mut actual_root = latest_sb.index_root.clone().unwrap_or_default();
             let expected_root = plan.expected_idx_root.clone().unwrap_or_default();
-            if actual_root != expected_root {
-                return false;
-            }
             let Some(new_root) = &plan.new_idx_root else {
                 return false;
             };
             if plan.new_frag_root.is_some() {
                 return false;
             }
-            if let Some(flush) = plan.flush {
-                if actual_root.materialized_seq != flush.from_seq
-                    || new_root.materialized_seq != flush.to_seq
-                {
-                    return false;
+            match (plan.flush, plan.merge) {
+                (Some(flush), None) => {
+                    if actual_root.materialized_seq != flush.from_seq
+                        || expected_root.materialized_seq != flush.from_seq
+                        || new_root.materialized_seq != flush.to_seq
+                        || new_root.l1_runs.len() > expected_root.l1_runs.len() + 1
+                        || actual_root
+                            .l1_runs
+                            .last()
+                            .is_some_and(|r| r.max_seq > flush.from_seq)
+                    {
+                        return false;
+                    }
+                    let cut = lsm
+                        .index_l0_tail
+                        .partition_point(|entry| entry.seq <= flush.to_seq);
+                    let prefix = &lsm.index_l0_tail[..cut];
+                    prefix.last().map(|e| e.seq) == Some(flush.to_seq)
+                        && prefix == plan.expected_idx_l0_prefix.as_slice()
                 }
-                let cut = lsm
-                    .index_l0_tail
-                    .partition_point(|entry| entry.seq <= flush.to_seq);
-                let prefix = &lsm.index_l0_tail[..cut];
-                prefix.last().map(|e| e.seq) == Some(flush.to_seq)
-                    && prefix == plan.expected_idx_l0_prefix.as_slice()
-            } else {
-                new_root.materialized_seq == actual_root.materialized_seq
-                    && plan.expected_idx_l0_prefix.is_empty()
+                (None, Some(_)) => {
+                    if flush_suffix(
+                        expected_root.materialized_seq,
+                        actual_root.materialized_seq,
+                        &expected_root.l1_runs,
+                        &actual_root.l1_runs,
+                        |r| (r.min_seq, r.max_seq),
+                    ) {
+                        actual_root.materialized_seq = expected_root.materialized_seq;
+                        actual_root.l1_runs.truncate(expected_root.l1_runs.len());
+                    }
+                    actual_root == expected_root
+                        && new_root.materialized_seq == expected_root.materialized_seq
+                        && plan.expected_idx_l0_prefix.is_empty()
+                }
+                (Some(flush), Some(_)) => {
+                    if actual_root != expected_root
+                        || actual_root.materialized_seq != flush.from_seq
+                        || new_root.materialized_seq != flush.to_seq
+                    {
+                        return false;
+                    }
+                    let cut = lsm
+                        .index_l0_tail
+                        .partition_point(|entry| entry.seq <= flush.to_seq);
+                    let prefix = &lsm.index_l0_tail[..cut];
+                    prefix.last().map(|e| e.seq) == Some(flush.to_seq)
+                        && prefix == plan.expected_idx_l0_prefix.as_slice()
+                }
+                (None, None) => false,
             }
         }
     }
@@ -385,12 +494,14 @@ pub async fn build_compacted_manifest(
         plan,
         timestamp_nanos,
         None,
+        None,
     )
     .await
 }
 
 /// Same as [`build_compacted_manifest`], optionally writing through the new superblock into
 /// `cache` so subsequent reads or maintenance passes avoid an extra superblock GET.
+#[allow(clippy::too_many_arguments)]
 pub async fn build_compacted_manifest_with_cache(
     object_store: &Storage,
     base_path: &Path,
@@ -399,6 +510,7 @@ pub async fn build_compacted_manifest_with_cache(
     plan: &PlannedCompaction,
     timestamp_nanos: u128,
     cache: Option<&SstCache>,
+    base_resolver: Option<Arc<dyn LsmBaseResolver>>,
 ) -> Result<Option<Manifest>> {
     let Some(mut updated) = apply_compaction_in_place(
         object_store,
@@ -407,6 +519,7 @@ pub async fn build_compacted_manifest_with_cache(
         latest_sb,
         plan,
         cache,
+        base_resolver,
     )
     .await?
     else {
@@ -417,6 +530,68 @@ pub async fn build_compacted_manifest_with_cache(
     Ok(Some(updated))
 }
 
+// The writer partitioned its deltas against the previous base. Only a
+// partition straddling a moved pack edge needs to be split. Preserve run
+// boundaries and compute split counters against membership before that run.
+#[allow(clippy::too_many_arguments)]
+async fn align_suffix(
+    store: &Storage,
+    base: &Path,
+    manifest: &Manifest,
+    plan: &PlannedCompaction,
+    root: &mut pb::FragmentDomainRoot,
+    first: usize,
+    cache: Option<&SstCache>,
+    base_resolver: Option<&Arc<dyn LsmBaseResolver>>,
+) -> Result<()> {
+    let packs = &root.l2_packs;
+    let crosses = |p: &pb::FragmentDeltaPackRef| {
+        frag_bucket_id(p.min_fragment_id, packs) != frag_bucket_id(p.max_fragment_id, packs)
+    };
+    let suffix = &mut root.l1_runs[first..];
+    let Some(last) = suffix
+        .iter()
+        .rposition(|r| r.partitions.iter().any(crosses))
+    else {
+        return Ok(());
+    };
+    let mut reader = LsmManifestReader::new(Arc::new(store.clone()), base.clone());
+    if let Some(resolver) = base_resolver {
+        reader = reader.with_base_resolver(Arc::clone(resolver));
+    }
+    let default_root = pb::FragmentDomainRoot::default();
+    let mut live =
+        compute_root_live_fragment_ids(plan.expected_frag_root.as_ref().unwrap_or(&default_root))?;
+    for run in &mut suffix[..=last] {
+        for part in std::mem::take(&mut run.partitions) {
+            let split = crosses(&part);
+            if !split && part.added_fragments == 0 && part.removed_fragments == 0 {
+                run.partitions.push(part);
+                continue;
+            }
+            let budget = PrefixBudget::tracked(plan.decoded_limit, false);
+            let actions = reader
+                .read_all_frag_delta_sst_with_budget(manifest, None, &part, false, Some(&budget))
+                .await?;
+            if split {
+                let prepared = prepare_partitioned_frag_l1(
+                    &actions,
+                    packs,
+                    plan.leaf_entries,
+                    FragmentMembership::BeforeFlush(&live),
+                )?;
+                run.partitions.extend(
+                    put_prepared_frag_l1(prepared, store, base, &mut Vec::new(), cache).await?,
+                );
+            } else {
+                run.partitions.push(part);
+            }
+            update_live_ids(&mut live, &actions)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn apply_compaction_in_place(
     object_store: &Storage,
     base_path: &Path,
@@ -424,6 +599,7 @@ pub async fn apply_compaction_in_place(
     latest_sb: &LoadedSuperblock,
     plan: &PlannedCompaction,
     cache: Option<&SstCache>,
+    base_resolver: Option<Arc<dyn LsmBaseResolver>>,
 ) -> Result<Option<Manifest>> {
     if !validate_compaction_preconditions(latest_manifest, &latest_sb.superblock, plan) {
         return Ok(None);
@@ -435,23 +611,156 @@ pub async fn apply_compaction_in_place(
     let inherited_base = validate_superblock_base_id(latest_lsm, &latest_manifest.base_paths)?;
 
     let mut new_sb = latest_sb.superblock.clone();
+    // Rebind inherited parent-base references on both roots up front so carried-forward
+    // L1 runs, L2 packs, and the sibling domain root all carry explicit base_ids before
+    // `align_suffix` reads any suffix partitions or writes a new local superblock.
+    if let Some(base_id) = inherited_base {
+        if let Some(frag_root) = new_sb.fragment_root.as_mut() {
+            rebind_frag_root(frag_root, base_id);
+        }
+        if let Some(idx_root) = new_sb.index_root.as_mut() {
+            rebind_idx_root(idx_root, base_id);
+        }
+    }
     match plan.domain {
         LsmDomain::Frag => {
-            if let Some(frag_root) = &plan.new_frag_root {
-                new_sb.fragment_root = Some(frag_root.clone());
-            }
-            if let (Some(base_id), Some(idx_root)) = (inherited_base, new_sb.index_root.as_mut()) {
-                rebind_idx_root(idx_root, base_id);
+            if let Some(planned_root) = &plan.new_frag_root {
+                let expected_mat_seq = plan
+                    .expected_frag_root
+                    .as_ref()
+                    .map_or(0, |r| r.materialized_seq);
+                let expected_l1_len = plan
+                    .expected_frag_root
+                    .as_ref()
+                    .map_or(0, |r| r.l1_runs.len());
+                let merged = match (plan.flush, plan.merge) {
+                    (Some(flush), None) => {
+                        let mut merged = new_sb.fragment_root.clone().unwrap_or_default();
+                        if let Some(flushed_run) =
+                            planned_root.l1_runs.get(expected_l1_len).cloned()
+                        {
+                            let first = merged.l1_runs.len();
+                            merged.l1_runs.push(flushed_run);
+                            align_suffix(
+                                object_store,
+                                base_path,
+                                latest_manifest,
+                                plan,
+                                &mut merged,
+                                first,
+                                cache,
+                                base_resolver.as_ref(),
+                            )
+                            .await?;
+                            check_frag_run_budget(
+                                &merged.l1_runs,
+                                MAX_L1_PARTITIONS,
+                                MAX_L1_BYTES,
+                            )?;
+                        }
+                        merged.materialized_seq = flush.to_seq;
+                        if !merged.l2_packs.is_empty() || !merged.l1_runs.is_empty() {
+                            if !planned_root.live_fragment_ids.is_empty() {
+                                merged
+                                    .live_fragment_ids
+                                    .clone_from(&planned_root.live_fragment_ids);
+                            } else {
+                                let live_after = compute_root_live_fragment_ids(planned_root)?;
+                                merged.live_fragment_ids = encode_roaring_bitmap(&live_after)?;
+                            }
+                        } else {
+                            merged.live_fragment_ids.clear();
+                        }
+                        merged
+                    }
+                    (None, Some(_)) => {
+                        let mut merged = planned_root.clone();
+                        if let Some(current) = new_sb
+                            .fragment_root
+                            .as_ref()
+                            .filter(|r| r.materialized_seq > expected_mat_seq)
+                        {
+                            let first = merged.l1_runs.len();
+                            merged
+                                .l1_runs
+                                .extend_from_slice(&current.l1_runs[expected_l1_len..]);
+                            merged.materialized_seq = current.materialized_seq;
+                            if !merged.l2_packs.is_empty() || !merged.l1_runs.is_empty() {
+                                if !current.live_fragment_ids.is_empty() {
+                                    merged
+                                        .live_fragment_ids
+                                        .clone_from(&current.live_fragment_ids);
+                                } else {
+                                    let live = compute_root_live_fragment_ids(current)?;
+                                    merged.live_fragment_ids = encode_roaring_bitmap(&live)?;
+                                }
+                            } else {
+                                merged.live_fragment_ids.clear();
+                            }
+                            align_suffix(
+                                object_store,
+                                base_path,
+                                latest_manifest,
+                                plan,
+                                &mut merged,
+                                first,
+                                cache,
+                                base_resolver.as_ref(),
+                            )
+                            .await?;
+                            check_frag_run_budget(
+                                &merged.l1_runs,
+                                MAX_L1_PARTITIONS,
+                                MAX_L1_BYTES,
+                            )?;
+                        }
+                        merged
+                    }
+                    _ => planned_root.clone(),
+                };
+                new_sb.fragment_root = Some(merged);
             }
         }
         LsmDomain::Idx => {
-            if let Some(idx_root) = &plan.new_idx_root {
-                new_sb.index_root = Some(idx_root.clone());
-            }
-            if let (Some(base_id), Some(frag_root)) =
-                (inherited_base, new_sb.fragment_root.as_mut())
-            {
-                rebind_frag_root(frag_root, base_id);
+            if let Some(planned_root) = &plan.new_idx_root {
+                let expected_mat_seq = plan
+                    .expected_idx_root
+                    .as_ref()
+                    .map_or(0, |r| r.materialized_seq);
+                let expected_l1_len = plan
+                    .expected_idx_root
+                    .as_ref()
+                    .map_or(0, |r| r.l1_runs.len());
+                let merged = match (plan.flush, plan.merge) {
+                    (Some(flush), None) => {
+                        let mut merged = new_sb.index_root.clone().unwrap_or_default();
+                        if let Some(flushed_run) =
+                            planned_root.l1_runs.get(expected_l1_len).cloned()
+                        {
+                            merged.l1_runs.push(flushed_run);
+                            check_idx_run_budget(&merged.l1_runs, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
+                        }
+                        merged.materialized_seq = flush.to_seq;
+                        merged
+                    }
+                    (None, Some(_)) => {
+                        let mut merged = planned_root.clone();
+                        if let Some(current) = new_sb
+                            .index_root
+                            .as_ref()
+                            .filter(|r| r.materialized_seq > expected_mat_seq)
+                        {
+                            merged
+                                .l1_runs
+                                .extend_from_slice(&current.l1_runs[expected_l1_len..]);
+                            merged.materialized_seq = current.materialized_seq;
+                            check_idx_run_budget(&merged.l1_runs, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
+                        }
+                        merged
+                    }
+                    _ => planned_root.clone(),
+                };
+                new_sb.index_root = Some(merged);
             }
         }
     }

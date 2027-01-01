@@ -752,6 +752,7 @@ async fn flush_domain_l0_if_needed(
             &loaded_sb,
             &plan,
             Some(reader.cache()),
+            reader.base_resolver(),
         )
         .await?
         {
@@ -931,6 +932,7 @@ pub async fn build_lsm_commit_manifest(
             &loaded,
             &plan,
             Some(reader.cache()),
+            reader.base_resolver(),
         )
         .await?
         else {

@@ -49,6 +49,8 @@ pub enum CompactionPolicy {
     /// Drain all pending L0 entries, L1 runs, short gaps, and balanced adjacent
     /// underfilled L2 packs into packed L2 SSTs.
     FullDrain,
+    /// Merge existing L1 runs into L2, leaving the active L0 tail for writers.
+    MergeL1,
 }
 
 /// Default maximum encoded manifest size (protobuf + 20-byte file framing) kept

@@ -133,6 +133,10 @@ impl LsmManifestReader {
         self
     }
 
+    pub(in crate::io::manifest_lsm) fn base_resolver(&self) -> Option<Arc<dyn LsmBaseResolver>> {
+        self.base_resolver.clone()
+    }
+
     pub fn cache(&self) -> &Arc<SstCache> {
         &self.cache
     }
