@@ -48,7 +48,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::dataset::index::LanceIndexStoreExt;
-use crate::dataset::transaction::{Operation, ReadVersionState, Transaction, TransactionBuilder};
+use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
 use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
 use crate::index::api::{
     DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
@@ -807,7 +807,10 @@ impl Dataset {
     /// index list it would commit is the one already loaded, and the version it
     /// would read is the current one -- which makes the speculative answer the
     /// same one the commit reaches.
-    pub(super) fn mem_wal_catch_up_would_advance(&self, indices: &[IndexMetadata]) -> Result<bool> {
+    pub(super) async fn mem_wal_catch_up_would_advance(
+        &self,
+        indices: &[IndexMetadata],
+    ) -> Result<bool> {
         if !indices.iter().any(|index| index.name == MEM_WAL_INDEX_NAME) {
             return Ok(false);
         }
@@ -824,15 +827,14 @@ impl Dataset {
         };
 
         let mut speculative = indices.to_vec();
-        Transaction::apply_mem_wal_index_coverage(
-            &mut speculative,
-            &Transaction::logical_index_segments(indices),
-            Some(ReadVersionState {
-                manifest: &self.manifest,
+        self.table_view()
+            .apply_mem_wal_index_coverage(
+                &mut speculative,
+                &Transaction::logical_index_segments(indices),
                 indices,
-            }),
-            self.manifest.version + 1,
-        )?;
+                self.manifest.version + 1,
+            )
+            .await?;
         Ok(catchup_of(&speculative)? != catchup_of(indices)?)
     }
 

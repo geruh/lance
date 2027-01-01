@@ -116,10 +116,10 @@ pub use staged::{
 /// [Transaction Specification](https://lance.org/format/table/transaction/#transaction-types).
 pub mod transaction {
     pub use lance_table::transaction::{
-        DataOverlayGroup, DataReplacementGroup, Operation, ReadVersionState, RewriteGroup,
-        RewrittenIndex, TaggedRewriteAssembly, Transaction, TransactionBuilder, UpdateMap,
-        UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets, translate_config_updates,
-        translate_schema_metadata_updates, validate_operation,
+        CompactFlush, CompactMerge, DataOverlayGroup, DataReplacementGroup, Operation,
+        ReadVersionState, RewriteGroup, RewrittenIndex, TaggedRewriteAssembly, Transaction,
+        TransactionBuilder, UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
+        translate_config_updates, translate_schema_metadata_updates, validate_operation,
     };
 }
 pub mod udtf;
@@ -1245,6 +1245,41 @@ impl Dataset {
     /// Build a Manifest LSM reader bound to this dataset's storage, base path, and cache.
     pub fn lsm_reader(&self) -> lance_table::io::manifest_lsm::LsmManifestReader {
         self.table_view().lsm_reader()
+    }
+
+    /// Upgrade this dataset in place from Flat manifest to Manifest LSM
+    /// (`v -> v + 1`) via its configured [`CommitHandler`].
+    ///
+    /// Returns `Ok(())` without writing if the dataset is already in LSM format.
+    pub async fn upgrade_manifest_to_lsm(
+        &mut self,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<()> {
+        let mut table = self.table_view().to_table();
+        table.upgrade_manifest_to_lsm(config).await?;
+        let new_loc = table.manifest_location().clone();
+        self.table_state
+            .set_manifest(&mut self.manifest, table.manifest, new_loc);
+        Ok(())
+    }
+
+    /// Run single-domain metadata compaction (`Frag` or `Idx`) on a Manifest LSM dataset.
+    ///
+    /// Returns `Ok(true)` if a `CompactMetadata` version was committed, or `Ok(false)` if
+    /// there was nothing to compact or a concurrent writer invalidated preconditions.
+    pub async fn compact_metadata(
+        &mut self,
+        domain: lance_table::format::LsmDomain,
+        config: Option<lance_table::io::manifest_lsm::LsmConfig>,
+    ) -> Result<bool> {
+        let mut table = self.table_view().to_table();
+        let compacted = table.compact_metadata(domain, config).await?;
+        if compacted {
+            let new_loc = table.manifest_location().clone();
+            self.table_state
+                .set_manifest(&mut self.manifest, table.manifest, new_loc);
+        }
+        Ok(compacted)
     }
 
     pub fn branch_location(&self) -> BranchLocation {
@@ -3040,6 +3075,14 @@ impl Dataset {
     pub(crate) fn with_manifest_view(&self, manifest: Arc<Manifest>) -> Self {
         let table = self.table_view().with_manifest_view(manifest);
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
+    }
+
+    /// Return a detached in-memory view over `fragments` (works on both Flat and LSM).
+    pub(crate) fn with_detached_fragments(&self, fragments: Vec<Fragment>) -> Self {
+        let manifest = self
+            .table_view()
+            .detached_manifest_with_fragments(fragments);
+        self.with_manifest_view(manifest)
     }
 
     /// Get the indices directory for a specific index, considering its base_id

@@ -263,9 +263,7 @@ async fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Result<Option
     if fragments.is_empty() {
         return Ok(None);
     }
-    let mut manifest = dataset.manifest.as_ref().clone();
-    manifest.fragments = Arc::new(fragments);
-    Ok(Some(dataset.with_manifest_view(Arc::new(manifest))))
+    Ok(Some(dataset.with_detached_fragments(fragments)))
 }
 
 /// Visit NULLs in a field that are not masked by a NULL ancestor struct.
