@@ -1152,7 +1152,7 @@ pub fn encode_frag_delta_leaf_ipc(
     Ok((encode_batch_ipc(&batch)?, sum_delta))
 }
 
-fn decode_frag_delta_row(
+pub(crate) fn decode_frag_delta_row(
     batch: &RecordBatch,
     row: usize,
     dict: &LayoutDictResolver,

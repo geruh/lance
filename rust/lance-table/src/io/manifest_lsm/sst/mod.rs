@@ -14,6 +14,7 @@ pub use cache::{
     CachedFragmentDeltaMeta, CachedIndexMeta, LsmReadDiagnostics, LsmReadDiagnosticsSnapshot,
     SstCache, SstCachePoolStats, SstCacheStats, SstReadCaches, StoreScopeKey,
 };
+pub(super) use read::{DeltaValidation, check_cached_delta, decode_delta_leaf, load_delta_pack};
 pub use read::{
     ParsedTrailer, SstPackRole, fetch_frag_base_leaf_cached, fetch_frag_base_leaves_in_pack,
     fetch_frag_base_pack_dict_cached, fetch_frag_delta_meta_cached, fetch_idx_meta_cached,
@@ -22,6 +23,7 @@ pub use read::{
     read_whole_frag_delta_pack, read_whole_idx_pack,
 };
 pub(super) use read::{decode_leaf_from_whole_pack_cached, get_whole_checked};
+pub(super) use write::put_prepared_frag_base;
 #[cfg(test)]
 pub use write::write_frag_delta_pack;
 pub use write::{

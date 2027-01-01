@@ -5,6 +5,8 @@
 //! O(log N) visible-row offset routing, pack-streamed scans, prefix-pruned index lookups,
 //! and GC reachability tracing.
 
+mod delta;
+pub(in crate::io::manifest_lsm) use delta::DeltaCursor;
 mod lookup;
 mod resolve;
 

@@ -4,6 +4,7 @@
 //! Compaction types, precondition validation, run-budget admission,
 //! partitioned L1 preparation, and atomic superblock application.
 
+mod l2;
 mod plan;
 mod select;
 
@@ -180,7 +181,28 @@ pub(super) fn compute_root_live_fragment_ids(
     }
 }
 
-fn frag_bucket_id(frag_id: u64, l2_packs: &[pb::FragmentBasePackRef]) -> usize {
+pub(super) fn update_live_ids(
+    live: &mut RoaringBitmap,
+    actions: &[pb::FragmentDeltaAction],
+) -> Result<()> {
+    for act in actions {
+        let id_u32 = u32::try_from(act.fragment_id).map_err(|_| {
+            Error::corrupt_file_named("manifest_lsm", "fragment_id exceeds u32::MAX")
+        })?;
+        match &act.action {
+            Some(pb::fragment_delta_action::Action::UpsertFragment(_)) => {
+                live.insert(id_u32);
+            }
+            Some(pb::fragment_delta_action::Action::RemoveFragment(_)) => {
+                live.remove(id_u32);
+            }
+            Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_)) | None => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn frag_bucket_id(frag_id: u64, l2_packs: &[pb::FragmentBasePackRef]) -> usize {
     let pos = l2_packs.partition_point(|p| p.max_fragment_id < frag_id);
     if pos < l2_packs.len() && frag_id >= l2_packs[pos].min_fragment_id {
         pos * 2 + 1

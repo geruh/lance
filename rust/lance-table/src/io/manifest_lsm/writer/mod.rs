@@ -163,6 +163,15 @@ impl LsmConfig {
         self.max_decoded_compaction_bytes.max(1)
     }
 
+    // Rebuilding uses a full snapshot, like an overwrite. Respect explicit
+    // limits on memory or incremental I/O rather than bypassing them.
+    fn can_rebuild_fragments(&self, err: &Error) -> bool {
+        self.effective_decoded_budget() >= DEFAULT_MAX_DECODED_COMPACTION_BYTES
+            && (self.max_compaction_bytes == 0 || self.is_full_drain())
+            && matches!(err, Error::NotSupported { source, .. }
+                if source.is::<super::arrow_leaf::DecodedBudgetExceeded>())
+    }
+
     pub fn target_pack_entries(&self) -> usize {
         self.leaf_entries.saturating_mul(self.sst_leaves).max(1)
     }

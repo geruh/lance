@@ -37,12 +37,13 @@ pub(crate) fn maintenance_required_error(message: String) -> Error {
 }
 
 pub use codec::{
-    LayoutDictBuilder, LayoutDictResolver, action_visible_rows_delta, apply_frag_action_to_state,
-    apply_idx_action_to_state, coalesce_frag_actions, decode_index_metadata_bytes,
-    decode_roaring_bitmap_strict, encode_fragment_delta, encode_index_metadata,
-    encode_roaring_bitmap, fragment_physical_rows, fragment_visible_rows, index_metadata_to_pb,
-    index_sort_key, make_remove_frag_action, make_remove_idx_action, make_replace_deletion_action,
-    make_upsert_frag_action, make_upsert_idx_action, pb_fragment_visible_rows, validate_index_key,
+    FragmentLsmCounts, LayoutDictBuilder, LayoutDictResolver, action_visible_rows_delta,
+    apply_frag_action_to_state, apply_idx_action_to_state, coalesce_frag_actions,
+    decode_index_metadata_bytes, decode_roaring_bitmap_strict, encode_fragment_delta,
+    encode_index_metadata, encode_roaring_bitmap, fragment_lsm_counts, fragment_physical_rows,
+    fragment_visible_rows, index_metadata_to_pb, index_sort_key, make_remove_frag_action,
+    make_remove_idx_action, make_replace_deletion_action, make_upsert_frag_action,
+    make_upsert_idx_action, pb_fragment_visible_rows, validate_index_key,
 };
 pub use sst::{
     CachedFragmentDeltaMeta, CachedIndexMeta, DEFAULT_LEAF_ENTRIES, DEFAULT_SST_CACHE_BYTES,

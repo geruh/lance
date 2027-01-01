@@ -6,6 +6,7 @@
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_io::storage::{Path, Storage};
+use roaring::RoaringBitmap;
 
 use crate::feature_flags::{CoveringContract, tracks_index_minor_versions};
 use crate::format::manifest_lsm::LsmDomain;
@@ -17,25 +18,27 @@ use super::super::{
     maintenance_required_error, read_frag_l0_actions, read_idx_l0_actions, rebind_frag_root,
     rebind_idx_root, validate_superblock_base_id,
 };
+use super::l2::{cleanup_staged_paths, selective_l2_frag_compaction};
 use super::select::{
     RangeKey, blocked_packs_for_coalesce, check_frag_compaction_budget, check_l1_merge_budget,
-    classify_l1_ranges, find_coalesce_groups, select_frag_compaction_candidates,
+    classify_l1_part, classify_l1_ranges, find_coalesce_groups, select_frag_compaction_candidates,
     total_frag_l1_run_bytes,
 };
 use super::{
     FragmentMembership, MAX_L1_BYTES, MAX_L1_PARTITIONS, MAX_PENDING_RUNS, PlannedCompaction,
     check_frag_run_budget, check_idx_run_budget, compute_root_live_fragment_ids,
-    count_frag_l1_buckets, prepare_partitioned_frag_l1, put_prepared_frag_l1,
+    count_frag_l1_buckets, frag_bucket_id, prepare_partitioned_frag_l1, put_prepared_frag_l1,
+    update_live_ids,
 };
 use crate::io::manifest_lsm::arrow_leaf::PrefixBudget;
 use crate::io::manifest_lsm::codec::{
     encode_index_metadata, encode_roaring_bitmap, index_sort_key,
 };
 use crate::io::manifest_lsm::sst::{
-    prepare_frag_base_packs, prepare_idx_delta_pack, write_idx_base_packs,
+    prepare_frag_base_packs, prepare_idx_delta_pack, put_prepared_frag_base, write_idx_base_packs,
 };
 use crate::io::manifest_lsm::store::{
-    LSM_READ_CONCURRENCY, LsmManifestReader, coalesce_action_list, join_relative_path,
+    LSM_READ_CONCURRENCY, LsmManifestReader, coalesce_action_list,
 };
 
 pub async fn plan_l0_flush_to_l1(
@@ -54,8 +57,16 @@ pub async fn plan_l0_flush_to_l1(
         domain,
         config,
         true,
+        &mut Vec::new(),
     )
     .await
+}
+
+fn extend_seq_range(range: &mut Option<(u64, u64)>, min_seq: u64, max_seq: u64) {
+    *range = Some(match *range {
+        Some((cur_min, cur_max)) => (cur_min.min(min_seq), cur_max.max(max_seq)),
+        None => (min_seq, max_seq),
+    });
 }
 
 /// Plan a single-domain metadata compaction for `LsmDomain::Frag` or `LsmDomain::Idx`.
@@ -67,7 +78,8 @@ pub async fn plan_domain_compaction(
     domain: LsmDomain,
     config: &LsmConfig,
 ) -> Result<Option<PlannedCompaction>> {
-    plan_domain_compaction_impl(
+    let mut staged = Vec::new();
+    let result = plan_domain_compaction_impl(
         object_store,
         base_path,
         reader,
@@ -75,8 +87,27 @@ pub async fn plan_domain_compaction(
         domain,
         config,
         false,
+        &mut staged,
     )
+    .await;
+    let Err(err) = &result else { return result };
+    cleanup_staged_paths(object_store, base_path, &staged).await;
+    if domain != LsmDomain::Frag || !config.can_rebuild_fragments(err) {
+        return result;
+    }
+
+    // Old runs can each have one very large page. Retrying the same merge
+    // serially still pins one page per run. Repack just the fragment domain
+    // from the original snapshot, using the usual publication preconditions.
+    Box::pin(rebuild_fragment_base(
+        object_store,
+        base_path,
+        reader,
+        snapshot_manifest,
+        config,
+    ))
     .await
+    .map(Some)
 }
 
 /// An L1 merge starts at the L2 base, before any of the runs covered by the
@@ -145,6 +176,79 @@ async fn cancel_l1_insert_removals(
     Ok(())
 }
 
+async fn rebuild_fragment_base(
+    object_store: &Storage,
+    base_path: &Path,
+    reader: &LsmManifestReader,
+    manifest: &Manifest,
+    config: &LsmConfig,
+) -> Result<PlannedCompaction> {
+    let lsm = manifest.manifest_lsm.as_ref().expect("LSM compaction");
+    let loaded = reader.load_superblock(manifest).await?;
+    let orig_root = loaded.superblock.fragment_root.as_ref();
+    let from_seq = orig_root.map_or(0, |r| r.materialized_seq);
+    let runs = orig_root.map_or(&[][..], |r| r.l1_runs.as_slice());
+    let merge = CompactMerge {
+        min_seq: runs.first().map_or(0, |r| r.min_seq),
+        max_seq: runs.last().map_or(0, |r| r.max_seq),
+    };
+    let fragments = reader.resolve_all_fragments(manifest).await?;
+    let prefix = lsm.fragment_l0_tail.clone();
+    let flush = prefix.last().map(|e| CompactFlush {
+        from_seq,
+        to_seq: e.seq,
+    });
+    let mut live = RoaringBitmap::new();
+    for frag in &fragments {
+        live.insert(u32::try_from(frag.id).map_err(|_| {
+            Error::corrupt_file_named("manifest_lsm", "fragment ID exceeds u32::MAX")
+        })?);
+    }
+    let mut root = pb::FragmentDomainRoot {
+        materialized_seq: flush.map_or(from_seq, |f| f.to_seq),
+        live_fragment_ids: if live.is_empty() {
+            Vec::new()
+        } else {
+            encode_roaring_bitmap(&live)?
+        },
+        ..Default::default()
+    };
+    let packs = prepare_frag_base_packs(&fragments, config.leaf_entries, config.sst_leaves, 0)?;
+    drop(fragments);
+    let mut staged_paths = Vec::new();
+    (root.l2_packs, root.l2_leaves) = match put_prepared_frag_base(
+        object_store,
+        base_path,
+        packs,
+        Some(reader.cache()),
+        Some(&mut staged_paths),
+    )
+    .await
+    {
+        Ok(written) => written,
+        Err(err) => {
+            cleanup_staged_paths(object_store, base_path, &staged_paths).await;
+            return Err(err);
+        }
+    };
+    Ok(PlannedCompaction {
+        domain: LsmDomain::Frag,
+        flush,
+        merge: Some(merge),
+        read_version: manifest.version,
+        inline_superblock_bytes: config.inline_superblock_bytes,
+        expected_sb_base_id: loaded.effective_base_id,
+        expected_frag_root: orig_root.cloned(),
+        expected_idx_root: None,
+        expected_frag_l0_prefix: prefix,
+        expected_idx_l0_prefix: Vec::new(),
+        new_frag_root: Some(root),
+        new_idx_root: None,
+        staged_paths,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn plan_domain_compaction_impl(
     object_store: &Storage,
     base_path: &Path,
@@ -153,6 +257,7 @@ async fn plan_domain_compaction_impl(
     domain: LsmDomain,
     config: &LsmConfig,
     l0_flush_only: bool,
+    staged_paths: &mut Vec<String>,
 ) -> Result<Option<PlannedCompaction>> {
     let Some(lsm) = &snapshot_manifest.manifest_lsm else {
         return Ok(None);
@@ -262,7 +367,6 @@ async fn plan_domain_compaction_impl(
             let live_before = compute_root_live_fragment_ids(&root)?;
             let mut live_after = live_before.clone();
 
-            let mut staged_paths = Vec::new();
             let decoded_limit = config.effective_decoded_budget();
             let in_full_drain = config.is_full_drain();
             let l0_actions = read_frag_l0_actions(
@@ -279,9 +383,10 @@ async fn plan_domain_compaction_impl(
             let mut l2_packs = root.l2_packs.clone();
             let mut l2_leaves = root.l2_leaves.clone();
             let mut inline_frags_remaining = root.inline_fragments.clone();
+            let mut inline_live_ids: Option<RoaringBitmap> = None;
             let pending_inline_packs = if !inline_frags_remaining.is_empty()
                 && l2_packs.is_empty()
-                && root.l1_runs.is_empty()
+                && (!l0_flush_only || root.l1_runs.is_empty())
             {
                 let mut sorted_inline: Vec<Fragment> = inline_frags_remaining
                     .iter()
@@ -289,6 +394,17 @@ async fn plan_domain_compaction_impl(
                     .map(Fragment::try_from)
                     .collect::<Result<Vec<_>>>()?;
                 sorted_inline.sort_by_key(|f| f.id);
+                let mut bm = RoaringBitmap::new();
+                for f in &sorted_inline {
+                    let id_u32 = u32::try_from(f.id).map_err(|_| {
+                        Error::corrupt_file_named(
+                            "manifest_lsm",
+                            "inline fragment ID exceeds u32::MAX",
+                        )
+                    })?;
+                    bm.insert(id_u32);
+                }
+                inline_live_ids = Some(bm);
                 let prepared = prepare_frag_base_packs(
                     &sorted_inline,
                     config.leaf_entries,
@@ -304,6 +420,62 @@ async fn plan_domain_compaction_impl(
             };
 
             let mut l1_runs = root.l1_runs.clone();
+            let mut merge_read_range: Option<(u64, u64)> = None;
+            if let Some(mut live_at_l1) = inline_live_ids
+                && let Some(last_cross) = l1_runs.iter().rposition(|run| {
+                    run.partitions.iter().any(|p| {
+                        frag_bucket_id(p.min_fragment_id, &l2_packs)
+                            != frag_bucket_id(p.max_fragment_id, &l2_packs)
+                    })
+                })
+            {
+                for run in &mut l1_runs[..=last_cross] {
+                    let mut read_this_run = false;
+                    for part in std::mem::take(&mut run.partitions) {
+                        let crosses = frag_bucket_id(part.min_fragment_id, &l2_packs)
+                            != frag_bucket_id(part.max_fragment_id, &l2_packs);
+                        if !crosses && part.added_fragments == 0 && part.removed_fragments == 0 {
+                            run.partitions.push(part);
+                            continue;
+                        }
+                        let budget = PrefixBudget::tracked(decoded_limit, in_full_drain);
+                        let actions = reader
+                            .read_all_frag_delta_sst_with_budget(
+                                snapshot_manifest,
+                                None,
+                                &part,
+                                false,
+                                Some(&budget),
+                            )
+                            .await?;
+                        read_this_run = true;
+                        if crosses {
+                            let prepared = prepare_partitioned_frag_l1(
+                                &actions,
+                                &l2_packs,
+                                config.leaf_entries,
+                                FragmentMembership::BeforeFlush(&live_at_l1),
+                            )?;
+                            run.partitions.extend(
+                                put_prepared_frag_l1(
+                                    prepared,
+                                    object_store,
+                                    base_path,
+                                    staged_paths,
+                                    Some(reader.cache()),
+                                )
+                                .await?,
+                            );
+                        } else {
+                            run.partitions.push(part);
+                        }
+                        update_live_ids(&mut live_at_l1, &actions)?;
+                    }
+                    if read_this_run {
+                        extend_seq_range(&mut merge_read_range, run.min_seq, run.max_seq);
+                    }
+                }
+            }
             let mut coalesced_l0 = if !l0_actions.is_empty() {
                 coalesce_action_list(l0_actions)?
             } else {
@@ -311,21 +483,7 @@ async fn plan_domain_compaction_impl(
             };
 
             // Update `live_after` and omit cancelling insert+remove pairs for IDs absent before interval.
-            for act in &coalesced_l0 {
-                let id_u32 = u32::try_from(act.fragment_id).map_err(|_| {
-                    Error::corrupt_file_named("manifest_lsm", "fragment_id exceeds u32::MAX")
-                })?;
-                match &act.action {
-                    Some(pb::fragment_delta_action::Action::UpsertFragment(_)) => {
-                        live_after.insert(id_u32);
-                    }
-                    Some(pb::fragment_delta_action::Action::RemoveFragment(_)) => {
-                        live_after.remove(id_u32);
-                    }
-                    Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_)) => {}
-                    None => {}
-                }
-            }
+            update_live_ids(&mut live_after, &coalesced_l0)?;
             super::drop_cancelled_removals(&mut coalesced_l0, &live_before);
 
             if !l0_flush_only && coalesced_l0.is_empty() {
@@ -379,20 +537,14 @@ async fn plan_domain_compaction_impl(
 
             let materialized_inline = pending_inline_packs.is_some();
             if let Some(prepared) = pending_inline_packs {
-                let mut new_packs = Vec::with_capacity(prepared.len());
-                let mut new_leaves = Vec::new();
-                for p in prepared {
-                    let obj = p.pack_ref.object.as_ref().expect("prepared object");
-                    let full_path = join_relative_path(base_path, &obj.relative_path)?;
-                    object_store.put(&full_path, &p.bytes).await?;
-                    let key = reader.cache().scope_key(object_store, &full_path);
-                    reader.cache().insert_pack_dict(key, p.dict);
-                    staged_paths.push(obj.relative_path.clone());
-                    new_packs.push(p.pack_ref);
-                    new_leaves.extend(p.leaves);
-                }
-                l2_packs = new_packs;
-                l2_leaves = new_leaves;
+                (l2_packs, l2_leaves) = put_prepared_frag_base(
+                    object_store,
+                    base_path,
+                    prepared,
+                    Some(reader.cache()),
+                    Some(staged_paths),
+                )
+                .await?;
             }
             let direct_l1_merge =
                 !l0_flush_only && !in_full_drain && !prepared_l0_l1.is_empty() && {
@@ -417,6 +569,10 @@ async fn plan_domain_compaction_impl(
                 coalesced_l0 = Vec::new();
             }
 
+            // For a full drain with no older runs or gap inserts, every new
+            // partition is consumed immediately. Retain the small encoded input
+            // until the rewrite finishes, including any serial retry.
+            let mut transient = std::collections::HashMap::new();
             let mut l1_merge_bytes = None;
             if direct_l1_merge {
                 // Merge existing L1 runs + incoming L0 directly in memory without writing a
@@ -429,14 +585,38 @@ async fn plan_domain_compaction_impl(
                 );
                 l1_merge_bytes = Some(total_bytes);
             } else if !prepared_l0_l1.is_empty() {
-                let partitions = put_prepared_frag_l1(
-                    prepared_l0_l1,
-                    object_store,
-                    base_path,
-                    &mut staged_paths,
-                    Some(reader.cache()),
-                )
-                .await?;
+                let partitions = if in_full_drain
+                    && !l0_flush_only
+                    && l1_runs.is_empty()
+                    && prepared_l0_l1.iter().map(|p| p.bytes.len()).sum::<usize>()
+                        <= decoded_limit / 8
+                    && prepared_l0_l1.iter().all(|p| {
+                        matches!(
+                            classify_l1_part(&l2_packs, &p.pack_ref).0,
+                            RangeKey::Pack(_)
+                        )
+                    }) {
+                    let mut partitions = Vec::with_capacity(prepared_l0_l1.len());
+                    for p in prepared_l0_l1 {
+                        let obj = p
+                            .pack_ref
+                            .object
+                            .as_ref()
+                            .ok_or_else(|| Error::internal("missing prepared L1 object"))?;
+                        transient.insert(obj.relative_path.clone(), bytes::Bytes::from(p.bytes));
+                        partitions.push(p.pack_ref);
+                    }
+                    partitions
+                } else {
+                    put_prepared_frag_l1(
+                        prepared_l0_l1,
+                        object_store,
+                        base_path,
+                        staged_paths,
+                        Some(reader.cache()),
+                    )
+                    .await?
+                };
                 if !partitions.is_empty() {
                     l1_runs.push(pb::FragmentL1Run {
                         min_seq: min_l0_seq,
@@ -446,16 +626,42 @@ async fn plan_domain_compaction_impl(
                 }
             }
 
-            let mut merge_read_range: Option<(u64, u64)> = None;
-            let l2_changed = materialized_inline;
+            let mut l2_changed = materialized_inline;
             let (new_l2_packs, new_l2_leaves, mut new_l1_runs) = if l0_flush_only || direct_l1_merge
             {
                 (l2_packs, l2_leaves, l1_runs)
             } else {
-                if !in_full_drain && l1_runs.len() >= config.max_l1_runs.max(2) {
-                    l1_merge_bytes = Some(total_frag_l1_run_bytes(&l1_runs));
+                let (next_packs, next_leaves, next_l1, l2_merge_range, l2_rewrote) =
+                    selective_l2_frag_compaction(
+                        object_store,
+                        base_path,
+                        reader,
+                        snapshot_manifest,
+                        None,
+                        l2_packs,
+                        l2_leaves,
+                        l1_runs,
+                        &transient,
+                        config,
+                        staged_paths,
+                    )
+                    .await?;
+                if !transient.is_empty() && !next_l1.is_empty() {
+                    return Err(Error::internal(
+                        "full drain retained transient L1 partitions",
+                    ));
                 }
-                (l2_packs, l2_leaves, l1_runs)
+                if let Some((min_s, max_s)) = l2_merge_range {
+                    extend_seq_range(&mut merge_read_range, min_s, max_s);
+                }
+                l2_changed |= l2_rewrote;
+                let made_l2_progress = l2_merge_range.is_some() || l2_rewrote;
+
+                if !in_full_drain && !made_l2_progress && next_l1.len() >= config.max_l1_runs.max(2)
+                {
+                    l1_merge_bytes = Some(total_frag_l1_run_bytes(&next_l1));
+                }
+                (next_packs, next_leaves, next_l1)
             };
 
             if let Some(total_bytes) = l1_merge_bytes {
@@ -468,7 +674,7 @@ async fn plan_domain_compaction_impl(
                 } else {
                     new_l1_runs.last().map_or(to_seq, |run| run.max_seq)
                 };
-                merge_read_range = Some((min_seq, max_seq));
+                extend_seq_range(&mut merge_read_range, min_seq, max_seq);
                 let merge_budget = PrefixBudget::tracked(decoded_limit, false);
                 let mut part_futs = Vec::with_capacity(frag_l1_partition_count(&new_l1_runs));
                 for part in new_l1_runs.iter().flat_map(|run| &run.partitions) {
@@ -520,7 +726,7 @@ async fn plan_domain_compaction_impl(
                     prepared_merged,
                     object_store,
                     base_path,
-                    &mut staged_paths,
+                    staged_paths,
                     Some(reader.cache()),
                 )
                 .await?;
@@ -581,7 +787,7 @@ async fn plan_domain_compaction_impl(
                     live_fragment_ids,
                 }),
                 new_idx_root: None,
-                staged_paths,
+                staged_paths: std::mem::take(staged_paths),
             }))
         }
         LsmDomain::Idx => {
