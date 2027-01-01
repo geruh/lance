@@ -10,7 +10,13 @@ pub mod codec;
 pub mod sst;
 pub mod store;
 
-pub use store::{LsmBaseResolver, UriBaseResolver};
+pub use sst::{
+    LsmReadDiagnostics, LsmReadDiagnosticsSnapshot, SstCache, SstCachePoolStats, SstCacheStats,
+};
+pub use store::{
+    LoadedSuperblock, LsmBaseResolver, LsmManifestReader, LsmReachableFiles, META_DIR,
+    UriBaseResolver,
+};
 
 /// Error prefix returned when Manifest LSM backpressure requires maintenance.
 pub const MAINTENANCE_REQUIRED_PREFIX: &str = "Metadata maintenance required";
