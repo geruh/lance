@@ -4,6 +4,7 @@
 //! Write, cutover, commit, and per-domain metadata compaction for Manifest LSM
 //! manifests.
 
+mod commit;
 mod compaction;
 
 use std::collections::{BTreeMap, HashMap};
@@ -28,6 +29,10 @@ pub(super) use super::maintenance_required_error;
 pub use super::sst::DEFAULT_MAX_DECODED_COMPACTION_BYTES;
 pub use super::{MAINTENANCE_REQUIRED_PREFIX, is_maintenance_required_error};
 
+pub use commit::{
+    build_lsm_commit_manifest, cutover_flat_to_lsm, cutover_flat_to_lsm_with_cache,
+    rewrite_lsm_shallow_clone_indices,
+};
 pub use compaction::{
     PlannedCompaction, build_compacted_manifest, build_compacted_manifest_with_cache,
     plan_l0_flush_to_l1, validate_compaction_preconditions,
