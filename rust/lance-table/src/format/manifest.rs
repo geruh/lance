@@ -20,10 +20,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
+use super::manifest_lsm::{LsmSuperblockLocation, ManifestLsmMetadata};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
-use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
 use crate::feature_flags::{
-    FLAG_MANIFEST_LSM, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+    COVERING_FLAGS, FLAG_DELETION_FILE_PATHS, FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS,
+    FLAG_MANIFEST_LSM, FLAG_SPILLED_ROW_LINEAGE, FLAG_STABLE_ROW_IDS,
+    FLAG_UNSTABLE_DATA_OVERLAY_FILES, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS,
+    has_deprecated_v2_feature_flag,
 };
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -131,6 +134,9 @@ pub struct Manifest {
     /// Encoded bytes of `fragments`, reused when this manifest, or one derived
     /// from it, is written. Ignored by equality.
     encoded_fragments: EncodedFragmentCache,
+
+    /// Manifest LSM metadata extension (present iff `FLAG_MANIFEST_LSM` is set).
+    pub manifest_lsm: Option<Box<ManifestLsmMetadata>>,
 }
 
 impl Projectable for Manifest {
@@ -141,6 +147,9 @@ impl Projectable for Manifest {
     fn supports_list_element_pruning(&self) -> bool {
         // Overlays splice list values atomically. An automatically narrowed
         // base list would not match the overlay's full element type.
+        if self.is_lsm() {
+            return self.reader_feature_flags & FLAG_UNSTABLE_DATA_OVERLAY_FILES == 0;
+        }
         self.fragments
             .iter()
             .all(|fragment| fragment.overlays.is_empty())
@@ -223,11 +232,8 @@ impl Manifest {
     ///
     /// Reader feature flag bit 12 ([`FLAG_MANIFEST_LSM`]) is the bit the format
     /// assigns to that layout: `fragments` is empty, `index_section` is absent,
-    /// and metadata lives in `manifest_lsm`. This runtime does not keep the LSM
-    /// metadata. Readers reject the flag, and decoding a manifest drops the
-    /// field, so the value here is only that reader bit. The same bit on the
-    /// writer flags is the writer requirement and does not by itself relocate
-    /// the records.
+    /// and metadata lives in `manifest_lsm`. The same bit on the writer flags is
+    /// the writer requirement and does not by itself relocate the records.
     pub fn uses_manifest_lsm(&self) -> bool {
         self.reader_feature_flags & FLAG_MANIFEST_LSM != 0
     }
@@ -272,6 +278,7 @@ impl Manifest {
             clustering: Vec::new(),
             max_clustering_id: 0,
             encoded_fragments: EncodedFragmentCache::default(),
+            manifest_lsm: None,
         }
     }
 
@@ -313,6 +320,7 @@ impl Manifest {
             clustering: previous.clustering.clone(),
             max_clustering_id: previous.max_clustering_id,
             encoded_fragments: EncodedFragmentCache::default(),
+            manifest_lsm: None,
         }
     }
 
@@ -349,6 +357,113 @@ impl Manifest {
             })
             .collect::<Vec<_>>();
 
+        let cloned_lsm = self.manifest_lsm.as_ref().map(|lsm| {
+            let mut cloned = lsm.clone();
+            let stamp_obj = |obj: &mut pb::RelativeObjectRef| {
+                if obj.base_id.is_none() {
+                    obj.base_id = Some(ref_base_id);
+                }
+            };
+            match &mut cloned.superblock {
+                LsmSuperblockLocation::External(obj) => stamp_obj(obj),
+                LsmSuperblockLocation::Inline(sb) => {
+                    if let Some(frag_root) = &mut sb.fragment_root {
+                        for frag in &mut frag_root.inline_fragments {
+                            for file in &mut frag.files {
+                                if file.base_id.is_none() {
+                                    file.base_id = Some(ref_base_id);
+                                }
+                            }
+                            for overlay in &mut frag.overlays {
+                                if let Some(df) = &mut overlay.data_file
+                                    && df.base_id.is_none()
+                                {
+                                    df.base_id = Some(ref_base_id);
+                                }
+                            }
+                            if let Some(del) = &mut frag.deletion_file
+                                && del.base_id.is_none()
+                            {
+                                del.base_id = Some(ref_base_id);
+                            }
+                        }
+                        for pack in &mut frag_root.l2_packs {
+                            if let Some(obj) = &mut pack.object {
+                                stamp_obj(obj);
+                            }
+                        }
+                        for run in &mut frag_root.l1_runs {
+                            for sst in &mut run.partitions {
+                                if let Some(obj) = &mut sst.object {
+                                    stamp_obj(obj);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(idx_root) = &mut sb.index_root {
+                        for idx in &mut idx_root.inline_index_metadata {
+                            if idx.base_id.is_none() {
+                                idx.base_id = Some(ref_base_id);
+                            }
+                        }
+                        for pack in &mut idx_root.l2_packs {
+                            if let Some(obj) = &mut pack.object {
+                                stamp_obj(obj);
+                            }
+                        }
+                        for run in &mut idx_root.l1_runs {
+                            for sst in &mut run.partitions {
+                                if let Some(obj) = &mut sst.object {
+                                    stamp_obj(obj);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for entry in &mut cloned.fragment_l0_tail {
+                match &mut entry.payload {
+                    Some(pb::fragment_l0_entry::Payload::SpilledPack(pack)) => {
+                        if let Some(obj) = &mut pack.object {
+                            stamp_obj(obj);
+                        }
+                    }
+                    Some(pb::fragment_l0_entry::Payload::InlineDelta(delta)) => {
+                        for action in &mut delta.actions {
+                            super::manifest_lsm::stamp_action_base_id(action, Some(ref_base_id));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            for entry in &mut cloned.index_l0_tail {
+                match &mut entry.payload {
+                    Some(pb::index_l0_entry::Payload::SpilledPack(pack)) => {
+                        if let Some(obj) = &mut pack.object {
+                            stamp_obj(obj);
+                        }
+                    }
+                    Some(pb::index_l0_entry::Payload::InlineDelta(delta)) => {
+                        for action in &mut delta.actions {
+                            super::manifest_lsm::stamp_idx_action_base_id(action, ref_base_id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            cloned
+        });
+        let lsm_carry_flags = if cloned_lsm.is_some() {
+            FLAG_MANIFEST_LSM
+                | FLAG_DELETION_FILES
+                | FLAG_INLINE_DELETIONS
+                | FLAG_DELETION_FILE_PATHS
+                | FLAG_UNSTABLE_DATA_OVERLAY_FILES
+                | FLAG_SPILLED_ROW_LINEAGE
+        } else {
+            0
+        };
+
         Self {
             schema: self.schema.clone(),
             table_uuid: self.table_uuid,
@@ -375,9 +490,9 @@ impl Manifest {
             // whose rows were all deleted would lose them and stop assigning ids
             // from `next_row_id`.
             reader_feature_flags: self.reader_feature_flags
-                & (COVERING_FLAGS | STICKY_READER_FLAGS | FLAG_STABLE_ROW_IDS),
+                & (COVERING_FLAGS | STICKY_READER_FLAGS | FLAG_STABLE_ROW_IDS | lsm_carry_flags),
             writer_feature_flags: self.writer_feature_flags
-                & (COVERING_FLAGS | STICKY_WRITER_FLAGS | FLAG_STABLE_ROW_IDS),
+                & (COVERING_FLAGS | STICKY_WRITER_FLAGS | FLAG_STABLE_ROW_IDS | lsm_carry_flags),
             max_fragment_id: self.max_fragment_id,
             max_allocated_field_id: self.max_allocated_field_id,
             transaction_file: (!transaction_file.is_empty()).then_some(transaction_file),
@@ -398,7 +513,21 @@ impl Manifest {
             clustering: self.clustering.clone(),
             max_clustering_id: self.max_clustering_id,
             encoded_fragments: EncodedFragmentCache::default(),
+            manifest_lsm: cloned_lsm,
         }
+    }
+
+    /// Returns true if this manifest uses the Manifest LSM format.
+    pub fn is_lsm(&self) -> bool {
+        self.manifest_lsm.is_some()
+    }
+
+    /// Clear inline flat fragments and their derived offset/encoding caches
+    /// when externalizing fragments into Manifest LSM metadata.
+    pub fn clear_fragments_for_lsm(&mut self) {
+        self.fragments = Arc::new(Vec::new());
+        self.fragment_offsets = compute_fragment_offsets(&[]);
+        self.encoded_fragments = EncodedFragmentCache::default();
     }
 
     /// Encoded `pb::DataFragment` bytes of `fragments`, by position, if the
@@ -659,13 +788,23 @@ impl Manifest {
     }
 
     /// Activate non-reusable field IDs at the maximum ID visible in this snapshot.
+    ///
+    /// Reads `self.fragments` only; must be called only on a Flat or fully
+    /// hydrated manifest, never on an unhydrated Manifest LSM pointer.
     pub fn activate_non_reusable_field_ids(&mut self) {
+        debug_assert!(
+            !self.is_lsm(),
+            "Manifest::activate_non_reusable_field_ids must not be called on an unhydrated Manifest LSM pointer"
+        );
         if self.max_allocated_field_id.is_none() {
             self.max_allocated_field_id = Some(self.max_referenced_field_id());
         }
     }
 
     /// Advance the persistent field-ID high-water mark to cover this manifest.
+    ///
+    /// Reads `self.fragments` only; must be called only on a Flat or fully
+    /// hydrated manifest, never on an unhydrated Manifest LSM pointer.
     pub fn update_max_field_id(&mut self) {
         let max_referenced_field_id = self.max_referenced_field_id();
         if let Some(max_allocated_field_id) = &mut self.max_allocated_field_id {
@@ -751,6 +890,19 @@ impl Manifest {
     /// - total_deletion_file_rows: Total number of deleted rows in deletion files
     /// - total_rows: Total number of rows in the dataset
     pub fn summary(&self) -> ManifestSummary {
+        if let Some(lsm) = &self.manifest_lsm {
+            let total_rows = lsm.visible_rows;
+            let total_data_file_rows = lsm.total_rows;
+            return ManifestSummary {
+                total_fragments: lsm.total_fragments,
+                total_data_files: lsm.total_data_files,
+                total_files_size: lsm.total_data_file_bytes,
+                total_deletion_files: lsm.total_deletion_files,
+                total_data_file_rows,
+                total_deletion_file_rows: total_data_file_rows.saturating_sub(total_rows),
+                total_rows,
+            };
+        }
         // Calculate total fragments
         let mut summary =
             self.fragments
@@ -1431,6 +1583,41 @@ impl TryFrom<pb::Manifest> for Manifest {
             }),
             _ => None,
         };
+        let manifest_lsm = p
+            .manifest_lsm
+            .map(ManifestLsmMetadata::try_from)
+            .transpose()?
+            .map(Box::new);
+        let has_lsm_reader = p.reader_feature_flags & FLAG_MANIFEST_LSM != 0;
+        let has_lsm_writer = p.writer_feature_flags & FLAG_MANIFEST_LSM != 0;
+        if has_lsm_reader != has_lsm_writer {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "Manifest has only one of the Manifest LSM reader and writer feature bits set",
+            ));
+        }
+        if has_lsm_reader != manifest_lsm.is_some() {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "Manifest FLAG_MANIFEST_LSM and manifest_lsm payload must occur together",
+            ));
+        }
+        if let Some(lsm) = &manifest_lsm {
+            if !p.fragments.is_empty() {
+                return Err(Error::corrupt_file_named(
+                    "manifest",
+                    "Manifest with FLAG_MANIFEST_LSM must have empty flat fragments list",
+                ));
+            }
+            if p.index_section.is_some() {
+                return Err(Error::corrupt_file_named(
+                    "manifest",
+                    "Manifest with FLAG_MANIFEST_LSM must not have a flat index_section",
+                ));
+            }
+            lsm.validate(p.version, p.max_fragment_id)?;
+        }
+
         let mut interner = DataFileFieldInterner::default();
         let fragments = Arc::new(
             p.fragments
@@ -1517,6 +1704,7 @@ impl TryFrom<pb::Manifest> for Manifest {
                 .map(ClusteringDefinition::try_from)
                 .collect::<Result<Vec<_>>>()?,
             max_clustering_id: p.max_clustering_id,
+            manifest_lsm,
         })
     }
 }
@@ -1544,14 +1732,16 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
         })
     };
     let fields_with_meta: FieldsWithMeta = (&m.schema).into();
+    let fields = fields_with_meta.fields.0;
+    let schema_metadata = m
+        .schema
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
+        .collect();
     pb::Manifest {
-        fields: fields_with_meta.fields.0,
-        schema_metadata: m
-            .schema
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
-            .collect(),
+        fields,
+        schema_metadata,
         version: m.version,
         branch: m.branch.clone(),
         clustering: m.clustering.iter().map(pb::Clustering::from).collect(),
@@ -1567,7 +1757,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
                 build_metadata: wv.build_metadata.clone(),
             }),
         fragments: vec![],
-        manifest_lsm: None,
+        manifest_lsm: m.manifest_lsm.as_deref().map(pb::ManifestLsmMetadata::from),
         table_metadata: m.table_metadata.clone(),
         version_aux_data: m.version_aux_data as u64,
         index_section: m.index_section.map(|i| i as u64),
@@ -2660,6 +2850,36 @@ mod tests {
         assert_eq!(inline_summary.total_deletion_file_rows, 10);
         assert_eq!(inline_summary.total_data_file_rows, 50);
         assert_eq!(inline_summary.total_deletion_files, 0);
+
+        // Manifest LSM returns all summary fields directly from ManifestLsmMetadata.
+        let mut lsm_manifest = Manifest::new(
+            manifest_with_inline_deletion.schema,
+            Arc::new(vec![]),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        lsm_manifest.reader_feature_flags |= FLAG_MANIFEST_LSM;
+        lsm_manifest.writer_feature_flags |= FLAG_MANIFEST_LSM;
+        lsm_manifest.manifest_lsm = Some(Box::new(ManifestLsmMetadata {
+            format_version: crate::format::MANIFEST_LSM_FORMAT_VERSION,
+            total_fragments: 3,
+            total_rows: 100,
+            visible_rows: 85,
+            total_data_files: 5,
+            total_data_file_bytes: 12_345,
+            total_deletion_files: 2,
+            superblock: crate::format::LsmSuperblockLocation::Inline(Box::default()),
+            fragment_l0_tail: vec![],
+            index_l0_tail: vec![],
+        }));
+        let lsm_summary = lsm_manifest.summary();
+        assert_eq!(lsm_summary.total_fragments, 3);
+        assert_eq!(lsm_summary.total_data_files, 5);
+        assert_eq!(lsm_summary.total_files_size, 12_345);
+        assert_eq!(lsm_summary.total_deletion_files, 2);
+        assert_eq!(lsm_summary.total_data_file_rows, 100);
+        assert_eq!(lsm_summary.total_deletion_file_rows, 15);
+        assert_eq!(lsm_summary.total_rows, 85);
 
         //Just verify the transformation is OK
         let stats_map: BTreeMap<String, String> = deletion_summary.into();

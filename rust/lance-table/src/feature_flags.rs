@@ -1224,6 +1224,27 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
             "Manifest has the deletion file paths reader feature bit set without the writer feature bit",
         ));
     }
+    let has_lsm_flag = manifest.reader_feature_flags & FLAG_MANIFEST_LSM != 0;
+    if has_lsm_flag != manifest.manifest_lsm.is_some() {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "Manifest FLAG_MANIFEST_LSM and manifest_lsm payload must occur together",
+        ));
+    }
+    if has_lsm_flag {
+        if !manifest.fragments.is_empty() {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "Manifest with FLAG_MANIFEST_LSM must have empty flat fragments list",
+            ));
+        }
+        if manifest.index_section.is_some() {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "Manifest with FLAG_MANIFEST_LSM must not have a flat index_section",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2142,6 +2163,18 @@ mod tests {
         let mut source = empty_manifest();
         source.reader_feature_flags = FLAG_MANIFEST_LSM;
         source.writer_feature_flags = FLAG_MANIFEST_LSM;
+        source.manifest_lsm = Some(Box::new(crate::format::manifest_lsm::ManifestLsmMetadata {
+            format_version: 1,
+            total_fragments: 0,
+            total_rows: 0,
+            visible_rows: 0,
+            total_data_files: 0,
+            total_data_file_bytes: 0,
+            total_deletion_files: 0,
+            superblock: crate::format::manifest_lsm::LsmSuperblockLocation::Inline(Box::default()),
+            fragment_l0_tail: Vec::new(),
+            index_l0_tail: Vec::new(),
+        }));
         let mut destination = empty_manifest();
         inherit_sticky_feature_flags(&mut destination, &source).unwrap();
         assert_eq!(
@@ -2152,6 +2185,20 @@ mod tests {
             destination.writer_feature_flags & FLAG_MANIFEST_LSM,
             FLAG_MANIFEST_LSM
         );
+
+        let mut missing_payload = empty_manifest();
+        missing_payload.reader_feature_flags = FLAG_MANIFEST_LSM;
+        missing_payload.writer_feature_flags = FLAG_MANIFEST_LSM;
+        let err = validate_paired_feature_flags(&missing_payload).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+        validate_paired_feature_flags(&source).unwrap();
+        let err = ensure_can_read_manifest(&source).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+        assert!(err.to_string().contains("FLAG_MANIFEST_LSM"), "{err}");
+        let err = ensure_can_write_manifest(&source).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+        assert!(err.to_string().contains("FLAG_MANIFEST_LSM"), "{err}");
     }
 
     #[test]

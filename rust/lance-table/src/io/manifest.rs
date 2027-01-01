@@ -26,7 +26,10 @@ use lance_io::{
     utils::{ChunkedBuf, METADATA_READ_CHUNK_SIZE, read_message, read_range_in_chunks_u64},
 };
 
-use crate::feature_flags::CoveringContract;
+use crate::feature_flags::{CoveringContract, FLAG_MANIFEST_LSM, can_read_dataset};
+use crate::format::manifest_lsm::{
+    MANIFEST_LSM_FORMAT_VERSION, MANIFEST_LSM_METADATA_SPEC, validate_strict_proto_field,
+};
 use crate::format::{
     DataStorageFormat, Fragment, IndexMetadata, MAGIC, Manifest, Transaction, pb,
     pb_manifest_without_fragments,
@@ -260,7 +263,38 @@ pub async fn read_encoded_manifest(
     })
 }
 
-fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<pb::Manifest> {
+/// Field number of `Manifest.manifest_lsm` in `protos/table.proto`.
+const MANIFEST_LSM_PROTO_TAG: u32 = 22;
+
+/// Decode a `pb::Manifest` from `buf`, enforcing strict unknown-field rejection
+/// on `Manifest.manifest_lsm` (field 22) and all nested `manifest_lsm.proto`
+/// wrappers while preserving `NotSupported` precedence for unknown reader flags
+/// and unsupported `format_version`.
+///
+/// Flat manifests (`manifest_lsm.is_none()`) return immediately with zero wire
+/// rescanning.
+pub fn decode_manifest_proto(buf: impl Buf + Clone) -> Result<pb::Manifest> {
+    let pb = pb::Manifest::decode(buf.clone())?;
+    let Some(lsm) = pb.manifest_lsm.as_ref() else {
+        return Ok(pb);
+    };
+    // Preserve NotSupported precedence for unknown reader feature flags or
+    // unsupported Manifest LSM format_version.
+    if !can_read_dataset(pb.reader_feature_flags & !FLAG_MANIFEST_LSM)
+        || lsm.format_version != MANIFEST_LSM_FORMAT_VERSION
+    {
+        return Ok(pb);
+    }
+    validate_strict_proto_field(
+        buf,
+        "Manifest",
+        MANIFEST_LSM_PROTO_TAG,
+        &MANIFEST_LSM_METADATA_SPEC,
+    )?;
+    Ok(pb)
+}
+
+fn decode_manifest(buf: impl Buf + Clone, recorded_length: usize) -> Result<pb::Manifest> {
     if buf.remaining() != recorded_length {
         return Err(Error::invalid_input(format!(
             "Invalid format: manifest length does not match. Expected {}, got {}",
@@ -268,7 +302,7 @@ fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<pb::Manifest
             buf.remaining()
         )));
     }
-    Ok(pb::Manifest::decode(buf)?)
+    decode_manifest_proto(buf)
 }
 
 /// Read the semantic [`Manifest`] from a URI.
@@ -1547,5 +1581,262 @@ mod test {
         let read_back = read_manifest(&store, &warm, None).await.unwrap();
         assert!(read_back.encoded_fragments().is_none());
         assert_eq!(read_back, manifest);
+    }
+
+    fn append_varint_field(buf: &mut Vec<u8>, tag: u32, val: u64) {
+        prost::encoding::encode_key(tag, prost::encoding::WireType::Varint, buf);
+        prost::encoding::encode_varint(val, buf);
+    }
+
+    fn append_bytes_field(buf: &mut Vec<u8>, tag: u32, payload: &[u8]) {
+        prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, buf);
+        prost::encoding::encode_varint(payload.len() as u64, buf);
+        buf.extend_from_slice(payload);
+    }
+
+    fn base_lsm_pb_manifest(lsm_bytes: &[u8], reader_flags: u64, writer_flags: u64) -> Vec<u8> {
+        let m = pb::Manifest {
+            version: 1,
+            reader_feature_flags: reader_flags,
+            writer_feature_flags: writer_flags,
+            ..Default::default()
+        };
+        let mut bytes = m.encode_to_vec();
+        append_bytes_field(&mut bytes, MANIFEST_LSM_PROTO_TAG, lsm_bytes);
+        bytes
+    }
+
+    fn valid_inline_lsm_bytes() -> Vec<u8> {
+        pb::ManifestLsmMetadata {
+            format_version: MANIFEST_LSM_FORMAT_VERSION,
+            superblock: Some(pb::manifest_lsm_metadata::Superblock::InlineSuperblock(
+                pb::LsmSuperblock::default(),
+            )),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn decode_manifest_proto_rejects_unknown_lsm_fields_recursively() {
+        use crate::feature_flags::{FLAG_MANIFEST_LSM, FLAG_UNKNOWN, ensure_can_read_manifest};
+        use crate::format::manifest_lsm::{
+            FRAGMENT_DELTA_LEAF_DIRECTORY_SPEC, INDEX_LEAF_DIRECTORY_SPEC, LAYOUT_DICTIONARY_SPEC,
+            validate_strict_proto,
+        };
+
+        // 1. Top-level unknown field in Manifest.manifest_lsm -> CorruptFile.
+        let mut top = valid_inline_lsm_bytes();
+        append_varint_field(&mut top, 99, 1);
+        let bytes = base_lsm_pb_manifest(&top, FLAG_MANIFEST_LSM, FLAG_MANIFEST_LSM);
+        let err = decode_manifest_proto(Bytes::from(bytes.clone())).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+        // Also verify ChunkedBuf splits work identically.
+        let mid = bytes.len() / 2;
+        let mut chunked = ChunkedBuf::default();
+        chunked.push(Bytes::copy_from_slice(&bytes[..mid]));
+        chunked.push(Bytes::copy_from_slice(&bytes[mid..]));
+        let err = decode_manifest_proto(chunked).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+        // 2. Nested FragmentDomainRoot unknown field -> CorruptFile.
+        let mut fdr = pb::FragmentDomainRoot::default().encode_to_vec();
+        append_varint_field(&mut fdr, 42, 7);
+        let mut sb = Vec::new();
+        append_bytes_field(&mut sb, 1, &fdr);
+        let mut lsm = Vec::new();
+        append_varint_field(&mut lsm, 1, 1);
+        append_bytes_field(&mut lsm, 5, &sb);
+        let bytes = base_lsm_pb_manifest(&lsm, FLAG_MANIFEST_LSM, FLAG_MANIFEST_LSM);
+        let err = decode_manifest_proto(Bytes::from(bytes)).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        assert!(err.to_string().contains("FragmentDomainRoot"), "{err}");
+
+        // 3. Nested RelativeObjectRef unknown field (external_superblock) -> CorruptFile.
+        let mut rel = pb::RelativeObjectRef {
+            relative_path: "_meta/sb/1.sb".to_string(),
+            file_size_bytes: 64,
+            base_id: None,
+        }
+        .encode_to_vec();
+        append_varint_field(&mut rel, 50, 1);
+        let mut lsm = Vec::new();
+        append_varint_field(&mut lsm, 1, 1);
+        append_bytes_field(&mut lsm, 6, &rel);
+        let bytes = base_lsm_pb_manifest(&lsm, FLAG_MANIFEST_LSM, FLAG_MANIFEST_LSM);
+        let err = decode_manifest_proto(Bytes::from(bytes)).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        assert!(err.to_string().contains("RelativeObjectRef"), "{err}");
+
+        // 4. Nested FragmentL0Entry unknown field -> CorruptFile.
+        let mut entry = pb::FragmentL0Entry {
+            seq: 1,
+            payload: Some(pb::fragment_l0_entry::Payload::InlineDelta(
+                pb::FragmentL0InlineDelta::default(),
+            )),
+        }
+        .encode_to_vec();
+        append_varint_field(&mut entry, 77, 1);
+        let mut lsm = valid_inline_lsm_bytes();
+        append_bytes_field(&mut lsm, 7, &entry);
+        let bytes = base_lsm_pb_manifest(&lsm, FLAG_MANIFEST_LSM, FLAG_MANIFEST_LSM);
+        let err = decode_manifest_proto(Bytes::from(bytes)).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        assert!(err.to_string().contains("FragmentL0Entry"), "{err}");
+
+        // 5. Nested FragmentDeltaAction and RemoveFragment unknown fields -> CorruptFile.
+        for (bad_remove, expected_label) in [
+            (false, "FragmentDeltaAction"),
+            (true, "FragmentDeltaAction.RemoveFragment"),
+        ] {
+            let mut action = Vec::new();
+            append_varint_field(&mut action, 1, 0); // fragment_id = 0
+            if bad_remove {
+                let mut rem = Vec::new();
+                append_varint_field(&mut rem, 1, 9);
+                append_bytes_field(&mut action, 5, &rem);
+            } else {
+                append_bytes_field(&mut action, 5, &[]);
+                append_varint_field(&mut action, 88, 1);
+            }
+            let mut delta = Vec::new();
+            append_bytes_field(&mut delta, 1, &action);
+            let mut entry = Vec::new();
+            append_varint_field(&mut entry, 1, 1);
+            append_bytes_field(&mut entry, 2, &delta);
+            let mut lsm = valid_inline_lsm_bytes();
+            append_bytes_field(&mut lsm, 7, &entry);
+            let bytes = base_lsm_pb_manifest(&lsm, FLAG_MANIFEST_LSM, FLAG_MANIFEST_LSM);
+            let err = decode_manifest_proto(Bytes::from(bytes)).unwrap_err();
+            assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+            assert!(err.to_string().contains(expected_label), "{err}");
+        }
+
+        // 6. Repeated/merged tag 22 on wire catches unknown fields in second occurrence.
+        let mut merged = base_lsm_pb_manifest(
+            &valid_inline_lsm_bytes(),
+            FLAG_MANIFEST_LSM,
+            FLAG_MANIFEST_LSM,
+        );
+        let mut extra = Vec::new();
+        append_varint_field(&mut extra, 99, 1);
+        append_bytes_field(&mut merged, MANIFEST_LSM_PROTO_TAG, &extra);
+        let err = decode_manifest_proto(Bytes::from(merged)).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+
+        // 7. Nested SST specs reject unknown fields in LayoutShape, FragmentDeltaLeafEntry, IndexLeafEntry.
+        let mut shape = Vec::new();
+        append_varint_field(&mut shape, 99, 1);
+        let mut dict = Vec::new();
+        append_bytes_field(&mut dict, 1, &shape);
+        assert!(matches!(
+            validate_strict_proto(&dict, &LAYOUT_DICTIONARY_SPEC).unwrap_err(),
+            Error::CorruptFile { .. }
+        ));
+        let mut frag_dir = Vec::new();
+        append_bytes_field(&mut frag_dir, 1, &shape);
+        assert!(matches!(
+            validate_strict_proto(&frag_dir, &FRAGMENT_DELTA_LEAF_DIRECTORY_SPEC).unwrap_err(),
+            Error::CorruptFile { .. }
+        ));
+        let mut idx_dir = Vec::new();
+        append_bytes_field(&mut idx_dir, 1, &shape);
+        assert!(matches!(
+            validate_strict_proto(&idx_dir, &INDEX_LEAF_DIRECTORY_SPEC).unwrap_err(),
+            Error::CorruptFile { .. }
+        ));
+
+        // 8. Embedded DataFragment, DeletionFile, and IndexMetadata remain exempt from unknown-field rejection.
+        let mut frag_bytes = pb::DataFragment {
+            id: 0,
+            physical_rows: 1,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        append_varint_field(&mut frag_bytes, 999, 123);
+        let mut del_bytes = pb::DeletionFile::default().encode_to_vec();
+        append_varint_field(&mut del_bytes, 998, 456);
+        let mut idx_bytes = pb::IndexMetadata::default().encode_to_vec();
+        append_varint_field(&mut idx_bytes, 997, 789);
+
+        let mut replace_del = Vec::new();
+        append_bytes_field(&mut replace_del, 1, &del_bytes);
+        let mut del_action = Vec::new();
+        append_varint_field(&mut del_action, 1, 0);
+        append_bytes_field(&mut del_action, 4, &replace_del);
+        let mut upsert_action = Vec::new();
+        append_varint_field(&mut upsert_action, 1, 1);
+        append_bytes_field(&mut upsert_action, 3, &frag_bytes);
+        let mut frag_delta = Vec::new();
+        append_bytes_field(&mut frag_delta, 1, &del_action);
+        append_bytes_field(&mut frag_delta, 1, &upsert_action);
+        let mut frag_l0 = Vec::new();
+        append_varint_field(&mut frag_l0, 1, 1);
+        append_bytes_field(&mut frag_l0, 2, &frag_delta);
+
+        let mut idx_action = Vec::new();
+        append_bytes_field(&mut idx_action, 1, b"idx\x001234567890123456");
+        append_bytes_field(&mut idx_action, 2, &idx_bytes);
+        let mut idx_delta = Vec::new();
+        append_bytes_field(&mut idx_delta, 1, &idx_action);
+        let mut idx_l0 = Vec::new();
+        append_varint_field(&mut idx_l0, 1, 1);
+        append_bytes_field(&mut idx_l0, 2, &idx_delta);
+
+        let mut fdr = Vec::new();
+        append_bytes_field(&mut fdr, 5, &frag_bytes);
+        let mut idr = Vec::new();
+        append_bytes_field(&mut idr, 4, &idx_bytes);
+        let mut sb = Vec::new();
+        append_bytes_field(&mut sb, 1, &fdr);
+        append_bytes_field(&mut sb, 2, &idr);
+        let mut lsm = Vec::new();
+        append_varint_field(&mut lsm, 1, 1);
+        append_varint_field(&mut lsm, 9, 2);
+        append_varint_field(&mut lsm, 10, 4096);
+        append_varint_field(&mut lsm, 11, 1);
+        append_bytes_field(&mut lsm, 5, &sb);
+        append_bytes_field(&mut lsm, 7, &frag_l0);
+        append_bytes_field(&mut lsm, 8, &idx_l0);
+        let exempt_manifest = base_lsm_pb_manifest(&lsm, FLAG_MANIFEST_LSM, FLAG_MANIFEST_LSM);
+        let decoded_exempt = decode_manifest_proto(Bytes::from(exempt_manifest)).unwrap();
+        let lsm_meta = decoded_exempt.manifest_lsm.unwrap();
+        assert_eq!(
+            (
+                lsm_meta.total_data_files,
+                lsm_meta.total_data_file_bytes,
+                lsm_meta.total_deletion_files
+            ),
+            (2, 4096, 1)
+        );
+
+        // 9. Unknown reader feature flag preserves NotSupported precedence over unknown LSM fields.
+        let mut bad_lsm = valid_inline_lsm_bytes();
+        append_varint_field(&mut bad_lsm, 99, 1);
+        let unknown_flag_manifest = base_lsm_pb_manifest(
+            &bad_lsm,
+            FLAG_MANIFEST_LSM | FLAG_UNKNOWN,
+            FLAG_MANIFEST_LSM | FLAG_UNKNOWN,
+        );
+        let decoded = decode_manifest_proto(Bytes::from(unknown_flag_manifest)).unwrap();
+        let manifest = Manifest::try_from(decoded).unwrap();
+        let err = ensure_can_read_manifest(&manifest).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+
+        // 10. Unsupported format_version != 1 preserves NotSupported precedence over unknown LSM fields.
+        let mut v2_lsm = Vec::new();
+        append_varint_field(&mut v2_lsm, 1, 2);
+        append_varint_field(&mut v2_lsm, 99, 1);
+        let v2_manifest = base_lsm_pb_manifest(&v2_lsm, FLAG_MANIFEST_LSM, FLAG_MANIFEST_LSM);
+        let decoded = decode_manifest_proto(Bytes::from(v2_manifest)).unwrap();
+        let err = Manifest::try_from(decoded).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+
+        // 11. Flat manifest fast path accepts unknown top-level Manifest fields without scanning.
+        let mut flat = pb::Manifest::default().encode_to_vec();
+        append_varint_field(&mut flat, 999, 1);
+        let decoded = decode_manifest_proto(Bytes::from(flat)).unwrap();
+        assert!(decoded.manifest_lsm.is_none());
     }
 }
