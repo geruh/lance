@@ -130,9 +130,13 @@ strict_specs! {
     // Tag 1 is embedded DeletionFile (exempt from unknown-field rejection).
     REPLACE_DELETION_FILE_SPEC => "FragmentDeltaAction.ReplaceDeletionFile", [1];
     REMOVE_FRAGMENT_SPEC => "FragmentDeltaAction.RemoveFragment", [];
+    FILE_AT_POSITION_SPEC => "FragmentDeltaAction.FileAtPosition", [1, 2];
+    PATCH_DATA_FILES_SPEC => "FragmentDeltaAction.PatchDataFiles", [1, 2, 3, 4], [
+        (1, &FILE_AT_POSITION_SPEC), (2, &REPLACE_DELETION_FILE_SPEC),
+    ];
     // Tag 3 is embedded DataFragment (exempt from unknown-field rejection).
-    FRAGMENT_DELTA_ACTION_SPEC => "FragmentDeltaAction", [1, 2, 3, 4, 5], [
-        (4, &REPLACE_DELETION_FILE_SPEC), (5, &REMOVE_FRAGMENT_SPEC),
+    FRAGMENT_DELTA_ACTION_SPEC => "FragmentDeltaAction", [1, 2, 3, 4, 5, 6], [
+        (4, &REPLACE_DELETION_FILE_SPEC), (5, &REMOVE_FRAGMENT_SPEC), (6, &PATCH_DATA_FILES_SPEC),
     ];
     REMOVE_INDEX_SPEC => "IndexDeltaAction.RemoveIndex", [];
     // Tag 2 is embedded IndexMetadata (exempt from unknown-field rejection).
@@ -383,6 +387,20 @@ pub(crate) fn stamp_action_base_id(action: &mut pb::FragmentDeltaAction, base_id
                 && del.base_id.is_none()
             {
                 del.base_id = Some(base_id);
+            }
+        }
+        Some(pb::fragment_delta_action::Action::PatchDataFiles(patch)) => {
+            for entry in &mut patch.files {
+                if let Some(file) = &mut entry.file {
+                    file.base_id.get_or_insert(base_id);
+                }
+            }
+            if let Some(del) = patch
+                .deletion
+                .as_mut()
+                .and_then(|d| d.deletion_file.as_mut())
+            {
+                del.base_id.get_or_insert(base_id);
             }
         }
         Some(pb::fragment_delta_action::Action::RemoveFragment(_)) | None => {}

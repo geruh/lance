@@ -1126,6 +1126,11 @@ pub fn encode_frag_delta_leaf_ipc(
                 upsert_overlays.append_null();
             }
             (Some(_), _) => {
+                if let Some(pb::fragment_delta_action::Action::PatchDataFiles(patch)) =
+                    &action.action
+                {
+                    patch.validate(action.fragment_id, action.visible_rows_delta)?;
+                }
                 action_pbs.append_value(action.encode_to_vec());
                 upsert_files.append_null();
                 upsert_overlays.append_null();
@@ -1235,12 +1240,13 @@ pub(crate) fn decode_frag_delta_row(
                 ));
             }
         }
-        Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_))
+        Some(pb::fragment_delta_action::Action::PatchDataFiles(_))
+        | Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_))
         | Some(pb::fragment_delta_action::Action::RemoveFragment(_)) => {
             if !files_null || !overlays_null {
                 return Err(Error::corrupt_file_named(
                     "manifest_lsm",
-                    "fragment_delta replace_deletion_file/remove_fragment rows must have null upsert_files and upsert_overlays",
+                    "fragment_delta non-upsert rows must have null upsert_files and upsert_overlays",
                 ));
             }
         }
@@ -1250,6 +1256,9 @@ pub(crate) fn decode_frag_delta_row(
                 "fragment_delta action_pb is missing action oneof arm",
             ));
         }
+    }
+    if let Some(pb::fragment_delta_action::Action::PatchDataFiles(patch)) = &action.action {
+        patch.validate(row_fid, action.visible_rows_delta)?;
     }
     Ok(action)
 }

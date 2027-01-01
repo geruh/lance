@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Lossless Manifest LSM codecs, pack-local [`LayoutDictionary`],
-//! portable Roaring bitmap helpers, and strict 3-action delta coalescing.
+//! portable Roaring bitmap helpers, and strict delta coalescing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_core::{Error, Result};
@@ -14,7 +14,12 @@ use uuid::Uuid;
 
 use crate::feature_flags::CoveringContract;
 pub use crate::format::manifest_lsm::{decode_roaring_bitmap_strict, validate_index_key};
-use crate::format::{DataFile, DeletionFile, Fragment, IndexMetadata, pb};
+use crate::format::pb::data_fragment::LastUpdatedAtVersionSequence;
+use crate::format::pb::fragment_delta_action::patch_data_files::LastUpdatedAtVersionSequence as PatchVersions;
+use crate::format::pb::fragment_delta_action::{
+    Action, FileAtPosition, PatchDataFiles, ReplaceDeletionFile,
+};
+use crate::format::{DataFile, DeletionFile, Fragment, IndexMetadata, RowDatasetVersionMeta, pb};
 
 /// Encode a 32-bit portable [`RoaringBitmap`] to uncompressed bytes.
 pub fn encode_roaring_bitmap(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
@@ -453,31 +458,153 @@ pub fn make_remove_frag_action(prev: &Fragment) -> Result<pb::FragmentDeltaActio
 /// Encode a `(prev, next)` fragment transition into the minimal spec-compliant
 /// [`pb::FragmentDeltaAction`]:
 /// - Deletion-only update -> `ReplaceDeletionFile`
+/// - Appends and in-place changes, optionally with new row update versions -> `PatchDataFiles`
 /// - Any other change or insertion -> `UpsertFragment`
 pub fn encode_fragment_delta(
     prev: Option<&Fragment>,
     next: &Fragment,
 ) -> Result<pb::FragmentDeltaAction> {
-    if let Some(p) = prev {
-        let same_non_deletion = p.id == next.id
-            && p.files == next.files
-            && p.physical_rows == next.physical_rows
-            && p.row_id_meta == next.row_id_meta
-            && p.created_at_version_meta == next.created_at_version_meta
-            && p.last_updated_at_version_meta == next.last_updated_at_version_meta
-            && p.overlays == next.overlays
-            && p.clustering_id == next.clustering_id
-            && p.metadata == next.metadata;
-        if same_non_deletion {
-            return make_replace_deletion_action(p, next.deletion_file.as_ref());
-        }
+    let Some(p) = prev else {
+        return make_upsert_frag_action(None, next);
+    };
+    if p.id != next.id
+        || p.physical_rows != next.physical_rows
+        || p.row_id_meta != next.row_id_meta
+        || p.created_at_version_meta != next.created_at_version_meta
+        || p.overlays != next.overlays
+        || p.clustering_id != next.clustering_id
+        || p.metadata != next.metadata
+        || p.files.len() > next.files.len()
+    {
+        return make_upsert_frag_action(prev, next);
     }
-    make_upsert_frag_action(prev, next)
+
+    let versions_changed = p.last_updated_at_version_meta != next.last_updated_at_version_meta;
+    let mut files = Vec::with_capacity(next.files.len() - p.files.len());
+    let mut displaced = HashSet::new();
+    for (i, file) in next.files.iter().enumerate() {
+        if let Some(old) = p.files.get(i) {
+            if old == file {
+                continue;
+            }
+            if (old.base_id, &old.path) != (file.base_id, &file.path) {
+                displaced.insert((old.base_id, &old.path));
+            }
+        }
+        files.push(FileAtPosition {
+            position: u32::try_from(i).map_err(|_| {
+                Error::invalid_input(format!(
+                    "Fragment {} file position {i} exceeds u32::MAX",
+                    p.id
+                ))
+            })?,
+            file: Some(file.into()),
+        });
+    }
+    if files.is_empty() && !versions_changed {
+        return make_replace_deletion_action(p, next.deletion_file.as_ref());
+    }
+    // A removal followed by an append can leave the length unchanged. A displaced
+    // file that reappears at a different position is a move, even if its fields changed.
+    if files.is_empty()
+        || p.deletion_file != next.deletion_file
+        || files
+            .iter()
+            .filter_map(|entry| entry.file.as_ref())
+            .any(|file| displaced.contains(&(file.base_id, &file.path)))
+    {
+        return make_upsert_frag_action(prev, next);
+    }
+    let last_updated_at_version_sequence = if versions_changed {
+        Some(match &next.last_updated_at_version_meta {
+            Some(RowDatasetVersionMeta::Inline(data)) => {
+                PatchVersions::InlineLastUpdatedAtVersions(data.to_vec())
+            }
+            Some(RowDatasetVersionMeta::Column) => {
+                PatchVersions::ColumnLastUpdatedAtVersions(pb::RowLineageColumn {})
+            }
+            None => return make_upsert_frag_action(prev, next),
+        })
+    } else {
+        None
+    };
+    fragment_lsm_counts(p)?;
+    fragment_lsm_counts(next)?;
+    Ok(pb::FragmentDeltaAction {
+        fragment_id: p.id,
+        visible_rows_delta: 0,
+        action: Some(Action::PatchDataFiles(PatchDataFiles {
+            files,
+            deletion: None,
+            last_updated_at_version_sequence,
+        })),
+    })
 }
 
 /// Exact signed `visible_rows_delta` carried by a [`pb::FragmentDeltaAction`].
 pub fn action_visible_rows_delta(action: &pb::FragmentDeltaAction) -> i64 {
     action.visible_rows_delta
+}
+
+// Apply the same positional rules to resident fragments and to protobuf upserts
+// during compaction, without re-encoding the unchanged part of a wide fragment.
+fn apply_file_patch<T>(
+    id: u64,
+    files: &mut Vec<T>,
+    update: Action,
+    decode: impl Fn(pb::DataFile) -> Result<T>,
+) -> Result<(
+    Option<ReplaceDeletionFile>,
+    Option<LastUpdatedAtVersionSequence>,
+)> {
+    let patch = match update {
+        Action::ReplaceDeletionFile(rep) => return Ok((Some(rep), None)),
+        Action::PatchDataFiles(patch) => patch,
+        _ => {
+            return Err(Error::internal(format!(
+                "Expected partial update for fragment {id}"
+            )));
+        }
+    };
+    // The leaf budget charges capacity. One append must not double a wide list.
+    let appended = patch
+        .files
+        .iter()
+        .rev()
+        .take_while(|f| f.position as usize >= files.len())
+        .count();
+    files.reserve_exact(appended);
+    for change in patch.files {
+        let i = change.position as usize;
+        let file = decode(change.file.ok_or_else(|| {
+            Error::corrupt_file_named(
+                "manifest_lsm",
+                format!("Missing file at position {i} in fragment {id}"),
+            )
+        })?)?;
+        if i == files.len() {
+            files.push(file);
+        } else if let Some(slot) = files.get_mut(i) {
+            *slot = file;
+        } else {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!(
+                    "Fragment {id} file position {i} exceeds file count {}",
+                    files.len()
+                ),
+            ));
+        }
+    }
+    let versions = patch.last_updated_at_version_sequence.map(|seq| match seq {
+        PatchVersions::InlineLastUpdatedAtVersions(data) => {
+            LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(data)
+        }
+        PatchVersions::ColumnLastUpdatedAtVersions(column) => {
+            LastUpdatedAtVersionSequence::ColumnLastUpdatedAtVersions(column)
+        }
+    });
+    Ok((patch.deletion, versions))
 }
 
 /// Coalesce two chronological [`pb::FragmentDeltaAction`]s for the same `fragment_id`
@@ -511,7 +638,11 @@ pub fn coalesce_frag_actions(
             )
         })?;
 
-    use pb::fragment_delta_action::Action;
+    for delta in [&older, &newer] {
+        if let Some(Action::PatchDataFiles(patch)) = &delta.action {
+            patch.validate(fragment_id, delta.visible_rows_delta)?;
+        }
+    }
     let action = match (older.action, newer.action) {
         (None, _) | (_, None) => {
             return Err(Error::corrupt_file_named(
@@ -521,17 +652,25 @@ pub fn coalesce_frag_actions(
         }
         // Any action followed by UpsertFragment becomes that UpsertFragment.
         (_, Some(Action::UpsertFragment(frag))) => Action::UpsertFragment(frag),
-        // UpsertFragment + ReplaceDeletionFile becomes UpsertFragment with updated deletion file.
-        (Some(Action::UpsertFragment(mut frag)), Some(Action::ReplaceDeletionFile(rep))) => {
+        (
+            Some(Action::UpsertFragment(mut frag)),
+            Some(update @ (Action::ReplaceDeletionFile(_) | Action::PatchDataFiles(_))),
+        ) => {
             let before_vis = pb_fragment_visible_rows(&frag)?;
-            frag.deletion_file = rep.deletion_file;
+            let (deletion, versions) = apply_file_patch(fragment_id, &mut frag.files, update, Ok)?;
+            if let Some(versions) = versions {
+                frag.last_updated_at_version_sequence = Some(versions);
+            }
+            if let Some(rep) = deletion {
+                frag.deletion_file = rep.deletion_file;
+            }
             let after_vis = pb_fragment_visible_rows(&frag)?;
             let expected_step = checked_visible_delta(before_vis, after_vis)?;
             if expected_step != newer.visible_rows_delta {
                 return Err(Error::corrupt_file_named(
                     "manifest_lsm",
                     format!(
-                        "Fragment {fragment_id} replace_deletion_file visible_rows_delta ({}) disagrees with recomputed ({expected_step})",
+                        "Fragment {fragment_id} update visible_rows_delta ({}) disagrees with recomputed ({expected_step})",
                         newer.visible_rows_delta
                     ),
                 ));
@@ -542,15 +681,31 @@ pub fn coalesce_frag_actions(
         (Some(Action::ReplaceDeletionFile(_)), Some(Action::ReplaceDeletionFile(rep))) => {
             Action::ReplaceDeletionFile(rep)
         }
-        // RemoveFragment followed by ReplaceDeletionFile or RemoveFragment is corrupt (no live frag).
-        (Some(Action::RemoveFragment(_)), Some(Action::ReplaceDeletionFile(_)))
-        | (Some(Action::RemoveFragment(_)), Some(Action::RemoveFragment(_))) => {
+        (Some(Action::PatchDataFiles(mut patch)), Some(Action::ReplaceDeletionFile(rep))) => {
+            patch.deletion = Some(rep);
+            Action::PatchDataFiles(patch)
+        }
+        (Some(Action::ReplaceDeletionFile(rep)), Some(Action::PatchDataFiles(mut patch))) => {
+            patch.deletion.get_or_insert(rep);
+            Action::PatchDataFiles(patch)
+        }
+        (Some(Action::PatchDataFiles(old)), Some(Action::PatchDataFiles(mut patch))) => {
+            // Stable sorting keeps the newest descriptor first at each position.
+            patch.files.extend(old.files);
+            patch.files.sort_by_key(|entry| entry.position);
+            patch.files.dedup_by_key(|entry| entry.position);
+            patch.deletion = patch.deletion.or(old.deletion);
+            patch.last_updated_at_version_sequence = patch
+                .last_updated_at_version_sequence
+                .or(old.last_updated_at_version_sequence);
+            Action::PatchDataFiles(patch)
+        }
+        (Some(Action::RemoveFragment(_)), _) => {
             return Err(Error::corrupt_file_named(
                 "manifest_lsm",
                 format!("Fragment {fragment_id} delta applied after RemoveFragment"),
             ));
         }
-        // UpsertFragment or ReplaceDeletionFile followed by RemoveFragment becomes RemoveFragment.
         (Some(Action::UpsertFragment(frag)), Some(Action::RemoveFragment(rem))) => {
             let before_vis = pb_fragment_visible_rows(&frag)?;
             let expected_step = checked_visible_delta(before_vis, 0)?;
@@ -565,9 +720,10 @@ pub fn coalesce_frag_actions(
             }
             Action::RemoveFragment(rem)
         }
-        (Some(Action::ReplaceDeletionFile(_)), Some(Action::RemoveFragment(rem))) => {
-            Action::RemoveFragment(rem)
-        }
+        (
+            Some(Action::PatchDataFiles(_) | Action::ReplaceDeletionFile(_)),
+            Some(Action::RemoveFragment(rem)),
+        ) => Action::RemoveFragment(rem),
     };
 
     Ok(pb::FragmentDeltaAction {
@@ -589,7 +745,6 @@ pub fn apply_frag_action_to_state(
         None => 0,
     };
 
-    use pb::fragment_delta_action::Action;
     let next = match action.action {
         Some(Action::UpsertFragment(pb_frag)) => {
             if pb_frag.id != fid {
@@ -624,21 +779,31 @@ pub fn apply_frag_action_to_state(
             }
             Some(frag)
         }
-        Some(Action::ReplaceDeletionFile(rep)) => {
-            let mut frag = prev.ok_or_else(|| {
+        Some(update @ (Action::ReplaceDeletionFile(_) | Action::PatchDataFiles(_))) => {
+            let mut frag = prev.filter(|f| f.id == fid).ok_or_else(|| {
                 Error::corrupt_file_named(
                     "manifest_lsm",
-                    format!("ReplaceDeletionFile targets absent fragment {fid}"),
+                    format!("Update targets absent fragment {fid}"),
                 )
             })?;
-            frag.deletion_file = rep.deletion_file.map(DeletionFile::try_from).transpose()?;
+            if let Action::PatchDataFiles(patch) = &update {
+                patch.validate(fid, action.visible_rows_delta)?;
+            }
+            let (deletion, versions) =
+                apply_file_patch(fid, &mut frag.files, update, DataFile::try_from)?;
+            if let Some(versions) = versions {
+                frag.last_updated_at_version_meta = Some(versions.try_into()?);
+            }
+            if let Some(rep) = deletion {
+                frag.deletion_file = rep.deletion_file.map(DeletionFile::try_from).transpose()?;
+            }
             let next_vis = fragment_visible_rows(&frag)?;
             let expected = checked_visible_delta(prev_vis, next_vis)?;
             if expected != action.visible_rows_delta {
                 return Err(Error::corrupt_file_named(
                     "manifest_lsm",
                     format!(
-                        "Fragment {fid} replace_deletion_file visible_rows_delta ({}) disagrees with recomputed ({expected})",
+                        "Fragment {fid} update visible_rows_delta ({}) disagrees with recomputed ({expected})",
                         action.visible_rows_delta
                     ),
                 ));
@@ -722,7 +887,7 @@ mod tests {
     };
     use super::*;
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
-    use crate::format::{DeletionFileType, RowDatasetVersionMeta, RowIdMeta};
+    use crate::format::{DeletionFileType, RowIdMeta};
 
     fn rich_fragment(id: u64) -> Fragment {
         let mut df1 = DataFile::new(
@@ -778,6 +943,124 @@ mod tests {
             clustering_id: Some(7),
             metadata,
         }
+    }
+
+    #[rstest::rstest]
+    #[case::delete(false, -2)]
+    #[case::clear(true, 2)]
+    fn file_patches_compose_with_deletion_changes(#[case] clear: bool, #[case] delta: i64) {
+        let mut base = rich_fragment(4);
+        let deletion = if clear {
+            None
+        } else {
+            base.deletion_file.take()
+        };
+        let mut added = base.clone();
+        added.files.push(base.files[0].clone());
+        added.files[1].path = "added.lance".into();
+        added.last_updated_at_version_meta = base.created_at_version_meta.clone();
+        let append = encode_fragment_delta(Some(&base), &added).unwrap();
+        let delete = make_replace_deletion_action(&added, deletion.as_ref()).unwrap();
+        let mut replaced = added.clone();
+        replaced.files[1].path = "replacement.lance".into();
+        let replace = encode_fragment_delta(Some(&added), &replaced).unwrap();
+        assert!(
+            matches!(&replace.action, Some(Action::PatchDataFiles(patch))
+            if patch.last_updated_at_version_sequence.is_none())
+        );
+        replaced.deletion_file = deletion;
+
+        for (first, second) in [(append.clone(), delete.clone()), (delete, append)] {
+            let combined = coalesce_frag_actions(first, second).unwrap();
+            let action = coalesce_frag_actions(combined, replace.clone()).unwrap();
+            let Some(Action::PatchDataFiles(patch)) = &action.action else {
+                panic!("expected a patch");
+            };
+            assert_eq!(patch.files.len(), 1);
+            assert_eq!(patch.files[0].position, 1);
+            assert_eq!(action.visible_rows_delta, delta);
+            assert_eq!(
+                apply_frag_action_to_state(Some(base.clone()), action.clone())
+                    .unwrap()
+                    .as_ref(),
+                Some(&replaced)
+            );
+            let insert = make_upsert_frag_action(None, &base).unwrap();
+            let folded = coalesce_frag_actions(insert, action).unwrap();
+            assert_eq!(
+                apply_frag_action_to_state(None, folded).unwrap().as_ref(),
+                Some(&replaced)
+            );
+        }
+    }
+
+    #[test]
+    fn file_patches_keep_latest_versions_across_multiple_slots() {
+        let base = rich_fragment(4);
+        let mut first = base.clone();
+        first.files[0].path = "first.lance".into();
+        first.last_updated_at_version_meta = first.created_at_version_meta.clone();
+        let mut next = first.clone();
+        next.files[0].path = "new.lance".into();
+        for path in ["second.lance", "third.lance"] {
+            let mut file = first.files[0].clone();
+            file.path = path.into();
+            next.files.push(file);
+        }
+        next.last_updated_at_version_meta = Some(RowDatasetVersionMeta::Column);
+        let older = encode_fragment_delta(Some(&base), &first).unwrap();
+        let newer = encode_fragment_delta(Some(&first), &next).unwrap();
+        let action = coalesce_frag_actions(older, newer).unwrap();
+        let Some(Action::PatchDataFiles(patch)) = &action.action else {
+            panic!("expected a patch");
+        };
+        assert_eq!(patch.files.len(), 3);
+        assert!(matches!(
+            patch.last_updated_at_version_sequence,
+            Some(PatchVersions::ColumnLastUpdatedAtVersions(_))
+        ));
+        assert_eq!(
+            apply_frag_action_to_state(Some(base), action).unwrap(),
+            Some(next)
+        );
+    }
+
+    #[test]
+    fn file_patches_reject_gaps_and_fall_back_for_mixed_changes() {
+        let base = rich_fragment(4);
+        let mut next = base.clone();
+        next.files.push(base.files[0].clone());
+        let mut patch = encode_fragment_delta(Some(&base), &next).unwrap();
+        let Some(Action::PatchDataFiles(update)) = &mut patch.action else {
+            panic!("expected a patch");
+        };
+        update.files[0].position = 2;
+        let err = apply_frag_action_to_state(Some(base.clone()), patch).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("position 2 exceeds file count 1"));
+        let mut bad_file = next.clone();
+        bad_file.files[1].path.clear();
+        let bad = encode_fragment_delta(Some(&base), &bad_file).unwrap();
+        let err = super::super::arrow_leaf::encode_frag_delta_leaf_ipc(&[bad], None).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("nonempty path"));
+
+        next.deletion_file = None;
+        assert!(matches!(
+            encode_fragment_delta(Some(&base), &next).unwrap().action,
+            Some(Action::UpsertFragment(_))
+        ));
+        next.deletion_file = base.deletion_file.clone();
+        next.files[0].path = "changed.lance".into();
+        // The old file moved from slot 0 to 1, despite the increase in length.
+        assert!(matches!(
+            encode_fragment_delta(Some(&base), &next).unwrap().action,
+            Some(Action::UpsertFragment(_))
+        ));
+        assert!(matches!(
+            encode_fragment_delta(Some(&next), &base).unwrap().action,
+            Some(Action::UpsertFragment(_))
+        ));
     }
 
     #[rstest::rstest]

@@ -325,7 +325,8 @@ impl LsmManifestReader {
                             Some(pb::fragment_delta_action::Action::RemoveFragment(_)) => {
                                 live.remove(id);
                             }
-                            Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_)) => {}
+                            Some(pb::fragment_delta_action::Action::PatchDataFiles(_))
+                            | Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_)) => {}
                             None => {
                                 return Err(Error::corrupt_file_named(
                                     "manifest_lsm",

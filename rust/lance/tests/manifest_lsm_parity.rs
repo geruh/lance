@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int32Type, Int64Type};
+use arrow_array::types::{Int32Type, Int64Type, UInt64Type};
 use arrow_array::{
     FixedSizeListArray, Float32Array, Int32Array, LargeBinaryArray, RecordBatch,
     RecordBatchIterator, StringArray,
@@ -38,6 +38,7 @@ use lance::index::vector::VectorIndexParams;
 use lance::session::Session;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::datatypes::BlobHandling;
+use lance_core::{ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
@@ -48,6 +49,8 @@ use lance_io::storage::{BackendWrapper, Storage, StorageBackend, StorageParams};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
 use lance_table::format::LsmDomain;
+use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
+use lance_table::format::pb::{fragment_delta_action::Action, fragment_l0_entry::Payload};
 use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
 use lance_table::io::manifest_lsm::{CompactionPolicy, LsmConfig, cutover_flat_to_lsm};
 use rstest::rstest;
@@ -1109,4 +1112,114 @@ async fn lsm_transaction_replay_matches_flat() {
         collect_id_label_rows(&lsm_head).await,
         collect_id_label_rows(&flat_head).await
     );
+}
+
+#[rstest]
+#[case::standalone(false, "score")]
+#[case::stable_standalone(true, "score")]
+#[case::stable_shared(true, "id")]
+#[tokio::test]
+async fn lsm_patches_added_and_replaced_files(
+    #[case] stable_row_ids: bool,
+    #[case] column: &str,
+) -> lance::Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(make_simple_batch(0, 4))], simple_schema()),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    ds.upgrade_manifest_to_lsm(None).await?;
+    ds.add_columns(
+        NewColumnTransform::SqlExpressions(vec![("score".into(), "id".into())]),
+        None,
+        None,
+    )
+    .await?;
+
+    let added_version = ds.version_id();
+    let fragment = ds.load_file_fragment(0).await?.unwrap();
+    let values = arrow_array::record_batch!((column, Int32, [100, 101]))?;
+    let replacement = fragment
+        .write_columns(
+            futures::stream::iter([Ok(values)]),
+            &ds.schema().project(&[column])?,
+        )
+        .await?;
+    let operation = Operation::DataReplacement {
+        replacements: vec![replacement],
+        data_change: true,
+    };
+    let transaction = Transaction::new(ds.version_id(), operation, None);
+    CommitBuilder::new(Arc::new(ds))
+        .execute(transaction)
+        .await?;
+
+    let head = open_cold(uri).await;
+    assert_eq!(head.manifest().uses_stable_row_ids(), stable_row_ids);
+    let lsm = head.manifest().manifest_lsm.as_ref().unwrap();
+    assert_eq!(lsm.fragment_l0_tail.len(), 2);
+    for (entry, count) in lsm.fragment_l0_tail.iter().zip([2, 1]) {
+        let Some(Payload::InlineDelta(delta)) = &entry.payload else {
+            panic!("expected an inline delta");
+        };
+        assert_eq!(delta.actions.len(), count);
+        for action in &delta.actions {
+            let Some(Action::PatchDataFiles(patch)) = &action.action else {
+                panic!("expected a file patch, got {action:?}");
+            };
+            assert_eq!(
+                patch.last_updated_at_version_sequence.is_some(),
+                stable_row_ids
+            );
+            if column == "id" && entry.seq == head.version_id() {
+                // The original file still provides label. Only its id field is masked.
+                assert_eq!(patch.files.len(), 2);
+                assert_eq!(patch.files[0].position, 0);
+                let original = patch.files[0].file.as_ref().unwrap();
+                assert_eq!(original.path, fragment.metadata().files[0].path);
+                assert_eq!(original.fields, [TOMBSTONE_FIELD_ID, 1]);
+                assert_eq!(patch.files[1].position, 2);
+                assert_eq!(patch.files[1].file.as_ref().unwrap().fields, [0]);
+            } else {
+                assert_eq!(patch.files.len(), 1);
+                assert_eq!(patch.files[0].position, 1);
+            }
+        }
+    }
+    let mut scan = head.scan();
+    if stable_row_ids {
+        scan.project(&["id", "label", "score", ROW_ID, ROW_LAST_UPDATED_AT_VERSION])?;
+    }
+    let batch = scan.try_into_batch().await?;
+    assert_eq!(
+        batch[column].as_primitive::<Int32Type>().values(),
+        &[100, 101, 2, 3]
+    );
+    let unchanged = if column == "id" { "score" } else { "id" };
+    assert_eq!(
+        batch[unchanged].as_primitive::<Int32Type>().values(),
+        &[0, 1, 2, 3]
+    );
+    assert_eq!(&batch["label"], &make_simple_batch(0, 4)["label"]);
+    if stable_row_ids {
+        let version = head.version_id();
+        assert_eq!(
+            batch[ROW_ID].as_primitive::<UInt64Type>().values(),
+            &[0, 1, 2, 3]
+        );
+        assert_eq!(
+            batch[ROW_LAST_UPDATED_AT_VERSION]
+                .as_primitive::<UInt64Type>()
+                .values(),
+            &[version, version, added_version, added_version]
+        );
+    }
+    Ok(())
 }

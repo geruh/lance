@@ -2803,16 +2803,15 @@ mod tests {
             panic!("expected PreparedLayout::Delta for CommitPlan::Schema");
         };
         assert_eq!(delta.frag_actions.len(), 1);
-        let Some(pb::fragment_delta_action::Action::UpsertFragment(pb_frag)) =
+        let Some(pb::fragment_delta_action::Action::PatchDataFiles(patch)) =
             &delta.frag_actions[0].action
         else {
-            panic!("expected UpsertFragment action");
+            panic!("expected PatchDataFiles action");
         };
-        let extra_file = pb_frag
-            .files
-            .iter()
-            .find(|f| f.path == "extra_col.lance")
-            .expect("extra_col.lance must be present");
+        assert_eq!(patch.files.len(), 1);
+        assert_eq!(patch.files[0].position, 1);
+        let extra_file = patch.files[0].file.as_ref().unwrap();
+        assert_eq!(extra_file.path, "extra_col.lance");
         assert_eq!(extra_file.file_size_bytes, extra_bytes.len() as u64);
     }
 

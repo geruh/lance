@@ -641,6 +641,9 @@ impl FragPackSplitTracker {
             Some(pb::fragment_delta_action::Action::UpsertFragment(f)) => {
                 std::mem::size_of_val(f.files.as_slice())
             }
+            Some(pb::fragment_delta_action::Action::PatchDataFiles(patch)) => {
+                std::mem::size_of_val(patch.files.as_slice())
+            }
             _ => 0,
         };
         self.push_bytes(std::mem::size_of_val(action) + action.encoded_len() + files);

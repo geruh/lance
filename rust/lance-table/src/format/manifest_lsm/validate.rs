@@ -27,6 +27,39 @@ fn validate_footer_size(footer_size_bytes: u32, file_size_bytes: u64, label: &st
     Ok(())
 }
 
+impl pb::fragment_delta_action::PatchDataFiles {
+    pub(crate) fn validate(&self, id: u64, visible_delta: i64) -> Result<()> {
+        if self.files.is_empty() || (self.deletion.is_none() && visible_delta != 0) {
+            return Err(Error::corrupt_file_named(
+                "manifest_lsm",
+                format!(
+                    "Invalid patch_data_files for fragment {id}: {} files, visible_rows_delta {visible_delta}",
+                    self.files.len()
+                ),
+            ));
+        }
+        let mut previous = None;
+        for entry in &self.files {
+            if previous.is_some_and(|p| p >= entry.position)
+                || entry
+                    .file
+                    .as_ref()
+                    .is_none_or(|file| file.path.is_empty() || file.file_size_bytes == 0)
+            {
+                return Err(Error::corrupt_file_named(
+                    "manifest_lsm",
+                    format!(
+                        "Fragment {id} file position {} must increase and carry a nonempty path and recorded file_size_bytes",
+                        entry.position
+                    ),
+                ));
+            }
+            previous = Some(entry.position);
+        }
+        Ok(())
+    }
+}
+
 /// Validate a [`pb::FragmentBasePackRef`] wire entry.
 pub fn validate_fragment_base_pack_ref(
     pack: &pb::FragmentBasePackRef,
@@ -630,6 +663,9 @@ pub fn validate_fragment_l0_tail(
                                     ),
                                 ));
                             }
+                        }
+                        Some(pb::fragment_delta_action::Action::PatchDataFiles(patch)) => {
+                            patch.validate(action.fragment_id, action.visible_rows_delta)?;
                         }
                         Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_))
                         | Some(pb::fragment_delta_action::Action::RemoveFragment(_)) => {}

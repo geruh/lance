@@ -305,7 +305,9 @@ pub(super) fn update_live_ids(
             Some(pb::fragment_delta_action::Action::RemoveFragment(_)) => {
                 live.remove(id_u32);
             }
-            Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_)) | None => {}
+            Some(pb::fragment_delta_action::Action::PatchDataFiles(_))
+            | Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_))
+            | None => {}
         }
     }
     Ok(())
