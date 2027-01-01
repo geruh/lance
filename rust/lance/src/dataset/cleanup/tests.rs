@@ -1371,7 +1371,7 @@ async fn cleanup_parent_with_branch_local_external_lsm_pack_and_registered_base(
         error_if_tagged_old_versions: false,
         ..Default::default()
     };
-    let op = CleanupOperation::new(&parent, policy);
+    let op = CleanupOperation::new(&parent, policy.clone());
     let task = CleanupTask::new(&op, CleanupAction::Execute).unwrap();
     let branch_lsm_arc = Arc::new(branch_lsm);
     let base_data = task
@@ -1382,13 +1382,21 @@ async fn cleanup_parent_with_branch_local_external_lsm_pack_and_registered_base(
         !base_data.directories.is_empty(),
         "registered parent base directory must be resolved from reachable.fragments"
     );
+
+    // Run end-to-end parent cleanup twice (verifying repeated cleanup idempotency and
+    // retention of parent data referenced by the branch's registered base).
+    parent.cleanup_with_policy(policy.clone()).await.unwrap();
+    parent.cleanup_with_policy(policy).await.unwrap();
+
     for file in &parent_v1_files {
         let data_path = parent.data_dir().join(file.as_str());
         assert!(
             parent.table_state.storage.exists(&data_path).await.unwrap(),
-            "parent data file {file} referenced by branch registered base must exist"
+            "parent data file {file} referenced by branch registered base must be retained"
         );
     }
+    let reopened = Dataset::open(parent_uri_str).await.unwrap();
+    assert_eq!(reopened.count_rows(None).await.unwrap(), 4);
 }
 
 #[tokio::test]
@@ -1448,7 +1456,7 @@ async fn flat_table_cleanup_issues_zero_meta_list_calls() {
     .await
     .unwrap();
     let _v2 = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(make_batch(4))], schema),
+        RecordBatchIterator::new(vec![Ok(make_batch(4))], Arc::clone(&schema)),
         uri,
         Some(WriteParams {
             mode: WriteMode::Overwrite,
@@ -1483,5 +1491,47 @@ async fn flat_table_cleanup_issues_zero_meta_list_calls() {
     assert!(
         !flat_lists.iter().any(|p| p.contains("_meta")),
         "normal flat table cleanup must issue 0 LIST _meta/ calls, got: {flat_lists:?}"
+    );
+
+    // Upgrade to LSM and verify cleanup DOES list _meta/ once LSM is active.
+    let mut ds_lsm = ds;
+    ds_lsm
+        .upgrade_manifest_to_lsm(Some(lance_table::io::manifest_lsm::LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let _v4 = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(8))], schema),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let wrapper2: Arc<dyn BackendWrapper> = Arc::new(ListPrefixRecorder(Arc::clone(&prefixes)));
+    let lsm_reopened = DatasetBuilder::from_uri(uri)
+        .with_session(Arc::new(Session::default()))
+        .with_store_params(StorageParams {
+            backend_wrappers: vec![wrapper2],
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    prefixes.lock().unwrap().clear();
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(chrono::Utc::now() + chrono::TimeDelta::seconds(1))
+        .build();
+    let _stats = cleanup_old_versions(&lsm_reopened, policy).await.unwrap();
+    let lsm_lists = prefixes.lock().unwrap().clone();
+    assert!(
+        lsm_lists.iter().any(|p| p.contains("_meta")),
+        "LSM table cleanup must list _meta/, got: {lsm_lists:?}"
     );
 }

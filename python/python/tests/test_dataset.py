@@ -2429,6 +2429,66 @@ def test_manifest_info(tmp_path: Path):
     assert indexed.next_row_id == 0
 
 
+def test_manifest_lsm_operations(tmp_path: Path):
+    table = pa.table(
+        {
+            "id": list(range(40)),
+            "price": [i % 5 for i in range(40)],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=10)
+    ds._ds._upgrade_manifest_to_lsm(force_external=True)
+
+    # Reopen cold so the LSM fragment inventory starts unloaded.
+    lsm = lance.dataset(tmp_path)
+    assert lsm.manifest_info().uses_manifest_lsm is True
+
+    # Listing fragments and single-fragment lookup.
+    fragments = lsm.get_fragments()
+    assert len(fragments) == 4
+    assert [f.fragment_id for f in fragments] == [0, 1, 2, 3]
+    assert lsm.get_fragment(2).fragment_id == 2
+    assert lsm.get_fragment(999) is None
+
+    # Reopen cold again to test fragment_ids, stats, scan, and filtered count.
+    lsm_cold = lance.dataset(tmp_path)
+    assert list(lsm_cold.fragment_ids()) == [0, 1, 2, 3]
+    stats = lsm_cold.stats.dataset_stats()
+    assert stats["num_fragments"] == 4
+    assert lsm_cold.to_table().to_pydict() == table.to_pydict()
+    assert lsm_cold.count_rows("price = 0") == 8
+
+    # Filtered get_fragments loads only matching fragments on LSM.
+    lsm_cold.create_scalar_index("id", "ZONEMAP")
+    lsm_filtered = lance.dataset(tmp_path)
+    assert [
+        f.fragment_id for f in lsm_filtered.get_fragments("id >= 20 and id < 30")
+    ] == [2]
+
+    # Dropping the newest column on an external LSM table must still report
+    # the external fragment's max_field_id rather than falling back to schema only.
+    lsm_filtered.drop_columns(["price"])
+    lsm_dropped = lance.dataset(tmp_path)
+    assert lsm_dropped.max_field_id >= 1
+
+    # Missing external LSM SST files must raise a normal Python error, never panic.
+    corrupt_dir = tmp_path / "corrupt"
+    shutil.copytree(tmp_path, corrupt_dir, ignore=shutil.ignore_patterns("corrupt"))
+    removed = 0
+    for sst in (corrupt_dir / "_meta").rglob("*"):
+        if sst.is_file():
+            sst.unlink()
+            removed += 1
+    assert removed > 0
+    broken = lance.dataset(corrupt_dir)
+    with pytest.raises((OSError, ValueError), match="Not found"):
+        broken.get_fragments()
+    with pytest.raises((OSError, ValueError), match="Not found"):
+        broken.get_fragment(0)
+    with pytest.raises((OSError, ValueError), match="Not found"):
+        broken.fragment_ids()
+
+
 def test_migrate_to_stable_row_ids(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"a": range(6)}), tmp_path, max_rows_per_file=3)
     assert not ds.has_stable_row_ids

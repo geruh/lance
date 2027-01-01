@@ -85,8 +85,6 @@ pub struct ManifestInfo {
     #[pyo3(get)]
     pub index_section: Option<usize>,
     /// Reader feature flag bit 12: fragment and index metadata live in Manifest LSM.
-    ///
-    /// The in-memory manifest does not keep that metadata.
     #[pyo3(get)]
     pub uses_manifest_lsm: bool,
 }

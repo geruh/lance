@@ -1002,10 +1002,23 @@ async fn read_table_ab_rows(table: &Table) -> Vec<(i32, i32)> {
 async fn test_delete_over_data_replacement(
     #[case] data_change: bool,
     #[case] whole_fragment: bool,
+    #[values(false, true)] lsm: bool,
 ) {
-    let table = Arc::new(test_dataset(6, 2).await);
+    let mut table = test_dataset(6, 2).await;
+    if lsm {
+        table
+            .upgrade_manifest_to_lsm(Some(lance_table::io::manifest_lsm::LsmConfig {
+                inline_superblock_bytes: 0,
+                inline_micro_table_bytes: 0,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(table.manifest.fragments.is_empty());
+    }
+    let table = Arc::new(table);
     let read_version = table.manifest.version;
-    assert_eq!(read_version, 1);
+    assert_eq!(read_version, if lsm { 2 } else { 1 });
     let mut fragment = table.fragments()[0].clone();
     let (updated_fragments, deleted_fragment_ids, predicate) = if whole_fragment {
         (vec![], vec![fragment.id], "a < 3")
@@ -1055,7 +1068,7 @@ async fn test_delete_over_data_replacement(
         ))
         .await
         .unwrap();
-    assert_eq!(latest.manifest.version, 2);
+    assert_eq!(latest.manifest.version, read_version + 1);
 
     let result = CommitBuilder::new(Arc::new(latest.clone()))
         .execute(delete)
@@ -1074,7 +1087,7 @@ async fn test_delete_over_data_replacement(
     }
 
     let committed = result.expect("a repack kept the values seen by the delete");
-    assert_eq!(committed.manifest.version, 3);
+    assert_eq!(committed.manifest.version, read_version + 2);
     let fragments = committed.fragments();
     if whole_fragment {
         assert_eq!(fragments.as_slice(), &latest.fragments()[1..]);
@@ -1122,7 +1135,7 @@ async fn test_delete_over_data_replacement(
         ))
         .await
         .expect("the first delete must record the repacked file layout");
-    assert_eq!(merged.manifest.version, 4);
+    assert_eq!(merged.manifest.version, read_version + 3);
     let fragment = &merged.fragments()[0];
     assert_eq!(fragment.files[0].path, "replacement.lance");
     let deletions = read_deletion_file(

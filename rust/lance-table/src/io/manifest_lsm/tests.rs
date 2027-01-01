@@ -386,11 +386,7 @@ async fn test_corrupt_input_rejection_and_wire_roundtrip() {
         .await
         .unwrap();
     let read_back = read_manifest(&store, &mpath, None).await.unwrap();
-    crate::feature_flags::validate_paired_feature_flags(&read_back).unwrap();
-    assert!(matches!(
-        ensure_can_read_manifest(&read_back),
-        Err(Error::NotSupported { .. })
-    ));
+    ensure_can_read_manifest(&read_back).unwrap();
     assert!(read_back.is_lsm());
     assert_eq!(read_back.summary().total_fragments, 1);
     assert_eq!(read_back.summary().total_rows, 10);
@@ -740,11 +736,7 @@ async fn foreground_flush_preserves_both_domains(#[case] domain: LsmDomain) {
         .await
         .unwrap();
     let curr = read_manifest(&store, &path, None).await.unwrap();
-    crate::feature_flags::validate_paired_feature_flags(&curr).unwrap();
-    assert!(matches!(
-        ensure_can_read_manifest(&curr),
-        Err(Error::NotSupported { .. })
-    ));
+    ensure_can_read_manifest(&curr).unwrap();
     let cold = LsmManifestReader::new(store, base);
     let root = curr.manifest_lsm.as_ref().unwrap();
     assert!(root.fragment_l0_tail.is_empty() && root.index_l0_tail.is_empty());

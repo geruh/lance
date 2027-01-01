@@ -2,29 +2,35 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::commit::{CommitDecision, CommitLifecycleHook, ManifestPublication, PreparedCommit};
+use crate::commit::{
+    CommitDecision, CommitLifecycleHook, ManifestPublication, PreparedCommit,
+    TransactionReadSource, load_and_sort_new_transactions,
+};
 use crate::paths::TRANSACTIONS_DIR;
 use crate::refs::branch_contents_path;
 use crate::{InsertBuilder, WriteParams};
+use arrow_array::record_batch;
 use lance_io::storage::providers::memory::MemoryStoreProvider;
 use lance_io::storage::{BackendWrapper, StorageParams, StorageProvider};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestStorageProvider};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::is_detached_version;
 use lance_table::io::commit::VERSIONS_DIR;
+use lance_table::io::manifest_lsm::LsmConfig;
+use lance_table::transaction::DataReplacementGroup;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Mutex, mpsc};
 use tokio::sync::oneshot;
 use url::Url;
 
+#[derive(Default)]
 pub(super) struct PauseNewHistory {
     barrier: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+    clock_reads: AtomicU32,
 }
 
 pub(super) fn fixed_clock() -> impl CommitLifecycleHook {
-    PauseNewHistory {
-        barrier: Mutex::new(None),
-    }
+    PauseNewHistory::default()
 }
 
 impl PauseNewHistory {
@@ -34,6 +40,7 @@ impl PauseNewHistory {
         (
             Arc::new(Self {
                 barrier: Mutex::new(Some((reached, wait_for_resume))),
+                ..Default::default()
             }),
             wait_for_create,
             resume,
@@ -65,9 +72,46 @@ impl CommitLifecycleHook for PauseNewHistory {
     async fn after_commit(&self, _table: &Table, _manifest: &Manifest) {}
 
     fn timestamp_nanos(&self) -> u128 {
+        self.clock_reads.fetch_add(1, Ordering::Relaxed);
         self.pause();
         1
     }
+}
+
+#[rstest::rstest]
+#[case::project(false)]
+#[case::composite(true)]
+#[tokio::test]
+async fn hydrated_commit_resolves_one_timestamp_per_attempt(#[case] composite: bool) {
+    let mut table = test_commit_table(4, 2).await;
+    table.upgrade_manifest_to_lsm(None).await.unwrap();
+    let tx = if composite {
+        action_set(
+            &table,
+            vec![Action::ReserveFragmentIds(ReserveFragmentIds::new(1))],
+        )
+    } else {
+        Transaction::new_from_version(
+            table.version_id(),
+            Operation::Project {
+                schema: table.schema().project(&["a"]).unwrap(),
+                preserves_nullability: true,
+            },
+        )
+    };
+    let clock = PauseNewHistory::default();
+    let committed = CommitBuilder::new(&table)
+        .with_experimental_composite_operations(composite)
+        .execute_with_lifecycle(tx, Some(&clock))
+        .await
+        .unwrap();
+    assert_eq!(clock.clock_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        committed.manifest.timestamp().timestamp_nanos_opt(),
+        Some(1)
+    );
+    assert_eq!(committed.version_id(), table.version_id() + 1);
+    assert_eq!(committed.count_rows().await.unwrap(), 4);
 }
 
 pub(super) fn initial_batch(value: i32) -> RecordBatch {
@@ -155,6 +199,160 @@ async fn local_initial_create_has_one_winner(#[case] winner_v2: bool, #[case] lo
             .count(),
         1
     );
+}
+
+#[rstest::rstest]
+#[case::flat_changed(false, true)]
+#[case::flat_relocated(false, false)]
+#[case::lsm_changed(true, true)]
+#[case::lsm_relocated(true, false)]
+#[tokio::test]
+async fn indexed_fragment_edits(#[case] lsm: bool, #[case] data_change: bool) {
+    let table = test_commit_table(4, 2).await;
+    let coverage = Some(RoaringBitmap::from_iter([0, 1]));
+    let mut expected = vec![
+        opaque_segment("a_idx", coverage.clone()),
+        opaque_segment("b_idx", coverage),
+    ];
+    expected[1].fields = vec![1];
+    let create = Transaction::new_from_version(
+        table.version_id(),
+        Operation::CreateIndex {
+            new_indices: expected.clone(),
+            removed_indices: vec![],
+        },
+    );
+    let mut indexed = CommitBuilder::new(table).execute(create).await.unwrap();
+    if lsm {
+        indexed
+            .upgrade_manifest_to_lsm(Some(LsmConfig {
+                inline_superblock_bytes: 0,
+                inline_micro_table_bytes: 0,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+
+    let offset = if data_change { 70 } else { 0 };
+    let batch = record_batch!(("a", Int32, [offset, offset + 1])).unwrap();
+    let file = write_file(
+        &indexed.state.storage,
+        &indexed.state.base,
+        "replacement.lance",
+        &batch,
+        ConcreteFileVersion::V2_1,
+    )
+    .await;
+    let replace = Transaction::new_from_version(
+        indexed.version_id(),
+        Operation::DataReplacement {
+            replacements: vec![DataReplacementGroup(0, file)],
+            data_change,
+        },
+    );
+    let append = append_transaction(&indexed, "new.lance", &[4, 5]).await;
+    let replaced = CommitBuilder::new(&indexed).execute(replace).await.unwrap();
+
+    // A cached transaction can outlive its weak reference to the index listing.
+    indexed.index_cache().clear().await;
+    let stored = read_stored_indices(&replaced).await;
+    for source in [
+        TransactionReadSource::Storage,
+        TransactionReadSource::SessionCache,
+    ] {
+        let (latest, _) = load_and_sort_new_transactions(&indexed, source)
+            .await
+            .unwrap();
+        assert_eq!(latest.version_id(), replaced.version_id());
+        assert_eq!(
+            latest.load_index_metadata().await.unwrap().as_ref(),
+            &stored
+        );
+    }
+    let appended = CommitBuilder::new(&indexed).execute(append).await.unwrap();
+    assert_eq!(appended.version_id(), replaced.version_id() + 1);
+    let delete = Transaction::new_from_version(
+        appended.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![1],
+            predicate: "a IN (2, 3)".into(),
+        },
+    );
+    let deleted = CommitBuilder::new(&appended).execute(delete).await.unwrap();
+
+    // A single segment retains its stored bitmap for retired IDs. Only
+    // changed values invalidate coverage, and only for dependent fields.
+    assert_eq!(read_stored_indices(&indexed).await, expected);
+    if data_change {
+        expected[0].fragment_bitmap = Some(RoaringBitmap::from_iter([1]));
+    }
+    for snapshot in [&replaced, &appended, &deleted] {
+        let location = snapshot.manifest_location();
+        let store = &snapshot.state.storage;
+        let manifest = read_manifest(store, &location.path, location.size)
+            .await
+            .unwrap();
+        let stored = read_manifest_indexes(store, location, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(stored, expected, "version {}", snapshot.version_id());
+        assert_eq!(
+            snapshot.load_index_metadata().await.unwrap().as_ref(),
+            &stored
+        );
+    }
+
+    // Reusing the retired ID would silently apply the surviving entries to new rows.
+    let mut claim = append_transaction(&deleted, "reused.lance", &[6, 7]).await;
+    let Operation::Append { fragments } = &mut claim.operation else {
+        unreachable!();
+    };
+    fragments[0].id = 1;
+    let error = CommitBuilder::new(&deleted)
+        .execute(claim)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("coverage"), "{error}");
+    assert_eq!(
+        deleted.latest_version_id().await.unwrap(),
+        deleted.version_id()
+    );
+}
+
+#[tokio::test]
+async fn lsm_sparse_delete_prunes_empty_index_segment_and_keeps_live_sibling() {
+    let table = test_commit_table(4, 2).await;
+    let seg0 = opaque_segment("a_idx", Some(RoaringBitmap::from_iter([0])));
+    let seg0_uuid = seg0.uuid;
+    let seg1 = opaque_segment("a_idx", Some(RoaringBitmap::from_iter([1])));
+    let create = Transaction::new_from_version(
+        table.version_id(),
+        Operation::CreateIndex {
+            new_indices: vec![seg0, seg1],
+            removed_indices: vec![],
+        },
+    );
+    let mut indexed = CommitBuilder::new(table).execute(create).await.unwrap();
+    indexed.upgrade_manifest_to_lsm(None).await.unwrap();
+    let version = indexed.version_id();
+    let delete = Transaction::new_from_version(
+        version,
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![1],
+            predicate: "a IN (2, 3)".into(),
+        },
+    );
+    let deleted = CommitBuilder::new(&indexed).execute(delete).await.unwrap();
+    let surviving = deleted.load_index_metadata().await.unwrap();
+    assert_eq!(
+        surviving.iter().map(|i| i.uuid).collect::<Vec<_>>(),
+        vec![seg0_uuid]
+    );
+    assert_eq!(surviving[0].fragment_bitmap, Some(RoaringBitmap::from([0])));
 }
 
 /// A handler whose commit never returns in time.
@@ -1125,4 +1323,140 @@ async fn branch_commit_status_deleted_after_publish_still_returns_ref_not_found(
     assert!(!error.is_commit_status_unknown(), "{error}");
     assert!(error.to_string().contains("dev"), "{error}");
     assert_eq!(publication, ManifestPublication::Unknown);
+}
+
+#[tokio::test]
+async fn lsm_uuid_collision_does_not_confirm_a_different_payload() {
+    use crate::commit::publish::{CommitOutcome, verify_commit_outcome};
+
+    let mut table = test_commit_table(4, 2).await;
+    table.upgrade_manifest_to_lsm(None).await.unwrap();
+    let winner = append_transaction(&table, "winner.lance", &[51]).await;
+    let mut attempted = append_transaction(&table, "other.lance", &[61]).await;
+    attempted.uuid.clone_from(&winner.uuid);
+    let committed = CommitBuilder::new(table)
+        .execute(winner.clone())
+        .await
+        .unwrap();
+    for (transaction, same_payload) in [(&winner, true), (&attempted, false)] {
+        let result = verify_commit_outcome(
+            &committed.state.storage,
+            committed.state.commit_handler.as_ref(),
+            &committed.state.base,
+            committed.version_id(),
+            None,
+            transaction,
+            None,
+        )
+        .await;
+        if same_payload {
+            assert!(matches!(result, CommitOutcome::Ours { .. }));
+        } else {
+            assert!(matches!(result, CommitOutcome::Unknown));
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::success(None)]
+#[case::lost_ack(Some(InjectedConflict::AfterWrite))]
+#[case::unverifiable(Some(InjectedConflict::AfterWriteWithoutVerification))]
+#[tokio::test]
+async fn lsm_compaction_transaction_identity(#[case] conflict: Option<InjectedConflict>) {
+    let mut table = test_commit_table(4, 2).await;
+    table.upgrade_manifest_to_lsm(None).await.unwrap();
+    let tx = append_transaction(&table, "next.lance", &[57, 58]).await;
+    let mut advanced = CommitBuilder::new(table).execute(tx).await.unwrap();
+    let version = advanced.version_id() + 1;
+    let handler = conflict.map(|conflict| {
+        Arc::new(ConflictHandler {
+            conflict,
+            ..Default::default()
+        })
+    });
+    if let Some(handler) = &handler {
+        advanced.state.commit_handler = handler.clone();
+    }
+    let result = advanced
+        .compact_metadata(lance_table::format::LsmDomain::Frag, None)
+        .await;
+    if matches!(
+        conflict,
+        Some(InjectedConflict::AfterWriteWithoutVerification)
+    ) {
+        assert!(result.unwrap_err().is_commit_status_unknown());
+    } else {
+        assert!(result.unwrap());
+        assert_eq!(advanced.version_id(), version);
+    }
+    if let Some(handler) = handler {
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    }
+    let reopened = crate::TableBuilder::from_uri(advanced.uri())
+        .with_session(advanced.session())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version_id(), version);
+    assert_eq!(reopened.load_all_fragments().await.unwrap().len(), 3);
+    let recorded = reopened.read_transaction().await.unwrap().unwrap();
+    assert!(matches!(
+        recorded.operation,
+        Operation::CompactMetadata {
+            domain: lance_table::format::LsmDomain::Frag,
+            ..
+        }
+    ));
+}
+
+#[rstest::rstest]
+#[case::verified(InjectedConflict::AfterWrite)]
+#[case::unverifiable(InjectedConflict::AfterWriteWithoutVerification)]
+#[tokio::test]
+async fn lsm_lost_ack_preserves_published_files(#[case] conflict: InjectedConflict) {
+    let mut table = test_commit_table(4, 2).await;
+    table.upgrade_manifest_to_lsm(None).await.unwrap();
+    let version = table.version_id() + 1;
+    let tx = append_transaction(&table, "lost-ack.lance", &[41, 42]).await;
+    let uuid = tx.uuid.clone();
+    let Operation::Append { fragments } = &tx.operation else {
+        unreachable!()
+    };
+    let assets = crate::commit::CommitArtifacts::new().with_data_fragments(fragments.clone());
+    let handler = Arc::new(ConflictHandler {
+        conflict,
+        ..Default::default()
+    });
+    let mut publication = ManifestPublication::NotPublished;
+    let result = CommitBuilder::new(Arc::new(table.clone()))
+        .with_commit_handler(handler.clone())
+        .with_artifacts(assets)
+        .execute_with_publication(tx, None, Some(&mut publication))
+        .await;
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    if matches!(conflict, InjectedConflict::AfterWriteWithoutVerification) {
+        assert!(result.unwrap_err().is_commit_status_unknown());
+        assert_eq!(publication, ManifestPublication::Unknown);
+    } else {
+        assert_eq!(result.unwrap().version_id(), version);
+        assert_eq!(publication, ManifestPublication::Published(version));
+    }
+    let reopened = crate::TableBuilder::from_uri(table.uri())
+        .with_session(table.session())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version_id(), version);
+    assert_eq!(
+        reopened.read_transaction().await.unwrap().unwrap().uuid,
+        uuid
+    );
+    let actual = reopened
+        .take(&[0, 3, 4, 5], &reopened.schema().project(&["a"]).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        actual["a"].as_any().downcast_ref::<Int32Array>().unwrap(),
+        &Int32Array::from(vec![0, 3, 41, 42])
+    );
 }

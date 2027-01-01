@@ -2721,4 +2721,114 @@ mod tests {
         assert_eq!(tiny_cache.len(), 0);
         assert_eq!(tiny_cache.current_bytes(), 0);
     }
+
+    #[tokio::test]
+    async fn lsm_tracked_files_lists_meta_objects_as_metadata_file() {
+        use std::collections::BTreeMap;
+
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Int8Type, Int32Type as DictInt32Type, Int64Type};
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+        use arrow_schema::{DataType, Field, Schema};
+        use futures::TryStreamExt;
+        use lance_table::io::manifest_lsm::LsmConfig;
+
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::session::Session;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let make_batch = |start: i32| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from(vec![
+                    start,
+                    start + 1,
+                    start + 2,
+                    start + 3,
+                ]))],
+            )
+            .unwrap()
+        };
+
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(0))], Arc::clone(&schema)),
+            uri,
+            None,
+        )
+        .await
+        .unwrap();
+        ds.upgrade_manifest_to_lsm(Some(LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new(vec![Ok(make_batch(4))], schema),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let cold = DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = cold.tracked_files().await.try_collect().await.unwrap();
+
+        let mut meta_by_version: BTreeMap<u64, Vec<(String, String)>> = BTreeMap::new();
+        for batch in &batches {
+            let versions = batch
+                .column_by_name("version")
+                .unwrap()
+                .as_primitive::<Int64Type>();
+            let base_uris = batch
+                .column_by_name("base_uri")
+                .unwrap()
+                .as_dictionary::<DictInt32Type>();
+            let base_uri_vals = base_uris.values().as_string::<i32>();
+            let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
+            let types = batch
+                .column_by_name("type")
+                .unwrap()
+                .as_dictionary::<Int8Type>();
+            let type_vals = types.values().as_string::<i32>();
+            for row in 0..batch.num_rows() {
+                let ty = type_vals.value(types.keys().value(row) as usize);
+                if ty == "metadata file" {
+                    let version = versions.value(row) as u64;
+                    let base_uri = base_uri_vals
+                        .value(base_uris.keys().value(row) as usize)
+                        .to_string();
+                    let path = paths.value(row).to_string();
+                    meta_by_version
+                        .entry(version)
+                        .or_default()
+                        .push((base_uri, path));
+                }
+            }
+        }
+
+        assert!(
+            !meta_by_version.contains_key(&1),
+            "flat v1 must not report metadata file rows: {meta_by_version:?}"
+        );
+        for v in [2u64, 3u64] {
+            let entries = meta_by_version
+                .get(&v)
+                .unwrap_or_else(|| panic!("expected metadata file rows for LSM v{v}"));
+            assert!(!entries.is_empty());
+            assert!(
+                entries
+                    .iter()
+                    .all(|(base, path)| !base.is_empty() && path.starts_with("_meta/")),
+                "unexpected metadata file entries at v{v}: {entries:?}"
+            );
+        }
+    }
 }

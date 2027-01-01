@@ -90,8 +90,8 @@ pub const FLAG_SPILLED_ROW_LINEAGE: u64 = 1 << 11;
 /// Deprecated name for [`FLAG_SPILLED_ROW_LINEAGE`].
 #[deprecated(since = "14.0.0", note = "use FLAG_SPILLED_ROW_LINEAGE instead")]
 pub const FLAG_UNSTABLE_SPILLED_ROW_LINEAGE: u64 = FLAG_SPILLED_ROW_LINEAGE;
-/// Reserved for Manifest LSM (`Manifest.manifest_lsm`). Readers and writers
-/// reject it until implemented.
+/// Manifest LSM (`Manifest.manifest_lsm`): fragment and index metadata are
+/// stored in external `_meta/` objects rather than inline in the manifest.
 ///
 /// Bit 11 is spilled row lineage, so this takes the next free bit.
 pub const FLAG_MANIFEST_LSM: u64 = 1 << 12;
@@ -1047,8 +1047,7 @@ fn supported_flags_when(overlay_enabled: bool) -> u64 {
     mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, true);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
-    // Reserved, not implemented: see the flag's doc comment.
-    mark_supported(&mut supported, FLAG_MANIFEST_LSM, false);
+    mark_supported(&mut supported, FLAG_MANIFEST_LSM, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
     mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, true);
@@ -2170,14 +2169,14 @@ mod tests {
     }
 
     #[test]
-    fn test_manifest_lsm_flag_is_reserved_not_supported() {
+    fn test_manifest_lsm_flag_is_supported_and_paired() {
         assert_eq!(FLAG_MANIFEST_LSM, 4096);
         assert_eq!(
             FLAG_MANIFEST_LSM & (FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX),
             0
         );
-        assert!(!can_read_dataset(FLAG_MANIFEST_LSM));
-        assert!(!can_write_dataset(FLAG_MANIFEST_LSM));
+        assert!(can_read_dataset(FLAG_MANIFEST_LSM));
+        assert!(can_write_dataset(FLAG_MANIFEST_LSM));
 
         for (reader, writer) in [(FLAG_MANIFEST_LSM, 0), (0, FLAG_MANIFEST_LSM)] {
             let mut manifest = empty_manifest();
@@ -2226,12 +2225,8 @@ mod tests {
         assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
 
         validate_paired_feature_flags(&source).unwrap();
-        let err = ensure_can_read_manifest(&source).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
-        assert!(err.to_string().contains("FLAG_MANIFEST_LSM"), "{err}");
-        let err = ensure_can_write_manifest(&source).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
-        assert!(err.to_string().contains("FLAG_MANIFEST_LSM"), "{err}");
+        ensure_can_read_manifest(&source).unwrap();
+        ensure_can_write_manifest(&source).unwrap();
     }
 
     #[test]
@@ -2358,7 +2353,7 @@ mod tests {
         assert!(can_write_dataset(flags));
         for unsupported in [
             FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-            FLAG_MANIFEST_LSM,
+            FLAG_BTREE_KEY_LAYOUT,
             FLAG_UNKNOWN,
         ] {
             assert_ne!(unsupported & !supported, 0);

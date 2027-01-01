@@ -21,6 +21,7 @@
 // Workaround for https://github.com/rust-lang/rust-clippy/issues/12039
 // Remove after upgrading pyo3 to 0.23
 #![allow(clippy::useless_conversion)]
+#![recursion_limit = "256"]
 
 use std::env;
 use std::fs::OpenOptions;

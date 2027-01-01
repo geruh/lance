@@ -4396,9 +4396,7 @@ class LanceDataset(pa.dataset.Dataset):
 
         ``uses_manifest_lsm`` follows reader feature flag bit 12. That bit
         means fragment and index metadata live in ``manifest_lsm``, the
-        fragments list is empty, and ``index_section`` is absent. This runtime
-        keeps the flag only, so the other fields still describe the opened
-        snapshot.
+        inline fragments list is empty, and ``index_section`` is absent.
 
         ``index_section`` is the file position of the index metadata, or
         ``None`` when this snapshot has no index section. ``max_fragment_id``
@@ -8456,7 +8454,7 @@ class LanceDataset(pa.dataset.Dataset):
             - **path** (utf8): file path relative to ``base_uri``
             - **type** (dictionary<int8, utf8>): one of ``manifest``,
               ``data file``, ``deletion file``, ``transaction file``,
-              ``index file``, ``blob file``
+              ``index file``, ``blob file``, ``metadata file``
 
             Output order is non-deterministic. Read to completion before using
             the inventory. A named branch can be deleted or recreated during

@@ -2705,6 +2705,7 @@ async fn standalone_action_set_without_a_read_version_is_rejected(
 
 #[rstest::rstest]
 #[case::flat(false)]
+#[case::lsm(true)]
 #[tokio::test]
 async fn overwrite_rejects_v1_files_under_a_v2_default(
     #[case] lsm: bool,

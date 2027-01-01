@@ -27,6 +27,8 @@ on:
       - ci/check_no_datafusion.py
       - ci/arrow_upgrade.py
       - ci/check_arrow_row_goldens.py
+      - ci/check_fragment_access.py
+      - ci/test_check_fragment_access.py
 
 permissions:
   contents: read
@@ -54,6 +56,10 @@ jobs:
         run: cargo fmt -- --check
       - name: Check Arrow row golden cases
         run: python3 ci/check_arrow_row_goldens.py
+      - name: Check fragment access guards
+        run: python3 ci/check_fragment_access.py
+      - name: Test fragment access guard script
+        run: python3 ci/test_check_fragment_access.py
 
   protobuf:
     name: Check protobuf sources and build without protoc

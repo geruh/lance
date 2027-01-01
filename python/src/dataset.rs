@@ -1051,7 +1051,8 @@ impl Dataset {
 
     #[getter(max_field_id)]
     fn max_field_id(self_: PyRef<'_, Self>) -> PyResult<i32> {
-        Ok(self_.ds.manifest().max_field_id())
+        rt().block_on(None, self_.ds.table_view().load_max_field_id())?
+            .infer_error()
     }
 
     #[getter(schema)]
@@ -3970,6 +3971,20 @@ impl Dataset {
             .block_on(None, self_.ds.load_file_fragment(fragment_id))?
             .infer_error()?;
         Ok(fragment.map(FileFragment::new))
+    }
+
+    #[pyo3(signature = (force_external=false))]
+    fn _upgrade_manifest_to_lsm(&mut self, py: Python<'_>, force_external: bool) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        let config = force_external.then(|| lance_table::io::manifest_lsm::LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            ..Default::default()
+        });
+        rt().block_on(Some(py), new_self.upgrade_manifest_to_lsm(config))?
+            .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
     }
 
     fn index_cache_entry_count(&self) -> PyResult<usize> {

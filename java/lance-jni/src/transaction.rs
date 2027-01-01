@@ -1733,6 +1733,7 @@ struct ConvertedSchema {
 fn convert_arrow_schema(
     arrow_schema: &Schema,
     manifest: Option<&Manifest>,
+    max_field_id: Option<i32>,
     operation_name: &str,
 ) -> Result<ConvertedSchema> {
     // Project can rename by explicit ID but must not treat positional IDs as identity.
@@ -1762,11 +1763,8 @@ fn convert_arrow_schema(
             field_id_remap: HashMap::new(),
         });
     };
-    let schema = LanceSchema::from_arrow_schema(
-        arrow_schema,
-        Some(manifest.schema.clone()),
-        Some(manifest.max_field_id()),
-    )?;
+    let schema =
+        LanceSchema::from_arrow_schema(arrow_schema, Some(manifest.schema.clone()), max_field_id)?;
 
     let field_id_remap = original_schema
         .fields_pre_order()
@@ -1785,7 +1783,7 @@ fn convert_schema_from_operation(
     env: &mut JNIEnv,
     java_operation: &JObject,
     java_allocator: &JObject,
-    manifest: Option<&Manifest>,
+    read_dataset: Option<&BlockingDataset>,
     operation_name: &str,
 ) -> Result<ConvertedSchema> {
     let schema_ptr = env
@@ -1804,7 +1802,20 @@ fn convert_schema_from_operation(
     // committing the operation again exports a new one.
     env.call_method(java_operation, "release", "()V", &[])?;
 
-    convert_arrow_schema(&arrow_schema?, manifest, operation_name)
+    let (manifest, max_field_id) = match read_dataset {
+        Some(dataset) => {
+            let manifest = dataset.inner.manifest();
+            let max_field_id =
+                if !manifest.uses_non_reusable_field_ids() && operation_name != "Overwrite" {
+                    Some(block_on(dataset.inner.table_view().load_max_field_id())?)
+                } else {
+                    None
+                };
+            (Some(manifest), max_field_id)
+        }
+        None => (None, None),
+    };
+    convert_arrow_schema(&arrow_schema?, manifest, max_field_id, operation_name)
 }
 
 type DataFileIdentity = (Option<u32>, String);
@@ -2073,7 +2084,7 @@ fn convert_to_rust_operation(
                         "BufferAllocator is required for Project operations".to_string(),
                     )
                 })?,
-                manifest,
+                read_dataset.as_ref(),
                 &op_name,
             )?;
             Operation::Project {
@@ -2213,7 +2224,7 @@ fn convert_to_rust_operation(
                         "BufferAllocator is required for Overwrite operations".to_string(),
                     )
                 })?,
-                manifest,
+                read_dataset.as_ref(),
                 &op_name,
             )?;
             Operation::Overwrite {
@@ -2407,7 +2418,7 @@ fn convert_to_rust_operation(
                         "BufferAllocator is required for Merge operations".to_string(),
                     )
                 })?,
-                manifest,
+                read_dataset.as_ref(),
                 &op_name,
             )?;
             let retained_files = match &read_dataset {
@@ -2864,7 +2875,13 @@ mod tests {
         let ConvertedSchema {
             schema,
             field_id_remap,
-        } = convert_arrow_schema(&arrow_schema, Some(&manifest), "Project").unwrap();
+        } = convert_arrow_schema(
+            &arrow_schema,
+            Some(&manifest),
+            Some(manifest.max_field_id()),
+            "Project",
+        )
+        .unwrap();
 
         assert!(schema.metadata.is_empty());
         assert_eq!(schema.field("a").unwrap().id, -1);
@@ -2893,7 +2910,13 @@ mod tests {
             HashMap::new(),
         );
         manifest.activate_non_reusable_field_ids();
-        let converted = convert_arrow_schema(&arrow_schema, Some(&manifest), "Project").unwrap();
+        let converted = convert_arrow_schema(
+            &arrow_schema,
+            Some(&manifest),
+            Some(manifest.max_field_id()),
+            "Project",
+        )
+        .unwrap();
         assert_eq!(converted.schema.field("renamed").unwrap().id, 0);
         assert_eq!(converted.schema.metadata, metadata);
         assert!(converted.field_id_remap.is_empty());
@@ -2919,7 +2942,13 @@ mod tests {
         let ConvertedSchema {
             schema,
             field_id_remap,
-        } = convert_arrow_schema(&arrow_schema, Some(&manifest), "Overwrite").unwrap();
+        } = convert_arrow_schema(
+            &arrow_schema,
+            Some(&manifest),
+            Some(manifest.max_field_id()),
+            "Overwrite",
+        )
+        .unwrap();
 
         assert_eq!(schema.field("a").unwrap().data_type(), ArrowDataType::Utf8);
         assert!(schema.metadata.is_empty());
@@ -2995,8 +3024,13 @@ mod tests {
         let ConvertedSchema {
             schema,
             field_id_remap,
-        } = convert_arrow_schema(&ArrowSchema::from(&merged_schema), Some(manifest), "Merge")
-            .unwrap();
+        } = convert_arrow_schema(
+            &ArrowSchema::from(&merged_schema),
+            Some(manifest),
+            Some(manifest.max_field_id()),
+            "Merge",
+        )
+        .unwrap();
         let retained_files = manifest
             .fragments
             .iter()
@@ -3105,8 +3139,13 @@ mod tests {
         let ConvertedSchema {
             schema,
             field_id_remap,
-        } = convert_arrow_schema(&ArrowSchema::from(&merged_schema), Some(manifest), "Merge")
-            .unwrap();
+        } = convert_arrow_schema(
+            &ArrowSchema::from(&merged_schema),
+            Some(manifest),
+            Some(manifest.max_field_id()),
+            "Merge",
+        )
+        .unwrap();
         let retained_files = manifest
             .fragments
             .iter()

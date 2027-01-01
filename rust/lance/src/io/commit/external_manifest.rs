@@ -537,6 +537,39 @@ mod test {
 
     #[cfg(not(windows))]
     #[tokio::test]
+    async fn lsm_maintenance_publishes_through_the_external_commit_handler() -> Result<()> {
+        let catalog = Arc::new(TestExternalManifestStore::new());
+        let handler = Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: catalog.clone(),
+        });
+        let dir = TempStrDir::default();
+        let mut data =
+            BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("x".to_owned())));
+        let mut ds =
+            Dataset::write(data.batch(2), &dir, Some(write_params(handler.clone()))).await?;
+        // Check registration before the next read can register a missing
+        // version from storage and hide a publisher that bypasses the catalog.
+        ds.upgrade_manifest_to_lsm(None).await?;
+        catalog.get(ds.table_state.base.as_ref(), 2).await?;
+        ds.append(data.batch(1), None).await?;
+        catalog.get(ds.table_state.base.as_ref(), 3).await?;
+        assert!(
+            ds.compact_metadata(lance_table::format::LsmDomain::Frag, None)
+                .await?
+        );
+        catalog.get(ds.table_state.base.as_ref(), 4).await?;
+        let reopened = DatasetBuilder::from_uri(&dir)
+            .with_read_params(read_params(handler))
+            .load()
+            .await?;
+        assert_eq!(reopened.version_id(), 4);
+        assert!(reopened.is_manifest_lsm());
+        assert_eq!(reopened.count_rows(None).await?, 3);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
     async fn restore_from_publishes_through_the_external_commit_handler() {
         let external = Arc::new(TestExternalManifestStore::new());
         let handler = Arc::new(ExternalManifestCommitHandler {
