@@ -959,6 +959,43 @@ impl<'a> TableView<'a> {
             )
         }
     }
+
+    /// Apply MemWAL index-coverage derivation against this snapshot's read version,
+    /// resolving the live fragment bitmap via the LSM reader on Manifest LSM tables
+    /// without hydrating fragment payloads.
+    #[doc(hidden)]
+    pub async fn apply_mem_wal_index_coverage(
+        &self,
+        final_indices: &mut [IndexMetadata],
+        segments_before: &lance_table::transaction::LogicalIndexSegments,
+        read_indices: &[IndexMetadata],
+        new_version: u64,
+    ) -> Result<()> {
+        let read_state = Some(lance_table::transaction::ReadVersionState {
+            manifest: self.manifest,
+            indices: read_indices,
+        });
+        if self.is_lsm() {
+            Box::pin(async {
+                lance_table::transaction::Transaction::apply_lsm_mem_wal_index_coverage(
+                    &self.lsm_reader(),
+                    final_indices,
+                    segments_before,
+                    read_state,
+                    new_version,
+                )
+                .await
+            })
+            .await
+        } else {
+            lance_table::transaction::Transaction::apply_mem_wal_index_coverage(
+                final_indices,
+                segments_before,
+                read_state,
+                new_version,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1271,5 +1308,75 @@ mod lsm_cache_tests {
                 assert!(table.view().find_fragment(999).is_none());
             });
         }
+    }
+
+    #[tokio::test]
+    async fn apply_mem_wal_index_coverage_resolves_lsm_live_bitmap_without_hydrating_leaves() {
+        use std::num::NonZero;
+
+        use lance_table::format::DataFile;
+        use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+
+        let (store, base) = Storage::from_uri("memory://lsm-mem-wal-coverage")
+            .await
+            .unwrap();
+        let make_frag = |id: u64| Fragment {
+            id,
+            files: vec![DataFile::new(
+                format!("{id}.lance"),
+                vec![0],
+                vec![0],
+                ConcreteFileVersion::V2_2,
+                NonZero::new(512),
+                None,
+            )],
+            physical_rows: Some(10),
+            ..Fragment::new(id)
+        };
+        let mut flat = Manifest::new(
+            test_schema(),
+            Arc::new(vec![make_frag(0), make_frag(1), make_frag(2)]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_2),
+            HashMap::new(),
+        );
+        flat.version = 1;
+        flat.max_fragment_id = Some(2);
+        let cfg = LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            leaf_entries: 1,
+            sst_leaves: 1,
+            ..Default::default()
+        };
+        let lsm = cutover_flat_to_lsm(&store, &base, &flat, &[], 2, 1_000, &cfg)
+            .await
+            .unwrap();
+        let table = make_table(
+            store,
+            base,
+            "memory://lsm-mem-wal-coverage",
+            Arc::new(lsm),
+            Arc::new(TableSession::default()),
+        );
+
+        table.lsm_reader().cache().reset_stats();
+        let mut final_indices = Vec::new();
+        let segments_before = lance_table::transaction::Transaction::logical_index_segments(&[]);
+        table
+            .view()
+            .apply_mem_wal_index_coverage(&mut final_indices, &segments_before, &[], 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            table
+                .lsm_reader()
+                .cache()
+                .diagnostics()
+                .snapshot()
+                .leaf_misses,
+            0,
+            "apply_mem_wal_index_coverage must not hydrate L2 fragment leaves"
+        );
     }
 }

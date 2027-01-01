@@ -238,16 +238,60 @@ async fn load_update_sources(
             needed.extend(read_row_ids(bytes)?.iter());
         }
     }
-    let fragments = view.load_all_fragments().await?;
-    if needed.is_empty()
-        || !fragments.iter().any(|fragment| {
-            matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
-                || matches!(
+    if needed.is_empty() {
+        return Ok(());
+    }
+    if view.manifest.is_lsm() || view.cached_fragments().is_none() {
+        let mut touched_ids: Vec<u64> = updated.iter().chain(removed.iter()).copied().collect();
+        touched_ids.sort_unstable();
+        touched_ids.dedup();
+        let touched = view.load_fragments(&touched_ids).await?;
+        let touched_refs_iter = touched.iter().filter_map(Option::as_deref);
+        load_row_ids(view, touched_refs_iter.clone(), spilled).await?;
+        let mut touched_refs: Vec<&Fragment> = touched_refs_iter.collect();
+        touched_refs.sort_by_key(|fragment| fragment.id);
+        let (complete, sources) = find_sources(touched_refs, &needed, spilled);
+        if !complete {
+            let all = view.load_all_fragments().await?;
+            let fragments = all.as_slice();
+            load_row_ids(view, fragments.iter(), spilled).await?;
+            let mut ordered: Vec<&Fragment> = fragments.iter().collect();
+            ordered.sort_by_key(|fragment| fragment.id);
+            let (_, sources) = find_sources(ordered, &needed, spilled);
+            return load_versions(
+                view,
+                sources.into_iter().filter(|fragment| {
+                    matches!(
+                        fragment.created_at_version_meta,
+                        Some(RowDatasetVersionMeta::Column)
+                    )
+                }),
+                RowVersionKind::CreatedAt,
+                spilled,
+            )
+            .await;
+        }
+        return load_versions(
+            view,
+            sources.into_iter().filter(|fragment| {
+                matches!(
                     fragment.created_at_version_meta,
                     Some(RowDatasetVersionMeta::Column)
                 )
-        })
-    {
+            }),
+            RowVersionKind::CreatedAt,
+            spilled,
+        )
+        .await;
+    }
+    let fragments = view.load_all_fragments().await?;
+    if !fragments.iter().any(|fragment| {
+        matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
+            || matches!(
+                fragment.created_at_version_meta,
+                Some(RowDatasetVersionMeta::Column)
+            )
+    }) {
         return Ok(());
     }
 

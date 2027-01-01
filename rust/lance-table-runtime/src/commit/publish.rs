@@ -12,7 +12,8 @@ use lance_core::{Error, Result};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_table::feature_flags::{
-    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
+    FLAG_DISABLE_TRANSACTION_FILE, apply_feature_flags, apply_index_minor_versions,
+    apply_index_object_metadata_flag, ensure_can_write_manifest,
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::format::{
@@ -38,6 +39,137 @@ use crate::write::schema::validate_decimal32_and_decimal64;
 use super::CommitHooks;
 use super::conflict_resolver::AppendIdempotencyKey;
 
+/// Publish an already encoded maintenance attempt. Only a confirmed competing
+/// commit can request a retry. An ambiguous outcome must retain its history.
+pub(super) async fn publish_maintenance_manifest(
+    table: &mut crate::Table,
+    mut manifest: Manifest,
+    transaction: &Transaction,
+    build_config: &ManifestBuildConfig,
+    hooks: CommitHooks<'_>,
+) -> Result<bool> {
+    let state = &table.state;
+    let storage = &state.storage;
+    let handler = state.commit_handler.as_ref();
+    let base = &state.base;
+    let naming_scheme = state.manifest_location.naming_scheme;
+    let version = manifest.version;
+
+    // Both plans start with a copy of the parent, including the old history pointers.
+    manifest.transaction_section = None;
+    manifest.transaction_file = None;
+    manifest.tag = transaction.tag.clone();
+    manifest.writer_version = Some(Default::default());
+    if build_config.disable_transaction_file() {
+        manifest.writer_feature_flags |= FLAG_DISABLE_TRANSACTION_FILE;
+    } else {
+        manifest.writer_feature_flags &= !FLAG_DISABLE_TRANSACTION_FILE;
+    }
+    ensure_can_write_manifest(&manifest)?;
+    table.view().ensure_branch_exists().await?;
+    let pb_transaction = pb::Transaction::try_from(transaction)?;
+    let inline = hooks.inlines_transaction(
+        pb_transaction.encoded_len(),
+        build_config.disable_transaction_file(),
+    )?;
+    if !build_config.disable_transaction_file() {
+        manifest.transaction_file =
+            Some(write_transaction_file(storage, base, &pb_transaction).await?);
+    }
+    // Layout-only commits inherit the logical feature set. The LSM shell
+    // does not contain the fragment inventory needed to recompute it.
+    let config = build_config
+        .clone()
+        .with_auto_set_feature_flags(false)
+        .with_timestamp_nanos(manifest.timestamp_nanos);
+    let mut submitted = false;
+    let result = write_manifest_file_for_transaction(
+        || state.to_storage(),
+        storage,
+        handler,
+        base,
+        &mut manifest,
+        Some(&table.manifest),
+        None,
+        &config,
+        naming_scheme,
+        inline.then(|| pb_transaction.into()),
+        transaction,
+        &mut submitted,
+        None,
+        false,
+        hooks,
+    )
+    .await;
+    let mut propagate = None;
+    let location = match result {
+        Ok(location) => location,
+        Err(error) => {
+            let txn_file = manifest.transaction_file.as_deref().unwrap_or_default();
+            if !submitted {
+                cleanup_transaction_file(storage, base, txn_file).await;
+                return Err(error.into());
+            }
+            let outcome = verify_commit_outcome(
+                storage,
+                handler,
+                base,
+                version,
+                Some(naming_scheme),
+                transaction,
+                None,
+            )
+            .await;
+            super::transaction::ensure_branch_exists_after_publish(table, version).await?;
+            match outcome {
+                CommitOutcome::Ours {
+                    manifest: committed,
+                    location,
+                } => {
+                    manifest = *committed;
+                    if let CommitError::OtherError(err) = error
+                        && handler.propagate_commit_error_after_success()
+                    {
+                        propagate = Some(err);
+                    }
+                    location
+                }
+                CommitOutcome::Unknown | CommitOutcome::Absent => {
+                    return Err(Error::commit_status_unknown_source(
+                        version,
+                        Box::new(Error::from(error)),
+                    ));
+                }
+                CommitOutcome::Foreign { .. } => {
+                    if handler.is_manifest_write_once() {
+                        cleanup_transaction_file(storage, base, txn_file).await;
+                    }
+                    return match error {
+                        CommitError::CommitConflict => Ok(false),
+                        CommitError::OtherError(err) => Err(err),
+                    };
+                }
+            }
+        }
+    };
+    let cached = super::transaction::record_successful_commit(
+        table,
+        storage,
+        transaction,
+        &manifest,
+        &location,
+        Vec::new(),
+        true,
+        hooks.lifecycle,
+    )
+    .await?;
+    table.set_manifest(cached.manifest, location);
+    if let Some(error) = propagate {
+        return Err(error);
+    }
+    Ok(true)
+}
+
 /// Read the raw protobuf transaction from a transaction file.
 async fn read_transaction_file_pb(
     storage: &Storage,
@@ -50,7 +182,7 @@ async fn read_transaction_file_pb(
         .join(transaction_file);
     let result = storage.read_object(&path).await?;
     let data = result.bytes().await?;
-    Ok(pb::Transaction::decode(data)?)
+    lance_table::io::manifest::decode_transaction_proto(data)
 }
 
 /// Read the transaction data from a transaction file.
@@ -119,7 +251,7 @@ pub(super) async fn cleanup_spilled_clone_files(storage: &Storage, spilled_files
 
 /// Who owns the manifest at a version, checked after a failed commit attempt.
 #[derive(Debug)]
-pub(super) enum CommitOutcome {
+pub enum CommitOutcome {
     /// The manifest at the version is the one this attempt wrote: the commit
     /// actually landed even though the store reported a failure (e.g. the
     /// response to a successful conditional PUT was lost and an internal
@@ -154,7 +286,7 @@ const COMMIT_VERIFICATION_ATTEMPTS: u32 = 3;
 ///
 /// Never returns an error. Read failures and non-definitive not-found results
 /// are retried briefly, then collapse to [`CommitOutcome::Unknown`].
-pub(super) async fn verify_commit_outcome(
+pub async fn verify_commit_outcome(
     storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
@@ -203,6 +335,11 @@ pub(super) async fn verify_commit_outcome(
                                 manifest: Box::new(manifest),
                                 location,
                             }
+                        } else if manifest.is_lsm()
+                            && !transaction.uuid.is_empty()
+                            && committed_transaction.uuid == transaction.uuid
+                        {
+                            CommitOutcome::Unknown
                         } else {
                             let duplicate_append = keyed_append.is_some_and(|(key, _)| {
                                 matches!(
@@ -273,7 +410,7 @@ async fn read_manifest_transaction(
             storage.open(&location.path).await?
         };
         let transaction: pb::Transaction =
-            lance_io::utils::read_message(reader.as_ref(), position).await?;
+            crate::manifest::read_transaction_proto_from_reader(reader.as_ref(), position).await?;
         Ok(Some(transaction))
     } else if let Some(transaction_file) = manifest.transaction_file.as_deref() {
         read_transaction_file_pb(storage, base_path, transaction_file)
@@ -562,7 +699,10 @@ async fn publish_manifest(
     let index_metadata = indices.as_deref().unwrap_or_default();
     // The final index section determines this compatibility fence even when
     // the caller supplies the other manifest feature flags.
-    apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
+    // A header-only LSM commit inherits the index section and its compatibility fence.
+    if !manifest.is_lsm() || indices.is_some() {
+        apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
+    }
     if validate_stable_row_id_fri_shape(manifest, index_metadata)? {
         if let Some(hook) = hooks.index {
             hook.validate_stable_row_id_indices(manifest, index_metadata)?;
@@ -611,6 +751,8 @@ async fn publish_manifest(
     );
 
     manifest.update_max_fragment_id();
+
+    let indices = if manifest.is_lsm() { None } else { indices };
 
     match attempted {
         Some((attempted, submitted, Some(initial_publication))) => {

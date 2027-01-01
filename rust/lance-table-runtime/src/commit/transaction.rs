@@ -309,10 +309,10 @@ pub(super) async fn prepare_attempt(
     )
 }
 
-struct CachedCommit {
-    transaction: Arc<Transaction>,
-    manifest: Arc<Manifest>,
-    indices: Option<Arc<Vec<IndexMetadata>>>,
+pub(super) struct CachedCommit {
+    pub(super) transaction: Arc<Transaction>,
+    pub(super) manifest: Arc<Manifest>,
+    pub(super) indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
 /// Map a branch check error after a manifest write was submitted.
@@ -341,7 +341,7 @@ pub(super) async fn ensure_branch_exists_after_publish(
 
 /// Cache the publication and run the auto-cleanup hook once the commit succeeds.
 #[allow(clippy::too_many_arguments)]
-async fn record_successful_commit(
+pub(super) async fn record_successful_commit(
     dataset: &Table,
     storage: &Storage,
     transaction: &Transaction,
@@ -730,13 +730,34 @@ fn clustering_identity_fence(
     }
 }
 
-fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
+pub(super) fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
     let expected = dataset.manifest();
     ensure_same_table_uuid(
         dataset.uri(),
         (expected.version, expected.table_uuid),
         (observed.version, observed.table_uuid),
     )
+}
+
+pub(super) fn validate_commit_progress(dataset: &Table, location: &ManifestLocation) -> Result<()> {
+    let base = dataset.manifest_location();
+    // Both the attached version and the V1 to V2 migration are monotonic.
+    let version_regressed =
+        !is_detached_version(dataset.version_id()) && location.version < dataset.version_id();
+    let scheme_regressed = base.naming_scheme == ManifestNamingScheme::V2
+        && location.naming_scheme == ManifestNamingScheme::V1;
+    if version_regressed || scheme_regressed {
+        return Err(Error::RefConflict {
+            message: format!(
+                "Cannot verify table identity: manifest regressed from {:?} version {} to {:?} version {}",
+                base.naming_scheme,
+                dataset.version_id(),
+                location.naming_scheme,
+                location.version
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Refuse a commit that read one table and would write to another. Each side is

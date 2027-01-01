@@ -1982,7 +1982,7 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
         vec![(0, true)],
     );
 
-    let res = rebase.finish(&latest_dataset).await;
+    let res = Box::pin(rebase.finish(&latest_dataset)).await;
     if expect_conflict {
         assert!(
             matches!(res, Err(Error::RetryableCommitConflict { .. })),
@@ -3085,4 +3085,133 @@ fn test_compact_metadata_conflicts() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn lsm_transaction_rebase_checks_conflicts_without_hydrating_all_fragments() {
+    use std::num::NonZero;
+
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5]))],
+    )
+    .unwrap();
+    let flat_table = crate::InsertBuilder::new(dir.as_str())
+        .with_params(&crate::WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await
+        .unwrap();
+    assert_eq!(flat_table.manifest.fragments.len(), 3);
+
+    let mut flat = (*flat_table.manifest).clone();
+    for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+        for df in &mut frag.files {
+            if df.file_size_bytes.get().is_none() {
+                let path = flat_table.state.base.child("data").child(df.path.as_str());
+                let sz = flat_table.state.storage.size(&path).await.unwrap();
+                df.file_size_bytes = NonZero::new(sz).into();
+            }
+        }
+    }
+    let cfg = LsmConfig {
+        inline_superblock_bytes: 0,
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        leaf_entries: 1,
+        sst_leaves: 1,
+        ..Default::default()
+    };
+    let lsm = cutover_flat_to_lsm(
+        &flat_table.state.storage,
+        &flat_table.state.base,
+        &flat,
+        &[],
+        flat.version + 1,
+        1_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    let mut cold = crate::TableBuilder::from_uri(dir.as_str())
+        .with_session(Arc::new(crate::TableSession::default()))
+        .load()
+        .await
+        .unwrap();
+    cold.manifest = Arc::new(lsm);
+    cold.lsm_reader().cache().reset_stats();
+
+    let delete_frag0 = Transaction::new(
+        cold.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![0],
+            predicate: "id < 2".to_string(),
+        },
+        None,
+    );
+    let mut rebase = TransactionRebase::try_new(&cold, delete_frag0, None)
+        .await
+        .unwrap();
+
+    // Disjoint concurrent delete on fragment 2 is compatible.
+    let disjoint_delete = Transaction::new(
+        cold.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![2],
+            predicate: "id >= 4".to_string(),
+        },
+        None,
+    );
+    rebase
+        .check_txn(&disjoint_delete, cold.version_id() + 1)
+        .unwrap();
+
+    // Overlapping concurrent rewrite on fragment 0 conflicts.
+    let overlap_rewrite = Transaction::new(
+        cold.version_id(),
+        Operation::Rewrite {
+            groups: vec![lance_table::transaction::RewriteGroup {
+                old_fragments: vec![flat.fragments[0].clone()],
+                new_fragments: vec![flat.fragments[0].clone()],
+            }],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        },
+        None,
+    );
+    let err = rebase
+        .check_txn(&overlap_rewrite, cold.version_id() + 1)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::RetryableCommitConflict { .. } | Error::IncompatibleTransaction { .. }
+        ),
+        "{err:?}"
+    );
+    // Rebase did not hydrate all 3 separate L2 packs.
+    assert!(
+        cold.lsm_reader()
+            .cache()
+            .diagnostics()
+            .snapshot()
+            .leaf_misses
+            < 3,
+        "LSM conflict checking must not hydrate unrelated L2 fragment packs"
+    );
 }

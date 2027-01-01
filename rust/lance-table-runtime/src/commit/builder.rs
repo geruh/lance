@@ -986,15 +986,14 @@ impl<'a> CommitBuilder<'a> {
         };
         let pending_for_cleanup = self.pending_data_uploads.clone();
         let mut resolved_target: Option<(Arc<Storage>, Path)> = None;
-        let result = self
-            .execute_attempt(
-                transaction,
-                lifecycle,
-                publication,
-                source_table,
-                &mut resolved_target,
-            )
-            .await;
+        let result = Box::pin(self.execute_attempt(
+            transaction,
+            lifecycle,
+            publication,
+            source_table,
+            &mut resolved_target,
+        ))
+        .await;
         if result.is_err()
             && *publication == ManifestPublication::NotPublished
             && let Some(artifacts) = artifacts

@@ -65,6 +65,77 @@ pub(super) async fn migrate_manifest(
     Ok(())
 }
 
+async fn resolve_data_file_size(
+    dataset: &Table,
+    file: &lance_table::format::DataFile,
+) -> Result<NonZero<u64>> {
+    if let Some(size) = file.file_size_bytes.get() {
+        return Ok(size);
+    }
+    let storage = dataset.storage(file.base_id).await?;
+    let data_dir = dataset.view().data_file_dir_for_base(file.base_id)?;
+    let size = storage.size(&data_dir.join(file.path.clone())).await?;
+    NonZero::new(size).ok_or_else(|| Error::internal(format!("File {} has size 0", file.path)))
+}
+
+/// Populate missing `DataFile.file_size_bytes` across `fragments` without
+/// altering row counts or dropping empty fragments.
+pub(super) async fn populate_missing_data_file_sizes(
+    dataset: &Table,
+    fragments: Arc<Vec<Fragment>>,
+) -> Result<Arc<Vec<Fragment>>> {
+    if fragments.iter().all(|f| {
+        f.files
+            .iter()
+            .all(|file| file.file_size_bytes.get().is_some())
+    }) {
+        return Ok(fragments);
+    }
+    let mut updated = (*fragments).clone();
+    let missing: Vec<(usize, usize, lance_table::format::DataFile)> = updated
+        .iter()
+        .enumerate()
+        .flat_map(|(fi, frag)| {
+            frag.files
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| file.file_size_bytes.get().is_none())
+                .map(move |(di, file)| (fi, di, file.clone()))
+        })
+        .collect();
+    let resolved: Vec<(usize, usize, NonZero<u64>)> = futures::stream::iter(missing)
+        .map(|(fi, di, file)| async move {
+            let size = resolve_data_file_size(dataset, &file).await?;
+            Ok::<_, Error>((fi, di, size))
+        })
+        .buffered(dataset.state.storage.io_parallelism())
+        .try_collect()
+        .await?;
+    for (fi, di, size) in resolved {
+        updated[fi].files[di].file_size_bytes = CachedFileSize::new(size.into());
+    }
+    Ok(Arc::new(updated))
+}
+
+pub(super) async fn migrate_fragment_stats(
+    dataset: &Table,
+    fragments: Arc<Vec<Fragment>>,
+    recompute_stats: bool,
+) -> Result<Arc<Vec<Fragment>>> {
+    if !recompute_stats
+        && fragments.iter().all(|f| {
+            f.num_rows().map(|n| n > 0).unwrap_or(false)
+                && f.files.iter().all(|f| f.file_size_bytes.get().is_some())
+        })
+    {
+        return Ok(fragments);
+    }
+
+    migrate_fragments(dataset, &fragments, recompute_stats)
+        .await
+        .map(Arc::new)
+}
+
 #[cfg(test)]
 fn check_storage_version(manifest: &mut Manifest) -> Result<()> {
     lance_table::format::storage_contract::check_manifest_storage_version(manifest)
@@ -976,5 +1047,54 @@ mod tests {
         let msg = check_column_indices(&manifest).unwrap_err().to_string();
         assert!(msg.contains("Non-leaf field"), "{msg}");
         assert!(msg.contains("bad.lance"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn populate_missing_data_file_sizes_fills_sizes_without_mutating_counts() {
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![10, 20, 30]))])
+                .unwrap();
+        let table = crate::InsertBuilder::new(dir.as_str())
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        assert_eq!(table.manifest.fragments.len(), 1);
+
+        let mut stripped = (*table.manifest.fragments).clone();
+        let orig_rows = stripped[0].physical_rows;
+        for df in &mut stripped[0].files {
+            df.file_size_bytes = Default::default();
+        }
+        let stripped_arc = Arc::new(stripped);
+
+        let populated = populate_missing_data_file_sizes(&table, Arc::clone(&stripped_arc))
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&populated, &stripped_arc));
+        assert_eq!(populated[0].physical_rows, orig_rows);
+        for df in &populated[0].files {
+            let expected = table
+                .state
+                .storage
+                .size(&table.state.base.child("data").child(df.path.as_str()))
+                .await
+                .unwrap();
+            assert_eq!(df.file_size_bytes.get().unwrap().get(), expected);
+        }
+
+        // Calling again when sizes are already present is a zero-allocation no-op.
+        let again = populate_missing_data_file_sizes(&table, Arc::clone(&populated))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&again, &populated));
     }
 }

@@ -84,9 +84,16 @@ impl<'a> TransactionRebase<'a> {
             // settled by checking its footprint against the manifests, not
             // from collected rebase state.
             | Operation::CompositeOperation(_) => {
-                let is_create_index =
-                    matches!(transaction.operation, Operation::CreateIndex { .. });
-                let read_fragments = if is_create_index {
+                let is_create_index = matches!(
+                    &transaction.operation,
+                    Operation::CreateIndex { new_indices, .. } if !new_indices.is_empty()
+                );
+                // Avoid eagerly hydrating all fragment L2 packs on uncontended LSM commits
+                // or DropIndex (`new_indices` is empty). `with_read_version_dataset` supplies
+                // `read_fragments` when concurrent transactions actually require rebasing.
+                let read_fragments = if is_create_index
+                    && (dataset.view().cached_fragments().is_some() || row_read.is_some())
+                {
                     Some(ReadFragments {
                         fragments: dataset.view().load_all_fragments().await?,
                         moved_files: None,
@@ -347,8 +354,8 @@ impl<'a> TransactionRebase<'a> {
     /// mentions. The submitting handle may already be newer, hiding rewritten
     /// columns or removed fields when compared with the latest version.
     pub(crate) async fn with_read_version_dataset(mut self, dataset: &Table) -> Result<Self> {
-        match self.transaction.operation {
-            Operation::CreateIndex { .. } => {
+        match &self.transaction.operation {
+            Operation::CreateIndex { new_indices, .. } if !new_indices.is_empty() => {
                 self.read_fragments = Some(ReadFragments {
                     fragments: dataset.view().load_all_fragments().await?,
                     moved_files: None,

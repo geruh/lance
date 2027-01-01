@@ -640,11 +640,12 @@ impl<'a> TransactionRebase<'a> {
                             (!fields.is_empty()).then_some((before.id, fields))
                         }),
                 );
+                let live_bitmap = dataset.view().load_fragment_bitmap().await?;
                 Transaction::withdraw_in_place_rewrites(
                     new_indices,
                     rewrites,
                     dataset.schema(),
-                    &*dataset.view().load_fragment_bitmap().await?,
+                    live_bitmap.as_ref(),
                     self.current_lineage.as_ref(),
                 );
 
