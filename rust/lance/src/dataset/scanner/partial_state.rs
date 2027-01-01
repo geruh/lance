@@ -132,7 +132,8 @@ impl Dataset {
                 ))
             };
             let fragment = self
-                .find_fragment(u64::from(fragment_id))
+                .table_view()
+                .try_find_fragment(u64::from(fragment_id))?
                 .ok_or_else(|| error("references a fragment that is not present", None))?;
             let physical_rows = trusted_manifest_physical_rows(&self.manifest, fragment);
             let end = row_offset
@@ -149,16 +150,21 @@ impl Dataset {
             .iter()
             .map(|slice| slice.fragment_id)
             .collect::<RoaringBitmap>();
-        let mut manifest = self.manifest.as_ref().clone();
-        manifest.fragments = Arc::new(
-            self.manifest
-                .fragments
+        let selected_fragments = if fragment_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.table_view()
+                .try_fragments()?
                 .iter()
                 .filter(|fragment| {
                     u32::try_from(fragment.id).is_ok_and(|id| fragment_ids.contains(id))
                 })
                 .cloned()
-                .collect(),
+                .collect()
+        };
+        let mut manifest = Arc::unwrap_or_clone(
+            self.table_view()
+                .detached_manifest_with_fragments(selected_fragments),
         );
         // With an index section, a filtered scan reads the manifest file again.
         manifest.index_section = None;
@@ -863,5 +869,71 @@ mod tests {
             u64::MAX
         );
         assert!(error.to_string().contains(&expected), "{error}");
+    }
+
+    #[tokio::test]
+    async fn partial_state_for_fragments_detaches_lsm_manifest_subset_and_propagates_errors() {
+        use std::num::NonZero;
+
+        use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+
+        use crate::session::Session;
+
+        let (dir, mut dataset) = fixture(false).await;
+        let mut flat = (*dataset.manifest).clone();
+        for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+            for df in &mut frag.files {
+                if df.file_size_bytes.get().is_none() {
+                    let path = dataset
+                        .table_state
+                        .base
+                        .child("data")
+                        .child(df.path.as_str());
+                    let sz = dataset.table_state.storage.size(&path).await.unwrap();
+                    df.file_size_bytes = NonZero::new(sz).into();
+                }
+            }
+        }
+        let cfg = LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            ..Default::default()
+        };
+        let lsm = cutover_flat_to_lsm(
+            &dataset.table_state.storage,
+            &dataset.table_state.base,
+            &flat,
+            &[],
+            flat.version + 1,
+            1_000,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        dataset.manifest = Arc::new(lsm.clone());
+        assert!(dataset.is_manifest_lsm());
+
+        let target_slice = FragmentSlice {
+            fragment_id: 0,
+            row_offset: 0,
+            row_count: 5,
+        };
+        let state = dataset.serialize_partial_state(&[target_slice]).unwrap();
+        let partial_rows = scan_ids(DatasetBuilder::from_uri(&dir), &state, None).await;
+        assert_eq!(partial_rows, vec![0, 1, 2, 3, 4]);
+
+        // Removing external _meta/ on a cold LSM handle must return Err instead of panicking.
+        std::fs::remove_dir_all(std::path::Path::new(dir.as_str()).join("_meta")).unwrap();
+        let mut cold = DatasetBuilder::from_uri(&dir)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        cold.manifest = Arc::new(lsm);
+        let err = cold
+            .serialize_partial_state(&[target_slice])
+            .expect_err("missing _meta must return Err instead of panicking");
+        assert!(!err.to_string().is_empty(), "{err}");
     }
 }

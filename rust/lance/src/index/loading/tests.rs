@@ -2751,3 +2751,215 @@ async fn test_reconfigure_base_store_params_rebinds_live_vector_index() {
         "reconfigured handle must read vector index through new base store wrapper"
     );
 }
+
+#[tokio::test]
+async fn lsm_dataset_read_wiring_get_fragment_and_lsm_reader() {
+    use std::num::NonZero;
+
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+
+    use crate::dataset::{WriteMode, WriteParams};
+    use crate::session::Session;
+
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let b0 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2]))],
+    )
+    .unwrap();
+    let b1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![3, 4, 5]))],
+    )
+    .unwrap();
+    let ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut flat = (*ds.manifest).clone();
+    for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+        for df in &mut frag.files {
+            if df.file_size_bytes.get().is_none() {
+                let path = ds.table_state.base.child("data").child(df.path.as_str());
+                let sz = ds.table_state.storage.size(&path).await.unwrap();
+                df.file_size_bytes = NonZero::new(sz).into();
+            }
+        }
+    }
+    let cfg = LsmConfig {
+        inline_superblock_bytes: 0,
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        ..Default::default()
+    };
+    let lsm = cutover_flat_to_lsm(
+        &ds.table_state.storage,
+        &ds.table_state.base,
+        &flat,
+        &[],
+        flat.version + 1,
+        1_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    let mut cold = DatasetBuilder::from_uri(dir.as_str())
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    cold.manifest = Arc::new(lsm);
+
+    assert!(cold.is_manifest_lsm());
+    assert_eq!(cold.get_fragment(0).unwrap().id(), 0);
+    assert_eq!(cold.get_fragment(1).unwrap().id(), 1);
+    assert!(cold.get_fragment(999).is_none());
+    let resolved = cold
+        .lsm_reader()
+        .resolve_all_fragments(cold.manifest())
+        .await
+        .unwrap();
+    assert_eq!(resolved.len(), 2);
+}
+
+#[tokio::test]
+async fn scanner_hydrates_unscoped_lsm_scan_and_unindexed_fragments_fast_path() {
+    use std::num::NonZero;
+
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance_table::format::IndexMetadata;
+    use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+    use roaring::RoaringBitmap;
+    use uuid::Uuid;
+
+    use crate::dataset::{WriteMode, WriteParams};
+    use crate::session::Session;
+
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let b0 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![10, 20]))],
+    )
+    .unwrap();
+    let b1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![30, 40]))],
+    )
+    .unwrap();
+    let ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut flat = (*ds.manifest).clone();
+    for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+        for df in &mut frag.files {
+            if df.file_size_bytes.get().is_none() {
+                let path = ds.table_state.base.child("data").child(df.path.as_str());
+                let sz = ds.table_state.storage.size(&path).await.unwrap();
+                df.file_size_bytes = NonZero::new(sz).into();
+            }
+        }
+    }
+    let full_idx = IndexMetadata {
+        uuid: Uuid::from_bytes([1u8; 16]),
+        name: "full_idx".to_string(),
+        fields: vec![0],
+        dataset_version: flat.version,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        covering_fields: vec![],
+        clustering_id: None,
+        metadata: std::collections::HashMap::new(),
+        local_fragment_aliases: std::collections::BTreeMap::new(),
+        minor_version: 0,
+    };
+    let partial_idx = IndexMetadata {
+        uuid: Uuid::from_bytes([2u8; 16]),
+        name: "partial_idx".to_string(),
+        fields: vec![0],
+        dataset_version: flat.version,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        covering_fields: vec![],
+        clustering_id: None,
+        metadata: std::collections::HashMap::new(),
+        local_fragment_aliases: std::collections::BTreeMap::new(),
+        minor_version: 0,
+    };
+    let cfg = LsmConfig {
+        inline_superblock_bytes: 0,
+        inline_micro_table_bytes: 0,
+        inline_l0_bytes: 0,
+        ..Default::default()
+    };
+    let lsm = cutover_flat_to_lsm(
+        &ds.table_state.storage,
+        &ds.table_state.base,
+        &flat,
+        &[full_idx, partial_idx],
+        flat.version + 1,
+        1_000,
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    let mut cold = DatasetBuilder::from_uri(dir.as_str())
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    cold.manifest = Arc::new(lsm);
+
+    // Unscoped scan hydrates LSM fragments via Scanner plan.rs wiring.
+    let batch = cold.scan().try_into_batch().await.unwrap();
+    let ids: Vec<i32> = batch
+        .column_by_name("id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(ids, vec![10, 20, 30, 40]);
+
+    // Fully covered index takes the uncovered.is_empty() fast path.
+    assert!(
+        cold.unindexed_fragments("full_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Partially covered index returns only the uncovered fragment.
+    let uncovered = cold.unindexed_fragments("partial_idx").await.unwrap();
+    assert_eq!(uncovered.iter().map(|f| f.id).collect::<Vec<_>>(), vec![1]);
+}

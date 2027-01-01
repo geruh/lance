@@ -390,13 +390,13 @@ impl CompactionTask {
     pub async fn execute(&self, dataset: &Dataset) -> Result<RewriteResult> {
         let table = dataset.table_view().to_table();
         let bindings = LanceCompactionHooks::new(dataset, None);
-        runtime::execution::execute_task(
+        Box::pin(runtime::execution::execute_task(
             &table,
             self.read_version,
             &self.task,
             &self.options,
             &bindings.runtime(),
-        )
+        ))
         .await
     }
 }

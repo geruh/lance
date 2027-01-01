@@ -1449,6 +1449,9 @@ impl Scanner {
         }
         log::trace!("creating scanner plan");
         self.validate_options().await?;
+        if self.fragments.is_none() {
+            self.dataset.load_all_fragments().await?;
+        }
         if let Some(rows) = &self.physical_row_addr_prefilter {
             crate::dataset::fragment_slice::validate_physical_rows(&self.dataset, rows).await?;
         }

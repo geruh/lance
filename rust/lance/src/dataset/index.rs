@@ -103,7 +103,7 @@ pub struct DatasetIndexRemapperOptions {}
 pub(crate) async fn load_indices_for_remapping(
     dataset: &Dataset,
 ) -> Result<Option<Arc<Vec<IndexMetadata>>>> {
-    if dataset.manifest.index_section.is_none() {
+    if !dataset.table_view().may_have_indices() {
         return Ok(None);
     }
 
@@ -1425,5 +1425,84 @@ mod tests {
             estimate_remap_segment_kib(&missing_aux),
             16 + COMPACTION_REMAP_UNKNOWN_SEGMENT_KIB
         );
+    }
+
+    #[tokio::test]
+    async fn load_indices_for_remapping_uses_lsm_domain_when_index_section_is_none() {
+        use std::num::NonZero;
+
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+        use roaring::RoaringBitmap;
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut flat = (*ds.manifest).clone();
+        for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+            for df in &mut frag.files {
+                if df.file_size_bytes.get().is_none() {
+                    let path = ds.table_state.base.child("data").child(df.path.as_str());
+                    let sz = ds.table_state.storage.size(&path).await.unwrap();
+                    df.file_size_bytes = NonZero::new(sz).into();
+                }
+            }
+        }
+        let sample_idx = IndexMetadata {
+            uuid: Uuid::from_bytes([7u8; 16]),
+            name: "id_idx".to_string(),
+            fields: vec![0],
+            dataset_version: flat.version,
+            fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            covering_fields: vec![],
+            clustering_id: None,
+            metadata: std::collections::HashMap::new(),
+            local_fragment_aliases: std::collections::BTreeMap::new(),
+            minor_version: 0,
+        };
+        let cfg = LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            ..Default::default()
+        };
+        let lsm = cutover_flat_to_lsm(
+            &ds.table_state.storage,
+            &ds.table_state.base,
+            &flat,
+            std::slice::from_ref(&sample_idx),
+            flat.version + 1,
+            1_000,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert!(lsm.index_section.is_none());
+        ds.manifest = Arc::new(lsm);
+
+        let loaded = load_indices_for_remapping(&ds)
+            .await
+            .unwrap()
+            .expect("LSM dataset with external indices must return Some(indices)");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "id_idx");
+        assert_eq!(loaded[0].uuid, sample_idx.uuid);
     }
 }

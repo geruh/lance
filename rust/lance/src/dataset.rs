@@ -624,7 +624,7 @@ impl Dataset {
     /// See also [DatasetBuilder].
     #[instrument]
     pub async fn open(uri: &str) -> Result<Self> {
-        DatasetBuilder::from_uri(uri).load().await
+        Box::pin(DatasetBuilder::from_uri(uri).load()).await
     }
 
     /// Check out a dataset version with a ref.
@@ -1235,6 +1235,16 @@ impl Dataset {
             }
         }
         Ok(out)
+    }
+
+    /// Return whether this dataset snapshot uses the Manifest LSM layout.
+    pub fn is_manifest_lsm(&self) -> bool {
+        self.manifest.is_lsm()
+    }
+
+    /// Build a Manifest LSM reader bound to this dataset's storage, base path, and cache.
+    pub fn lsm_reader(&self) -> lance_table::io::manifest_lsm::LsmManifestReader {
+        self.table_view().lsm_reader()
     }
 
     pub fn branch_location(&self) -> BranchLocation {
@@ -3323,7 +3333,9 @@ impl Dataset {
     }
 
     pub fn get_fragment(&self, fragment_id: usize) -> Option<FileFragment> {
-        let metadata = self.find_fragment(fragment_id as u64)?.clone();
+        let metadata = self
+            .table_view()
+            .load_fragment_blocking(fragment_id as u64)?;
         Some(FileFragment::new(Arc::new(self.clone()), metadata))
     }
 
@@ -3433,6 +3445,7 @@ impl Dataset {
     }
 
     /// Look up the fragment with `id` in the manifest.
+    #[cfg(test)]
     pub(crate) fn find_fragment(&self, id: u64) -> Option<&Fragment> {
         self.table_view().find_fragment(id)
     }
@@ -3849,7 +3862,8 @@ impl Dataset {
             return Ok(());
         }
 
-        let mut repaired_manifest = self.manifest.as_ref().clone();
+        let mut repaired_manifest =
+            (*self.table_view().materialize_working_manifest().await?).clone();
         fix_schema(&mut repaired_manifest)?;
         let transaction = Transaction::new(
             self.manifest.version,

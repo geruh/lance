@@ -3178,11 +3178,12 @@ impl DatasetIndexInternalExt for Dataset {
                 .cloned()
                 .collect());
         }
-        let uncovered: Vec<u64> = (live.as_ref() - &total_fragment_bitmap)
-            .iter()
-            .map(u64::from)
-            .collect();
-        let fragments = self.load_fragments(&uncovered).await?;
+        let uncovered = live.as_ref() - &total_fragment_bitmap;
+        if uncovered.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<u64> = uncovered.iter().map(u64::from).collect();
+        let fragments = self.load_fragments(&ids).await?;
         Ok(fragments
             .into_iter()
             .flatten()
