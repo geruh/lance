@@ -291,6 +291,22 @@ impl Session {
         self
     }
 
+    /// Override the Manifest LSM [`SstCache`] used by this session (e.g.
+    /// `SstCache::with_capacity(0)` for uncached measurement).
+    #[doc(hidden)]
+    pub fn with_lsm_sst_cache(
+        mut self,
+        cache: Arc<lance_table::io::manifest_lsm::SstCache>,
+    ) -> Self {
+        self.table_session = Arc::new(
+            self.table_session
+                .as_ref()
+                .clone()
+                .with_lsm_sst_cache(cache),
+        );
+        self
+    }
+
     /// Declare the origin latency class of the IVF_RQ indexes this session
     /// opens: how slow reads are that no Lance cache tier serves. `None` (the
     /// default) leaves each index the class of its object store, high for a

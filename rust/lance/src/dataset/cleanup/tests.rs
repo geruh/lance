@@ -1228,3 +1228,260 @@ fn cleanup_records_phase_metrics() {
     );
     assert!(counter(telemetry::METRIC_DELETE_PATHS) >= counter(telemetry::METRIC_DELETE_REQUESTS));
 }
+
+#[tokio::test]
+async fn cleanup_parent_with_branch_local_external_lsm_pack_and_registered_base() {
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance_table::feature_flags::FLAG_MANIFEST_LSM;
+    use lance_table::format::{
+        LsmSuperblockLocation, MANIFEST_LSM_FORMAT_VERSION, ManifestLsmMetadata, pb,
+    };
+    use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent_uri = dir.path().join("parent.lance");
+    let parent_uri_str = parent_uri.to_str().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let make_batch = |start: i32, end: i32| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(start..end))],
+        )
+        .unwrap()
+    };
+
+    // Create parent v1, then create a child branch off v1 (which registers
+    // the parent as a base in the branch manifest).
+    let mut parent = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(0, 4))], schema.clone()),
+        parent_uri_str,
+        None,
+    )
+    .await
+    .unwrap();
+    let branch = parent.create_branch("lsm_child", 1, None).await.unwrap();
+    let branch_store = branch.table_state.storage.as_ref();
+    let branch_base = branch.table_state.base.clone();
+
+    // Write an LSM manifest at version 2 on the branch whose external superblock lives
+    // ONLY under the branch's `_meta/sb/` directory (NOT under the parent root), while
+    // retaining the branch's registered base pointing back to the parent's data.
+    let mut branch_lsm = (*branch.manifest).clone();
+    let pb_frags: Vec<pb::DataFragment> = branch_lsm
+        .fragments
+        .iter()
+        .map(pb::DataFragment::from)
+        .collect();
+    let summary = branch_lsm.summary();
+    let total_fragments = pb_frags.len() as u64;
+    let total_rows: u64 = branch_lsm
+        .fragments
+        .iter()
+        .map(|f| f.physical_rows.unwrap_or(0) as u64)
+        .sum();
+    let sb = pb::LsmSuperblock {
+        fragment_root: Some(pb::FragmentDomainRoot {
+            materialized_seq: 2,
+            inline_fragments: pb_frags,
+            ..Default::default()
+        }),
+        index_root: Some(pb::IndexDomainRoot {
+            materialized_seq: 2,
+            ..Default::default()
+        }),
+    };
+    let mut sb_bytes = Vec::new();
+    prost::Message::encode(&sb, &mut sb_bytes).unwrap();
+    let sb_rel = "_meta/sb/branch_local_v2.sb";
+    let sb_full = sb_rel
+        .split('/')
+        .fold(branch_base.clone(), |p, seg| p.join(seg));
+    branch_store.put(&sb_full, &sb_bytes).await.unwrap();
+
+    branch_lsm.version = 2;
+    branch_lsm.clear_fragments_for_lsm();
+    branch_lsm.reader_feature_flags |= FLAG_MANIFEST_LSM;
+    branch_lsm.writer_feature_flags |= FLAG_MANIFEST_LSM;
+    branch_lsm.manifest_lsm = Some(Box::new(ManifestLsmMetadata {
+        format_version: MANIFEST_LSM_FORMAT_VERSION,
+        total_fragments,
+        total_rows,
+        visible_rows: total_rows,
+        total_data_files: summary.total_data_files,
+        total_data_file_bytes: summary.total_files_size,
+        total_deletion_files: summary.total_deletion_files,
+        superblock: LsmSuperblockLocation::External(pb::RelativeObjectRef {
+            relative_path: sb_rel.to_string(),
+            file_size_bytes: sb_bytes.len() as u64,
+            base_id: None,
+        }),
+        fragment_l0_tail: vec![],
+        index_l0_tail: vec![],
+    }));
+    let branch_v2_path = ManifestNamingScheme::V2.manifest_path(&branch_base, 2);
+    write_manifest_file_to_path(branch_store, &mut branch_lsm, None, &branch_v2_path, None)
+        .await
+        .unwrap();
+
+    // Advance parent to v2 (overwrite) so v1 is old on parent, yet still referenced by
+    // the branch's registered base + branch-local external LSM superblock.
+    parent = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(10, 14))], schema.clone()),
+        parent_uri_str,
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let parent_v1_files: Vec<String> = Dataset::open(parent_uri_str)
+        .await
+        .unwrap()
+        .checkout_version(1)
+        .await
+        .unwrap()
+        .manifest
+        .fragments
+        .iter()
+        .flat_map(|f| f.files.iter().map(|df| df.path.clone()))
+        .collect();
+    assert!(!parent_v1_files.is_empty());
+
+    // Resolve the branch's reachable fragments against `branch_base` (as `branches.rs`
+    // does), then verify `CleanupTask::base_data_references` on the parent succeeds
+    // without trying to read the branch-local `_meta/sb/` pack from the parent root
+    // and identifies the parent base directory for retained data.
+    let metadata_cache = lance_table::io::manifest::ManifestInspectionCache::new();
+    let reachable = lance_table::io::manifest::collect_manifest_cleanup_references(
+        &branch.table_state.storage,
+        &branch_base,
+        &branch_lsm,
+        &metadata_cache,
+        Some(Arc::new(branch.table_state.to_storage())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reachable.fragments.len(), total_fragments as usize);
+
+    let policy = CleanupPolicy {
+        before_version: Some(2),
+        delete_unverified: true,
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    };
+    let op = CleanupOperation::new(&parent, policy);
+    let task = CleanupTask::new(&op, CleanupAction::Execute).unwrap();
+    let branch_lsm_arc = Arc::new(branch_lsm);
+    let base_data = task
+        .base_data_references(&branch_lsm_arc, reachable.fragments.as_slice(), true)
+        .await
+        .unwrap();
+    assert!(
+        !base_data.directories.is_empty(),
+        "registered parent base directory must be resolved from reachable.fragments"
+    );
+    for file in &parent_v1_files {
+        let data_path = parent.data_dir().join(file.as_str());
+        assert!(
+            parent.table_state.storage.exists(&data_path).await.unwrap(),
+            "parent data file {file} referenced by branch registered base must exist"
+        );
+    }
+}
+
+#[tokio::test]
+async fn flat_table_cleanup_issues_zero_meta_list_calls() {
+    use lance_io::storage::{BackendWrapper, StorageBackend, StorageParams};
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+
+    #[derive(Debug)]
+    struct ListPrefixRecorder(Arc<Mutex<Vec<String>>>);
+
+    impl BackendWrapper for ListPrefixRecorder {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            let prefixes = Arc::clone(&self.0);
+            let mut policy = ProxyBackendPolicy::new();
+            policy.set_before_policy(
+                "record_list_prefixes",
+                Arc::new(move |method, location| {
+                    if method == "list" {
+                        prefixes.lock().unwrap().push(location.as_ref().to_string());
+                    }
+                    Ok(())
+                }),
+            );
+            Arc::new(ProxyBackend::new(original, Arc::new(Mutex::new(policy))))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let make_batch = |start: i32| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![
+                start,
+                start + 1,
+                start + 2,
+                start + 3,
+            ]))],
+        )
+        .unwrap()
+    };
+
+    let _v1 = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(0))], Arc::clone(&schema)),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let _v2 = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(4))], schema),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let prefixes = Arc::new(Mutex::new(Vec::new()));
+    let wrapper: Arc<dyn BackendWrapper> = Arc::new(ListPrefixRecorder(Arc::clone(&prefixes)));
+    let ds = DatasetBuilder::from_uri(uri)
+        .with_session(Arc::new(Session::default()))
+        .with_store_params(StorageParams {
+            backend_wrappers: vec![wrapper],
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    prefixes.lock().unwrap().clear();
+
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(chrono::Utc::now() + chrono::TimeDelta::seconds(1))
+        .build();
+    let _stats = cleanup_old_versions(&ds, policy).await.unwrap();
+    let flat_lists = prefixes.lock().unwrap().clone();
+    assert!(
+        !flat_lists.is_empty(),
+        "expected cleanup to list dataset directories"
+    );
+    assert!(
+        !flat_lists.iter().any(|p| p.contains("_meta")),
+        "normal flat table cleanup must issue 0 LIST _meta/ calls, got: {flat_lists:?}"
+    );
+}

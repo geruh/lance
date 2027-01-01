@@ -196,10 +196,30 @@ impl ColumnPlan {
         buckets * (size_of::<(BoundColumn, Representatives)>() + 1) + 16
     }
 
+    #[cfg(test)]
     pub(super) fn add(
         &mut self,
         root: &Path,
         manifest: &Manifest,
+        location: &ManifestLocation,
+        retained: bool,
+        lineage_source: Option<u64>,
+    ) -> Result<()> {
+        self.add_with_fragments(
+            root,
+            manifest,
+            &manifest.fragments,
+            location,
+            retained,
+            lineage_source,
+        )
+    }
+
+    pub(super) fn add_with_fragments(
+        &mut self,
+        root: &Path,
+        manifest: &Manifest,
+        fragments: &[Fragment],
         location: &ManifestLocation,
         retained: bool,
         lineage_source: Option<u64>,
@@ -237,7 +257,7 @@ impl ColumnPlan {
         let bases = base_bindings(manifest);
         let location = Arc::new(location.clone());
         let detached = is_detached_version(location.version);
-        for fragment in manifest.fragments.iter() {
+        for fragment in fragments.iter() {
             let split = detached
                 && fragment
                     .referenced_lance_files()
@@ -571,6 +591,7 @@ impl<'a> CleanupTask<'a> {
                 &first.key.root,
                 false,
                 None,
+                None,
             )
             .await;
             let (mut manifest, _, _) = match result {
@@ -584,7 +605,15 @@ impl<'a> CleanupTask<'a> {
             };
             // The read context needs the schema and base mappings. Keep only
             // selected fragments alive while regrouping by physical file.
-            let fragments = std::mem::take(&mut manifest.fragments);
+            let fragments = lance_table::io::manifest::resolve_manifest_fragments_with_cache(
+                &self.dataset.table_state.storage,
+                first.key.root.as_ref(),
+                &manifest,
+                &self.metadata_cache,
+                Some(Arc::new(self.dataset.table_state.to_storage())),
+            )
+            .await?;
+            manifest.fragments = Arc::default();
             charge(manifest.deep_size_of() + size_of::<ScanSnapshot>() + ARC_HEADER)?;
             let table = self
                 .dataset

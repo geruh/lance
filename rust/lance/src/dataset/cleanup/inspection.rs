@@ -23,7 +23,6 @@ use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_versi
 use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::{
     IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
-    read_manifest_indexes_selective,
 };
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -78,6 +77,9 @@ async fn decode_on_cpu_with_permit<R: Send + 'static>(
     .await
 }
 
+/// Estimated encoded protobuf bytes per fragment when hydrating an LSM manifest.
+const ESTIMATED_LSM_ENCODED_BYTES_PER_FRAGMENT: usize = 512;
+
 /// Bounds the encoded bytes of the manifests a cleanup run holds decoded at once.
 /// A manifest takes a share proportional to its size, so small manifests are read
 /// as concurrently as the object store allows while only a few large ones are
@@ -111,19 +113,40 @@ impl ManifestBudget {
             .await
             .map_err(|e| Error::internal(format!("cleanup manifest budget closed: {e}")))
     }
+
+    pub(super) async fn reacquire_for_lsm(
+        &self,
+        permit: &mut Option<OwnedSemaphorePermit>,
+        manifest: &Manifest,
+    ) -> Result<()> {
+        let Some(lsm) = manifest.manifest_lsm.as_deref() else {
+            return Ok(());
+        };
+        let estimated =
+            (lsm.total_fragments as usize).saturating_mul(ESTIMATED_LSM_ENCODED_BYTES_PER_FRAGMENT);
+        if estimated == 0 {
+            return Ok(());
+        }
+        // Release the small manifest-header permit before waiting for the larger
+        // LSM fragment-hydration permit to prevent semaphore deadlock.
+        drop(permit.take());
+        *permit = Some(self.acquire(estimated).await?);
+        Ok(())
+    }
 }
 
-/// The data, sidecar owner, deletion and transaction files `manifest` references,
-/// split by shard. Duplicates are left for the shards to drop.
+/// The data, sidecar owner, deletion, transaction, and external metadata files `manifest`
+/// references, split by shard. Duplicates are left for the shards to drop.
 fn manifest_references(
     manifest: &Manifest,
+    reachable: lance_table::io::manifest::ManifestCleanupReferences,
     base_data: &BaseDataReferences,
     base: &Path,
     store: &Storage,
 ) -> Result<Vec<ShardFiles>> {
     let mut files = ShardedFiles::default();
     let primary_data_dir = Path::from("data");
-    for fragment in manifest.fragments.iter() {
+    for fragment in reachable.fragments.as_slice() {
         for file in fragment.referenced_lance_files() {
             let directory = match file.base_id {
                 None => Some(&primary_data_dir),
@@ -143,6 +166,12 @@ fn manifest_references(
             files.shard(&path).delete_paths.push(path);
         }
     }
+    for (effective_base_id, rel_path) in reachable.meta_objects {
+        if effective_base_id.is_none() {
+            let path = Path::parse(rel_path)?;
+            files.shard(&path).meta_paths.push(path);
+        }
+    }
     if let Some(relative_tx_path) = &manifest.transaction_file {
         let path = Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str());
         files.shard(&path).tx_paths.push(path);
@@ -157,6 +186,7 @@ struct ShardFiles {
     sidecar_owners: Vec<Path>,
     delete_paths: Vec<Path>,
     tx_paths: Vec<Path>,
+    meta_paths: Vec<Path>,
 }
 
 impl ShardFiles {
@@ -165,6 +195,7 @@ impl ShardFiles {
             + self.sidecar_owners.len()
             + self.delete_paths.len()
             + self.tx_paths.len()
+            + self.meta_paths.len()
     }
 
     fn merge_into(self, files: &mut ReferencedFiles) {
@@ -175,6 +206,7 @@ impl ShardFiles {
         files.sidecar_owners.extend(self.sidecar_owners);
         files.delete_paths.extend(self.delete_paths);
         files.tx_paths.extend(self.tx_paths);
+        files.meta_paths.extend(self.meta_paths);
     }
 }
 
@@ -316,6 +348,7 @@ impl ReferencedFiles {
             tx_paths,
             index_uuids,
             frag_reuse_map_ids,
+            meta_paths,
         } = other;
         union_max(&mut self.data_paths, data_paths);
         union(&mut self.sidecar_owners, sidecar_owners);
@@ -323,6 +356,7 @@ impl ReferencedFiles {
         union(&mut self.tx_paths, tx_paths);
         union(&mut self.index_uuids, index_uuids);
         union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
+        union(&mut self.meta_paths, meta_paths);
     }
 }
 
@@ -346,6 +380,7 @@ async fn read_cleanup_manifest(
     location: &ManifestLocation,
     include_indexes: bool,
     budget: Option<&ManifestBudget>,
+    base_resolver: Option<Arc<dyn lance_table::io::manifest_lsm::LsmBaseResolver>>,
 ) -> Result<CleanupManifest> {
     telemetry::record_manifest_open();
     let encoded = read_encoded_manifest(storage, &location.path, location.size).await?;
@@ -365,8 +400,14 @@ async fn read_cleanup_manifest(
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
-        read_manifest_indexes_selective(storage, location, &manifest, needs_full_index_metadata)
-            .await?
+        lance_table::io::manifest::read_manifest_indexes_selective_for_cleanup(
+            storage,
+            location,
+            &manifest,
+            base_resolver,
+            needs_full_index_metadata,
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -386,9 +427,18 @@ pub(super) async fn read_listed_manifest(
     base: &Path,
     include_indexes: bool,
     budget: Option<&ManifestBudget>,
+    base_resolver: Option<Arc<dyn lance_table::io::manifest_lsm::LsmBaseResolver>>,
 ) -> (ManifestLocation, Result<CleanupManifest>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
-    match read_cleanup_manifest(storage, &location, include_indexes, budget).await {
+    match read_cleanup_manifest(
+        storage,
+        &location,
+        include_indexes,
+        budget,
+        base_resolver.clone(),
+    )
+    .await
+    {
         Err(error)
             if is_detached_version(location.version)
                 && location.path.extension() != Some("manifest")
@@ -400,7 +450,9 @@ pub(super) async fn read_listed_manifest(
                 e_tag: None,
                 ..location
             };
-            let read = read_cleanup_manifest(storage, &location, include_indexes, budget).await;
+            let read =
+                read_cleanup_manifest(storage, &location, include_indexes, budget, base_resolver)
+                    .await;
             (location, read)
         }
         read => (location, read),
@@ -700,15 +752,18 @@ impl<'a> CleanupTask<'a> {
         // referenced.
 
         let tagged = expiry.is_tagged(location.version);
+        let base_resolver: Arc<dyn lance_table::io::manifest_lsm::LsmBaseResolver> =
+            Arc::new(self.dataset.table_state.to_storage());
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.storage,
             location,
             &self.dataset.table_state.base,
             true,
             Some(&self.manifest_budget),
+            Some(Arc::clone(&base_resolver)),
         )
         .await;
-        let (manifest, indexes, _permit) = match manifest_and_indexes {
+        let (manifest, indexes, mut _permit) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             // A distributed worker cannot distinguish concurrent removal from a
             // transiently invisible live snapshot. Never certify an empty scan.
@@ -781,14 +836,29 @@ impl<'a> CleanupTask<'a> {
                 manifest.version
             )));
         }
+        let is_lsm = manifest.is_lsm();
         let is_detached = is_detached_version(manifest.version);
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
+        self.manifest_budget
+            .reacquire_for_lsm(&mut _permit, &manifest)
+            .await?;
+        let base = self.dataset.table_state.base.clone();
+        let store = Arc::clone(&self.dataset.table_state.storage);
+        let reachable = lance_table::io::manifest::collect_manifest_cleanup_references(
+            &store,
+            &base,
+            &manifest,
+            &self.metadata_cache,
+            Some(base_resolver),
+        )
+        .await?;
         if manifest.has_managed_blobs() {
             if self.fast_path {
-                inspection.lock().unwrap().column_plan.add(
+                inspection.lock().unwrap().column_plan.add_with_fragments(
                     &self.dataset.table_state.base,
                     &manifest,
+                    reachable.fragments.as_slice(),
                     &location,
                     in_working_set,
                     None,
@@ -798,25 +868,28 @@ impl<'a> CleanupTask<'a> {
                     .await?;
             }
         }
-        let mut base_data = self.base_data_references(&manifest, in_working_set).await?;
+        let mut base_data = self
+            .base_data_references(&manifest, reachable.fragments.as_slice(), in_working_set)
+            .await?;
         let skip_local_data_gc = base_data.skip_local_data_gc;
         let local_external_data = std::mem::take(&mut base_data.local_external_data);
         let version = manifest.version;
         let commit_ts = manifest.timestamp();
         let base = self.dataset.table_state.base.clone();
         let store = Arc::clone(&self.dataset.table_state.storage);
+        let frag_count = reachable.fragments.len();
         // The closure holds the last reference, so the CPU pool also pays for
         // dropping the manifest, which is not cheap for a large one.
-        let parts = on_cpu_if(
-            manifest.fragments.len() >= MIN_FRAGMENTS_ON_CPU,
-            move || manifest_references(&manifest, &base_data, &base, &store),
-        )
+        let parts = on_cpu_if(frag_count >= MIN_FRAGMENTS_ON_CPU, move || {
+            manifest_references(&manifest, reachable, &base_data, &base, &store)
+        })
         .await?;
         recorded
             .shards(in_working_set)
             .merge(parts, version as usize % REFERENCE_SHARDS)
             .await?;
         let mut inspection = inspection.lock().unwrap();
+        inspection.has_lsm_manifests |= is_lsm;
 
         // Track tagged old versions in case we want to return a `CleanupError` later.
         if verdict == ExpiryVerdict::TaggedOld {
@@ -1129,8 +1202,17 @@ mod tests {
         let store = Storage::memory();
 
         let mut files = ReferencedFiles::default();
-        let shards =
-            manifest_references(&manifest, &BaseDataReferences::default(), &base, &store).unwrap();
+        let shards = manifest_references(
+            &manifest,
+            lance_table::io::manifest::ManifestCleanupReferences {
+                fragments: Arc::clone(&manifest.fragments),
+                meta_objects: HashSet::new(),
+            },
+            &BaseDataReferences::default(),
+            &base,
+            &store,
+        )
+        .unwrap();
         for shard in shards {
             shard.merge_into(&mut files);
         }

@@ -42,6 +42,7 @@ pub(super) fn cascade_branch_task<'a>(
     delete_execution: Option<Arc<DeleteExecution>>,
     managed_scan_permits: Option<Arc<Semaphore>>,
     manifest_budget: Option<Arc<ManifestBudget>>,
+    metadata_cache: Option<lance_table::io::manifest::ManifestInspectionCache>,
 ) -> Result<CleanupTask<'a>> {
     operation.policy.clean_referenced_branches = false;
     operation.policy.error_if_tagged_old_versions = false;
@@ -57,6 +58,7 @@ pub(super) fn cascade_branch_task<'a>(
         delete_execution,
         managed_scan_permits,
         manifest_budget,
+        metadata_cache,
     )
 }
 
@@ -257,12 +259,15 @@ impl<'a> CleanupTask<'a> {
         inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<bool> {
+        let base_resolver: Arc<dyn lance_table::io::manifest_lsm::LsmBaseResolver> =
+            Arc::new(self.dataset.table_state.to_storage());
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.storage,
             location,
             branch_root,
             inspect_lineage,
             Some(self.manifest_budget.as_ref()),
+            Some(Arc::clone(&base_resolver)),
         )
         .await;
         let (manifest, indexes, permit) = match manifest_and_indexes {
@@ -280,15 +285,27 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error) => return Err(error),
         };
-        let _permit = permit;
+        let mut _permit = permit;
         let manifest = Arc::new(manifest);
+        self.manifest_budget
+            .reacquire_for_lsm(&mut _permit, &manifest)
+            .await?;
+        let reachable = lance_table::io::manifest::collect_manifest_cleanup_references(
+            &self.dataset.table_state.storage,
+            branch_root,
+            &manifest,
+            &self.metadata_cache,
+            Some(base_resolver),
+        )
+        .await?;
         // Even an untagged branch can register a new base inside the parent's
         // _blobs directory after the fork, independently of source expiry.
         let managed_referenced = if manifest.has_managed_blobs() {
             if self.fast_path {
-                inspection.lock().unwrap().column_plan.add(
+                inspection.lock().unwrap().column_plan.add_with_fragments(
                     branch_root,
                     &manifest,
+                    reachable.fragments.as_slice(),
                     &location,
                     true,
                     inspect_lineage.then_some(referenced_version),
@@ -350,7 +367,9 @@ impl<'a> CleanupTask<'a> {
         }
 
         let primary_data_dir = Path::from("data");
-        let mut base_data = self.base_data_references(&manifest, true).await?;
+        let mut base_data = self
+            .base_data_references(&manifest, reachable.fragments.as_slice(), true)
+            .await?;
         let external_local_bases: RoaringBitmap = base_data
             .local_external_data
             .iter()
@@ -361,7 +380,17 @@ impl<'a> CleanupTask<'a> {
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
         inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
 
-        for fragment in manifest.fragments.iter() {
+        for (effective_base_id, rel_path) in &reachable.meta_objects {
+            if parent_base_ids.contains(effective_base_id) {
+                inspection
+                    .referenced_files
+                    .meta_paths
+                    .insert(Path::parse(rel_path)?);
+                is_referenced = true;
+            }
+        }
+
+        for fragment in reachable.fragments.as_slice() {
             for file in fragment.referenced_lance_files() {
                 let directory = file
                     .base_id

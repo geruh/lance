@@ -285,6 +285,7 @@ impl CleanupOperation<'_> {
                     None,
                     None,
                     Some(root.manifest_budget.clone()),
+                    Some(root.metadata_cache.clone()),
                 )?;
                 child.tags = root.tags.clone();
                 child.fast_path = root.fast_path && !child.policy.delete_unverified;
@@ -464,6 +465,7 @@ impl DistributedCleanupPlan {
             .filter(|location| !task.ignored_manifests.contains(&location.path))
             .cloned()
             .collect();
+        let mut has_lsm_manifests = dataset.manifest.is_lsm();
         let needs_classify = expiry.needs_thinning()
             || (task.track_removed_manifests && !task.include_referenced_branches);
         if needs_classify {
@@ -479,18 +481,21 @@ impl DistributedCleanupPlan {
                 .collect();
             let mut classified = stream::iter(candidates.into_iter().map(|location| async move {
                 let (_, result) =
-                    read_listed_manifest(store, location.clone(), base, false, Some(budget)).await;
+                    read_listed_manifest(store, location.clone(), base, false, Some(budget), None)
+                        .await;
                 let (manifest, _, permit) = result?;
                 let version = manifest.version;
                 let timestamp = manifest.timestamp();
+                let is_lsm = manifest.is_lsm();
                 // Drop `manifest` and `permit` immediately so `ManifestBudget`
                 // is released before yielding into `.buffered(cap)`.
                 drop(manifest);
                 drop(permit);
-                Ok::<_, Error>((location, version, timestamp))
+                Ok::<_, Error>((location, version, timestamp, is_lsm))
             }))
             .buffered(cap);
-            while let Some((location, version, timestamp)) = classified.try_next().await? {
+            while let Some((location, version, timestamp, is_lsm)) = classified.try_next().await? {
+                has_lsm_manifests |= is_lsm;
                 let verdict = expiry.classify(version, timestamp);
                 if let Verdict::Thinned(candidate) = verdict {
                     survivors.offer(candidate, location.version);
@@ -534,6 +539,15 @@ impl DistributedCleanupPlan {
             base.clone().join("_fri"),
         ] {
             self.work.push((id, Scan::List(dir)));
+        }
+        if has_lsm_manifests {
+            self.work.push((
+                id,
+                Scan::List(
+                    base.clone()
+                        .join(lance_table::io::manifest::EXTERNAL_METADATA_DIR),
+                ),
+            ));
         }
         match mode {
             Mode::Listing => {

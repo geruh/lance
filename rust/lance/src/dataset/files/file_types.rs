@@ -12,6 +12,7 @@ pub enum FileType {
     TransactionFile = 3,
     IndexFile = 4,
     BlobFile = 5,
+    MetadataFile = 6,
 }
 
 impl std::fmt::Display for FileType {
@@ -23,6 +24,7 @@ impl std::fmt::Display for FileType {
             Self::TransactionFile => "transaction file",
             Self::IndexFile => "index file",
             Self::BlobFile => "blob file",
+            Self::MetadataFile => "metadata file",
         };
         write!(f, "{s}")
     }
@@ -42,13 +44,14 @@ mod tests {
 
     use crate::dataset::files::arrow::FILE_TYPE_DICT_ARRAY;
 
-    const ALL: [FileType; 6] = [
+    const ALL: [FileType; 7] = [
         FileType::Manifest,
         FileType::DataFile,
         FileType::DeletionFile,
         FileType::TransactionFile,
         FileType::IndexFile,
         FileType::BlobFile,
+        FileType::MetadataFile,
     ];
 
     /// The discriminants double as dictionary keys for the `tracked_files`

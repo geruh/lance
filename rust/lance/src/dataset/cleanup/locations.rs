@@ -191,6 +191,7 @@ impl<'a> CleanupTask<'a> {
     pub(super) async fn base_data_references(
         &self,
         manifest: &Arc<Manifest>,
+        fragments: &[Fragment],
         retained: bool,
     ) -> Result<BaseDataReferences> {
         let registry = self.dataset.session.store_registry();
@@ -200,12 +201,7 @@ impl<'a> CleanupTask<'a> {
         if manifest.base_paths.is_empty() {
             return Ok(references);
         }
-        let data_files = || {
-            manifest
-                .fragments
-                .iter()
-                .flat_map(Fragment::referenced_lance_files)
-        };
+        let data_files = || fragments.iter().flat_map(Fragment::referenced_lance_files);
         let local_owner = is_local_scheme(store.scheme());
         let used_bases: RoaringBitmap = if local_owner {
             data_files().filter_map(|file| file.base_id).collect()

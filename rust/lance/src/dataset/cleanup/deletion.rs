@@ -205,6 +205,7 @@ impl<'a> CleanupTask<'a> {
         verification_threshold: DateTime<Utc>,
         mem_wal_blobs_watermark: Option<DateTime<Utc>>,
         mem_wal_skip_blobs_orphan_gc: bool,
+        include_external_metadata: bool,
     ) -> Result<stream::BoxStream<'_, Result<CleanupFile>>> {
         let data_dir = self.dataset.data_dir();
         let blobs_dir = self.dataset.table_state.base.clone().join("_blobs");
@@ -234,6 +235,16 @@ impl<'a> CleanupTask<'a> {
                 CleanupFileKind::Data,
             ),
         ];
+        if include_external_metadata {
+            local_staging_roots.push((
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join(lance_table::io::manifest::EXTERNAL_METADATA_DIR),
+                CleanupFileKind::TemporaryManifest,
+            ));
+        }
         if self.fast_path {
             local_staging_roots.clear();
         } else {
@@ -524,6 +535,8 @@ impl<'a> CleanupTask<'a> {
             )
             .map(|cutoff| cutoff.max(verification_threshold))
         };
+        let collect_external_metadata =
+            self.dataset.manifest.is_lsm() || inspection.has_lsm_manifests;
         let mut streams = vec![
             build_listing_stream(self.dataset.versions_dir(), None),
             build_listing_stream(self.dataset.transactions_dir(), unmodified_since),
@@ -534,6 +547,16 @@ impl<'a> CleanupTask<'a> {
             build_listing_stream(self.dataset.indices_dir(), None),
             build_listing_stream(self.dataset.deletions_dir(), unmodified_since),
         ];
+        if collect_external_metadata {
+            streams.push(build_listing_stream(
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join(lance_table::io::manifest::EXTERNAL_METADATA_DIR),
+                None,
+            ));
+        }
         if collect_frag_reuse_maps {
             // Stable-partition row maps, referenced by map id from tagged FRI
             // entries. Like `_indices/`, scanned without a cutoff: references
@@ -681,6 +704,7 @@ impl<'a> CleanupTask<'a> {
                 verification_threshold,
                 inspection.mem_wal_blobs_watermark,
                 inspection.mem_wal_skip_blobs_orphan_gc,
+                collect_external_metadata,
             )
             .await?;
         let manifest_files = stream::iter(&inspection.old_manifests)

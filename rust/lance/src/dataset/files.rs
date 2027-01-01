@@ -84,6 +84,7 @@ fn resolve_file_base<'a>(
 fn manifest_file_rows<'a>(
     manifest: &'a lance_table::format::Manifest,
     fragments: &'a [Fragment],
+    meta_objects: &'a [(Option<u32>, String)],
     base_uri: &'a str,
     manifest_path: &'a str,
 ) -> Box<dyn ExactSizeIterator<Item = FileRow<'a>> + Send + 'a> {
@@ -122,6 +123,7 @@ fn manifest_file_rows<'a>(
             files += 1;
         }
     }
+    files += meta_objects.len();
 
     let data_files = fragments.iter().flat_map(move |fragment| {
         fragment.referenced_lance_files().map(move |data_file| {
@@ -150,9 +152,20 @@ fn manifest_file_rows<'a>(
         })
     });
 
+    let meta_files = meta_objects.iter().map(move |(base_id, rel_path)| {
+        let resolved_base = resolve_file_base(manifest, *base_id, base_uri);
+        FileRow {
+            version: manifest.version,
+            base_uri: Cow::Borrowed(resolved_base.uri),
+            path: Cow::Borrowed(rel_path.as_str()),
+            file_type: FileType::MetadataFile,
+        }
+    });
+
     Box::new(
         iter.chain(data_files)
             .chain(deletion_files)
+            .chain(meta_files)
             .exact_size(files),
     )
 }
@@ -160,12 +173,13 @@ fn manifest_file_rows<'a>(
 fn manifest_file_batches<'a>(
     manifest: &'a lance_table::format::Manifest,
     fragments: &'a [Fragment],
+    meta_objects: &'a [(Option<u32>, String)],
     base_uri: &'a str,
     manifest_path: &'a str,
 ) -> Box<dyn ExactSizeIterator<Item = Result<RecordBatch>> + Send + 'a> {
     let mut builder = TrackedFileBatch::with_capacity(BATCH_SIZE);
 
-    let mut iter = manifest_file_rows(manifest, fragments, base_uri, manifest_path);
+    let mut iter = manifest_file_rows(manifest, fragments, meta_objects, base_uri, manifest_path);
     let size = iter.len().div_ceil(BATCH_SIZE);
 
     let mut flushed = false;
@@ -626,11 +640,12 @@ impl Dataset {
     /// | `version`  | `Int64` (non-null)                | Manifest version number |
     /// | `base_uri` | `Dictionary(Int32, Utf8)` (non-null) | Storage root for this file |
     /// | `path`     | `Utf8` (non-null)                 | Relative to `base_uri` |
-    /// | `type`     | `Dictionary(Int8, Utf8)` (non-null)  | One of: `data file`, `manifest`, `deletion file`, `transaction file`, `index file`, `blob file` |
+    /// | `type`     | `Dictionary(Int8, Utf8)` (non-null)  | One of: `data file`, `manifest`, `deletion file`, `transaction file`, `index file`, `blob file`, `metadata file` |
     ///
     /// `blob file` rows cover Lance-owned out-of-line Blob v2 files (managed blobs and
     /// packed/dedicated sidecar files). Inline blobs live inside data files, and externally
-    /// owned blob references are not included.
+    /// owned blob references are not included. `metadata file` rows cover external `_meta/`
+    /// objects for Manifest LSM snapshots.
     ///
     /// Output order is non-deterministic. On named branches the stream checks
     /// the branch identity before scanning and again at completion. Consume
@@ -703,6 +718,7 @@ impl Dataset {
                 let batches = manifest_file_batches(
                     &scanned.manifest,
                     &scanned.fragments,
+                    &scanned.meta_objects,
                     &uri_emitter,
                     &scanned.manifest_path,
                 );
@@ -1466,6 +1482,7 @@ mod tests {
         let rows: Vec<_> = manifest_file_rows(
             &manifest,
             &manifest.fragments,
+            &[],
             "memory://main",
             "_versions/1.manifest",
         )
@@ -1535,6 +1552,7 @@ mod tests {
         let mut rows = manifest_file_rows(
             &manifest,
             &manifest.fragments,
+            &[],
             "memory://main",
             "_versions/1.manifest",
         );

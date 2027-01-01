@@ -33,8 +33,8 @@ use lance_core::Result;
 use lance_io::storage::Path;
 use lance_table::format::{Fragment, IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
-use lance_table_runtime::{TableState, TableView};
+use lance_table::io::manifest::read_manifest;
+use lance_table_runtime::TableState;
 
 use super::remove_prefix;
 use crate::Dataset;
@@ -45,6 +45,8 @@ const MANIFEST_MEMORY_BUDGET: usize = 1024 * 1024 * 1024; // 1 GB
 /// empirically; manifests are protobuf with significant decompression and
 /// allocator overhead once parsed.
 const MANIFEST_DECOMPRESSION_RATIO: usize = 4;
+/// Estimated in-memory bytes per fragment when hydrating a Manifest LSM snapshot.
+const ESTIMATED_LSM_IN_MEMORY_BYTES_PER_FRAGMENT: usize = 512 * MANIFEST_DECOMPRESSION_RATIO;
 
 // A `ManifestLocation` is ~100 bytes, so a 50k-slot mpsc channel costs ~5 MB
 // in the worst case. That's enough headroom for the lister to run well ahead
@@ -65,19 +67,56 @@ struct MemoryPermit {
 impl Drop for MemoryPermit {
     fn drop(&mut self) {
         self.inflight.fetch_sub(self.bytes, Ordering::AcqRel);
-        self.notify.notify_one();
+        self.notify.notify_waiters();
+    }
+}
+
+async fn acquire_lsm_budget(
+    inflight: &Arc<AtomicUsize>,
+    notify: &Arc<tokio::sync::Notify>,
+    bytes: usize,
+) -> MemoryPermit {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let current = inflight.load(Ordering::Acquire);
+        // Allow progress when nothing is in flight so a single manifest
+        // exceeding MANIFEST_MEMORY_BUDGET never deadlocks.
+        if current == 0 || current < MANIFEST_MEMORY_BUDGET {
+            if inflight
+                .compare_exchange(
+                    current,
+                    current.saturating_add(bytes),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return MemoryPermit {
+                    bytes,
+                    inflight: Arc::clone(inflight),
+                    notify: Arc::clone(notify),
+                };
+            }
+            continue;
+        }
+        notified.await;
     }
 }
 
 /// One manifest produced by [`scan_manifests`], with what was read alongside it.
 pub struct ScannedManifest {
     pub manifest: Arc<Manifest>,
-    /// Live fragments for this snapshot loaded through [`TableView`].
+    /// Live fragments for this snapshot (borrowed from `manifest.fragments` or resolved from storage).
     pub fragments: Arc<Vec<Fragment>>,
     /// The manifest's own path, relative to the dataset root.
     pub manifest_path: String,
     /// Index metadata from this manifest's index section. Empty when it has none.
     pub indexes: Vec<IndexMetadata>,
+    /// Reachable external `_meta/` objects for Manifest LSM snapshots, as
+    /// `(effective_base_id, relative_path)`. Empty for flat manifests.
+    pub meta_objects: Vec<(Option<u32>, String)>,
     // Order matters: dropping the permit last means the budget is returned only
     // after `manifest` is freed.
     _permit: MemoryPermit,
@@ -252,6 +291,7 @@ fn spawn_reader(
                             let table_state = table_state.clone();
                             let refs = refs.clone();
                             in_flight.push(Box::pin(async move {
+                                let mut permit = permit;
                                 let manifest = Arc::new(
                                     read_manifest(
                                         &table_state.storage,
@@ -260,16 +300,41 @@ fn spawn_reader(
                                     )
                                     .await?,
                                 );
-                                let fragments =
-                                    TableView::new(&table_state, &manifest, &refs)
-                                        .load_all_fragments()
+                                if let Some(lsm) = manifest.manifest_lsm.as_deref()
+                                    && lsm.total_fragments > 0
+                                {
+                                    let lsm_bytes = (lsm.total_fragments as usize)
+                                        .saturating_mul(ESTIMATED_LSM_IN_MEMORY_BYTES_PER_FRAGMENT);
+                                    if lsm_bytes > permit.bytes {
+                                        let inflight = Arc::clone(&permit.inflight);
+                                        let notify = Arc::clone(&permit.notify);
+                                        // Drop the small permit before waiting for the larger LSM budget.
+                                        drop(permit);
+                                        permit =
+                                            acquire_lsm_budget(&inflight, &notify, lsm_bytes).await;
+                                    }
+                                }
+                                let (fragments, indexes, meta_objects) = if manifest.is_lsm() {
+                                    let reachable = lance_table_runtime::TableView::new(
+                                        &table_state,
+                                        &manifest,
+                                        &refs,
+                                    )
+                                    .lsm_reader()
+                                    .collect_reachable_files(&manifest)
+                                    .await?;
+                                    let mut meta_objects: Vec<(Option<u32>, String)> =
+                                        reachable.meta_objects.into_iter().collect();
+                                    meta_objects.sort();
+                                    (Arc::new(reachable.fragments), reachable.indices, meta_objects)
+                                } else {
+                                    let fragments =
+                                        table_state.resolve_fragments_for(&manifest).await?;
+                                    let indexes = table_state
+                                        .resolve_manifest_indexes(&location, &manifest)
                                         .await?;
-                                let indexes = read_manifest_indexes(
-                                    &table_state.storage,
-                                    &location,
-                                    &manifest,
-                                )
-                                .await?;
+                                    (fragments, indexes, Vec::new())
+                                };
                                 Ok(ScannedManifest {
                                     manifest,
                                     fragments,
@@ -279,6 +344,7 @@ fn spawn_reader(
                                     )
                                     .to_string(),
                                     indexes,
+                                    meta_objects,
                                     _permit: permit,
                                 })
                             }));

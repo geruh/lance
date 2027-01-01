@@ -43,6 +43,7 @@ pub(crate) struct LanceToolManifest {
     has_timestamp: bool,
     has_data_format: bool,
     manifest: Manifest,
+    fragments: Vec<Fragment>,
     indices: OptionalSection<Vec<IndexView>>,
     transaction: OptionalSection<TransactionView>,
 }
@@ -82,12 +83,54 @@ impl LanceToolManifest {
         let has_timestamp = raw_manifest.timestamp.is_some();
         let has_data_format = raw_manifest.data_format.is_some();
         let manifest = Manifest::try_from(raw_manifest)?;
-        let indices = load_indices(
-            &source.storage,
-            &source.manifest_path,
-            manifest.index_section,
-        )
-        .await;
+        let (fragments, indices) = if manifest.is_lsm() {
+            if let Some(base) = source.dataset_base.as_ref() {
+                let reader = lance_table::io::manifest_lsm::LsmManifestReader::new(
+                    source.storage.clone(),
+                    base.clone(),
+                )
+                .with_base_resolver(Arc::new(
+                    lance_table::io::manifest_lsm::UriBaseResolver::default(),
+                ));
+                let fragments = reader.resolve_all_fragments(&manifest).await?;
+                let contract = lance_table::feature_flags::CoveringContract::of(&manifest);
+                let indices = match reader.resolve_all_indices(&manifest).await {
+                    Ok(loaded) => OptionalSection::Loaded(
+                        loaded
+                            .into_iter()
+                            .map(|parsed| match parsed.to_manifest_proto(contract) {
+                                Ok(raw) => IndexView {
+                                    raw,
+                                    parsed: Ok(parsed),
+                                },
+                                Err(e) => IndexView {
+                                    raw: pb::IndexMetadata::default(),
+                                    parsed: Err(e.to_string()),
+                                },
+                            })
+                            .collect(),
+                    ),
+                    Err(e) => OptionalSection::Error(e.to_string()),
+                };
+                (fragments, indices)
+            } else {
+                (
+                    manifest.fragments.as_ref().clone(),
+                    OptionalSection::Error(
+                        "cannot resolve Manifest LSM indices without dataset base path".to_string(),
+                    ),
+                )
+            }
+        } else {
+            let fragments = manifest.fragments.as_ref().clone();
+            let indices = load_indices(
+                &source.storage,
+                &source.manifest_path,
+                manifest.index_section,
+            )
+            .await;
+            (fragments, indices)
+        };
         let transaction = load_transaction(
             &source.storage,
             &source.manifest_path,
@@ -102,6 +145,7 @@ impl LanceToolManifest {
             has_timestamp,
             has_data_format,
             manifest,
+            fragments,
             indices,
             transaction,
         })
@@ -176,7 +220,7 @@ async fn load_transaction(
     manifest: &Manifest,
 ) -> OptionalSection<TransactionView> {
     if let Some(position) = manifest.transaction_section {
-        match read_section::<pb::Transaction>(storage, manifest_path, position).await {
+        match read_inline_transaction(storage, manifest_path, position).await {
             Ok(transaction) => OptionalSection::Loaded(TransactionView {
                 source: TransactionSource::Inline { position },
                 transaction,
@@ -206,6 +250,28 @@ async fn load_transaction(
     }
 }
 
+async fn read_inline_transaction(
+    storage: &Storage,
+    manifest_path: &Path,
+    position: usize,
+) -> Result<pb::Transaction> {
+    let reader = storage.open(manifest_path).await?;
+    let pos = position as u64;
+    let file_size = reader.size_u64().await?;
+    let body_start = pos
+        .checked_add(4)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| lance_core::Error::io("file size is too small"))?;
+    let len_bytes = reader.get_range_u64(pos..body_start).await?;
+    let msg_len = u32::from_le_bytes(len_bytes.as_ref().try_into().unwrap()) as u64;
+    let body_end = body_start
+        .checked_add(msg_len)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| lance_core::Error::io("file size is too small"))?;
+    let data = reader.get_range_u64(body_start..body_end).await?;
+    lance_table::io::manifest::decode_transaction_proto(data)
+}
+
 async fn read_external_transaction(
     storage: &Storage,
     path: &Path,
@@ -214,7 +280,7 @@ async fn read_external_transaction(
         .read_one_all(path)
         .await
         .map_err(|error| format!("failed to read external transaction {path}: {error}"))?;
-    pb::Transaction::decode(data)
+    lance_table::io::manifest::decode_transaction_proto(data)
         .map_err(|error| format!("failed to decode external transaction {path}: {error}"))
 }
 
@@ -287,12 +353,18 @@ impl fmt::Display for LanceToolManifest {
             "max_fragment_id_effective",
             &format_option_u64(self.manifest.max_fragment_id()),
         )?;
-        write_kv(
-            f,
-            2,
-            "max_field_id",
-            &self.manifest.max_field_id().to_string(),
-        )?;
+        let max_field_id = self.manifest.max_allocated_field_id.unwrap_or_else(|| {
+            let schema_max = self.manifest.schema.max_field_id().unwrap_or(-1);
+            let frag_max = self
+                .fragments
+                .iter()
+                .flat_map(Fragment::referenced_lance_files)
+                .flat_map(|file| file.fields.iter().copied())
+                .max()
+                .unwrap_or(-1);
+            schema_max.max(frag_max)
+        });
+        write_kv(f, 2, "max_field_id", &max_field_id.to_string())?;
         write_kv(
             f,
             2,
@@ -343,7 +415,7 @@ impl fmt::Display for LanceToolManifest {
         write_string_map(f, 2, "schema_metadata", &self.manifest.schema.metadata)?;
         write_base_paths(f, &self.manifest.base_paths)?;
         write_schema(f, &self.manifest)?;
-        write_fragments(f, &self.manifest)?;
+        write_fragments(f, &self.fragments)?;
         write_indices(f, &self.indices)?;
         write_transaction(f, &self.transaction)?;
         Ok(())
@@ -418,9 +490,9 @@ fn write_schema(f: &mut Formatter<'_>, manifest: &Manifest) -> fmt::Result {
     write_indented_block(f, 4, &manifest.schema.to_string())
 }
 
-fn write_fragments(f: &mut Formatter<'_>, manifest: &Manifest) -> fmt::Result {
-    writeln!(f, "  fragments: {}", manifest.fragments.len())?;
-    for fragment in manifest.fragments.iter() {
+fn write_fragments(f: &mut Formatter<'_>, fragments: &[Fragment]) -> fmt::Result {
+    writeln!(f, "  fragments: {}", fragments.len())?;
+    for fragment in fragments {
         write_fragment(f, 4, fragment)?;
     }
     Ok(())
@@ -1540,6 +1612,7 @@ mod tests {
             has_timestamp: false,
             has_data_format: true,
             manifest: empty_manifest(),
+            fragments: Vec::new(),
             indices: OptionalSection::Error("index section is corrupt".to_string()),
             transaction: OptionalSection::Error("transaction section is corrupt".to_string()),
         };
@@ -1562,6 +1635,7 @@ mod tests {
             has_timestamp: false,
             has_data_format: true,
             manifest: empty_manifest(),
+            fragments: Vec::new(),
             indices: OptionalSection::NotPresent,
             transaction: OptionalSection::Loaded(TransactionView {
                 source: TransactionSource::Inline { position: 0 },
@@ -1689,6 +1763,7 @@ mod tests {
             dataset_base: Some(Path::from("dataset")),
             has_timestamp: false,
             has_data_format: true,
+            fragments: manifest.fragments.as_ref().clone(),
             manifest,
             indices: OptionalSection::NotPresent,
             transaction: OptionalSection::NotPresent,
@@ -1739,6 +1814,7 @@ mod tests {
             has_timestamp: false,
             has_data_format: true,
             manifest: empty_manifest(),
+            fragments: Vec::new(),
             indices: OptionalSection::Loaded(vec![IndexView {
                 raw: raw_index,
                 parsed: parsed_index,
@@ -1762,6 +1838,90 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_render_compact_metadata_flush_and_merge() {
+        let render = |compact: pb::CompactMetadata| -> String {
+            let transaction = pb::Transaction {
+                operation: Some(pb::transaction::Operation::CompactMetadata(compact)),
+                ..Default::default()
+            };
+            LanceToolManifest {
+                path: Path::from("dataset/_versions/1.manifest"),
+                dataset_base: Some(Path::from("dataset")),
+                has_timestamp: false,
+                has_data_format: true,
+                manifest: empty_manifest(),
+                fragments: Vec::new(),
+                indices: OptionalSection::NotPresent,
+                transaction: OptionalSection::Loaded(TransactionView {
+                    source: TransactionSource::Inline { position: 1 },
+                    transaction,
+                }),
+            }
+            .to_string()
+        };
+
+        // 1. Flush-only
+        let flush_only = render(pb::CompactMetadata {
+            domain: pb::LsmDomain::Fragment as i32,
+            flush: Some(pb::compact_metadata::Flush {
+                from_seq: 3,
+                to_seq: 7,
+            }),
+            merge: None,
+        });
+        assert!(
+            flush_only.contains("operation: compact_metadata"),
+            "{flush_only}"
+        );
+        assert!(flush_only.contains("domain: fragment"), "{flush_only}");
+        assert!(flush_only.contains("flush.from_seq: 3"), "{flush_only}");
+        assert!(flush_only.contains("flush.to_seq: 7"), "{flush_only}");
+        assert!(!flush_only.contains("merge.min_seq:"), "{flush_only}");
+        assert!(!flush_only.contains("merge.max_seq:"), "{flush_only}");
+
+        // 2. Merge-only (L2 small-pack combine: 0..0)
+        let merge_only = render(pb::CompactMetadata {
+            domain: pb::LsmDomain::Fragment as i32,
+            flush: None,
+            merge: Some(pb::compact_metadata::Merge {
+                min_seq: 0,
+                max_seq: 0,
+            }),
+        });
+        assert!(
+            merge_only.contains("operation: compact_metadata"),
+            "{merge_only}"
+        );
+        assert!(merge_only.contains("domain: fragment"), "{merge_only}");
+        assert!(!merge_only.contains("flush.from_seq:"), "{merge_only}");
+        assert!(!merge_only.contains("flush.to_seq:"), "{merge_only}");
+        assert!(merge_only.contains("merge.min_seq: 0"), "{merge_only}");
+        assert!(merge_only.contains("merge.max_seq: 0"), "{merge_only}");
+
+        // 3. Combined flush + merge
+        let combined = render(pb::CompactMetadata {
+            domain: pb::LsmDomain::Index as i32,
+            flush: Some(pb::compact_metadata::Flush {
+                from_seq: 5,
+                to_seq: 9,
+            }),
+            merge: Some(pb::compact_metadata::Merge {
+                min_seq: 2,
+                max_seq: 9,
+            }),
+        });
+        assert!(
+            combined.contains("operation: compact_metadata"),
+            "{combined}"
+        );
+        assert!(combined.contains("domain: index"), "{combined}");
+        assert!(combined.contains("flush.from_seq: 5"), "{combined}");
+        assert!(combined.contains("flush.to_seq: 9"), "{combined}");
+        assert!(combined.contains("merge.min_seq: 2"), "{combined}");
+        assert!(combined.contains("merge.max_seq: 9"), "{combined}");
+    }
+
     #[tokio::test]
     async fn test_table_manifest_cli_dispatch() {
         let manifest_path = repo_root().join(
@@ -1783,6 +1943,95 @@ mod tests {
         let rendered = String::from_utf8(output).unwrap();
         assert!(rendered.contains("manifest:"), "{rendered}");
         assert!(rendered.contains("schema:"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn test_lsm_manifest_loads_indices() {
+        use std::num::NonZero;
+
+        use arrow_array::types::Int32Type;
+        use lance::Dataset;
+        use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+        use lance_io::storage::Storage;
+        use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
+        use lance_table::io::manifest_lsm::{LsmConfig, cutover_flat_to_lsm};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let reader = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(4), BatchCount::from(1));
+        let dataset = Dataset::write(reader, uri, None).await.unwrap();
+        let index = IndexMetadata::from_manifest_proto(
+            pb::IndexMetadata {
+                uuid: Some(pb::Uuid {
+                    uuid: vec![7u8; 16],
+                }),
+                name: "id_idx".to_string(),
+                fields: vec![0],
+                dataset_version: dataset.version_id(),
+                ..Default::default()
+            },
+            lance_table::feature_flags::CoveringContract::Suffix,
+        )
+        .unwrap();
+
+        let (store, base) = Storage::from_uri(uri).await.unwrap();
+        let mut flat = dataset.manifest().clone();
+        for frag in Arc::make_mut(&mut flat.fragments).iter_mut() {
+            for df in &mut frag.files {
+                if df.file_size_bytes.get().is_none() {
+                    let path = base.child("data").child(df.path.as_str());
+                    let sz = store.size(&path).await.unwrap();
+                    df.file_size_bytes = NonZero::new(sz).into();
+                }
+            }
+        }
+        let cfg = LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            ..Default::default()
+        };
+        let mut lsm_manifest = cutover_flat_to_lsm(
+            &store,
+            &base,
+            &flat,
+            std::slice::from_ref(&index),
+            flat.version + 1,
+            1_000,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        let rel_manifest =
+            ManifestNamingScheme::V2.manifest_path(&Path::default(), lsm_manifest.version);
+        let store_manifest_path =
+            ManifestNamingScheme::V2.manifest_path(&base, lsm_manifest.version);
+        write_manifest_file_to_path(&store, &mut lsm_manifest, None, &store_manifest_path, None)
+            .await
+            .unwrap();
+
+        let manifest_path = dir.path().join(rel_manifest.as_ref());
+        let args = LanceTableManifestArgs {
+            source: manifest_path.to_string_lossy().to_string(),
+        };
+        let loaded = LanceToolManifest::open(&args).await.unwrap();
+        assert!(loaded.manifest.is_lsm());
+        assert_eq!(loaded.fragments.len(), 1);
+        match &loaded.indices {
+            OptionalSection::Loaded(indices) => {
+                assert_eq!(indices.len(), 1);
+                let parsed = indices[0].parsed.as_ref().unwrap();
+                assert_eq!(parsed.name, "id_idx");
+                assert_eq!(parsed.fields, vec![0]);
+            }
+            OptionalSection::NotPresent => panic!("expected LSM indices to be loaded, got absent"),
+            OptionalSection::Error(err) => panic!("failed to load LSM indices: {err}"),
+        }
+        let rendered = loaded.to_string();
+        assert!(rendered.contains("id_idx"), "{rendered}");
+        assert!(!rendered.contains("indices: absent"), "{rendered}");
     }
 
     #[tokio::test]
