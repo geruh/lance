@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Manifest LSM storage layer (`FLAG_MANIFEST_LSM`).
+
+use lance_core::Error;
+
+pub mod codec;
+pub mod store;
+
+pub use store::{LsmBaseResolver, UriBaseResolver};
+
+/// Error prefix returned when Manifest LSM backpressure requires maintenance.
+pub const MAINTENANCE_REQUIRED_PREFIX: &str = "Metadata maintenance required";
+
+/// Returns `true` if `err` indicates Manifest LSM backpressure that can be
+/// resolved by running metadata compaction.
+pub fn is_maintenance_required_error(err: &Error) -> bool {
+    matches!(err, Error::NotSupported { source, .. } if source.to_string().starts_with(MAINTENANCE_REQUIRED_PREFIX))
+}

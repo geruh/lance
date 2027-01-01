@@ -1259,6 +1259,16 @@ impl TryFrom<pb::DataFragment> for Fragment {
 
 impl From<&Fragment> for pb::DataFragment {
     fn from(f: &Fragment) -> Self {
+        Self {
+            files: f.files.iter().map(pb::DataFile::from).collect(),
+            ..Self::without_data_files(f)
+        }
+    }
+}
+
+impl pb::DataFragment {
+    /// The base leaf stores file descriptors in a separate Arrow column.
+    pub(crate) fn without_data_files(f: &Fragment) -> Self {
         let deletion_file = f.deletion_file.as_ref().map(pb::DeletionFile::from);
 
         let row_id_sequence = f.row_id_meta.as_ref().map(|m| match m {
@@ -1274,7 +1284,7 @@ impl From<&Fragment> for pb::DataFragment {
         let created_at_version_sequence = created_at_version_meta_to_pb(&f.created_at_version_meta);
         Self {
             id: f.id,
-            files: f.files.iter().map(pb::DataFile::from).collect(),
+            files: Vec::new(),
             overlays: f.overlays.iter().map(pb::DataOverlayFile::from).collect(),
             deletion_file,
             row_id_sequence,
