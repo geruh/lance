@@ -3,6 +3,8 @@
 
 //! Cutover and incremental commit builders for Manifest LSM tables.
 
+use std::collections::BTreeMap;
+
 use lance_core::{Error, Result};
 use lance_io::storage::{Path, Storage};
 use prost::Message;
@@ -21,26 +23,29 @@ use crate::format::{Fragment, IndexMetadata, Manifest, pb};
 use super::compaction::{
     FragmentMembership, MAX_L1_BYTES, MAX_L1_PARTITIONS, MAX_PENDING_RUNS,
     apply_compaction_in_place, check_frag_run_budget, check_idx_run_budget,
-    compute_root_live_fragment_ids, count_frag_l1_buckets, plan_domain_compaction,
-    plan_l0_flush_to_l1, prepare_partitioned_frag_l1,
+    compute_root_live_fragment_ids, count_frag_l1_buckets, drop_cancelled_removals,
+    plan_domain_compaction, prepare_partitioned_frag_l1, update_live_ids,
 };
 use super::{
     CompactionPolicy, LsmCommitDelta, LsmConfig, MAINTENANCE_REQUIRED_PREFIX, frag_l0_tail_bytes,
     frag_l1_partition_count, idx_l0_tail_bytes, idx_l1_partition_count,
     is_maintenance_required_error, maintenance_required_error, place_superblock,
-    read_frag_l0_actions_with_budget, read_idx_l0_actions_with_budget, validate_superblock_base_id,
+    prepare_place_superblock, read_frag_l0_actions_with_budget, read_idx_l0_actions_with_budget,
+    rebind_frag_root, rebind_idx_root, validate_superblock_base_id,
 };
 use crate::io::manifest_lsm::arrow_leaf::PrefixBudget;
 use crate::io::manifest_lsm::codec::{
-    action_visible_rows_delta, encode_roaring_bitmap, fragment_lsm_counts, index_metadata_to_pb,
-    index_sort_key,
+    action_visible_rows_delta, apply_idx_action_to_state, encode_index_metadata,
+    encode_roaring_bitmap, fragment_lsm_counts, index_metadata_to_pb, index_sort_key,
 };
 use crate::io::manifest_lsm::sst::{
-    PreparedFragDeltaPack, PreparedIdxPack, SstCache, prepare_frag_base_packs,
-    prepare_frag_delta_pack, prepare_idx_delta_pack, write_frag_base_packs, write_idx_base_packs,
+    PreparedFragBasePack, PreparedFragDeltaPack, PreparedIdxPack, SstCache,
+    prepare_frag_base_packs, prepare_frag_delta_pack, prepare_idx_base_packs,
+    prepare_idx_delta_pack, write_frag_base_packs, write_idx_base_packs,
 };
 use crate::io::manifest_lsm::store::{
-    LsmManifestReader, coalesce_action_list, join_relative_path, write_superblock,
+    LsmManifestReader, PreparedSuperblock, coalesce_action_list, join_relative_path,
+    write_superblock,
 };
 
 struct ExactFragmentSummary {
@@ -452,58 +457,275 @@ pub async fn cutover_flat_to_lsm_with_cache(
     .await
 }
 
+/// Unpublished `_meta/` objects prepared by [`prepare_lsm_commit_manifest`] that
+/// must be durable before the manifest is published.
+#[derive(Default)]
+pub struct PendingLsmUploads {
+    pub frag_base_packs: Vec<PreparedFragBasePack>,
+    pub frag_delta_packs: Vec<PreparedFragDeltaPack>,
+    pub idx_packs: Vec<PreparedIdxPack>,
+    pub superblock: Option<PreparedSuperblock>,
+}
+
+impl PendingLsmUploads {
+    pub fn is_empty(&self) -> bool {
+        self.frag_base_packs.is_empty()
+            && self.frag_delta_packs.is_empty()
+            && self.idx_packs.is_empty()
+            && self.superblock.is_none()
+    }
+
+    pub fn relative_paths(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(
+            self.frag_base_packs.len()
+                + self.frag_delta_packs.len()
+                + self.idx_packs.len()
+                + usize::from(self.superblock.is_some()),
+        );
+        for p in &self.frag_base_packs {
+            if let Some(o) = &p.pack_ref.object {
+                out.push(o.relative_path.clone());
+            }
+        }
+        for p in &self.frag_delta_packs {
+            if let Some(o) = &p.pack_ref.object {
+                out.push(o.relative_path.clone());
+            }
+        }
+        for p in &self.idx_packs {
+            if let Some(o) = &p.pack_ref.object {
+                out.push(o.relative_path.clone());
+            }
+        }
+        if let Some(sb) = &self.superblock {
+            out.push(sb.obj_ref.relative_path.clone());
+        }
+        out
+    }
+
+    /// Upload every pending object concurrently, waiting for all PUTs to settle
+    /// before returning the first error (without deleting objects on failure).
+    pub async fn put_all_raw(
+        self,
+        store: &Storage,
+        base_path: &Path,
+        cache: Option<&SstCache>,
+    ) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let mut futs: Vec<futures::future::BoxFuture<'_, Result<()>>> = Vec::new();
+        for p in self.frag_base_packs {
+            futs.push(Box::pin(async move {
+                p.put(store, base_path, cache).await.map(|_| ())
+            }));
+        }
+        for p in self.frag_delta_packs {
+            futs.push(Box::pin(async move {
+                p.put(store, base_path, cache).await.map(|_| ())
+            }));
+        }
+        for p in self.idx_packs {
+            futs.push(Box::pin(async move {
+                p.put(store, base_path, cache).await.map(|_| ())
+            }));
+        }
+        if let Some(sb) = self.superblock {
+            futs.push(Box::pin(async move {
+                sb.put(store, base_path, cache).await.map(|_| ())
+            }));
+        }
+        let results = futures::future::join_all(futs).await;
+        for res in results {
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Upload every pending object concurrently and clean up every path on failure.
+    pub async fn put_all(
+        self,
+        store: &Storage,
+        base_path: &Path,
+        cache: Option<&SstCache>,
+    ) -> Result<()> {
+        let paths = self.relative_paths();
+        let res = self.put_all_raw(store, base_path, cache).await;
+        if res.is_err() {
+            for rel in paths {
+                if let Ok(full_path) = join_relative_path(base_path, &rel) {
+                    let _ = store.delete(&full_path).await;
+                }
+            }
+        }
+        res
+    }
+}
+
 enum PreparedFragL0Payload {
     Inline(pb::FragmentL0InlineDelta),
-    Spilled(PreparedFragDeltaPack),
+    Direct {
+        actions: Vec<pb::FragmentDeltaAction>,
+        frag_count_delta: i64,
+    },
+    Spilled {
+        pack: PreparedFragDeltaPack,
+        actions: Vec<pb::FragmentDeltaAction>,
+    },
 }
 
 impl PreparedFragL0Payload {
-    fn byte_len(&self) -> u64 {
+    fn is_spilled_class(&self) -> bool {
+        !matches!(self, Self::Inline(_))
+    }
+
+    fn actions(&self) -> &[pb::FragmentDeltaAction] {
         match self {
-            Self::Inline(d) => d.encoded_len() as u64,
-            Self::Spilled(p) => p.pack_ref.object.as_ref().map_or(0, |o| o.file_size_bytes),
+            Self::Inline(d) => &d.actions,
+            Self::Direct { actions, .. } | Self::Spilled { actions, .. } => actions,
         }
     }
 
-    async fn into_payload(
+    fn byte_len_if_known(&self) -> Option<u64> {
+        match self {
+            Self::Inline(d) => Some(d.encoded_len() as u64),
+            Self::Spilled { pack, .. } => Some(
+                pack.pack_ref
+                    .object
+                    .as_ref()
+                    .map_or(0, |o| o.file_size_bytes),
+            ),
+            Self::Direct { .. } => None,
+        }
+    }
+
+    fn ensure_spilled_if_direct(&mut self, leaf_entries: usize) -> Result<u64> {
+        if let Some(len) = self.byte_len_if_known() {
+            return Ok(len);
+        }
+        let Self::Direct {
+            actions,
+            frag_count_delta,
+        } = self
+        else {
+            unreachable!()
+        };
+        actions.sort_by_key(|a| a.fragment_id);
+        let pack = prepare_frag_delta_pack(actions, *frag_count_delta, leaf_entries)?;
+        let len = pack
+            .pack_ref
+            .object
+            .as_ref()
+            .map_or(0, |o| o.file_size_bytes);
+        let taken = std::mem::take(actions);
+        *self = Self::Spilled {
+            pack,
+            actions: taken,
+        };
+        Ok(len)
+    }
+
+    fn into_l0_payload(
         self,
-        object_store: &Storage,
-        base_path: &Path,
-        cache: Option<&SstCache>,
+        leaf_entries: usize,
+        pending: &mut PendingLsmUploads,
     ) -> Result<pb::fragment_l0_entry::Payload> {
         match self {
             Self::Inline(d) => Ok(pb::fragment_l0_entry::Payload::InlineDelta(d)),
-            Self::Spilled(p) => Ok(pb::fragment_l0_entry::Payload::SpilledPack(
-                p.put(object_store, base_path, cache).await?,
-            )),
+            Self::Spilled { pack, .. } => {
+                let reference = pack.pack_ref.clone();
+                pending.frag_delta_packs.push(pack);
+                Ok(pb::fragment_l0_entry::Payload::SpilledPack(reference))
+            }
+            Self::Direct {
+                mut actions,
+                frag_count_delta,
+            } => {
+                actions.sort_by_key(|a| a.fragment_id);
+                let pack = prepare_frag_delta_pack(&actions, frag_count_delta, leaf_entries)?;
+                let reference = pack.pack_ref.clone();
+                pending.frag_delta_packs.push(pack);
+                Ok(pb::fragment_l0_entry::Payload::SpilledPack(reference))
+            }
         }
     }
 }
 
 enum PreparedIdxL0Payload {
     Inline(pb::IndexL0InlineDelta),
-    Spilled(PreparedIdxPack),
+    Direct(Vec<pb::IndexDeltaAction>),
+    Spilled {
+        pack: PreparedIdxPack,
+        actions: Vec<pb::IndexDeltaAction>,
+    },
 }
 
 impl PreparedIdxL0Payload {
-    fn byte_len(&self) -> u64 {
+    fn is_spilled_class(&self) -> bool {
+        !matches!(self, Self::Inline(_))
+    }
+
+    fn actions(&self) -> &[pb::IndexDeltaAction] {
         match self {
-            Self::Inline(d) => d.encoded_len() as u64,
-            Self::Spilled(p) => p.pack_ref.object.as_ref().map_or(0, |o| o.file_size_bytes),
+            Self::Inline(d) => &d.actions,
+            Self::Direct(actions) | Self::Spilled { actions, .. } => actions,
         }
     }
 
-    async fn into_payload(
+    fn byte_len_if_known(&self) -> Option<u64> {
+        match self {
+            Self::Inline(d) => Some(d.encoded_len() as u64),
+            Self::Spilled { pack, .. } => Some(
+                pack.pack_ref
+                    .object
+                    .as_ref()
+                    .map_or(0, |o| o.file_size_bytes),
+            ),
+            Self::Direct(_) => None,
+        }
+    }
+
+    fn ensure_spilled_if_direct(&mut self, leaf_entries: usize) -> Result<u64> {
+        if let Some(len) = self.byte_len_if_known() {
+            return Ok(len);
+        }
+        let Self::Direct(actions) = self else {
+            unreachable!()
+        };
+        actions.sort_by(|a, b| a.index_key.cmp(&b.index_key));
+        let pack = prepare_idx_delta_pack(actions, leaf_entries)?;
+        let len = pack
+            .pack_ref
+            .object
+            .as_ref()
+            .map_or(0, |o| o.file_size_bytes);
+        let taken = std::mem::take(actions);
+        *self = Self::Spilled {
+            pack,
+            actions: taken,
+        };
+        Ok(len)
+    }
+
+    fn into_l0_payload(
         self,
-        object_store: &Storage,
-        base_path: &Path,
-        cache: Option<&SstCache>,
+        leaf_entries: usize,
+        pending: &mut PendingLsmUploads,
     ) -> Result<pb::index_l0_entry::Payload> {
         match self {
             Self::Inline(d) => Ok(pb::index_l0_entry::Payload::InlineDelta(d)),
-            Self::Spilled(p) => Ok(pb::index_l0_entry::Payload::SpilledPack(
-                p.put(object_store, base_path, cache).await?,
-            )),
+            Self::Spilled { pack, .. } => {
+                let reference = pack.pack_ref.clone();
+                pending.idx_packs.push(pack);
+                Ok(pb::index_l0_entry::Payload::SpilledPack(reference))
+            }
+            Self::Direct(mut actions) => {
+                actions.sort_by(|a, b| a.index_key.cmp(&b.index_key));
+                let pack = prepare_idx_delta_pack(&actions, leaf_entries)?;
+                let reference = pack.pack_ref.clone();
+                pending.idx_packs.push(pack);
+                Ok(pb::index_l0_entry::Payload::SpilledPack(reference))
+            }
         }
     }
 }
@@ -515,17 +737,34 @@ fn fragment_action_bytes(actions: &[pb::FragmentDeltaAction]) -> usize {
         .sum()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn preflight_l0_flush_admission(
+struct PreparedFragFlush {
+    new_l2_packs: Vec<PreparedFragBasePack>,
+    new_l1_packs: Vec<PreparedFragDeltaPack>,
+    new_root: pb::FragmentDomainRoot,
+}
+
+struct PreparedIdxFlush {
+    new_packs: Vec<PreparedIdxPack>,
+    new_root: pb::IndexDomainRoot,
+}
+
+enum FlushAdmission<T> {
+    Ready(T),
+    NeedsDrain(Error),
+}
+
+/// Build the fragment L0 -> L1 flush once in memory from `parent_manifest`'s old L0 tail
+/// plus this commit's incoming actions, checking every budget and returning the prepared packs
+/// and updated root without performing any storage PUTs.
+async fn prepare_frag_flush(
     reader: &LsmManifestReader,
     parent_manifest: &Manifest,
     sb: &pb::LsmSuperblock,
+    inherited_base: Option<u32>,
     version: u64,
     frag_payload_plan: Option<&PreparedFragL0Payload>,
-    idx_payload_plan: Option<&PreparedIdxL0Payload>,
-    domain: LsmDomain,
     config: &LsmConfig,
-) -> Result<Option<Error>> {
+) -> Result<FlushAdmission<PreparedFragFlush>> {
     let parent_lsm = parent_manifest
         .manifest_lsm
         .as_ref()
@@ -533,233 +772,309 @@ async fn preflight_l0_flush_admission(
     let decoded_limit = config.effective_decoded_budget();
     let in_full_drain = config.is_full_drain();
 
-    if domain == LsmDomain::Frag {
-        let runs = sb
-            .fragment_root
-            .as_ref()
-            .map_or(&[][..], |r| r.l1_runs.as_slice());
-        if runs.len() >= MAX_PENDING_RUNS {
-            return Ok(Some(maintenance_required_error(format!(
+    let mut root = sb.fragment_root.clone().unwrap_or_default();
+    if let Some(base_id) = inherited_base {
+        rebind_frag_root(&mut root, base_id);
+    }
+    let runs = root.l1_runs.as_slice();
+    if runs.len() >= MAX_PENDING_RUNS {
+        return Ok(FlushAdmission::NeedsDrain(maintenance_required_error(
+            format!(
                 "{MAINTENANCE_REQUIRED_PREFIX} for {:?} before another flush ({} pending runs). Drain with compact_metadata (CompactionPolicy::FullDrain).",
                 LsmDomain::Frag,
                 runs.len()
-            ))));
+            ),
+        )));
+    }
+    check_frag_run_budget(runs, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
+
+    let live_before = compute_root_live_fragment_ids(&root)?;
+    let mut live_after = live_before.clone();
+
+    let budget = PrefixBudget::tracked(decoded_limit, in_full_drain);
+    let mut combined_actions = read_frag_l0_actions_with_budget(
+        reader,
+        parent_manifest,
+        &parent_lsm.fragment_l0_tail,
+        &budget,
+    )
+    .await?;
+    if let Some(plan) = frag_payload_plan {
+        let incoming = plan.actions();
+        if plan.is_spilled_class() {
+            budget.charge(fragment_action_bytes(incoming))?;
         }
-        check_frag_run_budget(runs, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
-        if !parent_lsm.fragment_l0_tail.is_empty() || frag_payload_plan.is_some() {
-            let budget = PrefixBudget::tracked(decoded_limit, in_full_drain);
-            let mut combined_actions = read_frag_l0_actions_with_budget(
-                reader,
-                parent_manifest,
-                &parent_lsm.fragment_l0_tail,
-                &budget,
-            )
-            .await?;
-            match frag_payload_plan {
-                Some(PreparedFragL0Payload::Spilled(prepared)) => {
-                    combined_actions.extend(prepared.decode_actions_with_budget(&budget)?);
-                }
-                Some(PreparedFragL0Payload::Inline(inline)) => {
-                    combined_actions.extend(inline.actions.iter().cloned());
-                }
-                None => {}
-            }
-            let frag_root = sb.fragment_root.as_ref();
-            let mut l2_packs = frag_root.map_or_else(Vec::new, |r| r.l2_packs.clone());
-            if let Some(root) = frag_root
-                && !root.inline_fragments.is_empty()
-                && l2_packs.is_empty()
-            {
-                let mut sorted_inline: Vec<Fragment> = root
-                    .inline_fragments
-                    .iter()
-                    .cloned()
-                    .map(Fragment::try_from)
-                    .collect::<Result<Vec<_>>>()?;
-                sorted_inline.sort_by_key(|f| f.id);
-                let prepared = prepare_frag_base_packs(
-                    &sorted_inline,
-                    config.leaf_entries,
-                    config.sst_leaves,
-                    0,
-                )?;
-                l2_packs = prepared.into_iter().map(|p| p.pack_ref).collect();
-            }
-            let live_before = frag_root
-                .map(compute_root_live_fragment_ids)
-                .transpose()?
-                .unwrap_or_default();
-            let mut coalesced = if !combined_actions.is_empty() {
-                coalesce_action_list(combined_actions)?
-            } else {
-                Vec::new()
-            };
-            super::compaction::drop_cancelled_removals(&mut coalesced, &live_before);
-            if !coalesced.is_empty() {
-                // Account for the Arrow IPC leaf buffer built alongside `coalesced` during L1 pack encoding.
-                budget.charge(fragment_action_bytes(&coalesced))?;
-                let existing_parts = frag_l1_partition_count(runs);
-                let new_parts = count_frag_l1_buckets(&coalesced, &l2_packs);
-                if existing_parts.saturating_add(new_parts) > MAX_L1_PARTITIONS {
-                    let refusal = maintenance_required_error(format!(
-                        "{MAINTENANCE_REQUIRED_PREFIX}, flush of {new_parts} partitions onto {existing_parts} existing exceeds budget {MAX_L1_PARTITIONS}. Drain with compact_metadata (CompactionPolicy::FullDrain)."
-                    ));
-                    if new_parts > MAX_L1_PARTITIONS {
-                        return Err(refusal);
-                    }
-                    return Ok(Some(refusal));
-                }
-                let min_l0_seq = parent_lsm
-                    .fragment_l0_tail
-                    .first()
-                    .map_or(version, |e| e.seq);
-                let prepared_l0_l1 = prepare_partitioned_frag_l1(
-                    &coalesced,
-                    &l2_packs,
-                    config.leaf_entries,
-                    FragmentMembership::BeforeFlush(&live_before),
-                )?;
-                if !prepared_l0_l1.is_empty() {
-                    let mut candidate_l1 = runs.to_vec();
-                    candidate_l1.push(pb::FragmentL1Run {
-                        min_seq: min_l0_seq,
-                        max_seq: version,
-                        partitions: prepared_l0_l1.iter().map(|p| p.pack_ref.clone()).collect(),
-                    });
-                    if let Err(err) =
-                        check_frag_run_budget(&candidate_l1, MAX_L1_PARTITIONS, MAX_L1_BYTES)
-                    {
-                        if !is_maintenance_required_error(&err) || runs.is_empty() {
-                            return Err(err);
-                        }
-                        check_frag_run_budget(
-                            &candidate_l1[runs.len()..],
-                            MAX_L1_PARTITIONS,
-                            MAX_L1_BYTES,
-                        )?;
-                        return Ok(Some(err));
-                    }
-                }
-            }
-        }
+        combined_actions.extend(incoming.iter().cloned());
+    }
+
+    let mut l2_packs = root.l2_packs.clone();
+    let mut l2_leaves = root.l2_leaves.clone();
+    let mut inline_frags_remaining = root.inline_fragments.clone();
+    let new_l2_packs =
+        if !inline_frags_remaining.is_empty() && l2_packs.is_empty() && runs.is_empty() {
+            let mut sorted_inline: Vec<Fragment> = inline_frags_remaining
+                .iter()
+                .cloned()
+                .map(Fragment::try_from)
+                .collect::<Result<Vec<_>>>()?;
+            sorted_inline.sort_by_key(|f| f.id);
+            let prepared =
+                prepare_frag_base_packs(&sorted_inline, config.leaf_entries, config.sst_leaves, 0)?;
+            l2_packs = prepared.iter().map(|p| p.pack_ref.clone()).collect();
+            l2_leaves = prepared.iter().flat_map(|p| p.leaves.clone()).collect();
+            inline_frags_remaining.clear();
+            prepared
+        } else {
+            Vec::new()
+        };
+
+    let mut coalesced = if !combined_actions.is_empty() {
+        coalesce_action_list(combined_actions)?
     } else {
-        let runs = sb
-            .index_root
-            .as_ref()
-            .map_or(&[][..], |r| r.l1_runs.as_slice());
-        if runs.len() >= MAX_PENDING_RUNS {
-            return Ok(Some(maintenance_required_error(format!(
+        Vec::new()
+    };
+    update_live_ids(&mut live_after, &coalesced)?;
+    drop_cancelled_removals(&mut coalesced, &live_before);
+
+    let mut candidate_l1 = runs.to_vec();
+    let new_l1_packs = if !coalesced.is_empty() {
+        // Account for the Arrow IPC leaf buffer built alongside `coalesced` during L1 pack encoding.
+        budget.charge(fragment_action_bytes(&coalesced))?;
+        let existing_parts = frag_l1_partition_count(runs);
+        let new_parts = count_frag_l1_buckets(&coalesced, &l2_packs);
+        if existing_parts.saturating_add(new_parts) > MAX_L1_PARTITIONS {
+            let refusal = maintenance_required_error(format!(
+                "{MAINTENANCE_REQUIRED_PREFIX}, flush of {new_parts} partitions onto {existing_parts} existing exceeds budget {MAX_L1_PARTITIONS}. Drain with compact_metadata (CompactionPolicy::FullDrain)."
+            ));
+            if new_parts > MAX_L1_PARTITIONS {
+                return Err(refusal);
+            }
+            return Ok(FlushAdmission::NeedsDrain(refusal));
+        }
+        let min_l0_seq = parent_lsm
+            .fragment_l0_tail
+            .first()
+            .map_or(version, |e| e.seq);
+        let prepared_l0_l1 = prepare_partitioned_frag_l1(
+            &coalesced,
+            &l2_packs,
+            config.leaf_entries,
+            FragmentMembership::BeforeFlush(&live_before),
+        )?;
+        if !prepared_l0_l1.is_empty() {
+            candidate_l1.push(pb::FragmentL1Run {
+                min_seq: min_l0_seq,
+                max_seq: version,
+                partitions: prepared_l0_l1.iter().map(|p| p.pack_ref.clone()).collect(),
+            });
+            if let Err(err) = check_frag_run_budget(&candidate_l1, MAX_L1_PARTITIONS, MAX_L1_BYTES)
+            {
+                if !is_maintenance_required_error(&err) || runs.is_empty() {
+                    return Err(err);
+                }
+                check_frag_run_budget(
+                    &candidate_l1[runs.len()..],
+                    MAX_L1_PARTITIONS,
+                    MAX_L1_BYTES,
+                )?;
+                return Ok(FlushAdmission::NeedsDrain(err));
+            }
+        }
+        prepared_l0_l1
+    } else {
+        Vec::new()
+    };
+
+    let live_fragment_ids = if !l2_packs.is_empty() || !candidate_l1.is_empty() {
+        encode_roaring_bitmap(&live_after)?
+    } else {
+        Vec::new()
+    };
+    let to_seq = if frag_payload_plan.is_some() {
+        version
+    } else {
+        parent_lsm
+            .fragment_l0_tail
+            .last()
+            .map_or(root.materialized_seq, |e| e.seq)
+    };
+
+    Ok(FlushAdmission::Ready(PreparedFragFlush {
+        new_l2_packs,
+        new_l1_packs,
+        new_root: pb::FragmentDomainRoot {
+            materialized_seq: to_seq,
+            inline_fragments: inline_frags_remaining,
+            l2_packs,
+            l2_leaves,
+            l1_runs: candidate_l1,
+            live_fragment_ids,
+        },
+    }))
+}
+
+/// Build the index L0 -> L1 (or inline-to-L2) flush once in memory from `parent_manifest`'s
+/// old L0 tail plus this commit's incoming index actions, without performing any storage PUTs.
+async fn prepare_idx_flush(
+    reader: &LsmManifestReader,
+    parent_manifest: &Manifest,
+    sb: &pb::LsmSuperblock,
+    inherited_base: Option<u32>,
+    version: u64,
+    idx_payload_plan: Option<&PreparedIdxL0Payload>,
+    config: &LsmConfig,
+) -> Result<FlushAdmission<PreparedIdxFlush>> {
+    let parent_lsm = parent_manifest
+        .manifest_lsm
+        .as_ref()
+        .ok_or_else(|| Error::internal("missing LSM parent"))?;
+    let decoded_limit = config.effective_decoded_budget();
+    let in_full_drain = config.is_full_drain();
+
+    let mut root = sb.index_root.clone().unwrap_or_default();
+    if let Some(base_id) = inherited_base {
+        rebind_idx_root(&mut root, base_id);
+    }
+    let runs = root.l1_runs.as_slice();
+    if runs.len() >= MAX_PENDING_RUNS {
+        return Ok(FlushAdmission::NeedsDrain(maintenance_required_error(
+            format!(
                 "{MAINTENANCE_REQUIRED_PREFIX} for {:?} before another flush ({} pending runs). Drain with compact_metadata (CompactionPolicy::FullDrain).",
                 LsmDomain::Idx,
                 runs.len()
-            ))));
+            ),
+        )));
+    }
+    check_idx_run_budget(runs, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
+
+    let to_seq = if idx_payload_plan.is_some() {
+        version
+    } else {
+        parent_lsm
+            .index_l0_tail
+            .last()
+            .map_or(root.materialized_seq, |e| e.seq)
+    };
+    let need_inline_materialize =
+        !root.inline_index_metadata.is_empty() && root.l2_packs.is_empty();
+    if need_inline_materialize {
+        let contract = CoveringContract::of(parent_manifest);
+        let track_minor = tracks_index_minor_versions(parent_manifest);
+        let existing = reader.resolve_all_indices(parent_manifest).await?;
+        let mut by_key: BTreeMap<Vec<u8>, IndexMetadata> = BTreeMap::new();
+        for idx in existing {
+            by_key.insert(index_sort_key(&idx.name, &idx.uuid), idx);
         }
-        check_idx_run_budget(runs, MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
-        let idx_root = sb.index_root.as_ref();
-        let need_inline_materialize =
-            idx_root.is_some_and(|r| !r.inline_index_metadata.is_empty() && r.l2_packs.is_empty());
-        if !need_inline_materialize
-            && (!parent_lsm.index_l0_tail.is_empty() || idx_payload_plan.is_some())
-        {
-            let budget = PrefixBudget::tracked(decoded_limit, in_full_drain);
-            let (mut by_key, _) = read_idx_l0_actions_with_budget(
-                reader,
-                parent_manifest,
-                &parent_lsm.index_l0_tail,
-                &budget,
-            )
-            .await?;
-            match idx_payload_plan {
-                Some(PreparedIdxL0Payload::Spilled(prepared)) => {
-                    for act in prepared.decode_actions_with_budget(&budget)? {
-                        by_key.insert(act.index_key.clone(), act);
-                    }
-                }
-                Some(PreparedIdxL0Payload::Inline(inline)) => {
-                    for act in &inline.actions {
-                        by_key.insert(act.index_key.clone(), act.clone());
-                    }
-                }
-                None => {}
-            }
-            if !by_key.is_empty() {
-                let existing_parts = idx_l1_partition_count(runs);
-                if existing_parts >= MAX_L1_PARTITIONS {
-                    return Ok(Some(maintenance_required_error(format!(
-                        "{MAINTENANCE_REQUIRED_PREFIX}, index L1 flush exceeds run/partition budget ({}/{existing_parts} vs {MAX_PENDING_RUNS}/{MAX_L1_PARTITIONS}). Drain with compact_metadata (CompactionPolicy::FullDrain).",
-                        runs.len()
-                    ))));
-                }
-                let coalesced: Vec<pb::IndexDeltaAction> = by_key.into_values().collect();
-                let min_seq = parent_lsm.index_l0_tail.first().map_or(version, |e| e.seq);
-                let prepared_idx_l1 = prepare_idx_delta_pack(&coalesced, config.leaf_entries)?;
-                let mut candidate_l1 = runs.to_vec();
-                candidate_l1.push(pb::IndexL1Run {
-                    min_seq,
-                    max_seq: version,
-                    partitions: vec![prepared_idx_l1.pack_ref],
-                });
-                if let Err(err) =
-                    check_idx_run_budget(&candidate_l1, MAX_L1_PARTITIONS, MAX_L1_BYTES)
-                {
-                    if !is_maintenance_required_error(&err) || runs.is_empty() {
-                        return Err(err);
-                    }
-                    check_idx_run_budget(
-                        &candidate_l1[runs.len()..],
-                        MAX_L1_PARTITIONS,
-                        MAX_L1_BYTES,
-                    )?;
-                    return Ok(Some(err));
+        if let Some(plan) = idx_payload_plan {
+            for act in plan.actions() {
+                let key = act.index_key.clone();
+                let prev = by_key.remove(&key);
+                if let Some(next) = apply_idx_action_to_state(prev, act.clone(), contract)? {
+                    by_key.insert(key, next);
                 }
             }
+        }
+        let mut ordered: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(by_key.len());
+        for (key, idx) in &by_key {
+            ordered.push((
+                key.clone(),
+                encode_index_metadata(idx, contract, track_minor)?,
+            ));
+        }
+        let prepared_l2 = prepare_idx_base_packs(&ordered, config.leaf_entries, config.sst_leaves)?;
+        let new_l2_refs = prepared_l2.iter().map(|p| p.pack_ref.clone()).collect();
+        return Ok(FlushAdmission::Ready(PreparedIdxFlush {
+            new_packs: prepared_l2,
+            new_root: pb::IndexDomainRoot {
+                materialized_seq: to_seq,
+                inline_index_metadata: vec![],
+                l2_packs: new_l2_refs,
+                l1_runs: vec![],
+            },
+        }));
+    }
+
+    let budget = PrefixBudget::tracked(decoded_limit, in_full_drain);
+    let (mut by_key, mut saw_upsert) = read_idx_l0_actions_with_budget(
+        reader,
+        parent_manifest,
+        &parent_lsm.index_l0_tail,
+        &budget,
+    )
+    .await?;
+    if let Some(plan) = idx_payload_plan {
+        for act in plan.actions() {
+            if plan.is_spilled_class() {
+                budget.charge(std::mem::size_of_val(act) + act.encoded_len())?;
+            }
+            if matches!(
+                act.action,
+                Some(pb::index_delta_action::Action::UpsertIndexMetadata(_))
+            ) {
+                saw_upsert.insert(act.index_key.clone());
+            }
+            by_key.insert(act.index_key.clone(), act.clone());
         }
     }
 
-    Ok(None)
-}
+    // Omit insert+remove pairs where the key did not exist prior to the interval.
+    let mut cancel_keys = Vec::new();
+    for (key, act) in &by_key {
+        if matches!(
+            act.action,
+            Some(pb::index_delta_action::Action::RemoveIndex(_))
+        ) && saw_upsert.contains(key)
+            && !reader
+                .index_key_exists_in_root(parent_manifest, None, &root, key)
+                .await?
+        {
+            cancel_keys.push(key.clone());
+        }
+    }
+    for key in cancel_keys {
+        by_key.remove(&key);
+    }
 
-async fn flush_domain_l0_if_needed(
-    object_store: &Storage,
-    base_path: &Path,
-    reader: &LsmManifestReader,
-    mut manifest: Manifest,
-    domain: LsmDomain,
-    config: &LsmConfig,
-) -> Result<Manifest> {
-    let need_flush = manifest
-        .manifest_lsm
-        .as_ref()
-        .is_some_and(|lsm| match domain {
-            LsmDomain::Frag => config.l0_needs_flush(
-                lsm.fragment_l0_tail.len(),
-                frag_l0_tail_bytes(&lsm.fragment_l0_tail),
-            ),
-            LsmDomain::Idx => config.l0_needs_flush(
-                lsm.index_l0_tail.len(),
-                idx_l0_tail_bytes(&lsm.index_l0_tail),
-            ),
+    let mut candidate_l1 = runs.to_vec();
+    let new_packs = if !by_key.is_empty() {
+        let existing_parts = idx_l1_partition_count(runs);
+        if existing_parts >= MAX_L1_PARTITIONS {
+            return Ok(FlushAdmission::NeedsDrain(maintenance_required_error(
+                format!(
+                    "{MAINTENANCE_REQUIRED_PREFIX}, index L1 flush exceeds run/partition budget ({}/{existing_parts} vs {MAX_PENDING_RUNS}/{MAX_L1_PARTITIONS}). Drain with compact_metadata (CompactionPolicy::FullDrain).",
+                    runs.len()
+                ),
+            )));
+        }
+        let coalesced: Vec<pb::IndexDeltaAction> = by_key.into_values().collect();
+        let min_seq = parent_lsm.index_l0_tail.first().map_or(to_seq, |e| e.seq);
+        let prepared_idx_l1 = prepare_idx_delta_pack(&coalesced, config.leaf_entries)?;
+        candidate_l1.push(pb::IndexL1Run {
+            min_seq,
+            max_seq: to_seq,
+            partitions: vec![prepared_idx_l1.pack_ref.clone()],
         });
-    if need_flush
-        && let Some(plan) =
-            plan_l0_flush_to_l1(object_store, base_path, reader, &manifest, domain, config).await?
-    {
-        let loaded_sb = reader.load_superblock(&manifest).await?;
-        if let Some(flushed) = apply_compaction_in_place(
-            object_store,
-            base_path,
-            &manifest,
-            &loaded_sb,
-            &plan,
-            Some(reader.cache()),
-            reader.base_resolver(),
-        )
-        .await?
-        {
-            manifest = flushed;
+        if let Err(err) = check_idx_run_budget(&candidate_l1, MAX_L1_PARTITIONS, MAX_L1_BYTES) {
+            if !is_maintenance_required_error(&err) || runs.is_empty() {
+                return Err(err);
+            }
+            check_idx_run_budget(&candidate_l1[runs.len()..], MAX_L1_PARTITIONS, MAX_L1_BYTES)?;
+            return Ok(FlushAdmission::NeedsDrain(err));
         }
-    }
-    Ok(manifest)
+        vec![prepared_idx_l1]
+    } else {
+        Vec::new()
+    };
+
+    Ok(FlushAdmission::Ready(PreparedIdxFlush {
+        new_packs,
+        new_root: pb::IndexDomainRoot {
+            materialized_seq: to_seq,
+            inline_index_metadata: vec![],
+            l2_packs: root.l2_packs,
+            l1_runs: candidate_l1,
+        },
+    }))
 }
 
 /// Build the next incremental Manifest LSM manifest from `parent_manifest` and `delta`.
@@ -786,15 +1101,15 @@ pub async fn build_lsm_commit_manifest(
         config,
     )
     .await?;
-    if let Some(pack) = pending {
-        pack.put(object_store, base_path, Some(reader.cache()))
-            .await?;
-    }
+    pending
+        .put_all(object_store, base_path, Some(reader.cache()))
+        .await?;
     Ok(manifest)
 }
 
-/// Prepare a commit, leaving an independent fragment spill for the publisher.
-/// The referenced pack must be durable before the manifest can be published.
+/// Prepare a commit, leaving independent `_meta/` packs and external superblock
+/// for the publisher to upload concurrently alongside the transaction file.
+/// Every returned upload must be durable before the manifest can be published.
 #[doc(hidden)]
 pub async fn prepare_lsm_commit_manifest(
     object_store: &Storage,
@@ -803,7 +1118,7 @@ pub async fn prepare_lsm_commit_manifest(
     parent_manifest: &Manifest,
     delta: LsmCommitDelta,
     config: &LsmConfig,
-) -> Result<(Manifest, Option<PreparedFragDeltaPack>)> {
+) -> Result<(Manifest, PendingLsmUploads)> {
     let parent_lsm = parent_manifest
         .manifest_lsm
         .as_ref()
@@ -819,7 +1134,10 @@ pub async fn prepare_lsm_commit_manifest(
     // L1 encoder's workspace. Draining older runs cannot shrink this commit.
     // Keep the usual refusal for a single indivisible oversized record.
     let mut rebuild = false;
-    let frag_payload_plan = if !delta.frag_actions.is_empty() {
+    let projected_frag_l0 =
+        parent_lsm.fragment_l0_tail.len() + usize::from(!delta.frag_actions.is_empty());
+    let frag_entry_triggers_flush = config.l0_needs_flush(projected_frag_l0, 0);
+    let mut frag_payload_plan = if !delta.frag_actions.is_empty() {
         let mut inline_delta = pb::FragmentL0InlineDelta {
             actions: delta.frag_actions,
         };
@@ -830,154 +1148,318 @@ pub async fn prepare_lsm_commit_manifest(
         }
         if fits_inline || rebuild {
             Some(PreparedFragL0Payload::Inline(inline_delta))
+        } else if frag_entry_triggers_flush {
+            // Entry count alone already forces an L0 -> L1 flush; avoid building an
+            // L0 pack we are about to fold straight into L1.
+            Some(PreparedFragL0Payload::Direct {
+                actions: inline_delta.actions,
+                frag_count_delta: delta.frag_count_delta,
+            })
         } else {
             inline_delta.actions.sort_by_key(|a| a.fragment_id);
-            Some(PreparedFragL0Payload::Spilled(prepare_frag_delta_pack(
+            let pack = prepare_frag_delta_pack(
                 &inline_delta.actions,
                 delta.frag_count_delta,
                 config.leaf_entries,
-            )?))
+            )?;
+            Some(PreparedFragL0Payload::Spilled {
+                pack,
+                actions: inline_delta.actions,
+            })
         }
     } else {
         None
     };
 
-    let idx_payload_plan = if !delta.idx_actions.is_empty() {
-        let inline_delta = pb::IndexL0InlineDelta {
-            actions: delta.idx_actions.clone(),
+    let projected_idx_l0 =
+        parent_lsm.index_l0_tail.len() + usize::from(!delta.idx_actions.is_empty());
+    let idx_entry_triggers_flush = config.l0_needs_flush(projected_idx_l0, 0);
+    let mut idx_payload_plan = if !delta.idx_actions.is_empty() {
+        let mut inline_delta = pb::IndexL0InlineDelta {
+            actions: delta.idx_actions,
         };
         if rebuild || inline_delta.encoded_len() <= config.inline_l0_bytes {
             Some(PreparedIdxL0Payload::Inline(inline_delta))
+        } else if idx_entry_triggers_flush {
+            Some(PreparedIdxL0Payload::Direct(inline_delta.actions))
         } else {
-            let mut sorted = delta.idx_actions.clone();
-            sorted.sort_by(|a, b| a.index_key.cmp(&b.index_key));
-            Some(PreparedIdxL0Payload::Spilled(prepare_idx_delta_pack(
-                &sorted,
-                config.leaf_entries,
-            )?))
+            inline_delta
+                .actions
+                .sort_by(|a, b| a.index_key.cmp(&b.index_key));
+            let pack = prepare_idx_delta_pack(&inline_delta.actions, config.leaf_entries)?;
+            Some(PreparedIdxL0Payload::Spilled {
+                pack,
+                actions: inline_delta.actions,
+            })
         }
     } else {
         None
     };
 
-    let projected_frag_l0 =
-        parent_lsm.fragment_l0_tail.len() + usize::from(frag_payload_plan.is_some());
-    let projected_idx_l0 = parent_lsm.index_l0_tail.len() + usize::from(idx_payload_plan.is_some());
-    let frag_incoming_bytes = frag_payload_plan.as_ref().map_or(0, |p| p.byte_len());
-    let idx_incoming_bytes = idx_payload_plan.as_ref().map_or(0, |p| p.byte_len());
-    let will_flush_frag = config.l0_needs_flush(
-        projected_frag_l0,
-        frag_l0_tail_bytes(&parent_lsm.fragment_l0_tail).saturating_add(frag_incoming_bytes),
-    );
-    let will_flush_idx = config.l0_needs_flush(
-        projected_idx_l0,
-        idx_l0_tail_bytes(&parent_lsm.index_l0_tail).saturating_add(idx_incoming_bytes),
-    );
-    // Drain only a backlog that would reject this flush. Fold it into the
-    // unpublished parent so the entire change still has one publication CAS.
-    let mut drained = None;
-    for (domain, flush) in [
-        (LsmDomain::Frag, will_flush_frag),
-        (LsmDomain::Idx, will_flush_idx),
-    ] {
-        if rebuild || !flush {
-            continue;
-        }
-        let (parent, reader) = drained
-            .as_ref()
-            .map_or((parent_manifest, reader), |(manifest, reader)| {
-                (manifest, reader)
-            });
-        let loaded = reader.load_superblock(parent).await?;
-        let check = async |candidate: &Manifest, sb: &pb::LsmSuperblock| {
-            preflight_l0_flush_admission(
-                reader,
-                candidate,
-                sb,
-                delta.version,
-                frag_payload_plan.as_ref(),
-                idx_payload_plan.as_ref(),
-                domain,
-                config,
-            )
-            .await
-        };
-        let refusal = match check(parent, &loaded.superblock).await {
-            Ok(None) => continue,
-            Ok(Some(refusal)) => refusal,
+    let frag_incoming_bytes = frag_payload_plan
+        .as_ref()
+        .and_then(|p| p.byte_len_if_known())
+        .unwrap_or(0);
+    let idx_incoming_bytes = idx_payload_plan
+        .as_ref()
+        .and_then(|p| p.byte_len_if_known())
+        .unwrap_or(0);
+    let will_flush_frag = frag_entry_triggers_flush
+        || config.l0_needs_flush(
+            projected_frag_l0,
+            frag_l0_tail_bytes(&parent_lsm.fragment_l0_tail).saturating_add(frag_incoming_bytes),
+        );
+    let will_flush_idx = idx_entry_triggers_flush
+        || config.l0_needs_flush(
+            projected_idx_l0,
+            idx_l0_tail_bytes(&parent_lsm.index_l0_tail).saturating_add(idx_incoming_bytes),
+        );
+
+    // Prepare each flushing domain once in memory. Drain only a backlog that would
+    // reject this flush, folding it into the unpublished parent so the entire change
+    // still has one publication CAS.
+    let mut drained: Option<(Manifest, LsmManifestReader)> = None;
+    let mut frag_flush: Option<PreparedFragFlush> = None;
+    let mut idx_flush: Option<PreparedIdxFlush> = None;
+
+    if !rebuild && will_flush_frag {
+        let loaded = reader.load_superblock(parent_manifest).await?;
+        let inherited = validate_superblock_base_id(parent_lsm, &parent_manifest.base_paths)?;
+        let refusal = match prepare_frag_flush(
+            reader,
+            parent_manifest,
+            &loaded.superblock,
+            inherited,
+            delta.version,
+            frag_payload_plan.as_ref(),
+            config,
+        )
+        .await
+        {
+            Ok(FlushAdmission::Ready(prepared)) => {
+                frag_flush = Some(prepared);
+                None
+            }
+            Ok(FlushAdmission::NeedsDrain(refusal)) => Some(refusal),
             // The incoming batch fits alone, but the combined tail may not.
             Err(err)
-                if domain == LsmDomain::Frag
-                    && !parent_lsm.fragment_l0_tail.is_empty()
+                if !parent_lsm.fragment_l0_tail.is_empty()
                     && config.can_rebuild_fragments(&err) =>
             {
-                err
+                Some(err)
             }
             Err(err) => return Err(err),
         };
-        let drain = LsmConfig {
-            compaction_policy: CompactionPolicy::FullDrain,
-            max_decoded_compaction_bytes: config
-                .effective_decoded_budget()
-                .min(super::DEFAULT_MAX_DECODED_COMPACTION_BYTES),
-            ..config.clone()
-        };
-        // Index compaction materializes the whole domain. Don't attempt an
-        // unbounded read or replay an aliased partition on the writer path.
-        if domain == LsmDomain::Idx
-            && let Some(root) = &loaded.superblock.index_root
-        {
-            let mut seen = std::collections::HashSet::new();
-            let mut bytes = 0u64;
-            for object in root
-                .l1_runs
-                .iter()
-                .flat_map(|run| &run.partitions)
-                .filter_map(|p| p.object.as_ref())
-            {
-                bytes = bytes.saturating_add(object.file_size_bytes);
-                if bytes >= drain.max_decoded_compaction_bytes as u64
-                    || !seen.insert((object.base_id, &object.relative_path))
-                {
-                    return Err(refusal);
-                }
-            }
-        }
-        let plan =
-            match plan_domain_compaction(object_store, base_path, reader, parent, domain, &drain)
-                .await
+        if let Some(refusal) = refusal {
+            let drain = LsmConfig {
+                compaction_policy: CompactionPolicy::FullDrain,
+                max_decoded_compaction_bytes: config
+                    .effective_decoded_budget()
+                    .min(super::DEFAULT_MAX_DECODED_COMPACTION_BYTES),
+                ..config.clone()
+            };
+            let plan = match plan_domain_compaction(
+                object_store,
+                base_path,
+                reader,
+                parent_manifest,
+                LsmDomain::Frag,
+                &drain,
+            )
+            .await
             {
                 Ok(Some(plan)) => plan,
                 Ok(None) => return Err(refusal),
                 Err(err) if is_maintenance_required_error(&err) => return Err(refusal),
                 Err(err) => return Err(err),
             };
-        let Some(updated) = apply_compaction_in_place(
-            object_store,
-            base_path,
-            parent,
-            &loaded,
-            &plan,
-            Some(reader.cache()),
-            reader.base_resolver(),
-        )
-        .await?
-        else {
-            return Err(Error::internal(
-                "Drain preconditions changed on its own parent",
-            ));
-        };
-        // Repartitioning can change both the number of buckets and their size.
-        let staged_reader = reader.for_unpublished_manifest();
-        let fresh = staged_reader.load_superblock(&updated).await?;
-        match check(&updated, &fresh.superblock).await {
-            Ok(None) => drained = Some((updated, staged_reader)),
-            Ok(Some(_)) => return Err(refusal),
-            Err(err) if is_maintenance_required_error(&err) => return Err(refusal),
-            Err(err) => return Err(err),
+            let Some(updated) = apply_compaction_in_place(
+                object_store,
+                base_path,
+                parent_manifest,
+                &loaded,
+                &plan,
+                Some(reader.cache()),
+                reader.base_resolver(),
+            )
+            .await?
+            else {
+                return Err(Error::internal(
+                    "Drain preconditions changed on its own parent",
+                ));
+            };
+            let staged_reader = reader.for_unpublished_manifest();
+            let fresh = staged_reader.load_superblock(&updated).await?;
+            let updated_lsm = updated
+                .manifest_lsm
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing LSM after drain"))?;
+            let updated_inherited = validate_superblock_base_id(updated_lsm, &updated.base_paths)?;
+            // After draining the old L0 tail + L1 runs, re-check whether this commit
+            // alone still needs an immediate flush.
+            let post_drain_bytes = match frag_payload_plan.as_mut() {
+                Some(plan) => plan.ensure_spilled_if_direct(config.leaf_entries)?,
+                None => 0,
+            };
+            let post_drain_len =
+                updated_lsm.fragment_l0_tail.len() + usize::from(frag_payload_plan.is_some());
+            let post_drain_flush = config.l0_needs_flush(
+                post_drain_len,
+                frag_l0_tail_bytes(&updated_lsm.fragment_l0_tail).saturating_add(post_drain_bytes),
+            );
+            if post_drain_flush {
+                match prepare_frag_flush(
+                    &staged_reader,
+                    &updated,
+                    &fresh.superblock,
+                    updated_inherited,
+                    delta.version,
+                    frag_payload_plan.as_ref(),
+                    config,
+                )
+                .await
+                {
+                    Ok(FlushAdmission::Ready(prepared)) => {
+                        frag_flush = Some(prepared);
+                    }
+                    Ok(FlushAdmission::NeedsDrain(_)) => return Err(refusal),
+                    Err(err) if is_maintenance_required_error(&err) => return Err(refusal),
+                    Err(err) => return Err(err),
+                }
+            }
+            drained = Some((updated, staged_reader));
         }
     }
-    let parent_manifest = drained.as_ref().map_or(parent_manifest, |(m, _)| m);
+
+    if !rebuild && will_flush_idx {
+        let (parent, active_reader) = drained
+            .as_ref()
+            .map_or((parent_manifest, reader), |(m, r)| (m, r));
+        let active_lsm = parent
+            .manifest_lsm
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing LSM parent"))?;
+        let loaded = active_reader.load_superblock(parent).await?;
+        let inherited = validate_superblock_base_id(active_lsm, &parent.base_paths)?;
+        let refusal = match prepare_idx_flush(
+            active_reader,
+            parent,
+            &loaded.superblock,
+            inherited,
+            delta.version,
+            idx_payload_plan.as_ref(),
+            config,
+        )
+        .await
+        {
+            Ok(FlushAdmission::Ready(prepared)) => {
+                idx_flush = Some(prepared);
+                None
+            }
+            Ok(FlushAdmission::NeedsDrain(refusal)) => Some(refusal),
+            Err(err) => return Err(err),
+        };
+        if let Some(refusal) = refusal {
+            let drain = LsmConfig {
+                compaction_policy: CompactionPolicy::FullDrain,
+                max_decoded_compaction_bytes: config
+                    .effective_decoded_budget()
+                    .min(super::DEFAULT_MAX_DECODED_COMPACTION_BYTES),
+                ..config.clone()
+            };
+            // Index compaction materializes the whole domain. Don't attempt an
+            // unbounded read or replay an aliased partition on the writer path.
+            if let Some(root) = &loaded.superblock.index_root {
+                let mut seen = std::collections::HashSet::new();
+                let mut bytes = 0u64;
+                for object in root
+                    .l1_runs
+                    .iter()
+                    .flat_map(|run| &run.partitions)
+                    .filter_map(|p| p.object.as_ref())
+                {
+                    bytes = bytes.saturating_add(object.file_size_bytes);
+                    if bytes >= drain.max_decoded_compaction_bytes as u64
+                        || !seen.insert((object.base_id, &object.relative_path))
+                    {
+                        return Err(refusal);
+                    }
+                }
+            }
+            let plan = match plan_domain_compaction(
+                object_store,
+                base_path,
+                active_reader,
+                parent,
+                LsmDomain::Idx,
+                &drain,
+            )
+            .await
+            {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return Err(refusal),
+                Err(err) if is_maintenance_required_error(&err) => return Err(refusal),
+                Err(err) => return Err(err),
+            };
+            let Some(updated) = apply_compaction_in_place(
+                object_store,
+                base_path,
+                parent,
+                &loaded,
+                &plan,
+                Some(active_reader.cache()),
+                active_reader.base_resolver(),
+            )
+            .await?
+            else {
+                return Err(Error::internal(
+                    "Drain preconditions changed on its own parent",
+                ));
+            };
+            let staged_reader = active_reader.for_unpublished_manifest();
+            let fresh = staged_reader.load_superblock(&updated).await?;
+            let updated_lsm = updated
+                .manifest_lsm
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing LSM after drain"))?;
+            let updated_inherited = validate_superblock_base_id(updated_lsm, &updated.base_paths)?;
+            let post_drain_bytes = match idx_payload_plan.as_mut() {
+                Some(plan) => plan.ensure_spilled_if_direct(config.leaf_entries)?,
+                None => 0,
+            };
+            let post_drain_len =
+                updated_lsm.index_l0_tail.len() + usize::from(idx_payload_plan.is_some());
+            let post_drain_flush = config.l0_needs_flush(
+                post_drain_len,
+                idx_l0_tail_bytes(&updated_lsm.index_l0_tail).saturating_add(post_drain_bytes),
+            );
+            if post_drain_flush {
+                match prepare_idx_flush(
+                    &staged_reader,
+                    &updated,
+                    &fresh.superblock,
+                    updated_inherited,
+                    delta.version,
+                    idx_payload_plan.as_ref(),
+                    config,
+                )
+                .await
+                {
+                    Ok(FlushAdmission::Ready(prepared)) => {
+                        idx_flush = Some(prepared);
+                    }
+                    Ok(FlushAdmission::NeedsDrain(_)) => return Err(refusal),
+                    Err(err) if is_maintenance_required_error(&err) => return Err(refusal),
+                    Err(err) => return Err(err),
+                }
+            }
+            drained = Some((updated, staged_reader));
+        }
+    }
+
+    let (parent_manifest, active_reader) = drained
+        .as_ref()
+        .map_or((parent_manifest, reader), |(m, r)| (m, r));
     let parent_lsm = parent_manifest
         .manifest_lsm
         .as_ref()
@@ -1062,36 +1544,32 @@ pub async fn prepare_lsm_commit_manifest(
         ));
     }
 
-    let mut next_frag_l0 = parent_lsm.fragment_l0_tail.clone();
-    let mut next_idx_l0 = parent_lsm.index_l0_tail.clone();
+    let mut pending = PendingLsmUploads::default();
+    let mut next_frag_l0 = if frag_flush.is_some() {
+        Vec::new()
+    } else {
+        parent_lsm.fragment_l0_tail.clone()
+    };
+    let mut next_idx_l0 = if idx_flush.is_some() {
+        Vec::new()
+    } else {
+        parent_lsm.index_l0_tail.clone()
+    };
 
-    let mut pending = None;
-    if let Some(plan) = frag_payload_plan {
-        // A flush reads the new spill. Preserve staging order for mixed-domain commits too.
-        let payload = match plan {
-            PreparedFragL0Payload::Spilled(pack)
-                if !will_flush_frag && idx_payload_plan.is_none() && !will_flush_idx =>
-            {
-                let reference = pack.pack_ref.clone();
-                pending = Some(pack);
-                pb::fragment_l0_entry::Payload::SpilledPack(reference)
-            }
-            other => {
-                other
-                    .into_payload(object_store, base_path, Some(reader.cache()))
-                    .await?
-            }
-        };
+    if frag_flush.is_none()
+        && let Some(plan) = frag_payload_plan
+    {
+        let payload = plan.into_l0_payload(config.leaf_entries, &mut pending)?;
         next_frag_l0.push(pb::FragmentL0Entry {
             seq: delta.version,
             payload: Some(payload),
         });
     }
 
-    if let Some(plan) = idx_payload_plan {
-        let payload = plan
-            .into_payload(object_store, base_path, Some(reader.cache()))
-            .await?;
+    if idx_flush.is_none()
+        && let Some(plan) = idx_payload_plan
+    {
+        let payload = plan.into_l0_payload(config.leaf_entries, &mut pending)?;
         next_idx_l0.push(pb::IndexL0Entry {
             seq: delta.version,
             payload: Some(payload),
@@ -1121,6 +1599,39 @@ pub async fn prepare_lsm_commit_manifest(
     next_manifest.clear_fragments_for_lsm();
     next_manifest.index_section = None;
 
+    let next_superblock = if frag_flush.is_some() || idx_flush.is_some() {
+        let loaded = active_reader.load_superblock(parent_manifest).await?;
+        let inherited = validate_superblock_base_id(parent_lsm, &parent_manifest.base_paths)?;
+        let mut new_sb = loaded.superblock.clone();
+        if let Some(base_id) = inherited {
+            if let Some(fr) = new_sb.fragment_root.as_mut() {
+                rebind_frag_root(fr, base_id);
+            }
+            if let Some(ir) = new_sb.index_root.as_mut() {
+                rebind_idx_root(ir, base_id);
+            }
+        }
+        if let Some(ff) = frag_flush {
+            pending.frag_base_packs.extend(ff.new_l2_packs);
+            pending.frag_delta_packs.extend(ff.new_l1_packs);
+            new_sb.fragment_root = Some(ff.new_root);
+        }
+        if let Some(if_) = idx_flush {
+            pending.idx_packs.extend(if_.new_packs);
+            new_sb.index_root = Some(if_.new_root);
+        }
+        let (sb_loc, pending_sb) = prepare_place_superblock(
+            new_sb,
+            delta.version,
+            next_manifest.max_fragment_id,
+            config.inline_superblock_bytes,
+        )?;
+        pending.superblock = pending_sb;
+        sb_loc
+    } else {
+        parent_lsm.superblock.clone()
+    };
+
     next_manifest.manifest_lsm = Some(Box::new(ManifestLsmMetadata {
         format_version: MANIFEST_LSM_FORMAT_VERSION,
         total_fragments: new_total_fragments,
@@ -1129,7 +1640,7 @@ pub async fn prepare_lsm_commit_manifest(
         total_data_files: new_total_data_files,
         total_data_file_bytes: new_total_data_file_bytes,
         total_deletion_files: new_total_deletion_files,
-        superblock: parent_lsm.superblock.clone(),
+        superblock: next_superblock,
         fragment_l0_tail: next_frag_l0,
         index_l0_tail: next_idx_l0,
     }));
@@ -1138,33 +1649,15 @@ pub async fn prepare_lsm_commit_manifest(
         let rebuilt = Box::pin(rebuild_fragment_base(
             object_store,
             base_path,
-            reader,
+            active_reader,
             next_manifest,
             config,
         ))
         .await?;
-        return Ok((rebuilt, None));
+        return Ok((rebuilt, PendingLsmUploads::default()));
     }
 
-    next_manifest = flush_domain_l0_if_needed(
-        object_store,
-        base_path,
-        reader,
-        next_manifest,
-        LsmDomain::Frag,
-        config,
-    )
-    .await?;
-    let manifest = flush_domain_l0_if_needed(
-        object_store,
-        base_path,
-        reader,
-        next_manifest,
-        LsmDomain::Idx,
-        config,
-    )
-    .await?;
-    Ok((manifest, pending))
+    Ok((next_manifest, pending))
 }
 
 async fn rebuild_fragment_base(
@@ -1611,17 +2104,186 @@ mod tests {
             io_before_put.write_iops, 0,
             "prepare_lsm_commit_manifest must not upload the spilled L0 pack before put()"
         );
-        let pack = pending.expect("inline_l0_bytes=0 must return a deferred PreparedFragDeltaPack");
-        let rel = pack.pack_ref.object.as_ref().unwrap().relative_path.clone();
+        assert_eq!(
+            pending.frag_delta_packs.len(),
+            1,
+            "inline_l0_bytes=0 must return one deferred fragment spill pack"
+        );
+        let rel = pending.frag_delta_packs[0]
+            .pack_ref
+            .object
+            .as_ref()
+            .unwrap()
+            .relative_path
+            .clone();
         let full_path = join_relative_path(&base, &rel).unwrap();
         assert!(!store.exists(&full_path).await.unwrap());
 
-        pack.put(&store, &base, Some(reader.cache())).await.unwrap();
+        pending
+            .put_all(&store, &base, Some(reader.cache()))
+            .await
+            .unwrap();
         assert!(store.exists(&full_path).await.unwrap());
         let resolved = reader.resolve_all_fragments(&v3).await.unwrap();
         assert_eq!(
             resolved.iter().map(|f| f.id).collect::<Vec<_>>(),
             vec![0, 1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_commit_uploads_once_with_zero_orphan_meta_files() {
+        use std::collections::BTreeSet;
+
+        let (store, base) = Storage::from_uri("memory://lsm-flush-once-no-orphans")
+            .await
+            .unwrap();
+        let flat = sample_flat_manifest(vec![known_frag(0, 10), known_frag(1, 20)]);
+        let cfg = LsmConfig {
+            inline_superblock_bytes: 0,
+            inline_micro_table_bytes: 0,
+            inline_l0_bytes: 0,
+            max_l0_entries: 4,
+            ..Default::default()
+        };
+        let reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+        let v2 = cutover_flat_to_lsm_with_cache(
+            &store,
+            &base,
+            &flat,
+            &[],
+            2,
+            1_000,
+            &cfg,
+            Some(reader.cache()),
+        )
+        .await
+        .unwrap();
+
+        let mut versions = vec![v2.clone()];
+        let mut cur = v2;
+        for step in 0..3u64 {
+            let fid = 2 + step;
+            let frag = known_frag(fid, 10);
+            let delta = LsmCommitDelta {
+                version: cur.version + 1,
+                timestamp_nanos: 2_000 + u128::from(step),
+                frag_actions: vec![make_upsert_frag_action(None, &frag).unwrap()],
+                frag_count_delta: 1,
+                total_rows_delta: 10,
+                data_files_delta: 1,
+                data_file_bytes_delta: 256,
+                deletion_files_delta: 0,
+                idx_actions: vec![],
+                updated_schema: None,
+                next_max_fragment_id: Some(fid as u32),
+                next_row_id: cur.next_row_id,
+                next_max_allocated_field_id: cur.max_allocated_field_id,
+                next_max_clustering_id: cur.max_clustering_id,
+                transaction_file: None,
+                extra_reader_flags: 0,
+                extra_writer_flags: 0,
+            };
+            cur = build_lsm_commit_manifest(&store, &base, &reader, &cur, delta, &cfg)
+                .await
+                .unwrap();
+            versions.push(cur.clone());
+        }
+        assert_eq!(cur.manifest_lsm.as_ref().unwrap().fragment_l0_tail.len(), 3);
+
+        // 4th commit triggers L0 -> L1 flush. Because the 3 prior L0 packs were cached
+        // on write, prepare_lsm_commit_manifest should perform 0 reads and 0 writes,
+        // and put_all should write only the L1 pack and external superblock (2 PUTs).
+        let f5 = known_frag(5, 10);
+        let flush_delta = LsmCommitDelta {
+            version: cur.version + 1,
+            timestamp_nanos: 3_000,
+            frag_actions: vec![make_upsert_frag_action(None, &f5).unwrap()],
+            frag_count_delta: 1,
+            total_rows_delta: 10,
+            data_files_delta: 1,
+            data_file_bytes_delta: 256,
+            deletion_files_delta: 0,
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(5),
+            next_row_id: cur.next_row_id,
+            next_max_allocated_field_id: cur.max_allocated_field_id,
+            next_max_clustering_id: cur.max_clustering_id,
+            transaction_file: None,
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        };
+
+        store.io_stats_incremental();
+        let (v6, pending) =
+            prepare_lsm_commit_manifest(&store, &base, &reader, &cur, flush_delta, &cfg)
+                .await
+                .unwrap();
+        let prep_io = store.io_stats_incremental();
+        assert_eq!(
+            prep_io.read_iops, 0,
+            "flush commit should read prior L0 packs and superblock from cache (0 GETs)"
+        );
+        assert_eq!(
+            prep_io.write_iops, 0,
+            "flush commit must defer L1 and superblock PUTs and never upload an orphan L0 pack"
+        );
+        assert_eq!(pending.frag_delta_packs.len(), 1);
+        assert!(pending.superblock.is_some());
+        assert!(
+            v6.manifest_lsm
+                .as_ref()
+                .unwrap()
+                .fragment_l0_tail
+                .is_empty()
+        );
+
+        pending
+            .put_all(&store, &base, Some(reader.cache()))
+            .await
+            .unwrap();
+        let put_io = store.io_stats_incremental();
+        assert_eq!(
+            put_io.write_iops, 2,
+            "flush commit should upload only 1 L1 pack + 1 superblock"
+        );
+        assert_eq!(put_io.read_iops, 0);
+        versions.push(v6.clone());
+
+        // Verify logical result on a cold reader.
+        let cold_reader = LsmManifestReader::new(Arc::clone(&store), base.clone());
+        let resolved = cold_reader.resolve_all_fragments(&v6).await.unwrap();
+        assert_eq!(
+            resolved.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+
+        // Every object under `_meta/` must be referenced by at least one version.
+        let mut reachable: BTreeSet<String> = BTreeSet::new();
+        for m in &versions {
+            let files = cold_reader.collect_reachable_files(m).await.unwrap();
+            for (_, rel) in files.meta_objects {
+                reachable.insert(rel);
+            }
+        }
+        let mut stored_meta: BTreeSet<String> = BTreeSet::new();
+        for sub in ["_meta/sst", "_meta/sb"] {
+            let dir_path = join_relative_path(&base, sub).unwrap();
+            if let Ok(entries) = store.read_dir(dir_path).await {
+                for name in entries {
+                    stored_meta.insert(format!("{sub}/{name}"));
+                }
+            }
+        }
+        assert!(
+            !stored_meta.is_empty(),
+            "expected _meta/ objects to be present"
+        );
+        let orphans: Vec<&String> = stored_meta.difference(&reachable).collect();
+        assert!(
+            orphans.is_empty(),
+            "found unreferenced _meta/ files left behind by flush commit: {orphans:?}"
         );
     }
 }

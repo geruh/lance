@@ -8,7 +8,6 @@ mod commit;
 mod compaction;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema;
@@ -23,15 +22,17 @@ use crate::format::{BasePath, Manifest, pb};
 
 use super::arrow_leaf::PrefixBudget;
 use super::sst::{DEFAULT_LEAF_ENTRIES, DEFAULT_SST_LEAVES, SstCache};
-use super::store::{LSM_READ_CONCURRENCY, LsmManifestReader, join_relative_path, write_superblock};
+use super::store::{
+    LSM_READ_CONCURRENCY, LsmManifestReader, PreparedSuperblock, prepare_superblock,
+};
 
 pub(super) use super::maintenance_required_error;
 pub use super::sst::DEFAULT_MAX_DECODED_COMPACTION_BYTES;
 pub use super::{MAINTENANCE_REQUIRED_PREFIX, is_maintenance_required_error};
 
 pub use commit::{
-    build_lsm_commit_manifest, cutover_flat_to_lsm, cutover_flat_to_lsm_with_cache,
-    prepare_lsm_commit_manifest, rewrite_lsm_shallow_clone_indices,
+    PendingLsmUploads, build_lsm_commit_manifest, cutover_flat_to_lsm,
+    cutover_flat_to_lsm_with_cache, prepare_lsm_commit_manifest, rewrite_lsm_shallow_clone_indices,
 };
 pub use compaction::{
     PlannedCompaction, build_compacted_manifest, build_compacted_manifest_with_cache,
@@ -135,6 +136,22 @@ impl LsmConfig {
     }
 }
 
+/// Decide placement independently of leaf packing without uploading an external superblock yet.
+pub(super) fn prepare_place_superblock(
+    sb: pb::LsmSuperblock,
+    version: u64,
+    max_fragment_id: Option<u32>,
+    inline_limit: usize,
+) -> Result<(LsmSuperblockLocation, Option<PreparedSuperblock>)> {
+    if inline_limit > 0 && sb.encoded_len() <= inline_limit {
+        validate_superblock(&sb, version, max_fragment_id)?;
+        return Ok((LsmSuperblockLocation::Inline(Box::new(sb)), None));
+    }
+    let prepared = prepare_superblock(sb, version, max_fragment_id)?;
+    let obj_ref = prepared.obj_ref.clone();
+    Ok((LsmSuperblockLocation::External(obj_ref), Some(prepared)))
+}
+
 /// Decide placement independently of leaf packing, using the final directory
 /// (including the other domain) and the same validation for either location.
 pub(super) async fn place_superblock(
@@ -146,18 +163,11 @@ pub(super) async fn place_superblock(
     inline_limit: usize,
     cache: Option<&SstCache>,
 ) -> Result<LsmSuperblockLocation> {
-    if inline_limit > 0 && sb.encoded_len() <= inline_limit {
-        validate_superblock(&sb, version, max_fragment_id)?;
-        return Ok(LsmSuperblockLocation::Inline(Box::new(sb)));
+    let (location, pending) = prepare_place_superblock(sb, version, max_fragment_id, inline_limit)?;
+    if let Some(prepared) = pending {
+        prepared.put(object_store, base_path, cache).await?;
     }
-    let sb_ref = write_superblock(object_store, base_path, &sb, version, max_fragment_id).await?;
-    if let Some(cache) = cache
-        && let Ok(full_path) = join_relative_path(base_path, &sb_ref.relative_path)
-    {
-        let key = cache.scope_key(object_store, &full_path);
-        cache.insert_superblock(key, Arc::new(sb));
-    }
-    Ok(LsmSuperblockLocation::External(sb_ref))
+    Ok(location)
 }
 
 impl LsmConfig {

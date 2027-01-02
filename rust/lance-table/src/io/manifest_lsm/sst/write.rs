@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_io::storage::{Path, Storage};
@@ -17,8 +18,9 @@ use crate::format::{Fragment, pb};
 
 use super::super::arrow_leaf::{
     LeafSchemaKind, PrefixBudget, batch_decoded_bytes, decode_leaf_ipc_batch,
-    encode_frag_base_leaf_ipc, encode_frag_delta_leaf_ipc, encode_idx_base_leaf_ipc,
-    encode_idx_delta_leaf_ipc, materialize_frag_delta_batch, materialize_idx_delta_batch,
+    encode_frag_base_leaf_ipc, encode_frag_delta_leaf_ipc_with_batch, encode_idx_base_leaf_ipc,
+    encode_idx_delta_leaf_ipc_with_batch, materialize_frag_delta_batch,
+    materialize_idx_delta_batch,
 };
 use super::super::codec::{LayoutDictBuilder, LayoutDictResolver, encode_roaring_bitmap};
 use super::super::store::{META_SST_DIR, join_relative_path};
@@ -49,6 +51,10 @@ fn write_trailer(
     buf.extend_from_slice(&SST_MAGIC);
 }
 
+/// Max total decoded leaf batch bytes retained on a prepared delta pack for
+/// write-through caching into [`SstCache`] on `put()`.
+const MAX_WRITE_CACHE_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Prepared immutable L2 fragment base pack ready to write to `_meta/sst/<id>.sst`.
 pub struct PreparedFragBasePack {
     pub bytes: Vec<u8>,
@@ -57,11 +63,30 @@ pub struct PreparedFragBasePack {
     pub dict: Arc<LayoutDictResolver>,
 }
 
+impl PreparedFragBasePack {
+    pub async fn put(
+        self,
+        store: &Storage,
+        base_path: &Path,
+        cache: Option<&SstCache>,
+    ) -> Result<pb::FragmentBasePackRef> {
+        let obj = self.pack_ref.object.as_ref().expect("prepared object");
+        let full_path = join_relative_path(base_path, &obj.relative_path)?;
+        store.put(&full_path, &self.bytes).await?;
+        if let Some(cache) = cache {
+            let key = cache.scope_key(store, &full_path);
+            cache.insert_pack_dict(key, self.dict);
+        }
+        Ok(self.pack_ref)
+    }
+}
+
 /// Prepared immutable fragment delta pack ready to write to `_meta/sst/<id>.sst`.
 pub struct PreparedFragDeltaPack {
     pub bytes: Vec<u8>,
     pub pack_ref: pb::FragmentDeltaPackRef,
     pub cached_meta: Arc<CachedFragmentDeltaMeta>,
+    pub(crate) pages: Vec<(u64, u32, Arc<RecordBatch>)>,
 }
 
 impl PreparedFragDeltaPack {
@@ -76,7 +101,10 @@ impl PreparedFragDeltaPack {
         store.put(&full_path, &self.bytes).await?;
         if let Some(cache) = cache {
             let key = cache.scope_key(store, &full_path);
-            cache.insert_frag_delta_meta(key, self.cached_meta);
+            cache.insert_frag_delta_meta(key.clone(), self.cached_meta);
+            for (offset, length, batch) in self.pages {
+                cache.insert_leaf(key.clone(), offset, length, batch);
+            }
         }
         Ok(self.pack_ref)
     }
@@ -114,6 +142,7 @@ pub struct PreparedIdxPack {
     pub bytes: Vec<u8>,
     pub pack_ref: pb::IndexPackRef,
     pub cached_meta: Arc<CachedIndexMeta>,
+    pub(crate) pages: Vec<(u64, u32, Arc<RecordBatch>)>,
 }
 
 impl PreparedIdxPack {
@@ -128,7 +157,10 @@ impl PreparedIdxPack {
         store.put(&full_path, &self.bytes).await?;
         if let Some(cache) = cache {
             let key = cache.scope_key(store, &full_path);
-            cache.insert_idx_meta(key, self.cached_meta);
+            cache.insert_idx_meta(key.clone(), self.cached_meta);
+            for (offset, length, batch) in self.pages {
+                cache.insert_leaf(key.clone(), offset, length, batch);
+            }
         }
         Ok(self.pack_ref)
     }
@@ -328,6 +360,9 @@ pub fn prepare_frag_delta_pack(
     let mut dict_builder = any_lifted_files.then(LayoutDictBuilder::new);
     let mut buf = Vec::new();
     let mut dir_entries = Vec::new();
+    let mut pages: Vec<(u64, u32, Arc<RecordBatch>)> = Vec::new();
+    let mut cache_pages_bytes = 0usize;
+    let mut keep_pages = true;
     let mut touched_ids = RoaringBitmap::new();
     let mut removed_ids = RoaringBitmap::new();
     let mut total_delta = 0i64;
@@ -358,11 +393,22 @@ pub fn prepare_frag_delta_pack(
             }
         }
         let offset = buf.len() as u64;
-        let (ipc, leaf_delta) = encode_frag_delta_leaf_ipc(leaf_actions, dict_builder.as_mut())?;
+        let (ipc, leaf_delta, batch) =
+            encode_frag_delta_leaf_ipc_with_batch(leaf_actions, dict_builder.as_mut())?;
         let length = u32::try_from(ipc.len()).map_err(|_| {
             Error::internal("fragment_delta Arrow IPC leaf exceeds u32::MAX bytes".to_string())
         })?;
         buf.extend_from_slice(&ipc);
+        if keep_pages {
+            let mem = batch.get_array_memory_size().max(64);
+            cache_pages_bytes = cache_pages_bytes.saturating_add(mem);
+            if cache_pages_bytes <= MAX_WRITE_CACHE_PAGE_BYTES {
+                pages.push((offset, length, Arc::new(batch)));
+            } else {
+                pages.clear();
+                keep_pages = false;
+            }
+        }
         total_delta = total_delta.checked_add(leaf_delta).ok_or_else(|| {
             Error::internal("fragment_delta visible_rows_delta overflow".to_string())
         })?;
@@ -460,6 +506,7 @@ pub fn prepare_frag_delta_pack(
         bytes: buf,
         pack_ref,
         cached_meta,
+        pages,
     })
 }
 
@@ -482,6 +529,7 @@ fn finalize_idx_pack(
     mut buf: Vec<u8>,
     dir_entries: Vec<pb::IndexLeafEntry>,
     num_entries: u64,
+    pages: Vec<(u64, u32, Arc<RecordBatch>)>,
 ) -> Result<PreparedIdxPack> {
     let pb_dir = pb::IndexLeafDirectory {
         entries: dir_entries.clone(),
@@ -519,6 +567,7 @@ fn finalize_idx_pack(
         cached_meta: Arc::new(CachedIndexMeta {
             entries: dir_entries,
         }),
+        pages,
     })
 }
 
@@ -554,6 +603,7 @@ pub fn prepare_idx_base_packs(
             buf,
             dir_entries,
             pack_entries.len() as u64,
+            Vec::new(),
         )?);
     }
     Ok(packs)
@@ -587,12 +637,25 @@ pub fn prepare_idx_delta_pack(
     let leaf_cap = leaf_entries.max(1);
     let mut buf = Vec::new();
     let mut dir_entries = Vec::new();
+    let mut pages: Vec<(u64, u32, Arc<RecordBatch>)> = Vec::new();
+    let mut cache_pages_bytes = 0usize;
+    let mut keep_pages = true;
     for leaf in sorted_actions.chunks(leaf_cap) {
         let offset = buf.len() as u64;
-        let ipc = encode_idx_delta_leaf_ipc(leaf)?;
+        let (ipc, batch) = encode_idx_delta_leaf_ipc_with_batch(leaf)?;
         let length = u32::try_from(ipc.len())
             .map_err(|_| Error::internal("index_delta leaf exceeds u32::MAX".to_string()))?;
         buf.extend_from_slice(&ipc);
+        if keep_pages {
+            let mem = batch.get_array_memory_size().max(64);
+            cache_pages_bytes = cache_pages_bytes.saturating_add(mem);
+            if cache_pages_bytes <= MAX_WRITE_CACHE_PAGE_BYTES {
+                pages.push((offset, length, Arc::new(batch)));
+            } else {
+                pages.clear();
+                keep_pages = false;
+            }
+        }
         dir_entries.push(pb::IndexLeafEntry {
             offset,
             length,
@@ -600,7 +663,7 @@ pub fn prepare_idx_delta_pack(
             max_key: leaf.last().unwrap().index_key.clone(),
         });
     }
-    finalize_idx_pack(buf, dir_entries, sorted_actions.len() as u64)
+    finalize_idx_pack(buf, dir_entries, sorted_actions.len() as u64, pages)
 }
 
 /// Tracks leaf/pack split boundaries for initial writes and coalesce preflights.

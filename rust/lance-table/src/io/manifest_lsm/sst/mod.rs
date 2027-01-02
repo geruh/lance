@@ -27,9 +27,9 @@ pub(super) use write::put_prepared_frag_base;
 #[cfg(test)]
 pub use write::write_frag_delta_pack;
 pub use write::{
-    FragPackSplitTracker, PreparedFragDeltaPack, PreparedIdxPack, StreamingFragBasePackWriter,
-    prepare_frag_base_packs, prepare_frag_delta_pack, prepare_idx_delta_pack,
-    write_frag_base_packs, write_idx_base_packs,
+    FragPackSplitTracker, PreparedFragBasePack, PreparedFragDeltaPack, PreparedIdxPack,
+    StreamingFragBasePackWriter, prepare_frag_base_packs, prepare_frag_delta_pack,
+    prepare_idx_base_packs, prepare_idx_delta_pack, write_frag_base_packs, write_idx_base_packs,
 };
 
 use lance_core::{Error, Result};

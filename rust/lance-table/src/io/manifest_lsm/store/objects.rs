@@ -199,14 +199,37 @@ pub fn inherit_index_base_id(index: &mut IndexMetadata, parent_base_id: Option<u
 }
 
 /// Write an external [`pb::LsmSuperblock`] to `_meta/sb/<uuid>.sb`.
-pub async fn write_superblock(
-    object_store: &Storage,
-    base_path: &Path,
-    superblock: &pb::LsmSuperblock,
+/// Prepared immutable external superblock ready to upload to `_meta/sb/<id>.sb`.
+pub struct PreparedSuperblock {
+    pub bytes: Vec<u8>,
+    pub obj_ref: pb::RelativeObjectRef,
+    pub superblock: Arc<pb::LsmSuperblock>,
+}
+
+impl PreparedSuperblock {
+    pub async fn put(
+        self,
+        object_store: &Storage,
+        base_path: &Path,
+        cache: Option<&super::super::sst::SstCache>,
+    ) -> Result<pb::RelativeObjectRef> {
+        let full_path = join_relative_path(base_path, self.obj_ref.relative_path.as_str())?;
+        object_store.put(&full_path, &self.bytes).await?;
+        if let Some(cache) = cache {
+            let key = cache.scope_key(object_store, &full_path);
+            cache.insert_superblock(key, self.superblock);
+        }
+        Ok(self.obj_ref)
+    }
+}
+
+/// Validate and serialize an external [`pb::LsmSuperblock`] without uploading it yet.
+pub fn prepare_superblock(
+    superblock: pb::LsmSuperblock,
     manifest_version: u64,
     max_fragment_id: Option<u32>,
-) -> Result<pb::RelativeObjectRef> {
-    validate_superblock(superblock, manifest_version, max_fragment_id)?;
+) -> Result<PreparedSuperblock> {
+    validate_superblock(&superblock, manifest_version, max_fragment_id)?;
     let bytes = superblock.encode_to_vec();
     let file_size_bytes = bytes.len() as u64;
     if file_size_bytes == 0 {
@@ -215,15 +238,28 @@ pub async fn write_superblock(
         ));
     }
     let relative_path = format!("{META_SB_DIR}/{}.sb", Uuid::new_v4());
-    let full_path = join_relative_path(base_path, relative_path.as_str())?;
-    object_store.put(&full_path, &bytes).await?;
     let obj_ref = pb::RelativeObjectRef {
         relative_path,
         base_id: None,
         file_size_bytes,
     };
     validate_relative_object_ref(&obj_ref, Some(MetaObjectKind::Superblock), "superblock")?;
-    Ok(obj_ref)
+    Ok(PreparedSuperblock {
+        bytes,
+        obj_ref,
+        superblock: Arc::new(superblock),
+    })
+}
+
+pub async fn write_superblock(
+    object_store: &Storage,
+    base_path: &Path,
+    superblock: &pb::LsmSuperblock,
+    manifest_version: u64,
+    max_fragment_id: Option<u32>,
+) -> Result<pb::RelativeObjectRef> {
+    let prepared = prepare_superblock(superblock.clone(), manifest_version, max_fragment_id)?;
+    prepared.put(object_store, base_path, None).await
 }
 
 /// Read and strictly decode an external [`pb::LsmSuperblock`] object.

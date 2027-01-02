@@ -16,8 +16,7 @@ use lance_table::feature_flags::{
 use lance_table::format::{
     Fragment, IndexMetadata, Manifest, ManifestBuildConfig, is_detached_version, pb,
 };
-use lance_table::io::manifest_lsm::sst::PreparedFragDeltaPack;
-use lance_table::io::manifest_lsm::writer::prepare_lsm_commit_manifest;
+use lance_table::io::manifest_lsm::writer::{PendingLsmUploads, prepare_lsm_commit_manifest};
 use lance_table::io::manifest_lsm::{
     LsmCommitDelta, LsmConfig, make_remove_idx_action, make_upsert_idx_action,
 };
@@ -85,7 +84,7 @@ pub(super) async fn encode_changes(
     indices: Option<&[IndexMetadata]>,
     tag: Option<String>,
     target_version: u64,
-) -> Result<(Manifest, Option<PreparedFragDeltaPack>)> {
+) -> Result<(Manifest, PendingLsmUploads)> {
     let valid_version = if is_detached_version(target_version) {
         is_detached_version(delta.version) && delta.version > table.manifest.version
     } else {

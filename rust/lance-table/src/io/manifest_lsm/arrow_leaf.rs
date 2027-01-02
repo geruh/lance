@@ -1054,10 +1054,12 @@ pub fn lookup_frag_base_batch_by_offset(
 /// When `dict` is `None`, `upsert_files` and `upsert_overlays` are null on every row.
 ///
 /// Returns `(ipc_bytes, visible_rows_delta_sum)`.
-pub fn encode_frag_delta_leaf_ipc(
+/// Encode a sorted slice of [`pb::FragmentDeltaAction`] into an Arrow IPC Stream leaf,
+/// returning `(ipc_bytes, visible_rows_delta, record_batch)`.
+pub(super) fn encode_frag_delta_leaf_ipc_with_batch(
     actions: &[pb::FragmentDeltaAction],
     mut dict: Option<&mut LayoutDictBuilder>,
-) -> Result<(Vec<u8>, i64)> {
+) -> Result<(Vec<u8>, i64, RecordBatch)> {
     if actions.is_empty() {
         return Err(Error::invalid_input(
             "Cannot encode empty fragment_delta leaf",
@@ -1154,7 +1156,16 @@ pub fn encode_frag_delta_leaf_ipc(
     )
     .map_err(|e| Error::internal(format!("Failed to build fragment_delta RecordBatch: {e}")))?;
 
-    Ok((encode_batch_ipc(&batch)?, sum_delta))
+    let ipc = encode_batch_ipc(&batch)?;
+    Ok((ipc, sum_delta, batch))
+}
+
+pub fn encode_frag_delta_leaf_ipc(
+    actions: &[pb::FragmentDeltaAction],
+    dict: Option<&mut LayoutDictBuilder>,
+) -> Result<(Vec<u8>, i64)> {
+    let (ipc, sum_delta, _) = encode_frag_delta_leaf_ipc_with_batch(actions, dict)?;
+    Ok((ipc, sum_delta))
 }
 
 pub(crate) fn decode_frag_delta_row(
@@ -1371,7 +1382,9 @@ pub fn materialize_idx_base_batch(batch: &RecordBatch) -> Result<Vec<(Vec<u8>, V
 }
 
 /// Encode sorted [`pb::IndexDeltaAction`]s into an `index_delta` Arrow IPC leaf.
-pub fn encode_idx_delta_leaf_ipc(actions: &[pb::IndexDeltaAction]) -> Result<Vec<u8>> {
+pub(super) fn encode_idx_delta_leaf_ipc_with_batch(
+    actions: &[pb::IndexDeltaAction],
+) -> Result<(Vec<u8>, RecordBatch)> {
     if actions.is_empty() {
         return Err(Error::invalid_input("Cannot encode empty index_delta leaf"));
     }
@@ -1394,7 +1407,13 @@ pub fn encode_idx_delta_leaf_ipc(actions: &[pb::IndexDeltaAction]) -> Result<Vec
         vec![Arc::new(keys.finish()), Arc::new(vals.finish())],
     )
     .map_err(|e| Error::internal(format!("Failed to build index_delta RecordBatch: {e}")))?;
-    encode_batch_ipc(&batch)
+    let ipc = encode_batch_ipc(&batch)?;
+    Ok((ipc, batch))
+}
+
+pub fn encode_idx_delta_leaf_ipc(actions: &[pb::IndexDeltaAction]) -> Result<Vec<u8>> {
+    let (ipc, _) = encode_idx_delta_leaf_ipc_with_batch(actions)?;
+    Ok(ipc)
 }
 
 /// Decode all [`pb::IndexDeltaAction`]s from an `index_delta` batch.

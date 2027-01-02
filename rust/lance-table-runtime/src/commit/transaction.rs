@@ -21,8 +21,8 @@ use lance_table::io::commit::{
     uses_version_hint,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
-use lance_table::io::manifest_lsm::sst::PreparedFragDeltaPack;
 use lance_table::io::manifest_lsm::store::join_relative_path;
+use lance_table::io::manifest_lsm::writer::PendingLsmUploads;
 use lance_table::io::manifest_lsm::{LsmCommitDelta, LsmConfig, cutover_flat_to_lsm};
 use lance_table::transaction::action::{Action, ApplyError, Footprint};
 use lance_table::transaction::{
@@ -1588,7 +1588,7 @@ impl CommitAttempt<'_> {
         &self,
         plan: &CommitPlan,
         frag_reuse: FragReuseUpdate,
-    ) -> Result<(Manifest, Vec<IndexMetadata>, Option<PreparedFragDeltaPack>)> {
+    ) -> Result<(Manifest, Vec<IndexMetadata>, PendingLsmUploads)> {
         let dataset = self.dataset;
         let tx = self.transaction;
         let version = self.target_version;
@@ -1675,7 +1675,7 @@ impl CommitAttempt<'_> {
                 version,
             )?;
         }
-        let mut pending = None;
+        let mut pending = PendingLsmUploads::default();
         let manifest = match result {
             PreparedLayout::Full(mut manifest) if dataset.manifest.is_lsm() => {
                 // Derive mixed-version flags while the actual files are in scope.
@@ -1696,7 +1696,7 @@ impl CommitAttempt<'_> {
             }
             PreparedLayout::Full(manifest) => *manifest,
             PreparedLayout::Delta(delta, header) => {
-                let (mut manifest, pack) = Box::pin(encoding::encode_changes(
+                let (mut manifest, uploads) = Box::pin(encoding::encode_changes(
                     dataset,
                     self.storage,
                     *delta,
@@ -1705,15 +1705,16 @@ impl CommitAttempt<'_> {
                     version,
                 ))
                 .await?;
-                if self.rebase.is_some() && !self.transaction_file.is_empty() {
-                    pending = pack;
-                } else if let Some(pack) = pack {
-                    pack.put(
-                        self.storage,
-                        &dataset.state.base,
-                        Some(dataset.lsm_reader().cache()),
-                    )
-                    .await?;
+                if self.rebase.is_some() {
+                    pending = uploads;
+                } else if !uploads.is_empty() {
+                    uploads
+                        .put_all(
+                            self.storage,
+                            &dataset.state.base,
+                            Some(dataset.lsm_reader().cache()),
+                        )
+                        .await?;
                 }
                 if let Some(header) = header {
                     manifest.config = header.config;
@@ -1755,39 +1756,52 @@ impl CommitAttempt<'_> {
     }
 }
 
-// Neither file makes the transaction visible. Wait for both PUTs, even on
-// failure, before deleting anything or attempting the manifest CAS.
+// None of these files make the transaction visible. Wait for every PUT,
+// even on failure, before deleting anything or attempting the manifest CAS.
 async fn write_commit_inputs(
     dataset: &Table,
     storage: &Storage,
     file: &str,
     transaction: &pb::Transaction,
-    pending: Option<PreparedFragDeltaPack>,
+    pending: PendingLsmUploads,
 ) -> Result<()> {
     let base = &dataset.state.base;
-    let txn = put_transaction_file(storage, base, file, transaction);
-    let Some(pack) = pending else {
-        return txn.await;
-    };
-    let path = join_relative_path(
-        base,
-        &pack
-            .pack_ref
-            .object
-            .as_ref()
-            .ok_or_else(|| Error::internal("Prepared fragment spill missing object"))?
-            .relative_path,
-    )?;
+    let has_txn = !file.is_empty();
+    if pending.is_empty() {
+        return if has_txn {
+            put_transaction_file(storage, base, file, transaction).await
+        } else {
+            Ok(())
+        };
+    }
+    let pending_paths: Vec<lance_io::storage::Path> = pending
+        .relative_paths()
+        .into_iter()
+        .map(|rel| join_relative_path(base, &rel))
+        .collect::<Result<Vec<_>>>()?;
     let reader = dataset.lsm_reader();
-    let (spill, sidecar) = futures::join!(pack.put(storage, base, Some(reader.cache())), txn);
-    if spill.is_err() || sidecar.is_err() {
+    let (uploads, sidecar) = futures::join!(
+        pending.put_all_raw(storage, base, Some(reader.cache())),
+        async {
+            if has_txn {
+                put_transaction_file(storage, base, file, transaction).await
+            } else {
+                Ok(())
+            }
+        }
+    );
+    if uploads.is_err() || sidecar.is_err() {
         // A failed PUT can still have created its uniquely named object.
-        cleanup_transaction_file(storage, base, file).await;
-        if let Err(err) = storage.delete(&path).await {
-            log::warn!("Failed to clean up unpublished fragment spill '{path}': {err}");
+        if has_txn {
+            cleanup_transaction_file(storage, base, file).await;
+        }
+        for path in pending_paths {
+            if let Err(err) = storage.delete(&path).await {
+                log::warn!("Failed to clean up unpublished LSM commit input '{path}': {err}");
+            }
         }
     }
-    spill?;
+    uploads?;
     sidecar
 }
 
@@ -2168,7 +2182,7 @@ async fn commit_transaction_inner(
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
-        if !current_transaction_file.is_empty() {
+        if !current_transaction_file.is_empty() || !pending.is_empty() {
             write_commit_inputs(
                 &dataset,
                 storage,
@@ -3135,7 +3149,7 @@ mod tests {
             extra_reader_flags: 0,
             extra_writer_flags: 0,
         };
-        let (_next_manifest, pending_pack) = prepare_lsm_commit_manifest(
+        let (_next_manifest, pending) = prepare_lsm_commit_manifest(
             &lsm_table.state.storage,
             &lsm_table.state.base,
             &lsm_table.lsm_reader(),
@@ -3145,8 +3159,18 @@ mod tests {
         )
         .await
         .unwrap();
-        let pack = pending_pack.expect("inline_l0_bytes=0 must produce deferred spill pack");
-        let spill_rel = pack.pack_ref.object.as_ref().unwrap().relative_path.clone();
+        assert_eq!(
+            pending.frag_delta_packs.len(),
+            1,
+            "inline_l0_bytes=0 must produce one deferred spill pack"
+        );
+        let spill_rel = pending.frag_delta_packs[0]
+            .pack_ref
+            .object
+            .as_ref()
+            .unwrap()
+            .relative_path
+            .clone();
 
         // Arm a 2-party barrier so the test proves .sst and .txn PUTs overlap concurrently,
         // and inject a failure on `suffix`.
@@ -3162,7 +3186,7 @@ mod tests {
             &lsm_table.state.storage,
             "overlap-test.txn",
             &pb_tx,
-            Some(pack),
+            pending,
         )
         .await
         .unwrap_err();
@@ -3188,6 +3212,76 @@ mod tests {
                 .join("_transactions/overlap-test.txn")
                 .exists(),
             "unpublished transaction file must be deleted"
+        );
+
+        // Also prove a flush commit overlaps L1 .sst, external .sb, and .txn PUTs
+        // concurrently (3-party barrier) and deletes all three if any PUT fails.
+        let flush_cfg = LsmConfig {
+            max_l0_entries: 1,
+            ..cfg
+        };
+        let flush_delta = LsmCommitDelta {
+            version: lsm_table.version_id() + 1,
+            timestamp_nanos: 3_000,
+            frag_actions: vec![make_upsert_frag_action(None, &new_frag).unwrap()],
+            frag_count_delta: 1,
+            total_rows_delta: 4,
+            data_files_delta: new_frag.files.len() as i64,
+            data_file_bytes_delta: size_bytes,
+            deletion_files_delta: 0,
+            idx_actions: vec![],
+            updated_schema: None,
+            next_max_fragment_id: Some(1),
+            next_row_id: lsm_table.manifest.next_row_id,
+            next_max_allocated_field_id: lsm_table.manifest.max_allocated_field_id,
+            next_max_clustering_id: lsm_table.manifest.max_clustering_id,
+            transaction_file: Some("flush-overlap.txn".to_string()),
+            extra_reader_flags: 0,
+            extra_writer_flags: 0,
+        };
+        let (_flush_manifest, flush_pending) = prepare_lsm_commit_manifest(
+            &lsm_table.state.storage,
+            &lsm_table.state.base,
+            &lsm_table.lsm_reader(),
+            &lsm_table.manifest,
+            flush_delta,
+            &flush_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(flush_pending.frag_delta_packs.len(), 1);
+        assert!(flush_pending.superblock.is_some());
+        let flush_rels = flush_pending.relative_paths();
+        assert_eq!(flush_rels.len(), 2);
+
+        state.puts.lock().unwrap().clear();
+        state.deletes.lock().unwrap().clear();
+        *state.barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(3)));
+        *state.fail_suffix.lock().unwrap() =
+            Some(if suffix == ".sst" { ".sb" } else { suffix }.to_string());
+        let err = write_commit_inputs(
+            &lsm_table,
+            &lsm_table.state.storage,
+            "flush-overlap.txn",
+            &pb_tx,
+            flush_pending,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::IO { .. }), "{err:?}");
+        let flush_puts = state.puts.lock().unwrap().clone();
+        assert_eq!(flush_puts.len(), 3, "{flush_puts:?}");
+        for rel in &flush_rels {
+            assert!(
+                !std::path::Path::new(dir.as_str()).join(rel).exists(),
+                "unpublished flush file {rel} must be deleted"
+            );
+        }
+        assert!(
+            !std::path::Path::new(dir.as_str())
+                .join("_transactions/flush-overlap.txn")
+                .exists(),
+            "unpublished flush transaction file must be deleted"
         );
     }
 }
