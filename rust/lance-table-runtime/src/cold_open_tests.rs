@@ -2036,3 +2036,104 @@ async fn test_r1_checkout_latest_and_main_tag_propagate_refreshed_etag_on_replac
     let loaded_tag = tagged_table.load_index_metadata().await.unwrap();
     assert_eq!(loaded_tag.as_ref(), std::slice::from_ref(&index_b));
 }
+
+#[rstest::rstest]
+#[case::small_with_etag(100_000, false, true)]
+#[case::small_without_etag(100_000, true, true)]
+#[case::large_with_etag(525_000, false, false)]
+#[case::large_without_etag(525_000, true, false)]
+#[tokio::test]
+async fn test_latest_version_open_reads_small_listed_manifest_in_one_request(
+    #[case] pad_bytes: usize,
+    #[case] without_etag: bool,
+    #[case] expect_single_get: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (manifest_path, manifest_size, expected_index) =
+        write_table_with_index(uri, pad_bytes).await;
+    assert!(
+        manifest_size > 64 * 1024,
+        "manifest ({manifest_size} bytes) must exceed the 64 KiB default cloud block_size"
+    );
+
+    let counters = Arc::new(RequestCounters::default());
+    if without_etag {
+        let mut location = ManifestLocation {
+            version: 1,
+            path: manifest_path,
+            size: Some(manifest_size),
+            naming_scheme: ManifestNamingScheme::V2,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        };
+        let store_params = StorageParams {
+            backend_wrappers: vec![Arc::new(CountingWrapper(counters.clone()))],
+            ..Default::default()
+        };
+        let (wrapped_store, _) = lance_io::storage::Storage::from_uri_and_params(
+            Arc::new(lance_io::storage::StorageRegistry::default()),
+            uri,
+            &store_params,
+        )
+        .await
+        .unwrap();
+        let (manifest, prefetched_indices) = crate::Table::get_manifest_with_tail(
+            &wrapped_store,
+            &mut location,
+            uri,
+            &private_session(0, 0),
+            None,
+            || {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(manifest.version, 1);
+        if expect_single_get {
+            assert_eq!(
+                counters.manifest_gets(),
+                1,
+                "pad_bytes={pad_bytes}, without_etag=true: small listed manifest should open in 1 GET"
+            );
+            assert_eq!(
+                prefetched_indices.as_deref().map(Vec::as_slice),
+                Some(std::slice::from_ref(&expected_index))
+            );
+        } else {
+            assert!(
+                counters.manifest_gets() >= 2,
+                "pad_bytes={pad_bytes}, without_etag=true: large manifest should keep tail-first multi-GET open, got {}",
+                counters.manifest_gets()
+            );
+        }
+        return;
+    }
+
+    let table = builder_with_counter(uri, &counters, private_session(0, 0), None)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(table.version_id(), 1);
+    if expect_single_get {
+        assert_eq!(
+            counters.manifest_gets(),
+            1,
+            "pad_bytes={pad_bytes}, without_etag=false: small listed manifest should open in 1 GET"
+        );
+        counters.reset();
+        let loaded = table.load_index_metadata().await.unwrap();
+        assert_eq!(loaded.as_ref(), std::slice::from_ref(&expected_index));
+        assert_eq!(
+            counters.gets(),
+            0,
+            "single-read small manifest open should also prefetch index metadata"
+        );
+    } else {
+        assert!(
+            counters.manifest_gets() >= 2,
+            "pad_bytes={pad_bytes}, without_etag=false: large manifest should keep tail-first multi-GET open, got {}",
+            counters.manifest_gets()
+        );
+    }
+}

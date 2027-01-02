@@ -1842,7 +1842,8 @@ impl Storage {
         self.block_size
     }
 
-    pub(crate) fn has_explicit_block_size(&self) -> bool {
+    /// Whether the caller explicitly configured [`Self::block_size`].
+    pub fn has_explicit_block_size(&self) -> bool {
         self.has_explicit_block_size
     }
 

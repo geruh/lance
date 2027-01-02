@@ -178,6 +178,34 @@ fn is_not_supported_error(err: &Error) -> bool {
 /// is configured larger, preventing over-reading large non-index prefixes.
 const MAX_COALESCED_PREFIX_BYTES: usize = 64 * 1024;
 
+/// Listed manifests up to this size are read in a single request when the
+/// caller did not configure an explicit `block_size`. Matches
+/// `lance_table::io::manifest::read_manifest_tail`.
+const SMALL_LISTED_MANIFEST_BYTES: usize = 512 * 1024;
+
+/// Start offset for the initial manifest tail read.
+///
+/// Listing versions supplies the manifest length, so small manifests can be
+/// fetched from byte 0 in one request instead of reading the trailing block
+/// and going back for the rest. Keep the tail read for larger files,
+/// unknown sizes, and stores with an explicit `block_size`.
+fn initial_manifest_tail_start(
+    storage: &Storage,
+    manifest_size: usize,
+    block_size: usize,
+    has_size_hint: bool,
+) -> usize {
+    if has_size_hint
+        && !storage.has_explicit_block_size()
+        && manifest_size <= SMALL_LISTED_MANIFEST_BYTES
+    {
+        0
+    } else {
+        // Always read the complete 16-byte footer, even with a smaller I/O hint.
+        manifest_size.saturating_sub(block_size.max(16))
+    }
+}
+
 /// Read a manifest struct at `offset`, optionally coalescing the small leading
 /// prefix (`0..offset`, bounded by `min(reader.block_size(), 64 KiB)`) into the
 /// first range read so a subsequent `index_section` prefetch requires no extra GET.
@@ -690,9 +718,12 @@ impl Table {
                         manifest_size,
                         &etag,
                     );
-                    // Always read the complete 16-byte footer, even with a smaller I/O hint.
-                    let tail_start =
-                        manifest_size.saturating_sub(conditional_reader.block_size().max(16));
+                    let tail_start = initial_manifest_tail_start(
+                        storage,
+                        manifest_size,
+                        conditional_reader.block_size(),
+                        manifest_location.size.is_some(),
+                    );
                     match conditional_reader
                         .get_range_u64(tail_start as u64..manifest_size as u64)
                         .await
@@ -895,8 +926,17 @@ impl Table {
                     } else {
                         object_reader
                     };
-                // Always read the complete 16-byte footer, even with a smaller I/O hint.
-                let tail_start = manifest_size.saturating_sub(tail_reader.block_size().max(16));
+                let tail_start = if snapshot_reader.is_some() {
+                    // Always read the complete 16-byte footer, even with a smaller I/O hint.
+                    manifest_size.saturating_sub(tail_reader.block_size().max(16))
+                } else {
+                    initial_manifest_tail_start(
+                        storage,
+                        manifest_size,
+                        tail_reader.block_size(),
+                        manifest_location.size.is_some(),
+                    )
+                };
                 let last_block = tail_reader
                     .get_range_u64(tail_start as u64..manifest_size as u64)
                     .await
