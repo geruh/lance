@@ -58,10 +58,10 @@ pub use store::{
     resolve_nested_ref,
 };
 pub use writer::{
-    CompactionPolicy, DomainMaintenanceStatus, LsmCommitDelta, LsmConfig, PlannedCompaction,
-    build_compacted_manifest, build_lsm_commit_manifest, build_lsm_overwrite_manifest,
-    build_lsm_overwrite_manifest_at_version, build_lsm_restore_manifest,
-    build_lsm_restore_manifest_at_version, cutover_flat_to_lsm, frag_l0_tail_bytes,
-    idx_l0_tail_bytes, inspect_domain_status, plan_domain_compaction,
-    rewrite_lsm_shallow_clone_indices, validate_compaction_preconditions,
+    CompactionPolicy, DomainMaintenanceStatus, L2PageCopyStats, LsmCommitDelta, LsmConfig,
+    PlannedCompaction, build_compacted_manifest, build_lsm_commit_manifest,
+    build_lsm_overwrite_manifest, build_lsm_overwrite_manifest_at_version,
+    build_lsm_restore_manifest, build_lsm_restore_manifest_at_version, cutover_flat_to_lsm,
+    frag_l0_tail_bytes, idx_l0_tail_bytes, inspect_domain_status, l2_copy_page_stats_snapshot,
+    plan_domain_compaction, rewrite_lsm_shallow_clone_indices, validate_compaction_preconditions,
 };

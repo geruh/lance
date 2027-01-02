@@ -30,8 +30,9 @@ pub use commit::{
     build_lsm_restore_manifest_at_version, cutover_flat_to_lsm, rewrite_lsm_shallow_clone_indices,
 };
 pub use compaction::{
-    DomainMaintenanceStatus, PlannedCompaction, build_compacted_manifest, inspect_domain_status,
-    plan_domain_compaction, plan_l0_flush_to_l1, validate_compaction_preconditions,
+    DomainMaintenanceStatus, L2PageCopyStats, PlannedCompaction, build_compacted_manifest,
+    inspect_domain_status, l2_copy_page_stats_snapshot, plan_domain_compaction,
+    plan_l0_flush_to_l1, validate_compaction_preconditions,
 };
 
 /// Compaction strategy for L1/L2 maintenance on a Manifest LSM domain.
@@ -96,6 +97,9 @@ pub struct LsmConfig {
     pub leaf_entries: usize,
     /// Target leaves per L2 SST pack.
     pub sst_leaves: usize,
+    /// Disable raw compressed leaf copying for untouched L2 pages during compaction
+    /// (forces full decode/re-encode of every leaf). Defaults to `false`.
+    pub disable_copy_unchanged_pages: bool,
 }
 
 impl Default for LsmConfig {
@@ -114,6 +118,7 @@ impl Default for LsmConfig {
             compaction_policy: CompactionPolicy::Default,
             leaf_entries: DEFAULT_LEAF_ENTRIES,
             sst_leaves: DEFAULT_SST_LEAVES,
+            disable_copy_unchanged_pages: false,
         }
     }
 }

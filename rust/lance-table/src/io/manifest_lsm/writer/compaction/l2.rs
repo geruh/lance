@@ -5,6 +5,8 @@
 //! Manifest LSM compaction.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::deepsize::DeepSizeOf;
@@ -15,14 +17,109 @@ use crate::format::{Fragment, Manifest, pb};
 
 use super::super::{LsmConfig, is_maintenance_required_error};
 use super::select::{FragWorkKind, find_coalesce_groups, select_frag_compaction_candidates};
-use crate::io::manifest_lsm::arrow_leaf::PrefixBudget;
+use crate::io::manifest_lsm::arrow_leaf::{
+    LeafSchemaKind, PrefixBudget, inspect_raw_leaf_ipc_rows,
+};
 use crate::io::manifest_lsm::codec::apply_frag_action_to_state;
 use crate::io::manifest_lsm::sst::{
     FragPackSplitTracker, StreamingFragBasePackWriter, write_frag_base_packs,
 };
 use crate::io::manifest_lsm::store::{
-    LSM_READ_CONCURRENCY, LsmManifestReader, inherit_fragment_base_id, join_relative_path,
+    FragBasePackLeafReader, LSM_READ_CONCURRENCY, LsmManifestReader, inherit_fragment_base_id,
+    join_relative_path,
 };
+
+/// Upper bound on one coalesced raw-copy range read during L2 compaction.
+const MAX_RAW_COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Cumulative counters for L2 page-copy vs decode/re-encode activity.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct L2PageCopyStats {
+    pub copied_leaves: u64,
+    pub decoded_leaves: u64,
+    pub copied_bytes: u64,
+    pub coalesced_raw_reads: u64,
+}
+
+impl L2PageCopyStats {
+    pub fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            copied_leaves: self.copied_leaves.saturating_sub(earlier.copied_leaves),
+            decoded_leaves: self.decoded_leaves.saturating_sub(earlier.decoded_leaves),
+            copied_bytes: self.copied_bytes.saturating_sub(earlier.copied_bytes),
+            coalesced_raw_reads: self
+                .coalesced_raw_reads
+                .saturating_sub(earlier.coalesced_raw_reads),
+        }
+    }
+}
+
+static COPIED_LEAVES: AtomicU64 = AtomicU64::new(0);
+static DECODED_LEAVES: AtomicU64 = AtomicU64::new(0);
+static COPIED_BYTES: AtomicU64 = AtomicU64::new(0);
+static COALESCED_RAW_READS: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn l2_copy_page_stats_snapshot() -> L2PageCopyStats {
+    L2PageCopyStats {
+        copied_leaves: COPIED_LEAVES.load(Ordering::Relaxed),
+        decoded_leaves: DECODED_LEAVES.load(Ordering::Relaxed),
+        copied_bytes: COPIED_BYTES.load(Ordering::Relaxed),
+        coalesced_raw_reads: COALESCED_RAW_READS.load(Ordering::Relaxed),
+    }
+}
+
+/// Read one contiguous run of untouched `pack_leaves[run_start..run_end]` in a single
+/// range GET, validate each leaf's Arrow IPC framing and schema header without Zstd
+/// decompression, and append the raw compressed leaf bytes directly to `pack_writer`.
+async fn copy_raw_leaf_run(
+    leaf_reader: &FragBasePackLeafReader,
+    run_leaves: &[pb::FragmentLeafPointer],
+    start_off: u64,
+    end_off: u64,
+    pack_writer: &mut StreamingFragBasePackWriter<'_>,
+    budget: &PrefixBudget,
+) -> Result<()> {
+    debug_assert!(!run_leaves.is_empty());
+    let run_len = usize::try_from(end_off - start_off)
+        .map_err(|_| Error::corrupt_file_named("manifest_lsm", "raw leaf run length overflow"))?;
+    // Release any buffered dirty fragments before charging the raw compressed buffer.
+    pack_writer.flush_buffered_leaf(budget).await?;
+    budget.charge(run_len)?;
+    let raw_run = match leaf_reader.read_raw_range(start_off, end_off).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            budget.release(run_len);
+            return Err(err);
+        }
+    };
+    COALESCED_RAW_READS.fetch_add(1, Ordering::Relaxed);
+    for ptr in run_leaves {
+        let rel_start = (ptr.offset - start_off) as usize;
+        let rel_end = rel_start + ptr.length as usize;
+        let raw_ipc = &raw_run[rel_start..rel_end];
+        let num_entries = match inspect_raw_leaf_ipc_rows(raw_ipc, LeafSchemaKind::FragmentBase) {
+            Ok(n) => n,
+            Err(err) => {
+                budget.release(run_len);
+                return Err(err);
+            }
+        };
+        if let Err(err) = pack_writer
+            .push_raw_leaf(raw_ipc, ptr, num_entries, budget)
+            .await
+        {
+            budget.release(run_len);
+            return Err(err);
+        }
+        COPIED_LEAVES.fetch_add(1, Ordering::Relaxed);
+        COPIED_BYTES.fetch_add(raw_ipc.len() as u64, Ordering::Relaxed);
+    }
+    drop(raw_run);
+    budget.release(run_len);
+    Ok(())
+}
 
 fn estimate_streaming_rewrite_decoded_bytes(
     pack: &pb::FragmentBasePackRef,
@@ -146,6 +243,10 @@ async fn streaming_rewrite_frag_pack(
     let (leaf_reader, effective_base_id) = reader
         .open_frag_base_pack_leaf_reader(snapshot_manifest, sb_base_id, pack, pack_leaves.len())
         .await?;
+    // Shallow-cloned packs with an inherited `effective_base_id` must decode and
+    // materialize explicit `base_id`s onto their files rather than copying raw leaves.
+    let can_copy = !config.disable_copy_unchanged_pages && effective_base_id.is_none();
+    let min_leaf_fill = (config.leaf_entries / 2).max(1);
     let mut pack_writer = StreamingFragBasePackWriter::new(
         object_store,
         base_path,
@@ -156,23 +257,183 @@ async fn streaming_rewrite_frag_pack(
         Some(reader.cache()),
         Some(task_staged),
     );
-
-    for leaf in pack_leaves {
-        let frags = leaf_reader.read_leaf_fragments(leaf, &budget).await?;
-        for mut frag in frags {
-            inherit_fragment_base_id(&mut frag, effective_base_id);
-            while let Some((&next_id, _)) = pending_deltas.first_key_value() {
-                if next_id >= frag.id {
-                    break;
-                }
-                let (_, gap_acts) = pending_deltas.pop_first().unwrap();
-                apply_and_stream_frag(None, gap_acts, &mut pack_writer, &budget).await?;
-            }
-            let matching_acts = pending_deltas.remove(&frag.id).unwrap_or_default();
-            apply_and_stream_frag(Some(frag), matching_acts, &mut pack_writer, &budget).await?;
-        }
+    if can_copy {
+        pack_writer = pack_writer.with_seed_dict(Arc::clone(leaf_reader.resolver()));
     }
 
+    // Stream contiguous pack windows in large coalesced range GETs when page-copy is
+    // enabled so even scattered dirty leaves (e.g. 25% dirty) cost ~1 pack GET instead
+    // of 1 GET per leaf or per clean run. Dirty leaves decode in-memory from the window;
+    // clean leaves copy raw compressed bytes with zero Zstd decompression.
+    let mut idx = 0usize;
+    while idx < pack_leaves.len() {
+        if !can_copy {
+            let leaf = &pack_leaves[idx];
+            let frags = leaf_reader.read_leaf_fragments(leaf, &budget).await?;
+            DECODED_LEAVES.fetch_add(1, Ordering::Relaxed);
+            for mut frag in frags {
+                inherit_fragment_base_id(&mut frag, effective_base_id);
+                while let Some((&next_id, _)) = pending_deltas.first_key_value() {
+                    if next_id >= frag.id {
+                        break;
+                    }
+                    let (_, gap_acts) = pending_deltas.pop_first().unwrap();
+                    apply_and_stream_frag(None, gap_acts, &mut pack_writer, &budget).await?;
+                }
+                let matching_acts = pending_deltas.remove(&frag.id).unwrap_or_default();
+                apply_and_stream_frag(Some(frag), matching_acts, &mut pack_writer, &budget).await?;
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Build one contiguous byte window starting at `idx`, bounded by remaining budget.
+        let win_start = idx;
+        let start_off = pack_leaves[win_start].offset;
+        let mut end_off = pack_leaves[win_start]
+            .offset
+            .checked_add(u64::from(pack_leaves[win_start].length))
+            .ok_or_else(|| Error::corrupt_file_named("manifest_lsm", "leaf byte range overflow"))?;
+        // Reserve half of remaining budget for decoding dirty leaves inside the window.
+        let max_win_bytes = (budget.remaining() / 2).clamp(1, MAX_RAW_COPY_CHUNK_BYTES);
+        let mut win_end = win_start + 1;
+        while win_end < pack_leaves.len() {
+            let next = &pack_leaves[win_end];
+            if next.offset != end_off {
+                break;
+            }
+            let next_end = next
+                .offset
+                .checked_add(u64::from(next.length))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named("manifest_lsm", "leaf byte range overflow")
+                })?;
+            if (next_end - start_off) as usize > max_win_bytes {
+                break;
+            }
+            end_off = next_end;
+            win_end += 1;
+        }
+
+        let win_len = usize::try_from(end_off - start_off).map_err(|_| {
+            Error::corrupt_file_named("manifest_lsm", "raw leaf window length overflow")
+        })?;
+        // If even a single leaf's raw window exceeds remaining budget, fall back to
+        // single-leaf streaming decode so budget accounting stays strictly per-leaf.
+        if win_len > budget.remaining() {
+            let leaf = &pack_leaves[idx];
+            let frags = leaf_reader.read_leaf_fragments(leaf, &budget).await?;
+            DECODED_LEAVES.fetch_add(1, Ordering::Relaxed);
+            for mut frag in frags {
+                inherit_fragment_base_id(&mut frag, effective_base_id);
+                while let Some((&next_id, _)) = pending_deltas.first_key_value() {
+                    if next_id >= frag.id {
+                        break;
+                    }
+                    let (_, gap_acts) = pending_deltas.pop_first().unwrap();
+                    apply_and_stream_frag(None, gap_acts, &mut pack_writer, &budget).await?;
+                }
+                let matching_acts = pending_deltas.remove(&frag.id).unwrap_or_default();
+                apply_and_stream_frag(Some(frag), matching_acts, &mut pack_writer, &budget).await?;
+            }
+            idx += 1;
+            continue;
+        }
+
+        budget.charge(win_len)?;
+        let win_bytes = match leaf_reader.read_raw_range(start_off, end_off).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                budget.release(win_len);
+                return Err(err);
+            }
+        };
+        COALESCED_RAW_READS.fetch_add(1, Ordering::Relaxed);
+
+        let window_res: Result<()> = async {
+            for leaf in &pack_leaves[win_start..win_end] {
+                let rel_start = (leaf.offset - start_off) as usize;
+                let rel_end = rel_start + leaf.length as usize;
+                let raw_ipc = &win_bytes[rel_start..rel_end];
+
+                // Drain any gap deltas strictly before this leaf.
+                while let Some((&next_id, _)) = pending_deltas.first_key_value() {
+                    if next_id >= leaf.min_fragment_id {
+                        break;
+                    }
+                    let (_, gap_acts) = pending_deltas.pop_first().unwrap();
+                    apply_and_stream_frag(None, gap_acts, &mut pack_writer, &budget).await?;
+                }
+
+                let is_clean = pending_deltas
+                    .range(leaf.min_fragment_id..=leaf.max_fragment_id)
+                    .next()
+                    .is_none();
+                let buffered_len = pack_writer.cur_leaf_len();
+                if is_clean && (buffered_len == 0 || buffered_len >= min_leaf_fill) {
+                    let num_entries =
+                        inspect_raw_leaf_ipc_rows(raw_ipc, LeafSchemaKind::FragmentBase)?;
+                    pack_writer
+                        .push_raw_leaf(raw_ipc, leaf, num_entries, &budget)
+                        .await?;
+                    COPIED_LEAVES.fetch_add(1, Ordering::Relaxed);
+                    COPIED_BYTES.fetch_add(raw_ipc.len() as u64, Ordering::Relaxed);
+                    continue;
+                }
+
+                // Decode this leaf directly from the prefetched window bytes (0 extra GETs).
+                let frags = leaf_reader.decode_leaf_fragments_from_raw(raw_ipc, &budget)?;
+                DECODED_LEAVES.fetch_add(1, Ordering::Relaxed);
+
+                // If we decoded a clean neighbor only to absorb an underfilled buffered
+                // partial leaf (`0 < buffered_len < min_leaf_fill`) and the combined count
+                // exceeds `leaf_entries`, split evenly into two >=50%-full leaves so
+                // `cur_leaf` ends empty and does NOT cascade into the remaining clean leaves.
+                if is_clean && buffered_len > 0 && buffered_len + frags.len() > config.leaf_entries
+                {
+                    let total = buffered_len + frags.len();
+                    let first_target = total / 2;
+                    let take_for_first = first_target.saturating_sub(buffered_len);
+                    let mut iter = frags.into_iter();
+                    for mut frag in iter.by_ref().take(take_for_first) {
+                        inherit_fragment_base_id(&mut frag, effective_base_id);
+                        apply_and_stream_frag(Some(frag), Vec::new(), &mut pack_writer, &budget)
+                            .await?;
+                    }
+                    pack_writer.flush_buffered_leaf(&budget).await?;
+                    for mut frag in iter {
+                        inherit_fragment_base_id(&mut frag, effective_base_id);
+                        apply_and_stream_frag(Some(frag), Vec::new(), &mut pack_writer, &budget)
+                            .await?;
+                    }
+                    pack_writer.flush_buffered_leaf(&budget).await?;
+                    continue;
+                }
+
+                for mut frag in frags {
+                    inherit_fragment_base_id(&mut frag, effective_base_id);
+                    while let Some((&next_id, _)) = pending_deltas.first_key_value() {
+                        if next_id >= frag.id {
+                            break;
+                        }
+                        let (_, gap_acts) = pending_deltas.pop_first().unwrap();
+                        apply_and_stream_frag(None, gap_acts, &mut pack_writer, &budget).await?;
+                    }
+                    let matching_acts = pending_deltas.remove(&frag.id).unwrap_or_default();
+                    apply_and_stream_frag(Some(frag), matching_acts, &mut pack_writer, &budget)
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        drop(win_bytes);
+        budget.release(win_len);
+        window_res?;
+        idx = win_end;
+    }
+
+    pack_writer.clear_seed_dict();
     while let Some((_, gap_acts)) = pending_deltas.pop_first() {
         apply_and_stream_frag(None, gap_acts, &mut pack_writer, &budget).await?;
     }
@@ -263,6 +524,37 @@ async fn streaming_coalesce_frag_packs(
         return Ok(None);
     }
     let budget = PrefixBudget::tracked(task_decode_budget, in_full_drain);
+    let min_leaf_fill = (config.leaf_entries / 2).max(1);
+    let mut opened = Vec::with_capacity(sources.len());
+    for &(pack, pack_leaves, parent_base) in sources {
+        let (leaf_reader, effective_base_id) = reader
+            .open_frag_base_pack_leaf_reader(
+                snapshot_manifest,
+                parent_base,
+                pack,
+                pack_leaves.len(),
+            )
+            .await?;
+        opened.push((leaf_reader, effective_base_id, pack_leaves));
+    }
+
+    let total_input_leaves: usize = opened.iter().map(|(_, _, leaves)| leaves.len()).sum();
+    let raw_copy_shrinks = total_input_leaves.div_ceil(config.sst_leaves.max(1)) < sources.len();
+    // Only raw-copy during buddy coalescing when the source leaves themselves are already
+    // well-filled (>= 50% of `leaf_entries`); sparse underfilled leaves must be repacked
+    // so multi-round buddy coalescing converges to optimal pack counts.
+    let leaves_are_dense = sources.iter().all(|(pack, pack_leaves, _)| {
+        !pack_leaves.is_empty()
+            && pack.num_entries >= (pack_leaves.len() as u64).saturating_mul(min_leaf_fill as u64)
+    });
+    let seed_dict = (!config.disable_copy_unchanged_pages && raw_copy_shrinks && leaves_are_dense)
+        .then(|| {
+            opened
+                .iter()
+                .find(|(_, eff, _)| eff.is_none())
+                .map(|(lr, _, _)| Arc::clone(lr.resolver()))
+        })
+        .flatten();
     let mut pack_writer = StreamingFragBasePackWriter::new(
         object_store,
         base_path,
@@ -273,24 +565,72 @@ async fn streaming_coalesce_frag_packs(
         Some(reader.cache()),
         None,
     );
+    if let Some(dict) = &seed_dict {
+        pack_writer = pack_writer.with_seed_dict(Arc::clone(dict));
+    }
 
-    for &(pack, pack_leaves, parent_base) in sources {
-        let (leaf_reader, effective_base_id) = reader
-            .open_frag_base_pack_leaf_reader(
-                snapshot_manifest,
-                parent_base,
-                pack,
-                pack_leaves.len(),
-            )
-            .await?;
-        for leaf in pack_leaves {
+    for (leaf_reader, effective_base_id, pack_leaves) in &opened {
+        let source_can_copy = effective_base_id.is_none()
+            && seed_dict
+                .as_deref()
+                .is_some_and(|seed| leaf_reader.resolver().matches_prefix(seed));
+        let mut idx = 0usize;
+        while idx < pack_leaves.len() {
+            let leaf = &pack_leaves[idx];
+            let buffered_ok =
+                pack_writer.cur_leaf_len() == 0 || pack_writer.cur_leaf_len() >= min_leaf_fill;
+            if source_can_copy && buffered_ok {
+                let run_start = idx;
+                let start_off = leaf.offset;
+                let mut end_off =
+                    leaf.offset
+                        .checked_add(u64::from(leaf.length))
+                        .ok_or_else(|| {
+                            Error::corrupt_file_named("manifest_lsm", "leaf byte range overflow")
+                        })?;
+                let max_chunk = budget.remaining().clamp(1, MAX_RAW_COPY_CHUNK_BYTES);
+                let mut run_end = idx + 1;
+                while run_end < pack_leaves.len() {
+                    let next = &pack_leaves[run_end];
+                    if next.offset != end_off {
+                        break;
+                    }
+                    let next_end =
+                        next.offset
+                            .checked_add(u64::from(next.length))
+                            .ok_or_else(|| {
+                                Error::corrupt_file_named(
+                                    "manifest_lsm",
+                                    "leaf byte range overflow",
+                                )
+                            })?;
+                    if (next_end - start_off) as usize > max_chunk {
+                        break;
+                    }
+                    end_off = next_end;
+                    run_end += 1;
+                }
+                copy_raw_leaf_run(
+                    leaf_reader,
+                    &pack_leaves[run_start..run_end],
+                    start_off,
+                    end_off,
+                    &mut pack_writer,
+                    &budget,
+                )
+                .await?;
+                idx = run_end;
+                continue;
+            }
             let frags = leaf_reader.read_leaf_fragments(leaf, &budget).await?;
+            DECODED_LEAVES.fetch_add(1, Ordering::Relaxed);
             for mut frag in frags {
-                inherit_fragment_base_id(&mut frag, effective_base_id);
+                inherit_fragment_base_id(&mut frag, *effective_base_id);
                 let charged = frag.deep_size_of();
                 budget.charge(charged)?;
                 pack_writer.push(frag, charged, &budget).await?;
             }
+            idx += 1;
         }
     }
 

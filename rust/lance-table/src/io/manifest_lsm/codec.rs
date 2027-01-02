@@ -148,6 +148,33 @@ impl LayoutDictBuilder {
         Self::default()
     }
 
+    /// Seed a builder from an existing pack's [`LayoutDictResolver`], preserving exact
+    /// zero-based `layout_shape_id` indices `0..resolver.len()` so untouched Arrow IPC
+    /// leaves copied verbatim from that pack keep valid dictionary references.
+    pub fn from_resolver(resolver: &LayoutDictResolver) -> Self {
+        let mut shape_to_id = HashMap::with_capacity(resolver.shapes.len());
+        let mut shapes = Vec::with_capacity(resolver.shapes.len());
+        for (idx, s) in resolver.shapes.iter().enumerate() {
+            let key = LayoutShapeKey {
+                fields: Arc::clone(&s.fields),
+                column_indices: Arc::clone(&s.column_indices),
+                file_major_version: s.file_major_version,
+                file_minor_version: s.file_minor_version,
+            };
+            shape_to_id.entry(key).or_insert(idx as u32);
+            shapes.push(pb::LayoutShape {
+                fields: s.fields.to_vec(),
+                column_indices: s.column_indices.to_vec(),
+                file_major_version: s.file_major_version,
+                file_minor_version: s.file_minor_version,
+            });
+        }
+        Self {
+            shape_to_id,
+            shapes,
+        }
+    }
+
     /// Intern a [`DataFile`]'s layout shape and return its zero-based `layout_shape_id`.
     pub fn intern(&mut self, file: &DataFile) -> u32 {
         self.intern_key(LayoutShapeKey::from(file))
@@ -191,7 +218,7 @@ pub struct LayoutDictResolver {
     shapes: Vec<ResolvedLayoutShape>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedLayoutShape {
     pub fields: Arc<[i32]>,
     pub column_indices: Arc<[i32]>,
@@ -220,6 +247,17 @@ impl LayoutDictResolver {
 
     pub fn len(&self) -> usize {
         self.shapes.len()
+    }
+
+    /// Returns `true` if every `layout_shape_id` valid in `self` resolves to an identical
+    /// [`ResolvedLayoutShape`] at the same index in `target`.
+    pub fn matches_prefix(&self, target: &Self) -> bool {
+        self.shapes.len() <= target.shapes.len()
+            && self
+                .shapes
+                .iter()
+                .zip(target.shapes.iter())
+                .all(|(a, b)| a == b)
     }
 
     pub fn get(&self, shape_id: u32) -> Result<&ResolvedLayoutShape> {

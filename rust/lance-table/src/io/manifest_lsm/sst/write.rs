@@ -665,6 +665,7 @@ pub struct StreamingFragBasePackWriter<'a> {
     staged_paths: Option<&'a mut Vec<String>>,
     cur_leaf: Vec<Fragment>,
     cur_leaf_charged: usize,
+    seed_dict: Option<Arc<LayoutDictResolver>>,
     cur_dict: LayoutDictBuilder,
     cur_buf: Vec<u8>,
     cur_leaves: Vec<pb::FragmentLeafPointer>,
@@ -698,6 +699,7 @@ impl<'a> StreamingFragBasePackWriter<'a> {
             staged_paths,
             cur_leaf: Vec::new(),
             cur_leaf_charged: 0,
+            seed_dict: None,
             cur_dict: LayoutDictBuilder::new(),
             cur_buf: Vec::new(),
             cur_leaves: Vec::new(),
@@ -707,6 +709,88 @@ impl<'a> StreamingFragBasePackWriter<'a> {
             cur_pack_max_id: 0,
             emitted: Vec::new(),
         }
+    }
+
+    /// Seed this writer's pack-local [`LayoutDictionary`] from a source pack's
+    /// [`LayoutDictResolver`] so raw Arrow IPC leaves copied from that pack keep
+    /// identical `layout_shape_id` indices (including across pack splits).
+    pub fn with_seed_dict(mut self, dict: Arc<LayoutDictResolver>) -> Self {
+        debug_assert!(
+            self.cur_leaves.is_empty() && self.cur_leaf.is_empty(),
+            "seed_dict must be set before pushing leaves"
+        );
+        self.cur_dict = LayoutDictBuilder::from_resolver(&dict);
+        self.seed_dict = Some(dict);
+        self
+    }
+
+    /// Clear the seed dictionary after all raw-copyable source leaves have been consumed
+    /// so any subsequent fresh pack only records shapes referenced by its own leaves.
+    pub fn clear_seed_dict(&mut self) {
+        self.seed_dict = None;
+    }
+
+    pub fn cur_leaf_len(&self) -> usize {
+        self.cur_leaf.len()
+    }
+
+    /// Flush any currently buffered dirty fragments into an encoded leaf before
+    /// copying raw leaves, releasing their decoded-memory charge first.
+    pub async fn flush_buffered_leaf(&mut self, budget: &PrefixBudget) -> Result<()> {
+        self.flush_leaf(budget).await
+    }
+
+    /// Append a pre-validated raw compressed Arrow IPC leaf verbatim without
+    /// decompressing, decoding, or re-encoding its fragments.
+    ///
+    /// Caller must ensure `seed_dict` matches the source pack's `LayoutDictionary`,
+    /// `raw_ipc` was verified via `inspect_raw_leaf_ipc_rows`, and `ptr.min_fragment_id`
+    /// is strictly greater than all previously pushed fragments.
+    pub async fn push_raw_leaf(
+        &mut self,
+        raw_ipc: &[u8],
+        ptr: &pb::FragmentLeafPointer,
+        num_entries: u64,
+        budget: &PrefixBudget,
+    ) -> Result<()> {
+        self.flush_leaf(budget).await?;
+        if self.cur_pack_min_id.is_some() && ptr.min_fragment_id <= self.cur_pack_max_id {
+            return Err(Error::internal(format!(
+                "Out-of-order raw leaf min_fragment_id {} after max {}",
+                ptr.min_fragment_id, self.cur_pack_max_id
+            )));
+        }
+        let offset = self.cur_buf.len() as u64;
+        let length = u32::try_from(raw_ipc.len()).map_err(|_| {
+            Error::internal("fragment_base raw Arrow IPC leaf exceeds u32::MAX bytes".to_string())
+        })?;
+        self.cur_buf.extend_from_slice(raw_ipc);
+        self.cur_pack_entries = self
+            .cur_pack_entries
+            .checked_add(num_entries)
+            .ok_or_else(|| Error::internal("pack num_entries overflow".to_string()))?;
+        self.cur_pack_visible = self
+            .cur_pack_visible
+            .checked_add(ptr.leaf_visible_rows)
+            .ok_or_else(|| Error::internal("pack visible_rows overflow".to_string()))?;
+        if self.cur_pack_min_id.is_none() {
+            self.cur_pack_min_id = Some(ptr.min_fragment_id);
+        }
+        self.cur_pack_max_id = ptr.max_fragment_id;
+        self.cur_leaves.push(pb::FragmentLeafPointer {
+            pack_index: 0,
+            offset,
+            length,
+            min_fragment_id: ptr.min_fragment_id,
+            max_fragment_id: ptr.max_fragment_id,
+            leaf_visible_rows: ptr.leaf_visible_rows,
+            row_id_bounds: ptr.row_id_bounds,
+        });
+
+        if self.cur_leaves.len() >= self.sst_leaves {
+            self.flush_pack().await?;
+        }
+        Ok(())
     }
 
     pub async fn push(
@@ -781,7 +865,12 @@ impl<'a> StreamingFragBasePackWriter<'a> {
         if self.cur_leaves.is_empty() {
             return Ok(());
         }
-        let dict_builder = std::mem::take(&mut self.cur_dict);
+        let next_dict = self
+            .seed_dict
+            .as_deref()
+            .map(LayoutDictBuilder::from_resolver)
+            .unwrap_or_default();
+        let dict_builder = std::mem::replace(&mut self.cur_dict, next_dict);
         let (dict_off, dict_len, resolved_dict) = if dict_builder.is_empty() {
             (0u64, 0u32, Arc::new(LayoutDictResolver::default()))
         } else {

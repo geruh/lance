@@ -140,6 +140,7 @@ fn prod_cfg() -> LsmConfig {
         compaction_policy: CompactionPolicy::Default,
         leaf_entries: 8,
         sst_leaves: 2, // target pack = 16
+        disable_copy_unchanged_pages: false,
     }
 }
 

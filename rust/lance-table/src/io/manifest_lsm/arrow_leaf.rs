@@ -86,6 +86,10 @@ impl PrefixBudget {
         }
     }
 
+    pub fn remaining(&self) -> usize {
+        self.remaining.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn release(&self, bytes: usize) {
         use std::sync::atomic::Ordering;
         if bytes == 0 {
@@ -256,13 +260,16 @@ fn encode_batch_ipc(batch: &RecordBatch) -> Result<Vec<u8>> {
 
 const IPC_CONTINUATION_MARKER: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 
-fn verify_ipc_wire_framing(bytes: &[u8]) -> Result<()> {
-    type IpcMessageInfo = (
-        MessageHeader,
-        MetadataVersion,
-        usize,
-        Option<(CompressionType, BodyCompressionMethod)>,
-    );
+fn verify_ipc_wire_framing_and_rows(bytes: &[u8]) -> Result<(usize, usize, u64)> {
+    struct IpcMessageInfo {
+        header: MessageHeader,
+        version: MetadataVersion,
+        meta_start: usize,
+        meta_len: usize,
+        body_len: usize,
+        compression: Option<(CompressionType, BodyCompressionMethod)>,
+        batch_rows: Option<i64>,
+    }
 
     let corrupt = |msg: &str| Error::corrupt_file_named("manifest_lsm", msg.to_string());
     let mut pos = 0usize;
@@ -277,8 +284,17 @@ fn verify_ipc_wire_framing(bytes: &[u8]) -> Result<()> {
         let meta_len = u32::from_le_bytes(bytes[*pos + 4..*pos + 8].try_into().unwrap()) as usize;
         *pos += 8;
         if meta_len == 0 {
-            return Ok((MessageHeader::NONE, MetadataVersion::V5, 0, None));
+            return Ok(IpcMessageInfo {
+                header: MessageHeader::NONE,
+                version: MetadataVersion::V5,
+                meta_start: *pos,
+                meta_len: 0,
+                body_len: 0,
+                compression: None,
+                batch_rows: None,
+            });
         }
+        let meta_start = *pos;
         if *pos + meta_len > bytes.len() {
             return Err(corrupt("Truncated Arrow IPC message metadata"));
         }
@@ -291,42 +307,84 @@ fn verify_ipc_wire_framing(bytes: &[u8]) -> Result<()> {
         if *pos + body_len > bytes.len() {
             return Err(corrupt("Truncated Arrow IPC message body"));
         }
-        let compression = msg
-            .header_as_record_batch()
-            .and_then(|rb| rb.compression().map(|c| (c.codec(), c.method())));
+        let (compression, batch_rows) = match msg.header_as_record_batch() {
+            Some(rb) => (
+                rb.compression().map(|c| (c.codec(), c.method())),
+                Some(rb.length()),
+            ),
+            None => (None, None),
+        };
         *pos += body_len;
-        Ok((msg.header_type(), msg.version(), body_len, compression))
+        Ok(IpcMessageInfo {
+            header: msg.header_type(),
+            version: msg.version(),
+            meta_start,
+            meta_len,
+            body_len,
+            compression,
+            batch_rows,
+        })
     };
 
     // 1. Schema message (V5, zero body).
-    let (h1, v1, b1, _) = read_msg(&mut pos)?;
-    if h1 != MessageHeader::Schema || v1 != MetadataVersion::V5 || b1 != 0 {
+    let m1 = read_msg(&mut pos)?;
+    if m1.header != MessageHeader::Schema || m1.version != MetadataVersion::V5 || m1.body_len != 0 {
         return Err(corrupt(
             "Arrow IPC leaf must begin with a V5 Schema message",
         ));
     }
 
     // 2. Single RecordBatch message (V5, ZSTD BUFFER compression).
-    let (h2, v2, _, comp2) = read_msg(&mut pos)?;
-    if h2 != MessageHeader::RecordBatch || v2 != MetadataVersion::V5 {
+    let m2 = read_msg(&mut pos)?;
+    if m2.header != MessageHeader::RecordBatch || m2.version != MetadataVersion::V5 {
         return Err(corrupt(
             "Arrow IPC leaf must contain exactly one V5 RecordBatch and zero dictionary batches",
         ));
     }
-    if comp2 != Some((CompressionType::ZSTD, BodyCompressionMethod::BUFFER)) {
+    if m2.compression != Some((CompressionType::ZSTD, BodyCompressionMethod::BUFFER)) {
         return Err(corrupt(
             "Arrow IPC leaf RecordBatch must use ZSTD BUFFER body compression",
         ));
     }
+    let rows = m2
+        .batch_rows
+        .and_then(|n| u64::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| corrupt("Arrow IPC leaf RecordBatch must be nonempty"))?;
 
     // 3. EOS marker with zero trailing bytes.
-    let (h3, _, _, _) = read_msg(&mut pos)?;
-    if h3 != MessageHeader::NONE || pos != bytes.len() {
+    let m3 = read_msg(&mut pos)?;
+    if m3.header != MessageHeader::NONE || pos != bytes.len() {
         return Err(corrupt(
             "Arrow IPC leaf must terminate with EOS and zero trailing bytes",
         ));
     }
-    Ok(())
+    Ok((m1.meta_start, m1.meta_len, rows))
+}
+
+fn verify_ipc_wire_framing(bytes: &[u8]) -> Result<()> {
+    verify_ipc_wire_framing_and_rows(bytes).map(|_| ())
+}
+
+/// Validate an Arrow IPC leaf's wire framing, ZSTD compression header, and exact schema,
+/// and return its RecordBatch row count without decompressing any ZSTD body buffers.
+pub fn inspect_raw_leaf_ipc_rows(bytes: &[u8], kind: LeafSchemaKind) -> Result<u64> {
+    let (schema_start, schema_len, rows) = verify_ipc_wire_framing_and_rows(bytes)?;
+    let msg = root_as_message(&bytes[schema_start..schema_start + schema_len]).map_err(|e| {
+        Error::corrupt_file_named("manifest_lsm", format!("Invalid Arrow IPC Flatbuffer: {e}"))
+    })?;
+    let fb_schema = msg.header_as_schema().ok_or_else(|| {
+        Error::corrupt_file_named("manifest_lsm", "Arrow IPC leaf missing Schema header")
+    })?;
+    let actual_schema = arrow_ipc::convert::fb_to_schema(fb_schema);
+    let expected = expected_leaf_schema(kind);
+    if !schemas_match_strict(&actual_schema, expected.as_ref()) {
+        return Err(Error::corrupt_file_named(
+            "manifest_lsm",
+            format!("Arrow IPC leaf schema mismatch for {kind:?}: got {actual_schema:?}"),
+        ));
+    }
+    Ok(rows)
 }
 
 fn field_has_no_metadata(field: &Field) -> bool {

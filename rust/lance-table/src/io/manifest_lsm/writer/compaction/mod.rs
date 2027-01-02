@@ -28,6 +28,7 @@ use crate::io::manifest_lsm::codec::decode_roaring_bitmap_strict;
 use crate::io::manifest_lsm::sst::{PreparedFragDeltaPack, SstCache, prepare_frag_delta_pack};
 use crate::io::manifest_lsm::store::{LoadedSuperblock, join_relative_path, write_superblock};
 
+pub use l2::{L2PageCopyStats, l2_copy_page_stats_snapshot};
 pub use plan::{inspect_domain_status, plan_domain_compaction, plan_l0_flush_to_l1};
 
 pub const MAX_PENDING_RUNS: usize = 8;

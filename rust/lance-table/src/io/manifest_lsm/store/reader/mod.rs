@@ -718,6 +718,52 @@ pub struct FragBasePackLeafReader {
 }
 
 impl FragBasePackLeafReader {
+    pub fn resolver(&self) -> &Arc<LayoutDictResolver> {
+        &self.resolver
+    }
+
+    /// Read a raw contiguous compressed byte range from this pack's `.sst` object
+    /// without decompressing or decoding any Arrow IPC leaves.
+    pub async fn read_raw_range(&self, start: u64, end: u64) -> Result<bytes::Bytes> {
+        if start >= end {
+            return Ok(bytes::Bytes::new());
+        }
+        let expected_len = usize::try_from(end - start)
+            .map_err(|_| Error::corrupt_file_named("manifest_lsm", "raw leaf range overflow"))?;
+        let reader = match self.file_size {
+            Some(sz) => self.store.open_with_size_u64(&self.path, sz).await?,
+            None => self.store.open(&self.path).await?,
+        };
+        let bytes = reader.get_range_u64(start..end).await?;
+        if bytes.len() != expected_len {
+            return Err(Error::corrupt_file(
+                self.path.clone(),
+                format!(
+                    "short raw leaf read at {start}..{end}: expected {expected_len} bytes, got {}",
+                    bytes.len()
+                ),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Decode one `fragment_base` leaf directly from already-fetched raw IPC bytes,
+    /// charging decoded Arrow buffers against `budget` without issuing any storage I/O.
+    pub fn decode_leaf_fragments_from_raw(
+        &self,
+        raw_ipc: &[u8],
+        budget: &PrefixBudget,
+    ) -> Result<Vec<Fragment>> {
+        let batch =
+            super::super::arrow_leaf::decode_leaf_ipc_batch(raw_ipc, LeafSchemaKind::FragmentBase)?;
+        let batch_bytes = batch_decoded_bytes(&batch);
+        budget.charge(batch_bytes)?;
+        let frags = materialize_frag_base_batch(&batch, &self.resolver)?;
+        drop(batch);
+        budget.release(batch_bytes);
+        Ok(frags)
+    }
+
     pub async fn read_leaf_fragments(
         &self,
         leaf: &pb::FragmentLeafPointer,
