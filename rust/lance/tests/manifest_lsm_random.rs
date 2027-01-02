@@ -12,9 +12,12 @@
 //! - `LSM_RANDOM_COMMITS` (usize, default 120; 0 = run until `LSM_RANDOM_STOP_EPOCH`)
 //! - `LSM_RANDOM_STOP_EPOCH` (u64 unix seconds; optional stop deadline)
 //! - `LSM_RANDOM_PROFILE` (`small` [default] or `large`)
+//! - `LSM_RANDOM_NO_COMPACT` (`1` to never call `compact_metadata` and use default limits)
 //! - `LSM_RANDOM_VERBOSE` (`1` to log every step)
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,7 +40,7 @@ use lance::dataset::write::update::UpdateBuilder;
 use lance::dataset::{CommitBuilder, NewColumnTransform, WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::session::Session;
-use lance_core::{ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
+use lance_core::{ROW_ADDR, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{InvertedIndexParams, ScalarIndexParams};
@@ -49,7 +52,9 @@ use lance_table::format::{
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
 };
-use lance_table::io::manifest_lsm::{CompactionPolicy, LsmConfig};
+use lance_table::io::manifest_lsm::{
+    CompactionPolicy, LsmConfig, LsmManifestReader, is_maintenance_required_error,
+};
 
 struct SplitMix64(u64);
 
@@ -87,10 +92,102 @@ struct Stats {
     remove_fragment_notes: usize,
     flushes: usize,
     merges: usize,
-    inline_flushes: usize,
+    normal_flushes: usize,
+    normal_merges: usize,
+    l2_promotions: usize,
+    inline_base_rewrites: usize,
+    external_l2_versions: usize,
+    external_sb_versions: usize,
+    lsm_versions_inspected: usize,
+    stale_backfills: usize,
+    stale_appends: usize,
     commits_executed: usize,
     interrupted_aborts: usize,
     history_checks: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct L2State {
+    frag_l2_packs: Vec<(Option<u32>, String)>,
+    idx_l2_packs: Vec<(Option<u32>, String)>,
+    frag_inline_sig: (usize, u64),
+    idx_inline_sig: (usize, u64),
+    frag_mat_seq: u64,
+    idx_mat_seq: u64,
+    external_sb: bool,
+}
+
+fn hash_debug<T: std::fmt::Debug>(v: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    format!("{v:?}").hash(&mut h);
+    h.finish()
+}
+
+async fn read_l2_state(reader: &LsmManifestReader, manifest: &Manifest) -> L2State {
+    let Some(lsm) = manifest.manifest_lsm.as_deref() else {
+        return L2State::default();
+    };
+    let external_sb = matches!(
+        lsm.superblock,
+        lance_table::format::LsmSuperblockLocation::External(_)
+    );
+    let loaded = reader.load_superblock(manifest).await.unwrap();
+    let sb = &loaded.superblock;
+    let mut state = L2State {
+        external_sb,
+        ..Default::default()
+    };
+    if let Some(fr) = &sb.fragment_root {
+        state.frag_mat_seq = fr.materialized_seq;
+        state.frag_l2_packs = fr
+            .l2_packs
+            .iter()
+            .filter_map(|p| {
+                p.object
+                    .as_ref()
+                    .map(|o| (o.base_id, o.relative_path.clone()))
+            })
+            .collect();
+        state.frag_inline_sig = (
+            fr.inline_fragments.len(),
+            if fr.inline_fragments.is_empty() {
+                0
+            } else {
+                hash_debug(&fr.inline_fragments)
+            },
+        );
+    }
+    if let Some(ir) = &sb.index_root {
+        state.idx_mat_seq = ir.materialized_seq;
+        state.idx_l2_packs = ir
+            .l2_packs
+            .iter()
+            .filter_map(|p| {
+                p.object
+                    .as_ref()
+                    .map(|o| (o.base_id, o.relative_path.clone()))
+            })
+            .collect();
+        state.idx_inline_sig = (
+            ir.inline_index_metadata.len(),
+            if ir.inline_index_metadata.is_empty() {
+                0
+            } else {
+                hash_debug(&ir.inline_index_metadata)
+            },
+        );
+    }
+    state
+}
+
+fn expect_lsm_commit<T>(res: Result<T, lance_core::Error>, ctx: &str) -> T {
+    match res {
+        Ok(v) => v,
+        Err(err) if is_maintenance_required_error(&err) => {
+            panic!("MAINTENANCE_REQUIRED_BUG at {ctx}: {err}");
+        }
+        Err(err) => panic!("LSM commit failed at {ctx}: {err}"),
+    }
 }
 
 impl Stats {
@@ -98,62 +195,110 @@ impl Stats {
         *self.op_counts.entry(name).or_insert(0) += 1;
     }
 
-    fn record_lsm_version(
+    async fn inspect_new_lsm_versions(
         &mut self,
-        prev_mat_seq: &mut u64,
-        manifest: &Manifest,
-        tx: Option<&Transaction>,
+        lsm: &Dataset,
+        reader: &LsmManifestReader,
+        last_inspected_ver: &mut u64,
+        prev_l2: &mut L2State,
+        no_compact: bool,
+        seed: u64,
     ) {
-        let Some(lsm) = manifest.manifest_lsm.as_deref() else {
+        let head = lsm.version_id();
+        if head <= *last_inspected_ver {
             return;
-        };
-        if let Some(tx) = tx {
-            if let Operation::CompactMetadata { flush, merge, .. } = &tx.operation {
-                if flush.is_some() {
-                    self.flushes += 1;
-                }
-                if merge.is_some() {
-                    self.merges += 1;
-                }
-            }
         }
-        // Check inline L0 entries added at this version for action breakdown.
-        for entry in &lsm.fragment_l0_tail {
-            if entry.seq != manifest.version {
+        for v in (*last_inspected_ver + 1)..=head {
+            let ds_v = if v == head {
+                lsm.clone()
+            } else {
+                lsm.checkout_version(v).await.unwrap()
+            };
+            let manifest = ds_v.manifest();
+            let Some(lsm_meta) = manifest.manifest_lsm.as_deref() else {
+                *last_inspected_ver = v;
                 continue;
+            };
+            let tx = ds_v.read_transaction().await.unwrap();
+            let op = tx.as_ref().map(|t| &t.operation);
+            if no_compact {
+                assert!(
+                    !matches!(op, Some(Operation::CompactMetadata { .. })),
+                    "seed={seed} v={v}: NO_COMPACT mode unexpectedly saw CompactMetadata"
+                );
             }
-            if let Some(pb::fragment_l0_entry::Payload::InlineDelta(delta)) = &entry.payload {
-                for act in &delta.actions {
-                    match &act.action {
-                        Some(pb::fragment_delta_action::Action::PatchDataFiles(_)) => {
-                            self.patch_data_files_notes += 1;
+            for entry in &lsm_meta.fragment_l0_tail {
+                if entry.seq != v {
+                    continue;
+                }
+                if let Some(pb::fragment_l0_entry::Payload::InlineDelta(delta)) = &entry.payload {
+                    for act in &delta.actions {
+                        match &act.action {
+                            Some(pb::fragment_delta_action::Action::PatchDataFiles(_)) => {
+                                self.patch_data_files_notes += 1;
+                            }
+                            Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_)) => {
+                                self.replace_deletion_notes += 1;
+                            }
+                            Some(pb::fragment_delta_action::Action::UpsertFragment(_)) => {
+                                self.full_upsert_records += 1;
+                            }
+                            Some(pb::fragment_delta_action::Action::RemoveFragment(_)) => {
+                                self.remove_fragment_notes += 1;
+                            }
+                            None => {}
                         }
-                        Some(pb::fragment_delta_action::Action::ReplaceDeletionFile(_)) => {
-                            self.replace_deletion_notes += 1;
-                        }
-                        Some(pb::fragment_delta_action::Action::UpsertFragment(_)) => {
-                            self.full_upsert_records += 1;
-                        }
-                        Some(pb::fragment_delta_action::Action::RemoveFragment(_)) => {
-                            self.remove_fragment_notes += 1;
-                        }
-                        None => {}
                     }
                 }
             }
-        }
-        if let lance_table::format::LsmSuperblockLocation::Inline(sb) = &lsm.superblock {
-            if let Some(root) = &sb.fragment_root {
-                if root.materialized_seq > *prev_mat_seq {
-                    if !matches!(
-                        tx.map(|t| &t.operation),
-                        Some(Operation::CompactMetadata { flush: Some(_), .. })
-                    ) {
-                        self.inline_flushes += 1;
+
+            let curr_l2 = read_l2_state(reader, manifest).await;
+            self.lsm_versions_inspected += 1;
+            if curr_l2.external_sb {
+                self.external_sb_versions += 1;
+            }
+            if !curr_l2.frag_l2_packs.is_empty() {
+                self.external_l2_versions += 1;
+            }
+
+            match op {
+                Some(Operation::CompactMetadata { flush, merge, .. }) => {
+                    if flush.is_some() {
+                        self.flushes += 1;
                     }
-                    *prev_mat_seq = root.materialized_seq;
+                    if merge.is_some() {
+                        self.merges += 1;
+                    }
+                }
+                Some(Operation::Restore { .. }) => {
+                    // Restore switches back to a historical superblock; not a merge.
+                }
+                _ => {
+                    if curr_l2.frag_mat_seq > prev_l2.frag_mat_seq
+                        || curr_l2.idx_mat_seq > prev_l2.idx_mat_seq
+                    {
+                        self.normal_flushes += 1;
+                    }
+                    let l2_packs_changed = curr_l2.frag_l2_packs != prev_l2.frag_l2_packs
+                        || curr_l2.idx_l2_packs != prev_l2.idx_l2_packs;
+                    if l2_packs_changed {
+                        if !prev_l2.frag_l2_packs.is_empty() || !prev_l2.idx_l2_packs.is_empty() {
+                            self.normal_merges += 1;
+                        } else {
+                            self.l2_promotions += 1;
+                        }
+                    } else if curr_l2.frag_l2_packs.is_empty()
+                        && prev_l2.frag_l2_packs.is_empty()
+                        && (curr_l2.frag_inline_sig != prev_l2.frag_inline_sig
+                            || curr_l2.idx_inline_sig != prev_l2.idx_inline_sig)
+                    {
+                        self.inline_base_rewrites += 1;
+                    }
                 }
             }
+
+            *prev_l2 = curr_l2;
+            *last_inspected_ver = v;
         }
     }
 }
@@ -217,6 +362,7 @@ impl CommitHandler for AbortOnceCommitHandler {
 #[derive(Clone, Debug)]
 struct TableConfig {
     stable_row_ids: bool,
+    allow_racing_writers: bool,
     has_nested: bool,
     has_blob: bool,
     has_initial_index: bool,
@@ -229,16 +375,18 @@ impl TableConfig {
     fn from_seed(seed: u64, large_profile: bool) -> Self {
         let mut rng = SplitMix64::new(seed ^ 0x55aa_1234_9876_fedc);
         let stable_row_ids = (seed & 1) == 1;
+        let allow_racing_writers = (seed & 2) != 0;
         let has_nested = rng.gen_bool(1, 2);
         let has_blob = rng.gen_bool(2, 5);
         let has_initial_index = rng.gen_bool(3, 5);
         let (initial_frags, rows_per_frag) = if large_profile {
-            (2000 + rng.gen_range(500), 2)
+            (1500 + rng.gen_range(500), 2)
         } else {
-            (20 + rng.gen_range(120), 2 + rng.gen_range(3))
+            (120 + rng.gen_range(160), 2 + rng.gen_range(3))
         };
         Self {
             stable_row_ids,
+            allow_racing_writers,
             has_nested,
             has_blob,
             has_initial_index,
@@ -791,28 +939,46 @@ async fn compare_historical_version(
 
 async fn fragments_ordered_by_min_id(ds: &Dataset) -> Vec<(i32, u64)> {
     let frags = ds.load_all_fragments().await.unwrap();
-    let mut out = Vec::with_capacity(frags.len());
-    for f in frags.iter() {
-        let mut scan = ds.scan();
-        scan.with_fragments(vec![f.clone()]);
-        scan.include_deleted_rows();
-        scan.with_row_id();
-        scan.project(&["id"]).unwrap();
-        let batches: Vec<RecordBatch> = scan
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let min_id = batches
-            .iter()
-            .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().iter())
-            .copied()
-            .min()
-            .unwrap_or(i32::MAX);
-        out.push((min_id, f.id));
+    if frags.is_empty() {
+        return Vec::new();
     }
+    let mut min_by_frag: HashMap<u64, i32> = HashMap::with_capacity(frags.len());
+    let mut scan = ds.scan();
+    scan.include_deleted_rows();
+    scan.with_row_id();
+    scan.with_row_address();
+    scan.project(&["id"]).unwrap();
+    let batches: Vec<RecordBatch> = scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    for b in &batches {
+        let ids = b
+            .column(b.schema().index_of("id").unwrap())
+            .as_primitive::<Int32Type>();
+        let addrs = b
+            .column(b.schema().index_of(ROW_ADDR).unwrap())
+            .as_primitive::<UInt64Type>();
+        for r in 0..b.num_rows() {
+            let fid = addrs.value(r) >> 32;
+            let id = ids.value(r);
+            min_by_frag
+                .entry(fid)
+                .and_modify(|m| {
+                    if id < *m {
+                        *m = id;
+                    }
+                })
+                .or_insert(id);
+        }
+    }
+    let mut out: Vec<(i32, u64)> = frags
+        .iter()
+        .map(|f| (*min_by_frag.get(&f.id).unwrap_or(&i32::MAX), f.id))
+        .collect();
     out.sort();
     out
 }
@@ -825,7 +991,8 @@ async fn backfill_column_subset(
     bias: i32,
 ) -> Result<(), lance_core::Error> {
     let proj = ds.schema().project(&[col_name])?;
-    let mut replacements = Vec::with_capacity(frag_ids.len());
+    let mut target_file_frags = Vec::with_capacity(frag_ids.len());
+    let mut target_meta = Vec::with_capacity(frag_ids.len());
     for &fid in frag_ids {
         let Some(frag) = ds.load_file_fragment(fid as usize).await? else {
             continue;
@@ -834,22 +1001,54 @@ async fn backfill_column_subset(
         if phys == 0 {
             continue;
         }
-        let mut scan = ds.scan();
-        scan.with_fragments(vec![frag.metadata().clone()]);
-        scan.include_deleted_rows();
-        scan.with_row_id();
-        scan.project(&["id"])?;
-        let id_batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
-        let row_ids: Vec<i32> = id_batches
-            .iter()
-            .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().iter())
-            .copied()
-            .collect();
-        let vals: Vec<i32> = if row_ids.len() == phys {
-            row_ids
-                .into_iter()
-                .map(|id| id.wrapping_mul(multiplier).wrapping_add(bias))
-                .collect()
+        target_meta.push(frag.metadata().clone());
+        target_file_frags.push((fid, phys, frag));
+    }
+    if target_file_frags.is_empty() {
+        return Ok(());
+    }
+
+    let mut rows_by_frag: HashMap<u64, Vec<(u32, i32)>> =
+        HashMap::with_capacity(target_file_frags.len());
+    let mut scan = ds.scan();
+    scan.with_fragments(target_meta);
+    scan.include_deleted_rows();
+    scan.with_row_id();
+    scan.with_row_address();
+    scan.project(&["id"])?;
+    let id_batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+    for b in &id_batches {
+        let ids = b
+            .column(b.schema().index_of("id").unwrap())
+            .as_primitive::<Int32Type>();
+        let addrs = b
+            .column(b.schema().index_of(ROW_ADDR).unwrap())
+            .as_primitive::<UInt64Type>();
+        for r in 0..b.num_rows() {
+            let addr = addrs.value(r);
+            let fid = addr >> 32;
+            let off = addr as u32;
+            rows_by_frag
+                .entry(fid)
+                .or_default()
+                .push((off, ids.value(r)));
+        }
+    }
+
+    let mut replacements = Vec::with_capacity(target_file_frags.len());
+    for (fid, phys, frag) in target_file_frags {
+        let vals: Vec<i32> = if let Some(mut pairs) = rows_by_frag.remove(&fid) {
+            pairs.sort_by_key(|&(off, _)| off);
+            if pairs.len() == phys {
+                pairs
+                    .into_iter()
+                    .map(|(_, id)| id.wrapping_mul(multiplier).wrapping_add(bias))
+                    .collect()
+            } else {
+                (0..phys as i32)
+                    .map(|r| r.wrapping_mul(multiplier).wrapping_add(bias))
+                    .collect()
+            }
         } else {
             (0..phys as i32)
                 .map(|r| r.wrapping_mul(multiplier).wrapping_add(bias))
@@ -900,6 +1099,7 @@ async fn run_random_seed(
     max_commits: usize,
     stop_epoch: Option<u64>,
     large_profile: bool,
+    no_compact: bool,
     verbose: bool,
 ) -> Stats {
     let cfg = TableConfig::from_seed(seed, large_profile);
@@ -932,12 +1132,20 @@ async fn run_random_seed(
     .await
     .unwrap();
 
-    lsm.upgrade_manifest_to_lsm(Some(cfg.lsm_config(CompactionPolicy::Default)))
-        .await
-        .unwrap();
+    if no_compact {
+        lsm.upgrade_manifest_to_lsm(None).await.unwrap();
+    } else {
+        lsm.upgrade_manifest_to_lsm(Some(cfg.lsm_config(CompactionPolicy::Default)))
+            .await
+            .unwrap();
+    }
+
+    let (lsm_store, lsm_base) = Storage::from_uri(&lsm_uri).await.unwrap();
+    let lsm_reader = LsmManifestReader::new(lsm_store, lsm_base);
+    let mut last_inspected_ver = lsm.version_id();
+    let mut prev_l2 = read_l2_state(&lsm_reader, lsm.manifest()).await;
 
     let mut stats = Stats::default();
-    let mut prev_mat_seq = 0u64;
     let mut next_id = init_rows as i32;
     let mut extra_cols: Vec<String> = Vec::new();
     let mut next_col_idx = 0usize;
@@ -953,19 +1161,38 @@ async fn run_random_seed(
     saved_pairs.push((flat.version_id(), lsm.version_id(), true));
 
     if cfg.has_initial_index {
-        for ds in [&mut flat, &mut lsm] {
-            ds.create_index(
+        flat.create_index(
+            &["id"],
+            IndexType::Scalar,
+            Some("id_btree".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        expect_lsm_commit(
+            lsm.create_index(
                 &["id"],
                 IndexType::Scalar,
                 Some("id_btree".to_string()),
                 &ScalarIndexParams::default(),
                 true,
             )
-            .await
-            .unwrap();
-        }
+            .await,
+            &format!("seed={seed} init create_index"),
+        );
         flat_ver_step.insert(flat.version_id(), 1);
         lsm_ver_step.insert(lsm.version_id(), 1);
+        stats
+            .inspect_new_lsm_versions(
+                &lsm,
+                &lsm_reader,
+                &mut last_inspected_ver,
+                &mut prev_l2,
+                no_compact,
+                seed,
+            )
+            .await;
     }
 
     compare_flat_and_lsm(
@@ -999,15 +1226,27 @@ async fn run_random_seed(
         }
 
         // Weighted operation selection leaning heavily on backfills, replaces,
-        // repacks, appends, deletes, and merges.
-        let roll = rng.gen_range(130);
+        // repacks, appends, deletes, and stale-handle commits.
+        let mut roll = rng.gen_range(136);
+        if !cfg.allow_racing_writers && roll >= 132 {
+            roll = rng.gen_range(22);
+        }
         let step_label: &'static str;
         let f_prev_ver = flat.version_id();
         let l_prev_ver = lsm.version_id();
 
-        if roll < 18 {
-            // 1. Add empty column + backfill over 2-3 DataReplacement commits
+        if roll < 22 {
+            // 1. Add empty column + backfill over 3-4 DataReplacement commits
+            // Keep column count bounded so wide tables stay realistic and scans stay fast.
             step_label = "backfill_new_col";
+            if extra_cols.len() >= 10 {
+                let drop_name = extra_cols.remove(0);
+                flat.drop_columns(&[drop_name.as_str()]).await.unwrap();
+                expect_lsm_commit(
+                    lsm.drop_columns(&[drop_name.as_str()]).await,
+                    &format!("seed={seed} step={step} op={step_label} drop_oldest_col"),
+                );
+            }
             let cname = format!("bf_{next_col_idx}");
             next_col_idx += 1;
             let new_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -1015,11 +1254,14 @@ async fn run_random_seed(
                 DataType::Int32,
                 true,
             )]));
-            for ds in [&mut flat, &mut lsm] {
-                ds.add_columns(NewColumnTransform::AllNulls(new_schema.clone()), None, None)
-                    .await
-                    .unwrap();
-            }
+            flat.add_columns(NewColumnTransform::AllNulls(new_schema.clone()), None, None)
+                .await
+                .unwrap();
+            expect_lsm_commit(
+                lsm.add_columns(NewColumnTransform::AllNulls(new_schema), None, None)
+                    .await,
+                &format!("seed={seed} step={step} op={step_label} add_columns"),
+            );
             extra_cols.push(cname.clone());
             record_ver_range(
                 &mut flat_ver_step,
@@ -1028,7 +1270,6 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
 
             let flat_ids: Vec<u64> = fragments_ordered_by_min_id(&flat)
                 .await
@@ -1040,33 +1281,95 @@ async fn run_random_seed(
                 .into_iter()
                 .map(|(_, id)| id)
                 .collect();
-            let chunks = 2 + rng.gen_range(2);
-            let f_chunk_size = (flat_ids.len() / chunks).max(1);
-            let l_chunk_size = (lsm_ids.len() / chunks).max(1);
-            let mult = 7 + (step as i32 % 13);
-            let bias = (step as i32) * 3;
-            for (ci, f_chunk) in flat_ids.chunks(f_chunk_size).enumerate() {
-                let fp = flat.version_id();
-                backfill_column_subset(&mut flat, &cname, f_chunk, mult, bias)
+            let (f_targets, l_targets): (Vec<u64>, Vec<u64>) = if large_profile
+                && flat_ids.len() > 180
+                && strict_layout
+                && flat_ids.len() == lsm_ids.len()
+            {
+                let n = flat_ids.len();
+                let take_n = 120;
+                let start = rng.gen_range(n);
+                (
+                    (0..take_n).map(|k| flat_ids[(start + k) % n]).collect(),
+                    (0..take_n).map(|k| lsm_ids[(start + k) % n]).collect(),
+                )
+            } else if large_profile && flat_ids.len() > 250 {
+                // When racing writers already diverged fragment layout on a large table,
+                // still exercise multi-commit DataReplacement over all fragments in 4 chunks
+                // only when small enough, otherwise append 3 small fragments to keep L0 busy.
+                (Vec::new(), Vec::new())
+            } else {
+                (flat_ids, lsm_ids)
+            };
+            if !f_targets.is_empty() && !l_targets.is_empty() {
+                let chunks = 3 + rng.gen_range(2); // 3-4 DataReplacement commits
+                let f_chunk_size = (f_targets.len() / chunks).max(1);
+                let l_chunk_size = (l_targets.len() / chunks).max(1);
+                let mult = 7 + (step as i32 % 13);
+                let bias = (step as i32) * 3;
+                for (ci, f_chunk) in f_targets.chunks(f_chunk_size).enumerate() {
+                    let fp = flat.version_id();
+                    backfill_column_subset(&mut flat, &cname, f_chunk, mult, bias)
+                        .await
+                        .unwrap();
+                    record_ver_range(
+                        &mut flat_ver_step,
+                        fp,
+                        flat.version_id(),
+                        step * 100 + ci + 1,
+                    );
+                }
+                for (ci, l_chunk) in l_targets.chunks(l_chunk_size).enumerate() {
+                    let lp = lsm.version_id();
+                    expect_lsm_commit(
+                        backfill_column_subset(&mut lsm, &cname, l_chunk, mult, bias).await,
+                        &format!("seed={seed} step={step} op={step_label} chunk={ci}"),
+                    );
+                    record_ver_range(&mut lsm_ver_step, lp, lsm.version_id(), step * 100 + ci + 1);
+                }
+            } else {
+                // Keep L0 moving with 3 small appends when large non-strict backfill is skipped.
+                for ci in 0..3 {
+                    let b =
+                        cfg.make_batch(next_id, cfg.rows_per_frag, &extra_cols, (step + ci) as i32);
+                    next_id += cfg.rows_per_frag as i32;
+                    let sch = b.schema();
+                    let p = WriteParams {
+                        mode: WriteMode::Append,
+                        max_rows_per_file: cfg.rows_per_frag,
+                        enable_stable_row_ids: cfg.stable_row_ids,
+                        enable_v2_manifest_paths: true,
+                        ..Default::default()
+                    };
+                    let fp = flat.version_id();
+                    let lp = lsm.version_id();
+                    flat = Dataset::write(
+                        RecordBatchIterator::new(vec![Ok(b.clone())], sch.clone()),
+                        &flat_uri,
+                        Some(p.clone()),
+                    )
                     .await
                     .unwrap();
-                record_ver_range(
-                    &mut flat_ver_step,
-                    fp,
-                    flat.version_id(),
-                    step * 100 + ci + 1,
-                );
+                    lsm = expect_lsm_commit(
+                        Dataset::write(
+                            RecordBatchIterator::new(vec![Ok(b)], sch),
+                            &lsm_uri,
+                            Some(p),
+                        )
+                        .await,
+                        &format!("seed={seed} step={step} op={step_label} fallback_append={ci}"),
+                    );
+                    record_ver_range(
+                        &mut flat_ver_step,
+                        fp,
+                        flat.version_id(),
+                        step * 100 + ci + 1,
+                    );
+                    record_ver_range(&mut lsm_ver_step, lp, lsm.version_id(), step * 100 + ci + 1);
+                }
             }
-            for (ci, l_chunk) in lsm_ids.chunks(l_chunk_size).enumerate() {
-                let lp = lsm.version_id();
-                backfill_column_subset(&mut lsm, &cname, l_chunk, mult, bias)
-                    .await
-                    .unwrap();
-                record_ver_range(&mut lsm_ver_step, lp, lsm.version_id(), step * 100 + ci + 1);
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
-            }
-        } else if roll < 34 && !extra_cols.is_empty() {
-            // 2. Re-backfill an existing column (replaces files in place OR splits wide files after compaction)
+        } else if roll < 38 && !extra_cols.is_empty() {
+            // 2. Re-backfill an existing column over 2 commits (replaces files in place OR splits wide files)
             step_label = "rebackfill_replace";
             let cname = extra_cols[rng.gen_range(extra_cols.len())].clone();
             let flat_ord = fragments_ordered_by_min_id(&flat).await;
@@ -1077,34 +1380,51 @@ async fn run_random_seed(
                 let (f_sub, l_sub): (Vec<u64>, Vec<u64>) =
                     if strict_layout && flat_ord.len() == lsm_ord.len() {
                         let n = flat_ord.len();
-                        let take_n = (n / 3).clamp(1, 24);
+                        let take_n = (n / 3).clamp(2, 32).min(n);
                         let start = rng.gen_range(n);
                         (
                             (0..take_n).map(|k| flat_ord[(start + k) % n].1).collect(),
                             (0..take_n).map(|k| lsm_ord[(start + k) % n].1).collect(),
                         )
+                    } else if large_profile && flat_ord.len() > 250 {
+                        (Vec::new(), Vec::new())
                     } else {
                         (
                             flat_ord.iter().map(|&(_, id)| id).collect(),
                             lsm_ord.iter().map(|&(_, id)| id).collect(),
                         )
                     };
-                backfill_column_subset(&mut flat, &cname, &f_sub, mult, bias)
-                    .await
-                    .unwrap();
-                backfill_column_subset(&mut lsm, &cname, &l_sub, mult, bias)
-                    .await
-                    .unwrap();
-                record_ver_range(
-                    &mut flat_ver_step,
-                    f_prev_ver,
-                    flat.version_id(),
-                    step * 100,
-                );
-                record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
+                if !f_sub.is_empty() && !l_sub.is_empty() {
+                    let f_mid = (f_sub.len() / 2).max(1);
+                    let l_mid = (l_sub.len() / 2).max(1);
+                    for (ci, f_chunk) in f_sub.chunks(f_mid).enumerate() {
+                        let fp = flat.version_id();
+                        backfill_column_subset(&mut flat, &cname, f_chunk, mult, bias)
+                            .await
+                            .unwrap();
+                        record_ver_range(
+                            &mut flat_ver_step,
+                            fp,
+                            flat.version_id(),
+                            step * 100 + ci + 1,
+                        );
+                    }
+                    for (ci, l_chunk) in l_sub.chunks(l_mid).enumerate() {
+                        let lp = lsm.version_id();
+                        expect_lsm_commit(
+                            backfill_column_subset(&mut lsm, &cname, l_chunk, mult, bias).await,
+                            &format!("seed={seed} step={step} op={step_label} chunk={ci}"),
+                        );
+                        record_ver_range(
+                            &mut lsm_ver_step,
+                            lp,
+                            lsm.version_id(),
+                            step * 100 + ci + 1,
+                        );
+                    }
+                }
             }
-        } else if roll < 44 {
+        } else if roll < 48 {
             // 3. Re-backfill base column `val` (which shares a wide multi-column file!)
             step_label = "rebackfill_wide_col";
             let flat_ord = fragments_ordered_by_min_id(&flat).await;
@@ -1118,28 +1438,32 @@ async fn run_random_seed(
                             flat_ord.iter().take(take_n).map(|&(_, id)| id).collect(),
                             lsm_ord.iter().take(take_n).map(|&(_, id)| id).collect(),
                         )
+                    } else if large_profile && flat_ord.len() > 250 {
+                        (Vec::new(), Vec::new())
                     } else {
                         (
                             flat_ord.iter().map(|&(_, id)| id).collect(),
                             lsm_ord.iter().map(|&(_, id)| id).collect(),
                         )
                     };
-                backfill_column_subset(&mut flat, "val", &f_sub, 17, step as i32)
-                    .await
-                    .unwrap();
-                backfill_column_subset(&mut lsm, "val", &l_sub, 17, step as i32)
-                    .await
-                    .unwrap();
-                record_ver_range(
-                    &mut flat_ver_step,
-                    f_prev_ver,
-                    flat.version_id(),
-                    step * 100,
-                );
-                record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
+                if !f_sub.is_empty() && !l_sub.is_empty() {
+                    backfill_column_subset(&mut flat, "val", &f_sub, 17, step as i32)
+                        .await
+                        .unwrap();
+                    expect_lsm_commit(
+                        backfill_column_subset(&mut lsm, "val", &l_sub, 17, step as i32).await,
+                        &format!("seed={seed} step={step} op={step_label}"),
+                    );
+                    record_ver_range(
+                        &mut flat_ver_step,
+                        f_prev_ver,
+                        flat.version_id(),
+                        step * 100,
+                    );
+                    record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
+                }
             }
-        } else if roll < 57 {
+        } else if roll < 61 {
             // 4. Append new rows
             step_label = "append";
             let add_rows = cfg.rows_per_frag * (1 + rng.gen_range(3));
@@ -1160,13 +1484,15 @@ async fn run_random_seed(
             )
             .await
             .unwrap();
-            lsm = Dataset::write(
-                RecordBatchIterator::new(vec![Ok(batch)], schema),
-                &lsm_uri,
-                Some(params),
-            )
-            .await
-            .unwrap();
+            lsm = expect_lsm_commit(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(batch)], schema),
+                    &lsm_uri,
+                    Some(params),
+                )
+                .await,
+                &format!("seed={seed} step={step} op={step_label}"),
+            );
             record_ver_range(
                 &mut flat_ver_step,
                 f_prev_ver,
@@ -1174,17 +1500,23 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
-        } else if roll < 68 {
-            // 5. Delete subset of rows (keep table non-empty)
+        } else if roll < 71 {
+            // 5. Delete subset of rows (keep table non-empty and large tables large)
             step_label = "delete";
             let cur_rows = flat.count_rows(None).await.unwrap();
             if cur_rows > 12 {
-                let modulo = 7 + rng.gen_range(11) as i32;
+                let modulo = if large_profile {
+                    37 + rng.gen_range(29) as i32
+                } else {
+                    13 + rng.gen_range(15) as i32
+                };
                 let rem = rng.gen_range(modulo as usize) as i32;
                 let pred = format!("id % {modulo} = {rem} AND id > 4");
                 flat.delete(&pred).await.unwrap();
-                lsm.delete(&pred).await.unwrap();
+                expect_lsm_commit(
+                    lsm.delete(&pred).await,
+                    &format!("seed={seed} step={step} op={step_label}"),
+                );
                 record_ver_range(
                     &mut flat_ver_step,
                     f_prev_ver,
@@ -1192,17 +1524,27 @@ async fn run_random_seed(
                     step * 100,
                 );
                 record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
             }
-        } else if roll < 75 {
+        } else if roll < 78 {
             // 6. Update subset of rows
             step_label = "update";
             let modulo = 9 + rng.gen_range(9) as i32;
             let rem = rng.gen_range(modulo as usize) as i32;
             let pred = format!("id % {modulo} = {rem}");
             let expr = format!("val + {}", 1 + (step % 7));
-            for ds in [&mut flat, &mut lsm] {
-                let res = UpdateBuilder::new(Arc::new(ds.clone()))
+            let res_f = UpdateBuilder::new(Arc::new(flat.clone()))
+                .update_where(&pred)
+                .unwrap()
+                .set("val", &expr)
+                .unwrap()
+                .build()
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
+            flat = (*res_f.new_dataset).clone();
+            let res_l = expect_lsm_commit(
+                UpdateBuilder::new(Arc::new(lsm.clone()))
                     .update_where(&pred)
                     .unwrap()
                     .set("val", &expr)
@@ -1210,10 +1552,10 @@ async fn run_random_seed(
                     .build()
                     .unwrap()
                     .execute()
-                    .await
-                    .unwrap();
-                *ds = (*res.new_dataset).clone();
-            }
+                    .await,
+                &format!("seed={seed} step={step} op={step_label}"),
+            );
+            lsm = (*res_l.new_dataset).clone();
             record_ver_range(
                 &mut flat_ver_step,
                 f_prev_ver,
@@ -1221,8 +1563,7 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
-        } else if roll < 82 {
+        } else if roll < 85 {
             // 7. Merge insert (update a few matched rows + insert 2 new rows)
             step_label = "merge_insert";
             let update_start = (next_id / 2).max(0);
@@ -1230,19 +1571,33 @@ async fn run_random_seed(
             let b_ins = cfg.make_batch(next_id, 2, &extra_cols, (step as i32) + 200);
             next_id += 2;
             let schema = b_upd.schema();
-            for ds in [&mut flat, &mut lsm] {
+            {
                 let reader = RecordBatchIterator::new(
                     vec![Ok(b_upd.clone()), Ok(b_ins.clone())],
                     schema.clone(),
                 );
                 let mut builder =
-                    MergeInsertBuilder::try_new(Arc::new(ds.clone()), vec!["id".into()]).unwrap();
+                    MergeInsertBuilder::try_new(Arc::new(flat.clone()), vec!["id".into()]).unwrap();
                 builder
                     .when_matched(WhenMatched::UpdateAll)
                     .when_not_matched(WhenNotMatched::InsertAll);
                 let job = builder.try_build().unwrap();
                 let (new_ds, _) = job.execute_reader(Box::new(reader)).await.unwrap();
-                *ds = (*new_ds).clone();
+                flat = (*new_ds).clone();
+            }
+            {
+                let reader = RecordBatchIterator::new(vec![Ok(b_upd), Ok(b_ins)], schema);
+                let mut builder =
+                    MergeInsertBuilder::try_new(Arc::new(lsm.clone()), vec!["id".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::UpdateAll)
+                    .when_not_matched(WhenNotMatched::InsertAll);
+                let job = builder.try_build().unwrap();
+                let (new_ds, _) = expect_lsm_commit(
+                    job.execute_reader(Box::new(reader)).await,
+                    &format!("seed={seed} step={step} op={step_label}"),
+                );
+                lsm = (*new_ds).clone();
             }
             record_ver_range(
                 &mut flat_ver_step,
@@ -1251,22 +1606,36 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
-        } else if roll < 87 {
+        } else if roll < 90 {
             // 8. Add column with SQL values
             step_label = "add_col_values";
+            if extra_cols.len() >= 10 {
+                let drop_name = extra_cols.remove(0);
+                flat.drop_columns(&[drop_name.as_str()]).await.unwrap();
+                expect_lsm_commit(
+                    lsm.drop_columns(&[drop_name.as_str()]).await,
+                    &format!("seed={seed} step={step} op={step_label} drop_oldest_col"),
+                );
+            }
             let cname = format!("calc_{next_col_idx}");
             next_col_idx += 1;
             let expr = format!("CAST(id + {} AS INT)", step % 17);
-            for ds in [&mut flat, &mut lsm] {
-                ds.add_columns(
-                    NewColumnTransform::SqlExpressions(vec![(cname.clone(), expr.clone())]),
+            flat.add_columns(
+                NewColumnTransform::SqlExpressions(vec![(cname.clone(), expr.clone())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            expect_lsm_commit(
+                lsm.add_columns(
+                    NewColumnTransform::SqlExpressions(vec![(cname.clone(), expr)]),
                     None,
                     None,
                 )
-                .await
-                .unwrap();
-            }
+                .await,
+                &format!("seed={seed} step={step} op={step_label}"),
+            );
             extra_cols.push(cname);
             record_ver_range(
                 &mut flat_ver_step,
@@ -1275,26 +1644,30 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
-        } else if roll < 92 && !extra_cols.is_empty() {
+        } else if roll < 95 && !extra_cols.is_empty() {
             // 9. Rename or drop an extra column
             if extra_cols.len() >= 3 && rng.gen_bool(1, 2) {
                 step_label = "drop_col";
                 let idx = rng.gen_range(extra_cols.len());
                 let cname = extra_cols.remove(idx);
-                for ds in [&mut flat, &mut lsm] {
-                    ds.drop_columns(&[cname.as_str()]).await.unwrap();
-                }
+                flat.drop_columns(&[cname.as_str()]).await.unwrap();
+                expect_lsm_commit(
+                    lsm.drop_columns(&[cname.as_str()]).await,
+                    &format!("seed={seed} step={step} op={step_label}"),
+                );
             } else {
                 step_label = "rename_col";
                 let idx = rng.gen_range(extra_cols.len());
                 let old_name = extra_cols[idx].clone();
                 let new_name = format!("ren_{next_col_idx}");
                 next_col_idx += 1;
-                for ds in [&mut flat, &mut lsm] {
-                    let alt = ColumnAlteration::new(old_name.clone()).rename(new_name.clone());
-                    ds.alter_columns(&[alt]).await.unwrap();
-                }
+                let alt_f = ColumnAlteration::new(old_name.clone()).rename(new_name.clone());
+                flat.alter_columns(&[alt_f]).await.unwrap();
+                let alt_l = ColumnAlteration::new(old_name).rename(new_name.clone());
+                expect_lsm_commit(
+                    lsm.alter_columns(&[alt_l]).await,
+                    &format!("seed={seed} step={step} op={step_label}"),
+                );
                 extra_cols[idx] = new_name;
             }
             record_ver_range(
@@ -1304,19 +1677,26 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
-        } else if roll < 98 {
+        } else if roll < 100 {
             // 10. Compact fragments
             step_label = "compact_fragments";
+            let target_rows = if large_profile {
+                cfg.rows_per_frag
+            } else {
+                cfg.rows_per_frag * 2
+            };
             let opts = CompactionOptions {
-                target_rows_per_fragment: cfg.rows_per_frag * 4,
+                target_rows_per_fragment: target_rows,
                 materialize_deletions: true,
                 materialize_deletions_threshold: 0.0,
                 num_threads: Some(1),
                 ..Default::default()
             };
             compact_files(&mut flat, opts.clone(), None).await.unwrap();
-            compact_files(&mut lsm, opts, None).await.unwrap();
+            expect_lsm_commit(
+                compact_files(&mut lsm, opts, None).await,
+                &format!("seed={seed} step={step} op={step_label}"),
+            );
             record_ver_range(
                 &mut flat_ver_step,
                 f_prev_ver,
@@ -1324,8 +1704,7 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
-        } else if roll < 107 {
+        } else if roll < 109 {
             // 11. Repack columns with max_data_files_per_fragment
             step_label = "repack_columns";
             let opts = CompactionOptions {
@@ -1336,7 +1715,10 @@ async fn run_random_seed(
                 ..Default::default()
             };
             compact_files(&mut flat, opts.clone(), None).await.unwrap();
-            compact_files(&mut lsm, opts, None).await.unwrap();
+            expect_lsm_commit(
+                compact_files(&mut lsm, opts, None).await,
+                &format!("seed={seed} step={step} op={step_label}"),
+            );
             record_ver_range(
                 &mut flat_ver_step,
                 f_prev_ver,
@@ -1344,8 +1726,7 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
-        } else if roll < 112 {
+        } else if roll < 114 {
             // 12. Index create / optimize / drop
             step_label = "index_op";
             let existing = flat.load_indices().await.unwrap();
@@ -1353,37 +1734,61 @@ async fn run_random_seed(
             let has_val_idx = existing.iter().any(|i| i.name == "val_btree");
             if !has_fts && rng.gen_bool(1, 2) {
                 let params = InvertedIndexParams::default().with_position(false);
-                for ds in [&mut flat, &mut lsm] {
-                    ds.create_index(
+                flat.create_index(
+                    &["text"],
+                    IndexType::Inverted,
+                    Some("text_fts".to_string()),
+                    &params,
+                    true,
+                )
+                .await
+                .unwrap();
+                expect_lsm_commit(
+                    lsm.create_index(
                         &["text"],
                         IndexType::Inverted,
                         Some("text_fts".to_string()),
                         &params,
                         true,
                     )
-                    .await
-                    .unwrap();
-                }
+                    .await,
+                    &format!("seed={seed} step={step} op={step_label} create_fts"),
+                );
             } else if !has_val_idx {
-                for ds in [&mut flat, &mut lsm] {
-                    ds.create_index(
+                flat.create_index(
+                    &["val"],
+                    IndexType::Scalar,
+                    Some("val_btree".to_string()),
+                    &ScalarIndexParams::default(),
+                    true,
+                )
+                .await
+                .unwrap();
+                expect_lsm_commit(
+                    lsm.create_index(
                         &["val"],
                         IndexType::Scalar,
                         Some("val_btree".to_string()),
                         &ScalarIndexParams::default(),
                         true,
                     )
+                    .await,
+                    &format!("seed={seed} step={step} op={step_label} create_btree"),
+                );
+            } else if rng.gen_bool(2, 3) {
+                flat.optimize_indices(&OptimizeOptions::new())
                     .await
                     .unwrap();
-                }
-            } else if rng.gen_bool(2, 3) {
-                for ds in [&mut flat, &mut lsm] {
-                    ds.optimize_indices(&OptimizeOptions::new()).await.unwrap();
-                }
+                expect_lsm_commit(
+                    lsm.optimize_indices(&OptimizeOptions::new()).await,
+                    &format!("seed={seed} step={step} op={step_label} optimize"),
+                );
             } else {
-                for ds in [&mut flat, &mut lsm] {
-                    ds.drop_index("val_btree").await.unwrap();
-                }
+                flat.drop_index("val_btree").await.unwrap();
+                expect_lsm_commit(
+                    lsm.drop_index("val_btree").await,
+                    &format!("seed={seed} step={step} op={step_label} drop_index"),
+                );
             }
             record_ver_range(
                 &mut flat_ver_step,
@@ -1392,7 +1797,6 @@ async fn run_random_seed(
                 step * 100,
             );
             record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
         } else if roll < 116 && saved_pairs.len() >= 2 {
             // 13. Restore an older version
             step_label = "restore_older";
@@ -1415,7 +1819,10 @@ async fn run_random_seed(
                 flat = flat.checkout_version(fv).await.unwrap();
                 flat.restore().await.unwrap();
                 lsm = lsm.checkout_version(lv).await.unwrap();
-                lsm.restore().await.unwrap();
+                expect_lsm_commit(
+                    lsm.restore().await,
+                    &format!("seed={seed} step={step} op={step_label}"),
+                );
                 // Resync extra_cols from restored schema
                 extra_cols = flat
                     .schema()
@@ -1431,9 +1838,8 @@ async fn run_random_seed(
                     step * 100,
                 );
                 record_ver_range(&mut lsm_ver_step, l_prev_ver, lsm.version_id(), step * 100);
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
             }
-        } else if roll < 119 {
+        } else if roll < 120 {
             // 14. Branch or shallow clone + keep writing on it
             step_label = "branch_or_clone";
             let b_batch = cfg.make_batch(next_id + 10_000, 2, &extra_cols, 77);
@@ -1538,13 +1944,81 @@ async fn run_random_seed(
                 .map(|v| v.version)
                 .collect();
             saved_pairs.retain(|(fv, lv, _)| fvers.contains(fv) && lvers.contains(lv));
-        } else if roll < 126 {
-            // 16. Stale-handle commit (several versions behind)
+        } else if roll < 132 {
+            // 16. Stale-handle commit (3 to 20 versions behind; backfill half the time, append half)
             step_label = "stale_handle_commit";
-            let stale_flat = open_cold(&flat_uri).await;
-            let stale_lsm = open_cold(&lsm_uri).await;
-            // Advance main by 3 commits first
-            for k in 0..3 {
+            let mut sf = open_cold(&flat_uri).await;
+            let mut sl = open_cold(&lsm_uri).await;
+            let lag = 3 + rng.gen_range(18); // 3..=20 versions behind
+            let mut do_stale_backfill = rng.gen_bool(1, 2);
+
+            let (stale_col, stale_f_ids, stale_l_ids, disjoint_f_id, disjoint_l_id) =
+                if do_stale_backfill {
+                    let stale_f_ord = fragments_ordered_by_min_id(&sf).await;
+                    let stale_l_ord = fragments_ordered_by_min_id(&sl).await;
+                    let col = if !extra_cols.is_empty() {
+                        extra_cols[rng.gen_range(extra_cols.len())].clone()
+                    } else {
+                        "val".to_string()
+                    };
+                    if strict_layout
+                        && !stale_f_ord.is_empty()
+                        && stale_f_ord.len() == stale_l_ord.len()
+                    {
+                        let take_n = (1 + rng.gen_range(4)).min(stale_f_ord.len().max(1));
+                        let f_ids: Vec<u64> =
+                            stale_f_ord[..take_n].iter().map(|&(_, id)| id).collect();
+                        let l_ids: Vec<u64> =
+                            stale_l_ord[..take_n].iter().map(|&(_, id)| id).collect();
+                        let (df, dl) = if stale_f_ord.len() > take_n {
+                            (
+                                Some(stale_f_ord.last().unwrap().1),
+                                Some(stale_l_ord.last().unwrap().1),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        (col, f_ids, l_ids, df, dl)
+                    } else if !stale_f_ord.is_empty()
+                        && !stale_l_ord.is_empty()
+                        && (!large_profile || stale_f_ord.len() <= 128)
+                    {
+                        let f_ids: Vec<u64> = stale_f_ord.iter().map(|&(_, id)| id).collect();
+                        let l_ids: Vec<u64> = stale_l_ord.iter().map(|&(_, id)| id).collect();
+                        (col, f_ids, l_ids, None, None)
+                    } else {
+                        do_stale_backfill = false;
+                        (String::new(), Vec::new(), Vec::new(), None, None)
+                    }
+                } else {
+                    (String::new(), Vec::new(), Vec::new(), None, None)
+                };
+
+            // Advance main by `lag` commits (appends + optional disjoint backfill so stale handle
+            // must rebase across appends, backfills, flushes, and merges).
+            for k in 0..lag {
+                if k == lag / 2
+                    && let (Some(df), Some(dl)) = (disjoint_f_id, disjoint_l_id)
+                {
+                    let fp = flat.version_id();
+                    let lp = lsm.version_id();
+                    backfill_column_subset(&mut flat, &stale_col, &[df], 13, (step + k) as i32)
+                        .await
+                        .unwrap();
+                    expect_lsm_commit(
+                        backfill_column_subset(&mut lsm, &stale_col, &[dl], 13, (step + k) as i32)
+                            .await,
+                        &format!("seed={seed} step={step} op={step_label} advance_backfill k={k}"),
+                    );
+                    record_ver_range(
+                        &mut flat_ver_step,
+                        fp,
+                        flat.version_id(),
+                        step * 100 + k + 1,
+                    );
+                    record_ver_range(&mut lsm_ver_step, lp, lsm.version_id(), step * 100 + k + 1);
+                    continue;
+                }
                 let b = cfg.make_batch(next_id, cfg.rows_per_frag, &extra_cols, (step + k) as i32);
                 next_id += cfg.rows_per_frag as i32;
                 let sch = b.schema();
@@ -1564,13 +2038,15 @@ async fn run_random_seed(
                 )
                 .await
                 .unwrap();
-                lsm = Dataset::write(
-                    RecordBatchIterator::new(vec![Ok(b)], sch),
-                    &lsm_uri,
-                    Some(p),
-                )
-                .await
-                .unwrap();
+                lsm = expect_lsm_commit(
+                    Dataset::write(
+                        RecordBatchIterator::new(vec![Ok(b)], sch),
+                        &lsm_uri,
+                        Some(p),
+                    )
+                    .await,
+                    &format!("seed={seed} step={step} op={step_label} advance_append k={k}"),
+                );
                 record_ver_range(
                     &mut flat_ver_step,
                     fp,
@@ -1578,51 +2054,59 @@ async fn run_random_seed(
                     step * 100 + k + 1,
                 );
                 record_ver_range(&mut lsm_ver_step, lp, lsm.version_id(), step * 100 + k + 1);
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
             }
-            // Optionally compact LSM metadata so stale LSM handle must rebase over a flush/merge too!
-            if lsm
-                .compact_metadata(
-                    LsmDomain::Frag,
-                    Some(cfg.lsm_config(CompactionPolicy::Default)),
-                )
-                .await
-                .unwrap()
-            {
-                let tx = lsm.read_transaction().await.unwrap();
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), tx.as_ref());
+            if !no_compact {
+                let _ = lsm
+                    .compact_metadata(
+                        LsmDomain::Frag,
+                        Some(cfg.lsm_config(CompactionPolicy::Default)),
+                    )
+                    .await
+                    .unwrap();
             }
-            // Now commit a new fragment via the stale handles!
-            let b = cfg.make_batch(next_id, cfg.rows_per_frag, &extra_cols, step as i32 + 50);
-            next_id += cfg.rows_per_frag as i32;
-            let sch = b.schema();
-            let p = WriteParams {
-                mode: WriteMode::Append,
-                max_rows_per_file: cfg.rows_per_frag,
-                enable_stable_row_ids: cfg.stable_row_ids,
-                enable_v2_manifest_paths: true,
-                ..Default::default()
-            };
+            // Now commit via the stale handles (backfill half of the time, append half of the time)!
             let fp = flat.version_id();
             let lp = lsm.version_id();
-            let mut sf = stale_flat;
-            let mut sl = stale_lsm;
-            sf.append(
-                RecordBatchIterator::new(vec![Ok(b.clone())], sch.clone()),
-                Some(p.clone()),
-            )
-            .await
-            .unwrap();
-            sl.append(RecordBatchIterator::new(vec![Ok(b)], sch), Some(p))
+            if do_stale_backfill {
+                backfill_column_subset(&mut sf, &stale_col, &stale_f_ids, 31, step as i32 + 50)
+                    .await
+                    .unwrap();
+                expect_lsm_commit(
+                    backfill_column_subset(&mut sl, &stale_col, &stale_l_ids, 31, step as i32 + 50)
+                        .await,
+                    &format!("seed={seed} step={step} op={step_label} stale_backfill lag={lag}"),
+                );
+                stats.stale_backfills += 1;
+            } else {
+                let b = cfg.make_batch(next_id, cfg.rows_per_frag, &extra_cols, step as i32 + 50);
+                next_id += cfg.rows_per_frag as i32;
+                let sch = b.schema();
+                let p = WriteParams {
+                    mode: WriteMode::Append,
+                    max_rows_per_file: cfg.rows_per_frag,
+                    enable_stable_row_ids: cfg.stable_row_ids,
+                    enable_v2_manifest_paths: true,
+                    ..Default::default()
+                };
+                sf.append(
+                    RecordBatchIterator::new(vec![Ok(b.clone())], sch.clone()),
+                    Some(p.clone()),
+                )
                 .await
                 .unwrap();
+                expect_lsm_commit(
+                    sl.append(RecordBatchIterator::new(vec![Ok(b)], sch), Some(p))
+                        .await,
+                    &format!("seed={seed} step={step} op={step_label} stale_append lag={lag}"),
+                );
+                stats.stale_appends += 1;
+            }
             flat = open_cold(&flat_uri).await;
             lsm = open_cold(&lsm_uri).await;
-            record_ver_range(&mut flat_ver_step, fp, flat.version_id(), step * 100 + 9);
-            record_ver_range(&mut lsm_ver_step, lp, lsm.version_id(), step * 100 + 9);
-            stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
+            record_ver_range(&mut flat_ver_step, fp, flat.version_id(), step * 100 + 50);
+            record_ver_range(&mut lsm_ver_step, lp, lsm.version_id(), step * 100 + 50);
         } else {
-            // 17. Concurrent writers (disjoint fragments) + metadata compaction races
+            // 17. Concurrent writers (disjoint fragments) + optional metadata compaction races
             step_label = "concurrent_and_compact_meta";
             let flat_ord = fragments_ordered_by_min_id(&flat).await;
             let lsm_ord = fragments_ordered_by_min_id(&lsm).await;
@@ -1641,7 +2125,6 @@ async fn run_random_seed(
                 let mut f2 = open_cold(&flat_uri).await;
                 let mut l1 = open_cold(&lsm_uri).await;
                 let mut l2 = open_cold(&lsm_uri).await;
-                let mut lc = open_cold(&lsm_uri).await;
                 let c_a = cname.clone();
                 let c_b = cname.clone();
                 let f_ids_a = [f_id_a];
@@ -1654,24 +2137,45 @@ async fn run_random_seed(
                 );
                 rf1.unwrap();
                 rf2.unwrap();
-                let compact_cfg = cfg.lsm_config(if rng.gen_bool(1, 2) {
-                    CompactionPolicy::Default
+                if no_compact {
+                    let (rl1, rl2) = tokio::join!(
+                        backfill_column_subset(&mut l1, &cname, &l_ids_a, 23, step as i32),
+                        backfill_column_subset(&mut l2, &cname, &l_ids_b, 29, step as i32),
+                    );
+                    expect_lsm_commit(
+                        rl1,
+                        &format!("seed={seed} step={step} op={step_label} concurrent_bf_1"),
+                    );
+                    expect_lsm_commit(
+                        rl2,
+                        &format!("seed={seed} step={step} op={step_label} concurrent_bf_2"),
+                    );
                 } else {
-                    CompactionPolicy::MergeL1
-                });
-                let (rl1, rl2, rlc) = tokio::join!(
-                    backfill_column_subset(&mut l1, &cname, &l_ids_a, 23, step as i32),
-                    backfill_column_subset(&mut l2, &cname, &l_ids_b, 29, step as i32),
-                    lc.compact_metadata(LsmDomain::Frag, Some(compact_cfg)),
-                );
-                rl1.unwrap();
-                rl2.unwrap();
-                let _ = rlc.unwrap();
+                    let mut lc = open_cold(&lsm_uri).await;
+                    let compact_cfg = cfg.lsm_config(if rng.gen_bool(1, 2) {
+                        CompactionPolicy::Default
+                    } else {
+                        CompactionPolicy::MergeL1
+                    });
+                    let (rl1, rl2, rlc) = tokio::join!(
+                        backfill_column_subset(&mut l1, &cname, &l_ids_a, 23, step as i32),
+                        backfill_column_subset(&mut l2, &cname, &l_ids_b, 29, step as i32),
+                        lc.compact_metadata(LsmDomain::Frag, Some(compact_cfg)),
+                    );
+                    expect_lsm_commit(
+                        rl1,
+                        &format!("seed={seed} step={step} op={step_label} concurrent_bf_1"),
+                    );
+                    expect_lsm_commit(
+                        rl2,
+                        &format!("seed={seed} step={step} op={step_label} concurrent_bf_2"),
+                    );
+                    let _ = rlc.unwrap();
+                }
                 flat = open_cold(&flat_uri).await;
                 lsm = open_cold(&lsm_uri).await;
                 // Concurrent commits can land in either order -> last_updated_at_version order may differ
                 row_id_order_deterministic = false;
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
             } else {
                 // Concurrent appends on disjoint handles
                 let b1 = cfg.make_batch(next_id, cfg.rows_per_frag, &extra_cols, step as i32);
@@ -1709,35 +2213,35 @@ async fn run_random_seed(
                     ),
                     l2.append(RecordBatchIterator::new(vec![Ok(b2)], sch), Some(p)),
                 );
-                rl1.unwrap();
-                rl2.unwrap();
+                expect_lsm_commit(
+                    rl1,
+                    &format!("seed={seed} step={step} op={step_label} concurrent_append_1"),
+                );
+                expect_lsm_commit(
+                    rl2,
+                    &format!("seed={seed} step={step} op={step_label} concurrent_append_2"),
+                );
                 flat = open_cold(&flat_uri).await;
                 lsm = open_cold(&lsm_uri).await;
                 row_id_order_deterministic = false;
                 strict_layout = false;
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), None);
             }
         }
 
         stats.bump(step_label);
         stats.commits_executed += 1;
 
-        // Periodically run compact_metadata on LSM (Default / MergeL1 / FullDrain) so
-        // flushes and merges run continuously.
-        if step % 3 == 0 {
+        // Periodically run compact_metadata on LSM unless NO_COMPACT mode is enabled.
+        if !no_compact && step % 3 == 0 {
             let policy = match rng.gen_range(3) {
                 0 => CompactionPolicy::Default,
                 1 => CompactionPolicy::MergeL1,
                 _ => CompactionPolicy::FullDrain,
             };
-            if lsm
+            let _ = lsm
                 .compact_metadata(LsmDomain::Frag, Some(cfg.lsm_config(policy)))
                 .await
-                .unwrap()
-            {
-                let tx = lsm.read_transaction().await.unwrap();
-                stats.record_lsm_version(&mut prev_mat_seq, lsm.manifest(), tx.as_ref());
-            }
+                .unwrap();
             if step % 9 == 0 {
                 let _ = lsm
                     .compact_metadata(LsmDomain::Idx, Some(cfg.lsm_config(policy)))
@@ -1745,6 +2249,19 @@ async fn run_random_seed(
                     .unwrap();
             }
         }
+
+        // Inspect EVERY LSM version committed during this step (including multi-commit
+        // backfills, stale-handle advance loops, and concurrent commits).
+        stats
+            .inspect_new_lsm_versions(
+                &lsm,
+                &lsm_reader,
+                &mut last_inspected_ver,
+                &mut prev_l2,
+                no_compact,
+                seed,
+            )
+            .await;
 
         // About 1 in 50 steps: abort a writer partway through its commit and verify recovery.
         if step % 47 == 0 {
@@ -1872,12 +2389,14 @@ async fn run_random_seed(
 
         if verbose {
             eprintln!(
-                "[seed={seed} step={step} op={step_label}] flat_v={} lsm_v={} rows={} patches={} upserts={} flushes={} merges={}",
+                "[seed={seed} step={step} op={step_label}] flat_v={} lsm_v={} rows={} patches={} upserts={} normal_flushes={} normal_merges={} flushes={} merges={}",
                 flat.version_id(),
                 lsm.version_id(),
                 flat.count_rows(None).await.unwrap(),
                 stats.patch_data_files_notes,
                 stats.full_upsert_records,
+                stats.normal_flushes,
+                stats.normal_merges,
                 stats.flushes,
                 stats.merges,
             );
@@ -1886,13 +2405,29 @@ async fn run_random_seed(
         step += 1;
     }
 
+    if !cfg.allow_racing_writers {
+        assert!(
+            strict_layout && row_id_order_deterministic,
+            "seed={seed}: non-racing seed unexpectedly relaxed strict checks"
+        );
+    }
+
     println!(
-        "SEED_SUMMARY seed={seed} profile={} stable_row_ids={} nested={} blob={} commits={} history_checks={} aborts={} patch_notes={} del_notes={} full_upserts={} removes={} flushes={} inline_flushes={} merges={} ops={:?}",
+        "SEED_SUMMARY seed={seed} profile={} no_compact={no_compact} racing={} stable_row_ids={} nested={} blob={} init_frags={} steps={} lsm_versions={} normal_merges={} normal_flushes={} l2_promotions={} inline_base_rewrites={} ext_l2_vers={} ext_sb_vers={} history_checks={} aborts={} patch_notes={} del_notes={} full_upserts={} removes={} flushes={} merges={} stale_backfills={} stale_appends={} ops={:?}",
         if large_profile { "large" } else { "small" },
+        cfg.allow_racing_writers,
         cfg.stable_row_ids,
         cfg.has_nested,
         cfg.has_blob,
+        cfg.initial_frags,
         stats.commits_executed,
+        stats.lsm_versions_inspected,
+        stats.normal_merges,
+        stats.normal_flushes,
+        stats.l2_promotions,
+        stats.inline_base_rewrites,
+        stats.external_l2_versions,
+        stats.external_sb_versions,
         stats.history_checks,
         stats.interrupted_aborts,
         stats.patch_data_files_notes,
@@ -1900,8 +2435,9 @@ async fn run_random_seed(
         stats.full_upsert_records,
         stats.remove_fragment_notes,
         stats.flushes,
-        stats.inline_flushes,
         stats.merges,
+        stats.stale_backfills,
+        stats.stale_appends,
         stats.op_counts,
     );
     stats
@@ -1912,6 +2448,7 @@ async fn run_random_seed(
 async fn manifest_lsm_random_fast_smoke() {
     let cfg = TableConfig {
         stable_row_ids: true,
+        allow_racing_writers: false,
         has_nested: true,
         has_blob: false,
         has_initial_index: false,
@@ -2048,9 +2585,20 @@ async fn manifest_lsm_random_env() {
     let large_profile = std::env::var("LSM_RANDOM_PROFILE")
         .map(|s| s.eq_ignore_ascii_case("large"))
         .unwrap_or(false);
+    let no_compact = std::env::var("LSM_RANDOM_NO_COMPACT")
+        .map(|s| s == "1")
+        .unwrap_or(false);
     let verbose = std::env::var("LSM_RANDOM_VERBOSE")
         .map(|s| s == "1")
         .unwrap_or(false);
 
-    let _stats = run_random_seed(seed, commits, stop_epoch, large_profile, verbose).await;
+    let _stats = run_random_seed(
+        seed,
+        commits,
+        stop_epoch,
+        large_profile,
+        no_compact,
+        verbose,
+    )
+    .await;
 }
